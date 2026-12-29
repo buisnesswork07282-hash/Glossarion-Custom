@@ -68,15 +68,6 @@ def _format_plain_decimal_setting(value, default="0.0001"):
         text = text.rstrip("0").rstrip(".")
     return text or "0"
 
-def _config_bool_value(value, default=False):
-    """Interpret persisted JSON booleans and legacy string booleans consistently."""
-    if value is None:
-        value = default
-    if isinstance(value, str):
-        return value.strip().lower() in ("1", "true", "yes", "on")
-    return bool(value)
-
-
 MULTIPASS_REFINEMENT_MODES = ("full", "full_with_raw", "failed", "partial", "partial.b", "partial.b2")
 REFINEMENT_RAW_PROMPT_ROLES = ("assistant", "system", "user")
 
@@ -1567,7 +1558,6 @@ class RunEnvMixin:
             'GLOSSARY_ENTRY_TYPE_FILTER_MODE': self.config.get('glossary_entry_type_filter_mode', 'Loose'),
             'GLOSSARY_MAX_TEXT_SIZE': str(self.config.get('glossary_max_text_size', 0)),
             'GLOSSARY_MAX_SENTENCES': str(self.config.get('glossary_max_sentences', 200)),
-            'GLOSSARY_DEDUPE_TRANSLATIONS': '1' if _config_bool_value(self.config.get('glossary_dedupe_translations', True), True) else '0',
             'USE_FALLBACK_KEYS': '1' if self.config.get('use_fallback_keys', False) else '0',
             'USE_MAIN_KEY_FALLBACK': '1' if self.config.get('use_main_key_fallback', True) else '0',
             'FALLBACK_KEY_SHUFFLE': '1' if self.config.get('fallback_key_shuffle', False) else '0',
@@ -1927,7 +1917,6 @@ class RunEnvMixin:
             ('GLOSSARY_GENDER_TRACKING_BIAS', str(self.config.get('glossary_gender_tracking_bias', 'none'))),
             ('GLOSSARY_USE_SMART_FILTER', '1' if self.config.get('glossary_use_smart_filter', True) else '0'),
             ('GLOSSARY_MAX_SENTENCES', str(self.config.get('glossary_max_sentences', 200))),
-            ('GLOSSARY_DEDUPE_TRANSLATIONS', '1' if _config_bool_value(self.config.get('glossary_dedupe_translations', True), True) else '0'),
             ('COMPRESS_GLOSSARY_PROMPT', '1' if self.config.get('compress_glossary_prompt') else '0'),
             ('COMPRESS_GLOSSARY_CONSIDER_TRANSLATED_COLUMN', '1' if getattr(self, 'compress_glossary_consider_translated_column_var', self.config.get('compress_glossary_consider_translated_column', False)) else '0'),
             ('COMPRESS_GLOSSARY_MULTIPASS_EXCLUDE_MATCHING', '1' if getattr(self, 'compress_glossary_multipass_exclude_matching_var', self.config.get('compress_glossary_multipass_exclude_matching', True)) else '0'),
@@ -3099,7 +3088,6 @@ class RunEnvMixin:
             'MANUAL_GLOSSARY': self.manual_glossary_path if hasattr(self, 'manual_glossary_path') and self.manual_glossary_path else '',
             'GLOSSARY_FORMAT_INSTRUCTIONS': self.glossary_format_instructions if hasattr(self, 'glossary_format_instructions') else '',
             'GLOSSARY_MAX_SENTENCES': str(self.config.get('glossary_max_sentences', 200)),
-            'GLOSSARY_DEDUPE_TRANSLATIONS': '1' if _config_bool_value(self.config.get('glossary_dedupe_translations', True), True) else '0',
             'GLOSSARY_MAX_TEXT_SIZE': str(self.config.get('glossary_max_text_size', 0)),
             'GLOSSARY_FILTER_MODE': self.config.get('glossary_filter_mode', 'all'),
             'COMPRESSION_FACTOR': str(getattr(self, 'compression_factor_var', self.config.get('compression_factor', 1.0))),
