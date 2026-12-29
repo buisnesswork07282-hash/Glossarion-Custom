@@ -468,6 +468,16 @@ class HeadlessOwner(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._init_watchdog_dir()
         self.initialize_environment_variables()
         self._auto_encrypt_api_keys()  # desktop's post-startup save when config holds plain keys
+        self._initialize_mobile_only_environment_variables()
+
+    def _initialize_mobile_only_environment_variables(self):
+        """Apply settings owned by the mobile app without changing desktop environment parity."""
+        value = self.config.get('glossary_dedupe_translations', True)
+        if isinstance(value, str):
+            enabled = value.strip().lower() in ('1', 'true', 'yes', 'on')
+        else:
+            enabled = bool(value)
+        os.environ['GLOSSARY_DEDUPE_TRANSLATIONS'] = '1' if enabled else '0'
 
     @classmethod
     def from_config_store(cls, host=None, *, path=None, api_key='', model=None):
