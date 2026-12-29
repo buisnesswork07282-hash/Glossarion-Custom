@@ -1,0 +1,35 @@
+name: Import official Glossarion v9.15.7 source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import-source:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the custom repository
+        uses: actions/checkout@v4
+
+      - name: Import upstream v9.15.7 without replacing workflows
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp .github/workflows/bootstrap-source.yml /tmp/bootstrap-source.yml
+          git clone --branch v9.15.7 --depth 1 https://github.com/Shirochi-stack/Glossarion.git upstream
+          cd upstream
+          git checkout --orphan custom-source
+          rm -rf .github/workflows
+          mkdir -p .github/workflows
+          cp /tmp/bootstrap-source.yml .github/workflows/bootstrap-source.yml
+          git add -A
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "Import official Glossarion v9.15.7 source (preserve custom workflows)"
+          git remote add custom "https://x-access-token:${GH_TOKEN}@github.com/${TARGET_REPOSITORY}.git"
+          git push --force custom HEAD:refs/heads/main
