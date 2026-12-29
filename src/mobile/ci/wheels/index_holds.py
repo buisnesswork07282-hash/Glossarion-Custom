@@ -16,6 +16,12 @@ not rebuild the wheels we compile. Stdlib only.
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
+import hashlib
+import io
+import re
+import zipfile
 import datetime
 import json
 import os
@@ -30,6 +36,80 @@ import wheels  # noqa: E402  (download_verified, retag_wheel, compare_retag; put
 cmw = wheels.cmw
 # In --downloads: what `add` fetched, for `provenance`.
 SOURCES_NAME = "held-sources.json"
+
+
+def retag_wheel(source: Path, dest: Path, build_tag: int) -> None:
+    """Change only the WHEEL Build field and its RECORD row in a wheel archive."""
+    with zipfile.ZipFile(source, "r") as zin:
+        members = [(info, zin.read(info)) for info in zin.infolist()]
+    wheel_names = [info.filename for info, _ in members if info.filename.endswith(".dist-info/WHEEL")]
+    record_names = [info.filename for info, _ in members if info.filename.endswith(".dist-info/RECORD")]
+    if len(wheel_names) != 1 or len(record_names) != 1:
+        raise wheels.WheelsError(f"{source.name}: expected one dist-info/WHEEL and RECORD")
+    wheel_name, record_name = wheel_names[0], record_names[0]
+    contents = {info.filename: data for info, data in members}
+    old_wheel = contents[wheel_name]
+    new_wheel, count = re.subn(rb"(?m)^Build:[ \\t]*[0-9]+[ \\t]*$",
+                               f"Build: {build_tag}".encode("ascii"), old_wheel)
+    if count != 1:
+        raise wheels.WheelsError(f"{source.name}: expected exactly one numeric WHEEL Build field, found {count}")
+    rows = list(csv.reader(io.StringIO(contents[record_name].decode("utf-8"))))
+    matches = [row for row in rows if row and row[0] == wheel_name]
+    if len(matches) != 1 or len(matches[0]) != 3:
+        raise wheels.WheelsError(f"{source.name}: RECORD must contain one row for {wheel_name}")
+    digest = base64.urlsafe_b64encode(hashlib.sha256(new_wheel).digest()).rstrip(b"=").decode("ascii")
+    matches[0][1] = "sha256=" + digest
+    matches[0][2] = str(len(new_wheel))
+    record_out = io.StringIO(newline="")
+    csv.writer(record_out, lineterminator="\\n").writerows(rows)
+    new_record = record_out.getvalue().encode("utf-8")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dest, "w") as zout:
+        for info, data in members:
+            if info.filename == wheel_name:
+                data = new_wheel
+            elif info.filename == record_name:
+                data = new_record
+            zout.writestr(info, data)
+
+
+def compare_retag(source: Path, dest: Path, build_tag: int) -> list:
+    """Prove that retagging changed only WHEEL Build and its RECORD hash/size."""
+    errors = []
+    try:
+        with zipfile.ZipFile(source, "r") as a, zipfile.ZipFile(dest, "r") as b:
+            names_a, names_b = a.namelist(), b.namelist()
+            if names_a != names_b:
+                return ["wheel members changed"]
+            wheel_names = [n for n in names_a if n.endswith(".dist-info/WHEEL")]
+            record_names = [n for n in names_a if n.endswith(".dist-info/RECORD")]
+            if len(wheel_names) != 1 or len(record_names) != 1:
+                return ["expected one dist-info/WHEEL and RECORD"]
+            wheel_name, record_name = wheel_names[0], record_names[0]
+            old_wheel, new_wheel = a.read(wheel_name), b.read(wheel_name)
+            expected, count = re.subn(rb"(?m)^Build:[ \\t]*[0-9]+[ \\t]*$",
+                                      f"Build: {build_tag}".encode("ascii"), old_wheel)
+            if count != 1 or expected != new_wheel:
+                errors.append("WHEEL changed by more than its Build field")
+            for name in names_a:
+                if name not in (wheel_name, record_name) and a.read(name) != b.read(name):
+                    errors.append(f"{name} changed")
+            old_rows = list(csv.reader(io.StringIO(a.read(record_name).decode("utf-8"))))
+            new_rows = list(csv.reader(io.StringIO(b.read(record_name).decode("utf-8"))))
+            if len(old_rows) != len(new_rows):
+                errors.append("RECORD row count changed")
+            else:
+                for before, after in zip(old_rows, new_rows):
+                    if before and before[0] == wheel_name and len(after) == 3:
+                        digest = base64.urlsafe_b64encode(hashlib.sha256(new_wheel).digest()).rstrip(b"=").decode("ascii")
+                        expected_row = [wheel_name, "sha256=" + digest, str(len(new_wheel))]
+                        if after != expected_row:
+                            errors.append("RECORD WHEEL row has the wrong hash or size")
+                    elif before != after:
+                        errors.append("RECORD changed outside the WHEEL row")
+    except (OSError, zipfile.BadZipFile, UnicodeDecodeError, csv.Error) as e:
+        errors.append(f"unreadable wheel during retag comparison: {type(e).__name__}: {e}")
+    return errors
 
 
 def index_url(fetcher, w, target: str) -> str:
@@ -76,8 +156,8 @@ def cmd_add(manifest, args) -> None:
         original = downloads / w.official_filename(target)
         wheels.download_verified(url, original, sha)
         dest = wheelhouse / w.filename(target, tag)
-        wheels.retag_wheel(original, dest, tag)
-        errors = wheels.compare_retag(original, dest, tag)
+        retag_wheel(original, dest, tag)
+        errors = compare_retag(original, dest, tag)
         if errors:
             dest.unlink(missing_ok=True)
             raise wheels.WheelsError("; ".join(errors))
