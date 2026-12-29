@@ -448,6 +448,16 @@ class SchemaAccess:
     def coerce(self, key: str, value: Any) -> Any:
         """Schema conversion of an edited value; raises ``ValueError`` with a message for invalid input."""
         module = self.module
+        spec = self.spec(key)
+        virtual = VIRTUAL_SPECS.get(str(key))
+        if virtual is not None and spec is virtual:
+            # Mobile-only virtual controls have no desktop schema entry. Their values are already
+            # typed by the control, but normalize bools here so config.json always stores JSON booleans.
+            if str(spec_attr(virtual, "type", "")).lower() == "bool":
+                if isinstance(value, str):
+                    return value.strip().lower() in ("1", "true", "yes", "on")
+                return bool(value)
+            return value
         func = getattr(module, "coerce", None) if module is not None else None
         if func is None:
             return value
