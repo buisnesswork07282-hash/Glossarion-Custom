@@ -56,3 +56,32 @@ def test_dedup_pass1_log_reports_mixed_duplicates_and_missing_raw_names(capsys, 
     assert len(result) == 2
     summary = _pass1_summary(capsys.readouterr().out)
     assert "1 duplicates removed, 1 entry skipped due to missing raw_name (2 remaining)" in summary
+def test_pass2_disabled_keeps_distinct_raw_names_with_same_translation(capsys, monkeypatch):
+    monkeypatch.setenv("GLOSSARY_USE_ADVANCED_DETECTION", "0")
+    monkeypatch.setenv("GLOSSARY_FUZZY_THRESHOLD", "0.90")
+    monkeypatch.setenv("GLOSSARY_DEDUPE_TRANSLATIONS", "0")
+    entries = [
+        {"type": "term", "raw_name": "Alpha", "translated_name": "Common Translation"},
+        {"type": "term", "raw_name": "Beta", "translated_name": "Common Translation"},
+    ]
+
+    result = skip_duplicate_entries(entries)
+
+    assert len(result) == 2
+    output = capsys.readouterr().out
+    assert "PASS 2 skipped (translation deduplication disabled)" in output
+
+
+def test_pass2_enabled_removes_duplicate_translated_names(monkeypatch):
+    monkeypatch.setenv("GLOSSARY_USE_ADVANCED_DETECTION", "0")
+    monkeypatch.setenv("GLOSSARY_FUZZY_THRESHOLD", "0.90")
+    monkeypatch.setenv("GLOSSARY_DEDUPE_TRANSLATIONS", "1")
+    entries = [
+        {"type": "term", "raw_name": "Alpha", "translated_name": "Common Translation"},
+        {"type": "term", "raw_name": "Beta", "translated_name": "Common Translation"},
+    ]
+
+    result = skip_duplicate_entries(entries)
+
+    assert len(result) == 1
+
