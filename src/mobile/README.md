@@ -78,7 +78,18 @@ no Android builds of either (and no iOS cryptography 50.0.2), so CI builds them 
 `check_mobile_wheels.py --wheelhouse-plan` checks the index side plus the planned wheels, and
 the build jobs verify the built wheels (`--verify-installed`: OpenSSL version, undefined
 symbols). The first all-green Build Mobile with these wheels was run 37728461336 (96da1ec6).
+iOS Pillow is not built: the wheelhouse promises PyPI's official 13.0.0 iOS wheels (`[wheel.retag]`
+in `ci/wheels/wheelhouse.toml`: url + sha256), which `wheels.py retag` downloads and retags with
+build tag 1000 (only the file name, WHEEL `Build:` and RECORD's WHEEL row change; verify-native
+proves it), so pypi.flet.dev's reduced `pillow-13.0.0-1` (no AVIF, no ImageCms) cannot win.
 Do not downgrade these pins or bypass the wheel check to make a release.
+
+An index wheel can be held at an older build (`ci/wheels/index_holds.toml`, added to the
+wheelhouse by `ci/wheels/index_holds.py` under build tag 1000). Today it holds `flet-libxslt`
+1.1.45 build 11: the index's build 12 requires `flet-libxml2==2.15.4`, while the lxml 6.1.1
+wheels require 2.15.3 and lxml 6.1.3 has no iOS build yet. The wheel holds only headers and
+static libraries (lxml links libxslt statically), so nothing in the app changes. Drop the hold
+with the lxml bump; the file is not a wheel cache key.
 
 The wheel check reads a pypi.flet.dev wheel's dependencies from the wheel's own METADATA (HTTP
 range reads of the zip's tail; the index serves no PEP 658 metadata), because flet's builds can
@@ -115,7 +126,7 @@ client (no window), including an Android simulation with the real
 
 ### On-device engine (llama.cpp)
 
-Model manager › On-device runs GGUF models inside the app through **llama-cpp-python 0.3.32**
+Model manager › On-device runs GGUF models inside the app through **llama-cpp-python 0.3.37**
 (`[tool.flet.android]` / `[tool.flet.ios]` dependencies; device-only, so the host `uv sync` never
 builds its sdist). pypi.flet.dev has cp313 wheels of that version for all five targets (flet-dev/
 mobile-forge `recipes/llama-cpp-python`, build tag 2), but they are built without llava/mtmd, so no
@@ -180,9 +191,9 @@ libmtmd (the image encoder of vision models).
     (verified upstream on Adreno 830 / Snapdragon 8 Elite, Adreno 7xx too; A6xx and older are likely
     refused or slow): Mali, Xclipse (Exynos) and Tensor GPUs are dropped by the backend and the card says
     "no supported GPU". Its fast kernels are for Q4_0 (Q6_K runs unoptimized, other K-quants can be
-    slower than the CPU), so switching the GPU on appends
-    `presets.GPU_PRESETS` (unsloth's `Qwen3.5-{0.8B,2B,4B,9B}-Q4_0.gguf`: 507 MB / 1215 MB / 2583 MB /
-    5379 MB; "Add GPU-friendly presets (Q4_0)" re-adds any that are missing). Those files keep a few tensors (e.g. the output) in higher quants, which run unoptimized.
+    slower than the CPU), so the Custom menu (`presets.CUSTOM_FAMILIES`: Qwen 3.5, Llama, Gemma, LFM2)
+    marks the Q4_0 file of each size "GPU-friendly" with the Halgakos mascot on these builds.
+    Unsloth's Q4_0 files keep a few tensors (e.g. the output) in higher quants, which run unoptimized.
     Vulkan is not built (often slower than the CPU on Adreno). x86_64 has no GPU backend. Size:
     `libggml-opencl.so` is 2.0 MB (stripped, kernels embedded), so the arm64 APK grows by about 2 MB.
   - iOS: `GGML_METAL=ON` + `GGML_METAL_EMBED_LIBRARY=ON` (the shader source is embedded and compiled on
