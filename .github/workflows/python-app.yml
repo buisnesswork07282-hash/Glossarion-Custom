@@ -16,10 +16,15 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        # Full history: the desktop-parity tests (test_shared_core_p1 / test_headless_owner and
-        # tests/parity) read `git show <base sha>:src/...` and fail in CI when it is missing.
+        # The custom repository imports the v9.15.7 source snapshot on an orphan root commit.
+        # The desktop-parity tests still need the real upstream Git objects for their baseline SHA.
         fetch-depth: 0
-    
+
+    - name: Fetch upstream history for desktop-parity tests
+      run: |
+        git fetch --no-tags https://github.com/Shirochi-stack/Glossarion.git refs/tags/v9.15.7:refs/tags/upstream-v9.15.7
+        git cat-file -e 4c825d81f381be3e99c66032d914d3a676a0eae7^{commit}
+
     - name: Set up Python
       uses: actions/setup-python@v4
       with:
