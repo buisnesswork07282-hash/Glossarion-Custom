@@ -745,7 +745,7 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
           disable-animations: true
           # The runner executes each script line separately with sh -c, so keep it to one line.
-          script: E2E_TIMEOUT=1200 bash src/mobile/ci/android_smoke.sh "$SMOKE_APK" "$GITHUB_WORKSPACE/mobile-smoke-logs"
+          script: GLOSSARION_PACKAGE="$APP_PACKAGE" E2E_TIMEOUT=1200 bash src/mobile/ci/android_smoke.sh "$SMOKE_APK" "$GITHUB_WORKSPACE/mobile-smoke-logs"
 
       - name: Self-built wheels on the emulator (cryptography + OpenSSL, Pillow)
         run: |
