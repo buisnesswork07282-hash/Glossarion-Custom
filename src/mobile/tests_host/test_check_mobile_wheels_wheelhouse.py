@@ -724,7 +724,7 @@ def test_real_manifest_matches_pins_lock_and_recipes():
     project = cmw.load_project(cmw.DEFAULT_PYPROJECT)
     assert cmw.check_manifest_pins(manifest, project, MOBILE / "uv.lock") == []
     assert {w.name: w.version for w in manifest.wheels} == {"cryptography": "50.0.2", "pillow": "13.0.0",
-                                                            "llama-cpp-python": "0.3.32"}
+                                                            "llama-cpp-python": "0.3.37"}
     assert manifest.build_tag > 11, "must outrank pypi.flet.dev's build tags"
     crypto = manifest.wheel("cryptography")
     assert set(crypto.targets) == set(ANDROID + IOS), "serious_python installs all three iOS slices"
@@ -760,8 +760,8 @@ def test_llama_wheel_is_device_only_with_mtmd_and_per_platform_requires():
     manifest = cmw.load_wheelhouse_manifest(cmw.DEFAULT_WHEELHOUSE_MANIFEST)
     project = cmw.load_project(cmw.DEFAULT_PYPROJECT)
     llama = manifest.wheel("llama-cpp-python")
-    assert llama.sdist_url.endswith("/llama_cpp_python-0.3.32.tar.gz")
-    assert ("llama-cpp-python", "0.3.32") not in cmw.load_uv_lock_sdists(MOBILE / "uv.lock")
+    assert llama.sdist_url.endswith("/llama_cpp_python-0.3.37.tar.gz")
+    assert ("llama-cpp-python", "0.3.37") not in cmw.load_uv_lock_sdists(MOBILE / "uv.lock")
     assert not [r for r in project.common if r.key == "llama-cpp-python"]
     assert set(llama.targets) == set(ANDROID + IOS)
     base = {"typing-extensions>=4.5.0", "numpy>=1.20.0", "diskcache>=5.6.1", "jinja2>=2.11.3"}
@@ -2203,3 +2203,609 @@ def test_verify_native_checks_the_llama_wheels_like_the_installed_copy(tmp_path)
         wheel = _zip_tree(arch, tmp_path / f"{target}.whl")
         errors, notes = wh.verify_native_wheel(wheel, "llama-cpp-python", target, "3.5.9", (13, 0), None)
         assert errors == [] and any("lib/libmtmd.dylib" in n for n in notes), (target, errors)
+
+
+# --------------------------------------------------------------------------- retagged official wheels (iOS Pillow)
+# PyPI's official pillow-13.0.0 iOS wheels, promised by [wheel.retag] and retagged with build_tag 1000 so that
+# pypi.flet.dev's reduced pillow-13.0.0-1 (no AVIF / ImageCms) cannot outrank them.
+OFFICIAL_PILLOW_REQS = ['defusedxml; extra == "xmp"', 'olefile; extra == "fpx"']
+FLET_PILLOW_IOS = [f"pillow-13.0.0-1-cp313-cp313-{LABEL[t]}.whl" for t in IOS]
+
+
+def retag_url(target: str) -> str:
+    return f"https://files.pythonhosted.org/packages/ab/cd/{'0' * 60}/pillow-13.0.0-cp313-cp313-{LABEL[target]}.whl"
+
+
+def manifest_with_retag(shas: dict | None = None) -> str:
+    """MANIFEST with pillow promised for iOS too, from PyPI's official wheels ([wheel.retag])."""
+    text = MANIFEST.replace(f'targets = {json.dumps(ANDROID)}\nrequires_dist = {json.dumps(PILLOW_REQS)}',
+                            f'targets = {json.dumps(ANDROID + IOS)}\nrequires_dist = {json.dumps(PILLOW_REQS)}\n'
+                            f'requires_dist_ios = []')
+    assert text != MANIFEST
+    rows = "".join(f'"{t}" = {{ url = "{retag_url(t)}", sha256 = "{(shas or {}).get(t, "9" * 64)}" }}\n' for t in IOS)
+    return text + "\n[wheel.retag]\n" + rows
+
+
+def make_official_pillow(directory: Path, target: str, modules=wh.PILLOW_IOS_MODULES, wheel_build=None) -> Path:
+    """A PyPI-shaped official iOS Pillow wheel: no build tag, Mach-O modules for the slice, extras-only Requires-Dist."""
+    cputype, platform, minos = IOS_SLICES[target]
+    sdk = "iphoneos" if target == "iphoneos.arm64" else "iphonesimulator"
+    files = {"PIL/__init__.py": b"__version__ = '13.0.0'\n", "PIL/_avif.pyi": b"from typing import Any\n"}
+    files.update({f"PIL/{m}.cpython-313-{sdk}.so": make_macho(cputype, platform, minos) for m in modules})
+    path = make_wheel(directory, "pillow", "13.0.0", f"cp313-cp313-{LABEL[target]}", build="",
+                      requires=OFFICIAL_PILLOW_REQS, files=files)
+    if wheel_build:   # an official wheel that already carries a Build line (retag must replace it)
+        dist_info = "pillow-13.0.0.dist-info"
+        with zipfile.ZipFile(path) as zf:
+            members = {n: zf.read(n) for n in zf.namelist()}
+        members[f"{dist_info}/WHEEL"] = members[f"{dist_info}/WHEEL"].replace(
+            b"Tag:", f"Build: {wheel_build}\nTag:".encode(), 1)
+        rows = [_record_line(n, d) for n, d in members.items() if not n.endswith("/RECORD")]
+        members[f"{dist_info}/RECORD"] = ("\n".join(rows + [f"{dist_info}/RECORD,,"]) + "\n").encode()
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for n, d in members.items():
+                zf.writestr(n, d)
+    return path
+
+
+def official_set(directory: Path, **kw) -> dict:
+    """{target: official wheel} for the three iOS slices."""
+    return {t: make_official_pillow(directory, t, **kw) for t in IOS}
+
+
+def use_retag_manifest(proj, officials: dict | None = None) -> Path:
+    shas = {t: cmw.file_sha256(p) for t, p in (officials or {}).items()}
+    path = proj["root"] / "wheelhouse.toml"
+    path.write_text(manifest_with_retag(shas), encoding="utf-8")
+    return path
+
+
+def serve_official(monkeypatch, source: Path) -> list:
+    """download_verified fetches files.pythonhosted.org URLs from ``source`` (still sha256-checked)."""
+    real, asked = wh.download_verified, []
+
+    def fake(url, dest, sha256, attempts=4):
+        asked.append(url)
+        return real((source / url.rsplit("/", 1)[1]).resolve().as_uri(), dest, sha256, attempts=1)
+
+    monkeypatch.setattr(wh, "download_verified", fake)
+    return asked
+
+
+def test_retag_manifest_entries_are_validated(tmp_path):
+    good = manifest_with_retag()
+    p = tmp_path / "m.toml"
+    p.write_text(good, encoding="utf-8")
+    pillow = cmw.load_wheelhouse_manifest(p).wheel("pillow")
+    assert pillow.built_targets == tuple(ANDROID)
+    assert pillow.retag_source("iphoneos.arm64") == (retag_url("iphoneos.arm64"), "9" * 64)
+    assert pillow.retag_source("x86_64") is None
+    assert pillow.official_filename("iphonesimulator.x86_64") == "pillow-13.0.0-cp313-cp313-ios_13_0_x86_64_iphonesimulator.whl"
+    assert pillow.requires_for("iphoneos.arm64") == () and pillow.requires_for("x86_64") == tuple(PILLOW_REQS)
+    for change, message in [
+        (('"iphoneos.arm64" = { url', '"mips" = { url'), "retag target 'mips' is not in targets"),
+        (('sha256 = "' + "9" * 64, 'sha256 = "abc'), "sha256 must be 64"),
+        (("pillow-13.0.0-cp313-cp313-ios_13_0_arm64_iphoneos.whl",
+          "pillow-13.0.0-1-cp313-cp313-ios_13_0_arm64_iphoneos.whl"), "files.pythonhosted.org URL of pillow-13.0.0"),
+        (("https://files.pythonhosted.org/packages/ab", "https://pypi.flet.dev/packages/ab"), "files.pythonhosted.org"),
+    ]:
+        text = good.replace(*change, 1)
+        assert text != good
+        p.write_text(text, encoding="utf-8")
+        with pytest.raises(cmw.ManifestError, match=re.escape(message)):
+            cmw.load_wheelhouse_manifest(p)
+
+
+def test_retag_keeps_every_other_member_byte_identical(tmp_path):
+    original = make_official_pillow(tmp_path / "official", "iphoneos.arm64")
+    out = tmp_path / "out" / "pillow-13.0.0-1000-cp313-cp313-ios_13_0_arm64_iphoneos.whl"
+    wh.retag_wheel(original, out, 1000)
+    di = "pillow-13.0.0.dist-info"
+    with zipfile.ZipFile(original) as a, zipfile.ZipFile(out) as b:
+        assert a.namelist() == b.namelist()
+        changed = [n for n in a.namelist() if a.read(n) != b.read(n)]
+        assert changed == [f"{di}/WHEEL", f"{di}/RECORD"]
+        assert [(i.date_time, i.external_attr) for i in a.infolist()] == [(i.date_time, i.external_attr) for i in b.infolist()]
+        old_wheel, new_wheel = a.read(f"{di}/WHEEL"), b.read(f"{di}/WHEEL")
+        assert new_wheel == old_wheel.replace(b"Tag: cp313-cp313-ios_13_0_arm64_iphoneos\n",
+                                              b"Tag: cp313-cp313-ios_13_0_arm64_iphoneos\nBuild: 1000\n")
+        old_rows, new_rows = a.read(f"{di}/RECORD").decode().splitlines(), b.read(f"{di}/RECORD").decode().splitlines()
+        diff = [(o, n) for o, n in zip(old_rows, new_rows) if o != n]
+        assert len(old_rows) == len(new_rows) and diff == [(_record_line(f"{di}/WHEEL", old_wheel),
+                                                            _record_line(f"{di}/WHEEL", new_wheel))]
+    ww = cmw.read_wheel(out)
+    assert ww.problems == [] and ww.wheel_build == "1000" and ww.build_text == "1000"
+    assert cmw.check_wheel_record(ww) == []
+    assert wh.compare_retag(original, out, 1000) == []
+    # deterministic: the same input gives the same bytes
+    again = tmp_path / "again" / out.name
+    wh.retag_wheel(original, again, 1000)
+    assert again.read_bytes() == out.read_bytes()
+    # an existing Build line is replaced, not duplicated
+    tagged = make_official_pillow(tmp_path / "tagged", "iphonesimulator.arm64", wheel_build="1")
+    out2 = tmp_path / "out" / "pillow-13.0.0-1000-cp313-cp313-ios_13_0_arm64_iphonesimulator.whl"
+    wh.retag_wheel(tagged, out2, 1000)
+    with zipfile.ZipFile(out2) as zf:
+        assert zf.read(f"{di}/WHEEL").count(b"Build:") == 1 and b"Build: 1000\n" in zf.read(f"{di}/WHEEL")
+    assert cmw.check_wheel_record(cmw.read_wheel(out2)) == []
+
+
+def test_compare_retag_catches_any_other_change(tmp_path):
+    original = make_official_pillow(tmp_path / "official", "iphoneos.arm64")
+    out = tmp_path / "pillow-13.0.0-1000-cp313-cp313-ios_13_0_arm64_iphoneos.whl"
+    wh.retag_wheel(original, out, 1000)
+    so = "PIL/_avif.cpython-313-iphoneos.so"
+    tampered = tmp_path / "t" / out.name
+    tampered.parent.mkdir()
+    with zipfile.ZipFile(out) as src, zipfile.ZipFile(tampered, "w") as dst:
+        for info in src.infolist():
+            dst.writestr(info, src.read(info) + (b"\0" if info.filename == so else b""))
+    assert wh.compare_retag(original, tampered, 1000) == [f"{out.name}: {so} differs from {original.name}"]
+    assert any("WHEEL differs" in e and "beyond the build tag" in e for e in wh.compare_retag(original, out, 1001))
+    extra = tmp_path / "e" / out.name
+    extra.parent.mkdir()
+    shutil.copy2(out, extra)
+    with zipfile.ZipFile(extra, "a") as zf:
+        zf.writestr("PIL/_evil.so", b"payload")
+    assert "names or order differ" in wh.compare_retag(original, extra, 1000)[0]
+
+
+def test_retag_command_fetches_checks_the_hash_and_records_provenance(proj, tmp_path, monkeypatch):
+    officials = official_set(tmp_path / "pypi")
+    manifest = use_retag_manifest(proj, officials)
+    asked = serve_official(monkeypatch, tmp_path / "pypi")
+    base = ["--manifest", str(manifest), "--pyproject", str(proj["root"] / "pyproject.toml")]
+    cache, downloads = tmp_path / "cache", tmp_path / "official"
+    assert wh.main(base + ["retag", "--platform", "android", "--downloads", str(downloads), "--cache", str(cache)]) == 0
+    assert asked == [] and not cache.exists()                       # nothing to retag on Android
+    assert wh.main(base + ["retag", "--platform", "ios", "--downloads", str(downloads), "--cache", str(cache)]) == 0
+    assert asked == [retag_url(t) for t in IOS]
+    names = sorted(p.name for p in (cache / "pillow").glob("*.whl"))
+    assert names == sorted(f"pillow-13.0.0-1000-cp313-cp313-{LABEL[t]}.whl" for t in IOS)
+    info = json.loads((cache / "pillow" / "build-info.json").read_text(encoding="utf-8"))
+    row = info["retagged"]["wheels"]["pillow-13.0.0-1000-cp313-cp313-ios_13_0_arm64_iphoneos.whl"]
+    assert row["url"] == retag_url("iphoneos.arm64") and row["sha256"] == cmw.file_sha256(officials["iphoneos.arm64"])
+    assert info["retagged"]["build_tag"] == 1000
+    # assemble + provenance with the forge-built cryptography slices next to them
+    full_wheelhouse(cache / "cryptography", targets_crypto=IOS, targets_pillow=[])
+    out = tmp_path / "wheelhouse"
+    assert wh.main(base + ["assemble", "--platform", "ios", "--cache", str(cache), "--out", str(out)]) == 0
+    assert wh.main(base + ["provenance", "--platform", "ios", "--wheelhouse", str(out), "--cache", str(cache),
+                           "--built", "cryptography"]) == 0
+    prov = {e["file"]: e for e in json.loads((out / "provenance.json").read_text(encoding="utf-8"))["wheels"]}
+    pil = prov["pillow-13.0.0-1000-cp313-cp313-ios_13_0_arm64_iphoneos.whl"]
+    assert pil["origin"].startswith("PyPI pillow-13.0.0-cp313-cp313-ios_13_0_arm64_iphoneos.whl (sha256 ")
+    assert pil["retagged_in_this_run"] and not pil["built_in_this_run"] and pil["build"]["retagged"]
+    crypto = prov["cryptography-50.0.2-1000-cp313-cp313-ios_13_0_arm64_iphoneos.whl"]
+    assert crypto["origin"] == "mobile-forge build" and crypto["built_in_this_run"]
+    sums = (out / "SHA256SUMS").read_text(encoding="utf-8")
+    assert all(f"{cmw.file_sha256(out / n)}  {n}" in sums for n in names)
+    assert verify(proj, out, "ios") == 0
+
+
+def test_retag_refuses_an_official_wheel_with_the_wrong_hash(proj, tmp_path, monkeypatch, capsys):
+    officials = official_set(tmp_path / "pypi")
+    shas = {t: cmw.file_sha256(p) for t, p in officials.items()}
+    shas["iphonesimulator.arm64"] = "0" * 64                           # not what PyPI serves
+    (proj["root"] / "wheelhouse.toml").write_text(manifest_with_retag(shas), encoding="utf-8")
+    serve_official(monkeypatch, tmp_path / "pypi")
+    cache, downloads = tmp_path / "cache", tmp_path / "official"
+    argv = ["--manifest", str(proj["root"] / "wheelhouse.toml"), "retag", "--platform", "ios",
+            "--downloads", str(downloads), "--cache", str(cache)]
+    assert wh.main(argv) == 1
+    assert "does not match the pinned " + "0" * 64 in capsys.readouterr().err
+    assert not (downloads / "pillow-13.0.0-cp313-cp313-ios_13_0_arm64_iphonesimulator.whl").exists()
+    assert not (cache / "pillow" / "pillow-13.0.0-1000-cp313-cp313-ios_13_0_arm64_iphonesimulator.whl").exists()
+
+
+def test_ios_pillow_is_promised_in_plan_and_strict_checks(proj, tmp_path):
+    proj["index"].add("flet", "pillow", *FLET_PILLOW_IOS)                # pypi.flet.dev's reduced build 1
+    officials = official_set(tmp_path / "pypi")
+    use_retag_manifest(proj, officials)
+    rc, data = run_main(proj, "--wheelhouse-plan", platform="ios")
+    assert rc == 0, errors_text(data)
+    for t in IOS:
+        c = data["targets"][cmw.TARGETS[t].key]["pillow"]
+        assert (c["file"], c["source"]) == (f"pillow-13.0.0-1000-cp313-cp313-{LABEL[t]}.whl", "planned")
+    whdir = full_wheelhouse(tmp_path / "wh", targets_crypto=IOS, targets_pillow=[])
+    for t, p in officials.items():
+        wh.retag_wheel(p, whdir / f"pillow-13.0.0-1000-cp313-cp313-{LABEL[t]}.whl", 1000)
+    rc, data = run_main(proj, "--wheelhouse", str(whdir), platform="ios")
+    assert rc == 0, errors_text(data)
+    assert {row["name"] for row in data["wheelhouse"]} == {"cryptography", "pillow"}
+    assert all(data["targets"][cmw.TARGETS[t].key]["pillow"]["source"] == "wheelhouse" for t in IOS)
+    # without the wheelhouse pip takes pypi.flet.dev's build 1 (what the last iOS build shipped)
+    rc, data = run_main(proj, platform="ios")
+    assert data["targets"]["ios-device"]["pillow"]["file"] == FLET_PILLOW_IOS[0]
+    # a missing retagged slice fails the strict check
+    missing = whdir / "pillow-13.0.0-1000-cp313-cp313-ios_13_0_x86_64_iphonesimulator.whl"
+    keep = missing.read_bytes()
+    missing.unlink()
+    rc, data = run_main(proj, "--wheelhouse", str(whdir), platform="ios")
+    assert rc == 1 and f"missing {missing.name} (pillow 13.0.0 for iphonesimulator.x86_64)" in errors_text(data)
+    assert "[ios-sim-x86_64] pillow-13.0.0-1-cp313-cp313-ios_13_0_x86_64_iphonesimulator.whl (flet) outranks or " \
+           "ties wheelhouse" in errors_text(data)
+    missing.write_bytes(keep)
+    # an index file that ties (1000) or outranks (1001) it fails too
+    for build in ("1000", "1001"):
+        proj["index"].flet["pillow"] = FLET_PILLOW_IOS + [f"pillow-13.0.0-{build}-cp313-cp313-ios_13_0_arm64_iphoneos.whl"]
+        rc, data = run_main(proj, "--wheelhouse", str(whdir), platform="ios")
+        assert rc == 1 and (f"[ios-device] pillow-13.0.0-{build}-cp313-cp313-ios_13_0_arm64_iphoneos.whl (flet) "
+                            f"outranks or ties wheelhouse") in errors_text(data)
+
+
+def test_verify_installed_proves_ios_pillow_came_from_the_wheelhouse(proj, tmp_path, capsys):
+    use_retag_manifest(proj)
+    root = proj["root"]
+    sp = tmp_path / "site-packages"
+    make_site_packages(sp, IOS)
+    make_site_packages(sp, IOS, name="pillow", version="13.0.0")
+    argv = ["--wheelhouse-manifest", str(root / "wheelhouse.toml"), "--verify-installed", str(sp), "--platform", "ios"]
+    assert cmw.main(argv) == 0, capsys.readouterr().out
+    assert "iphoneos.arm64: pillow 13.0.0 build 1000 cp313-cp313-ios_13_0_arm64_iphoneos (wheelhouse)" in \
+        capsys.readouterr().out
+    flet = tmp_path / "site-packages-flet"
+    make_site_packages(flet, IOS)
+    make_site_packages(flet, IOS, name="pillow", version="13.0.0", build="1")
+    argv[3] = str(flet)
+    assert cmw.main(argv) == 1
+    assert "iphonesimulator.arm64: pillow 13.0.0 was installed from an index, not the wheelhouse (WHEEL Build 1" in \
+        capsys.readouterr().out
+    # PyPI's untagged official wheel straight from the index is not the wheelhouse copy either
+    plain = tmp_path / "site-packages-pypi"
+    make_site_packages(plain, IOS)
+    make_site_packages(plain, IOS, name="pillow", version="13.0.0", build=None)
+    argv[3] = str(plain)
+    assert cmw.main(argv) == 1 and "WHEEL Build (none)" in capsys.readouterr().out
+
+
+def test_verify_native_proves_the_retagged_wheels(proj, tmp_path, capsys):
+    officials = official_set(tmp_path / "official")
+    use_retag_manifest(proj, officials)
+    whdir = tmp_path / "wh"
+    so = "cryptography/hazmat/bindings/_rust.abi3.so"
+    for target, data in FORGE_RUST_SLICES.items():
+        make_wheel(whdir, "cryptography", "50.0.2", f"cp313-cp313-{LABEL[target]}", requires=CRYPTO_REQS,
+                   files={so: data})
+    for t, p in officials.items():
+        wh.retag_wheel(p, whdir / f"pillow-13.0.0-1000-cp313-cp313-{LABEL[t]}.whl", 1000)
+    argv = ["--manifest", str(proj["root"] / "wheelhouse.toml"), "verify-native", "--platform", "ios"]
+    assert wh.main(argv + ["--official", str(tmp_path / "official"), str(whdir)]) == 0, capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "every member identical except WHEEL Build and RECORD" in out and "PIL/_avif.cpython-313-iphoneos.so" in out
+    # without the originals nothing proves where the retagged wheels came from
+    assert wh.main(argv + [str(whdir)]) == 1
+    assert "pass --official DIR" in capsys.readouterr().out
+    # an original that is not the manifest's file
+    other = tmp_path / "other"
+    shutil.copytree(tmp_path / "official", other)
+    victim = other / "pillow-13.0.0-cp313-cp313-ios_13_0_arm64_iphoneos.whl"
+    victim.write_bytes(victim.read_bytes() + b"\0")
+    assert wh.main(argv + ["--official", str(other), str(whdir)]) == 1
+    assert "is not the manifest's" in capsys.readouterr().out
+    # a reduced Pillow (pypi.flet.dev's: no _avif, no _imagingcms) fails even when retagged faithfully
+    reduced = official_set(tmp_path / "reduced", modules=wh.PILLOW_MODULES)
+    use_retag_manifest(proj, reduced)
+    for t, p in reduced.items():
+        wh.retag_wheel(p, whdir / f"pillow-13.0.0-1000-cp313-cp313-{LABEL[t]}.whl", 1000)
+    assert wh.main(argv + ["--official", str(tmp_path / "reduced"), str(whdir)]) == 1
+    out = capsys.readouterr().out
+    assert "no PIL/_avif*.so" in out and "no PIL/_imagingcms*.so" in out
+
+
+def test_selftest_requires_avif_and_littlecms2_on_ios():
+    def report(modules):
+        r = selftest_report(platform="ios")
+        if modules is not None:
+            r["checks"][1]["detail"]["modules"] = modules
+        return r
+
+    assert wh.check_selftest_report(report({"avif": True, "littlecms2": True}), "ios", "50.0.2", "3.5.9", "13.0.0") == []
+    errs = wh.check_selftest_report(report({"avif": False, "littlecms2": True}), "ios", "50.0.2", "3.5.9", "13.0.0")
+    assert len(errs) == 1 and "Pillow on iOS lacks ['avif']" in errs[0]
+    assert "['avif', 'littlecms2']" in wh.check_selftest_report(report(None), "ios", "50.0.2", "3.5.9", "13.0.0")[0]
+    # Android's self-built Pillow has neither, and that is fine there
+    assert wh.check_selftest_report(selftest_report(), "android", "50.0.2", "3.5.9", "13.0.0") == []
+
+
+def test_real_manifest_retags_pypi_official_ios_pillow():
+    manifest = cmw.load_wheelhouse_manifest(cmw.DEFAULT_WHEELHOUSE_MANIFEST)
+    pillow = manifest.wheel("pillow")
+    assert set(pillow.targets) == set(ANDROID + IOS) and set(pillow.built_targets) == set(ANDROID)
+    assert {t for t, _u, _s in pillow.retag} == set(IOS)
+    assert pillow.requires_for("iphoneos.arm64") == ()
+    for t in IOS:
+        url, sha = pillow.retag_source(t)
+        assert url.endswith("/" + pillow.official_filename(t)) and re.fullmatch(r"[0-9a-f]{64}", sha)
+    assert all(w.retag == () for w in manifest.wheels if w.name != "pillow")
+    android, ios = wh.Ctx(cmw.DEFAULT_WHEELHOUSE_MANIFEST, "android"), wh.Ctx(cmw.DEFAULT_WHEELHOUSE_MANIFEST, "ios")
+    assert android.retagged() == [] and [w.name for w in android.wheels()] == ["cryptography", "pillow", "llama-cpp-python"]
+    assert [w.name for w in ios.wheels()] == ["cryptography", "llama-cpp-python"]
+    assert [(w.name, t) for w, t in ios.retagged()] == [("pillow", t) for t in IOS]
+    assert android.targets() == ANDROID and ios.targets() == IOS
+
+
+def test_workflow_expected_packages_match_the_manifest(capsys):
+    repo = MOBILE.parents[1]
+    workflow = repo / ".github" / "workflows" / "mobile-wheels.yml"
+    if not workflow.is_file():
+        pytest.skip("not a full repository checkout")
+    text = workflow.read_text(encoding="utf-8").replace("\r\n", "\n")
+    expected = dict(re.findall(r'(android|\*)\) expected="([^"]*)"; expected_retagged="[^"]*"', text))
+    retagged = dict(re.findall(r'(android|\*)\) expected="[^"]*"; expected_retagged="([^"]*)"', text))
+    assert set(expected) == set(retagged) == {"android", "*"}
+    base = ["--manifest", str(cmw.DEFAULT_WHEELHOUSE_MANIFEST)]
+    for plat, key in (("android", "android"), ("ios", "*")):
+        assert wh.main(base + ["packages", "--platform", plat]) == 0
+        assert capsys.readouterr().out.strip() == expected[key]
+        assert wh.main(base + ["packages", "--platform", plat, "--retagged"]) == 0
+        assert capsys.readouterr().out.strip() == retagged[key]
+    # the retag step runs only for a platform that retags, after the forge build and before assemble, and
+    # verify-native gets the originals; the Pillow cache stays Android-only (no iOS Pillow is built)
+    steps = text.split("\n      - name: ")
+    names = [s.split("\n", 1)[0] for s in steps]
+    retag = names.index("Fetch and retag PyPI's official wheels (iOS Pillow)")
+    assert names.index("Build wheels (mobile-forge)") < retag < names.index("Assemble the wheelhouse")
+    assert "if: steps.pins.outputs.retagged != ''" in steps[retag] and "--downloads \"$RUNNER_TEMP/official\"" in steps[retag]
+    assert "--official \"$RUNNER_TEMP/official\"" in steps[names.index("Verify the wheelhouse (native binaries)")]
+    assert "inputs.platform == 'android'" in steps[names.index("Restore cached Pillow wheels")]
+    assert 'if [ "$PLATFORM" = android ] && [ "$HIT_PILLOW" != true ]' in steps[names.index("Packages to build")]
+
+
+# --------------------------------------------------------------------------- index wheels held at an older build
+# pypi.flet.dev's flet-libxslt 1.1.45 build 12 requires flet-libxml2==2.15.4 while its lxml 6.1.1 wheels still
+# require 2.15.3. index_holds.toml holds build 11: index_holds.py retags it with build_tag 1000 into the wheelhouse.
+_ih_spec = importlib.util.spec_from_file_location("mobile_ci_index_holds", MOBILE / "ci" / "wheels" / "index_holds.py")
+ih = importlib.util.module_from_spec(_ih_spec)
+_ih_spec.loader.exec_module(ih)
+
+XSLT_HOLD = """
+schema = 1
+
+[[hold]]
+name = "flet-libxslt"
+version = "1.1.45"
+index_build = 11
+tag = "py3-none"
+requires_dist = ["flet-libxml2==2.15.3"]
+
+[hold.files]
+"""
+ALL_TARGETS = ANDROID + IOS
+
+
+def xslt_name(target: str, build: str = "1000") -> str:
+    return f"flet_libxslt-1.1.45-{build}-py3-none-{LABEL[target]}.whl"
+
+
+def use_xslt_hold(proj, tmp_path, shas: dict | None = None) -> dict:
+    """lxml 6.1.1 pinned; the index has flet-libxslt 1.1.45 build 11 (libxml2 2.15.3) and build 12 (2.15.4),
+    and index_holds.toml holds build 11. Returns {target: the index's build 11 wheel}."""
+    index, originals = proj["index"], {}
+    for t in ALL_TARGETS:
+        lxml = make_wheel(tmp_path / "flet", "lxml", "6.1.1", f"cp313-cp313-{LABEL[t]}", build="1",
+                          requires=["flet-libxslt (==1.1.45)", "flet-libxml2 (==2.15.3)"])
+        index.add("flet", "lxml", lxml.name)
+        index.blobs[f"{cmw.FLET_INDEX}/files/{lxml.name}"] = lxml.read_bytes()
+        for build, xml2 in (("11", "2.15.3"), ("12", "2.15.4")):
+            w = make_wheel(tmp_path / "flet", "flet-libxslt", "1.1.45", f"py3-none-{LABEL[t]}", build=build,
+                           requires=[f"flet-libxml2 (=={xml2})"], files={"opt/lib/libxslt.a": b"!<arch>\n" + build.encode()})
+            index.add("flet", "flet-libxslt", w.name)
+            index.blobs[f"{cmw.FLET_INDEX}/files/{w.name}"] = w.read_bytes()
+            if build == "11":
+                originals[t] = w
+        index.add("flet", "flet-libxml2", f"flet_libxml2-2.15.3-11-py3-none-{LABEL[t]}.whl",
+                  f"flet_libxml2-2.15.4-1-py3-none-{LABEL[t]}.whl")
+    index.meta[("flet-libxml2", "2.15.3")] = index.meta[("flet-libxml2", "2.15.4")] = []
+    index.add("pypi", "lxml", "lxml-6.1.1.tar.gz", requires=[], version="6.1.1")
+    root = proj["root"]
+    text = (root / "pyproject.toml").read_text(encoding="utf-8")
+    (root / "pyproject.toml").write_text(text.replace('"app-pure==1.0",', '"app-pure==1.0",\n  "lxml==6.1.1",'),
+                                         encoding="utf-8")
+    rows = "".join(f'"{t}" = {{ sha256 = "{(shas or {}).get(t) or cmw.file_sha256(originals[t])}" }}\n'
+                   for t in ALL_TARGETS)
+    (root / "index_holds.toml").write_text(XSLT_HOLD + rows, encoding="utf-8")
+    return originals
+
+
+def serve_index_files(monkeypatch, source: Path) -> list:
+    """index_holds.py downloads pypi.flet.dev files from ``source`` (still sha256-checked)."""
+    real, asked = ih.wheels.download_verified, []
+
+    def fake(url, dest, sha256, attempts=4):
+        asked.append(url)
+        return real((source / url.rsplit("/", 1)[1]).resolve().as_uri(), dest, sha256, attempts=1)
+
+    monkeypatch.setattr(ih.wheels, "download_verified", fake)
+    return asked
+
+
+def hold_argv(proj, command: str, platform: str, wheelhouse: Path, downloads: Path) -> list:
+    return ["--manifest", str(proj["root"] / "wheelhouse.toml"), command, "--platform", platform,
+            "--wheelhouse", str(wheelhouse), "--downloads", str(downloads)]
+
+
+def test_index_holds_are_validated(tmp_path):
+    manifest = tmp_path / "wheelhouse.toml"
+    manifest.write_text(MANIFEST, encoding="utf-8")
+    assert cmw.load_wheelhouse_manifest(manifest).held == []          # no index_holds.toml next to it
+    good = XSLT_HOLD + "".join(f'"{t}" = {{ sha256 = "{"9" * 64}" }}\n' for t in ALL_TARGETS)
+    holds = tmp_path / "index_holds.toml"
+    holds.write_text(good, encoding="utf-8")
+    m = cmw.load_wheelhouse_manifest(manifest)
+    (xslt,) = m.held
+    assert (xslt.name, xslt.version, xslt.held_build, xslt.py_abi) == ("flet-libxslt", "1.1.45", "11", "py3-none")
+    assert xslt.built_targets == () and xslt.targets == tuple(ALL_TARGETS)
+    assert xslt.retag_source("x86_64") == ("", "9" * 64)
+    assert xslt.official_filename("iphoneos.arm64") == "flet_libxslt-1.1.45-11-py3-none-ios_13_0_arm64_iphoneos.whl"
+    assert xslt.filename("iphoneos.arm64", m.build_tag) == xslt_name("iphoneos.arm64")
+    assert xslt.requires_for("arm64-v8a") == ("flet-libxml2==2.15.3",)
+    # held wheels are known to the wheelhouse checks but are not wheels we build
+    assert m.wheel("flet-libxslt") is None and m.known("flet-libxslt") is xslt and m.known("pillow") is m.wheel("pillow")
+    assert [w.name for w in m.wheels] == ["cryptography", "pillow"]
+    assert all(w.name != "flet-libxslt" for w, _t in m.promised())
+    assert [t for _w, t in m.held_targets("ios")] == IOS
+    assert m.expected("android") == m.promised("android") + m.held_targets("android")
+    # the promised wheels keep their names
+    assert m.wheel("pillow").filename("x86_64", 1000) == "pillow-13.0.0-1000-cp313-cp313-android_24_x86_64.whl"
+    for change, message in [
+        (("schema = 1", "schema = 2"), "unsupported schema"),
+        (("index_build = 11", "index_build = 1000"), "below build_tag 1000"),
+        (("index_build = 11", 'index_build = "11"'), "index_build must be the index's build number"),
+        (('tag = "py3-none"', 'tag = "py2-none"'), "tag must be the wheel's interpreter and ABI tags"),
+        (('name = "flet-libxslt"', 'name = "cryptography"'), "cryptography is a wheel wheelhouse.toml builds"),
+        (('"x86_64" = {', '"mips" = {'), "files must be a table of target = { sha256 }"),
+        (('sha256 = "' + "9" * 64, 'sha256 = "abc'), "64 lowercase hex digits"),
+        (('tag = "py3-none"', 'tag = "py3-none"\nurl = "https://example.org/x.whl"'), "unknown keys ['url']"),
+        (('["flet-libxml2==2.15.3"]', '["flet-libxml2==2.15.3; extra == \\"x\\""]'), "installs without extras"),
+    ]:
+        text = good.replace(*change, 1)
+        assert text != good
+        holds.write_text(text, encoding="utf-8")
+        with pytest.raises(cmw.ManifestError, match=re.escape(message)):
+            cmw.load_wheelhouse_manifest(manifest)
+    holds.write_text(good + good.split("schema = 1", 1)[1], encoding="utf-8")
+    with pytest.raises(cmw.ManifestError, match="flet-libxslt is listed twice"):
+        cmw.load_wheelhouse_manifest(manifest)
+
+
+def test_a_held_build_makes_the_pins_resolve_again(proj, tmp_path):
+    use_xslt_hold(proj, tmp_path)
+    holds = proj["root"] / "index_holds.toml"
+    kept = holds.read_text(encoding="utf-8")
+    holds.unlink()
+    # without the hold pip takes build 12, whose libxml2 pin contradicts lxml's
+    rc, data = run_main(proj, "--wheelhouse-plan")
+    assert rc == 1 and "flet-libxml2" in errors_text(data)
+    holds.write_text(kept, encoding="utf-8")
+    rc, data = run_main(proj, "--wheelhouse-plan")
+    assert rc == 0, errors_text(data)
+    for t in ALL_TARGETS:
+        row = data["targets"][cmw.TARGETS[t].key]
+        assert (row["flet-libxslt"]["file"], row["flet-libxslt"]["source"]) == (xslt_name(t), "planned")
+        assert row["flet-libxml2"]["version"] == "2.15.3" and row["lxml"]["version"] == "6.1.1"
+    assert {(r["name"], r["status"]) for r in data["wheelhouse"]} >= {("flet-libxslt", "ok"), ("cryptography", "ok")}
+
+
+def test_a_hold_nothing_needs_is_an_error(proj, tmp_path):
+    use_xslt_hold(proj, tmp_path)
+    root = proj["root"]
+    text = (root / "pyproject.toml").read_text(encoding="utf-8")
+    (root / "pyproject.toml").write_text(text.replace('  "lxml==6.1.1",\n', ""), encoding="utf-8")
+    rc, data = run_main(proj, "--wheelhouse-plan", platform="android")
+    assert rc == 1
+    assert ("[android-arm64] flet-libxslt: not in the dependency tree of android-arm64 (nothing needs the hold in "
+            "index_holds.toml any more)") in errors_text(data)
+
+
+def test_index_holds_add_fetches_retags_lists_and_records(proj, tmp_path, monkeypatch, capsys):
+    originals = use_xslt_hold(proj, tmp_path)
+    asked = serve_index_files(monkeypatch, tmp_path / "flet")
+    whdir = full_wheelhouse(tmp_path / "wh", targets_crypto=ANDROID)
+    write_sums(whdir)
+    before = (whdir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    downloads = tmp_path / "held"
+    # the strict checks expect the held wheels: the wheelhouse is incomplete until add has run
+    assert verify(proj, whdir, "android") == 1
+    assert f"missing {xslt_name('x86_64')} (flet-libxslt 1.1.45 for x86_64)" in capsys.readouterr().out
+    assert ih.main(hold_argv(proj, "add", "android", whdir, downloads)) == 0
+    assert asked == [f"{cmw.FLET_INDEX}/files/{xslt_name(t, '11')}" for t in ANDROID]
+    for t in ANDROID:
+        held = whdir / xslt_name(t)
+        assert ih.wheels.compare_retag(originals[t], held, 1000) == []
+        ww = cmw.read_wheel(held)
+        assert ww.problems == [] and ww.wheel_build == "1000" and ww.requires_dist == ["flet-libxml2 (==2.15.3)"]
+    sums = (whdir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    assert set(before) < set(sums) and len(sums) == len(before) + 2
+    assert all(f"{cmw.file_sha256(whdir / xslt_name(t))}  {xslt_name(t)}" in sums for t in ANDROID)
+    assert verify(proj, whdir, "android") == 0, capsys.readouterr().out
+    # pip's view: the held build 1000 outranks the index's build 12, and libxml2 stays at 2.15.3
+    rc, data = run_main(proj, "--wheelhouse", str(whdir), platform="android")
+    assert rc == 0, errors_text(data)
+    arm = data["targets"]["android-arm64"]
+    assert (arm["flet-libxslt"]["file"], arm["flet-libxslt"]["source"]) == (xslt_name("arm64-v8a"), "wheelhouse")
+    assert arm["flet-libxml2"]["version"] == "2.15.3"
+    assert {row["name"] for row in data["wheelhouse"]} == {"cryptography", "pillow", "flet-libxslt"}
+    # provenance: wheels.py does not know the held wheels; index_holds.py records their source
+    base = ["--manifest", str(proj["root"] / "wheelhouse.toml"), "--pyproject", str(proj["root"] / "pyproject.toml")]
+    assert wh.main(base + ["provenance", "--platform", "android", "--wheelhouse", str(whdir),
+                           "--built", "cryptography pillow"]) == 0
+    assert ih.main(hold_argv(proj, "provenance", "android", whdir, downloads)) == 0
+    doc = json.loads((whdir / "provenance.json").read_text(encoding="utf-8"))
+    prov = {e["file"]: e for e in doc["wheels"]}
+    row = prov[xslt_name("arm64-v8a")]
+    assert row["origin"].startswith(f"pypi.flet.dev {xslt_name('arm64-v8a', '11')} (sha256 ")
+    assert "held at index build 11" in row["origin"] and row["package"] == "flet-libxslt"
+    assert row["retagged_in_this_run"] and not row["built_in_this_run"]
+    assert row["held"] == {"url": f"{cmw.FLET_INDEX}/files/{xslt_name('arm64-v8a', '11')}",
+                           "file": xslt_name("arm64-v8a", "11"), "sha256": cmw.file_sha256(originals["arm64-v8a"]),
+                           "index_build": 11, "build_tag": 1000}
+    assert prov["cryptography-50.0.2-1000-cp313-cp313-android_24_arm64_v8a.whl"]["origin"] == "mobile-forge build"
+    assert doc["index_holds"]["sha256"] == cmw.file_sha256(proj["root"] / "index_holds.toml")
+    assert verify(proj, whdir, "android") == 0
+    # a missing held wheel fails the strict check, and the index's build 12 then wins
+    (whdir / xslt_name("x86_64")).unlink()
+    rc, data = run_main(proj, "--wheelhouse", str(whdir), platform="android")
+    assert rc == 1 and f"missing {xslt_name('x86_64')}" in errors_text(data)
+
+
+def test_index_holds_add_refuses_a_wrong_hash_or_a_file_the_index_lost(proj, tmp_path, monkeypatch, capsys):
+    use_xslt_hold(proj, tmp_path, shas={"x86_64": "0" * 64})
+    serve_index_files(monkeypatch, tmp_path / "flet")
+    whdir = full_wheelhouse(tmp_path / "wh", targets_crypto=ANDROID)
+    write_sums(whdir)
+    sums = (whdir / "SHA256SUMS").read_text(encoding="utf-8")
+    assert ih.main(hold_argv(proj, "add", "android", whdir, tmp_path / "held")) == 1
+    assert "does not match the pinned " + "0" * 64 in capsys.readouterr().err
+    assert not (whdir / xslt_name("x86_64")).exists()
+    assert (whdir / "SHA256SUMS").read_text(encoding="utf-8") == sums       # listed only when every wheel was added
+    assert verify(proj, whdir, "android") == 1
+    capsys.readouterr()
+    # the index no longer has build 11
+    proj["index"].flet["flet-libxslt"] = [n for n in proj["index"].flet["flet-libxslt"] if "-11-" not in n]
+    assert ih.main(hold_argv(proj, "add", "ios", whdir, tmp_path / "held")) == 1
+    assert f"expected one {xslt_name('iphoneos.arm64', '11')}, found 0" in capsys.readouterr().err
+    # nothing held for a platform: nothing to do
+    (proj["root"] / "index_holds.toml").write_text("schema = 1\n", encoding="utf-8")
+    assert ih.main(hold_argv(proj, "add", "android", whdir, tmp_path / "held")) == 0
+    assert ih.main(hold_argv(proj, "provenance", "android", whdir, tmp_path / "held")) == 0
+
+
+def test_verify_installed_checks_the_held_wheel(proj, tmp_path, capsys):
+    use_xslt_hold(proj, tmp_path)
+    manifest = cmw.load_wheelhouse_manifest(proj["root"] / "wheelhouse.toml")
+
+    def site_packages(name: str, build: str) -> Path:
+        sp = tmp_path / name
+        make_site_packages(sp, ANDROID)
+        make_site_packages(sp, ANDROID, name="pillow", version="13.0.0")
+        for t in ANDROID:
+            di = sp / t / "flet_libxslt-1.1.45.dist-info"
+            di.mkdir(parents=True)
+            (di / "WHEEL").write_text(f"Wheel-Version: 1.0\nBuild: {build}\nTag: py3-none-{LABEL[t]}\n", encoding="utf-8")
+        return sp
+
+    errors, notes = cmw.verify_installed(site_packages("held", "1000"), manifest, "android")
+    assert errors == []
+    assert "x86_64: flet-libxslt 1.1.45 build 1000 py3-none-android_24_x86_64 (wheelhouse)" in notes
+    errors, _ = cmw.verify_installed(site_packages("index", "12"), manifest, "android")
+    assert errors == [f"{t}: flet-libxslt 1.1.45 was installed from an index, not the wheelhouse (WHEEL Build 12, "
+                      f"Tag py3-none-{LABEL[t]}; expected Build 1000, Tag py3-none-{LABEL[t]})" for t in ANDROID]
+
+
+def test_real_index_holds_and_the_workflow_steps():
+    manifest = cmw.load_wheelhouse_manifest(MOBILE / "ci" / "wheels" / "wheelhouse.toml")
+    project = cmw.load_project(MOBILE / "pyproject.toml")
+    built = set(project.android_archs) | set(project.ios_archs)
+    for w in manifest.held:
+        assert manifest.wheel(w.name) is None and set(w.targets) == built, w.name
+    if manifest.known("flet-libxslt") is not None:
+        # held because lxml 6.1.1's index wheels need flet-libxml2 2.15.3; drop the hold with the lxml bump
+        assert any(r.key == "lxml" and str(r.spec) == "==6.1.1" for r in project.common), \
+            "lxml moved on: drop the flet-libxslt hold from ci/wheels/index_holds.toml"
+    workflow = (MOBILE.parents[1] / ".github" / "workflows" / "mobile-wheels.yml").read_text(encoding="utf-8")
+    assemble, add = workflow.index("wheels.py assemble "), workflow.index("index_holds.py add ")
+    verify_at, prov = workflow.index("--verify-wheelhouse "), workflow.index("wheels.py provenance ")
+    assert assemble < add < verify_at < prov < workflow.index("index_holds.py provenance ")
+    # a hold must not change the cache keys of the wheels we compile
+    assert all("index_holds" not in line for line in workflow.splitlines() if line.strip().startswith("key:"))
