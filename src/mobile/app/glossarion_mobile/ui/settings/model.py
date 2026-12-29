@@ -136,7 +136,7 @@ CURATED_SECTIONS: tuple = (
         ("Glossary", ("auto_glossary_mode", "enable_auto_glossary", "append_glossary", "append_glossary_auto_load",
                       "fuzzy_auto_mapping", "manual_glossary_path", "manual_glossary_map", "title_trim_count",
                       "group_affiliation_trim_count", "traits_trim_count", "refer_trim_count",
-                      "locations_trim_count")),
+                      "locations_trim_count", "glossary_dedupe_translations")),
         ("Chapters & cleanup", ("chapter_range", "use_spine_order", "REMOVE_AI_ARTIFACTS",
                                 "remove_excessive_empty_tags_on_device", "remove_excessive_empty_tags_all_models")),
         ("Multipass", ("multipass_mode", "multipass_refinement_mode", "partial_b2_entries_per_request",
@@ -268,8 +268,25 @@ def _streaming_spec() -> VirtualSpec:
                  "desktop. Off: nothing streams on this device, chats and the Reader included."))
 
 
+def _glossary_dedupe_spec() -> VirtualSpec:
+    return VirtualSpec(
+        key="glossary_dedupe_translations",
+        label="Deduplicate identical translated names (Pass 2)",
+        type="bool",
+        default=True,
+        section="translation_defaults",
+        tooltip=("ON (default): removes glossary entries that have identical translated names in Pass 2. "
+                 "OFF: skips only Pass 2; Pass 1 raw-name deduplication remains enabled. "
+                 "Applies to the next glossary extraction."),
+    )
+
+
 #: Settings controls without a config key of their own (key -> VirtualSpec).
-VIRTUAL_SPECS: dict = {"context_mode": _context_mode_spec(), "streaming": _streaming_spec()}
+VIRTUAL_SPECS: dict = {
+    "context_mode": _context_mode_spec(),
+    "streaming": _streaming_spec(),
+    "glossary_dedupe_translations": _glossary_dedupe_spec(),
+}
 
 
 def _folded_keys() -> dict:
