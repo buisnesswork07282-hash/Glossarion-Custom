@@ -122,10 +122,10 @@ testpaths = ["tests_host"]
 
 [tool.flet]
 org = "com.glossarion"
-product = "Glossarion"
+product = "Glossarion Custom"
 company = "Glossarion"
 copyright = "Copyright (C) 2026 Glossarion contributors"
-bundle_id = "com.glossarion.app"
+bundle_id = "com.glossarion.custom"
 # ebooklib 0.18 ships only an sdist; langdetect 1.0.9 ships only a py2 wheel.
 source_packages = ["langdetect", "ebooklib"]
 dev_packages = { "flet-glossarion-native" = "extensions/flet_glossarion_native" }
