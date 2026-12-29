@@ -2394,7 +2394,7 @@ def test_index_holds_add_fetches_retags_lists_and_records(proj, tmp_path, monkey
     assert row["held"] == {"url": f"{cmw.FLET_INDEX}/files/{xslt_name('arm64-v8a', '11')}",
                            "file": xslt_name("arm64-v8a", "11"), "sha256": cmw.file_sha256(originals["arm64-v8a"]),
                            "index_build": 11, "build_tag": 1000}
-    assert prov["cryptography-50.0.2-1000-cp313-cp313-android_24_arm64_v8a.whl"]["origin"] == "mobile-forge build"
+    assert prov["cryptography-50.0.2-1000-cp313-cp313-android_24_arm64_v8a.whl"]["built_in_this_run"] is True
     assert doc["index_holds"]["sha256"] == cmw.file_sha256(proj["root"] / "index_holds.toml")
     assert verify(proj, whdir, "android") == 0
     # a missing held wheel fails the strict check, and the index's build 12 then wins
