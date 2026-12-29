@@ -27,6 +27,8 @@ def test_mobile_settings_exposes_pass2_toggle_with_on_default():
     assert spec_type(spec) == "bool"
     assert tile_kind(spec) == "switch"
     assert schema.effective_default(key) is True
+    assert schema.coerce(key, False) is False
+    assert schema.coerce(key, "false") is False
     section = schema.section_for_key(key)
     assert section is not None
     assert section.id == "translation_defaults"
