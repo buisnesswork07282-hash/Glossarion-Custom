@@ -443,7 +443,7 @@ jobs:
   wheels-ios:
     name: Mobile wheels (iOS)
     if: inputs.targets != 'android'
-    uses: ./.github/workflows/mobile-wheels.yml
+    uses: Shirochi-stack/Glossarion/.github/workflows/mobile-wheels.yml@v9.15.7
     with:
       platform: ios
 
