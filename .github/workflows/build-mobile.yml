@@ -51,8 +51,6 @@ name: Build Glossarion Custom (Android)
 
 on:
   push:
-    branches:
-      - build-apk-pass2  # isolated Android build branch only
     tags:
       - 'v*'  # preserve the upstream version-tag build trigger
   workflow_dispatch:
@@ -197,10 +195,6 @@ jobs:
           IN_LLAMA_SUITE: ${{ inputs.llama_suite }}
         run: |
           targets="${IN_TARGETS:-all}"
-          # A push to the isolated build branch is an Android-only build.
-          if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF_NAME:-}" = "build-apk-pass2" ]; then
-            targets=android
-          fi
           case "$targets" in
             all|android|ios) ;;
             *) echo "::error title=Invalid input::targets must be all, android or ios (got '$targets')"; exit 1 ;;
