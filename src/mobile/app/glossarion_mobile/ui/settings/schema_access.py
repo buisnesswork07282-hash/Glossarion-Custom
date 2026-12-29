@@ -57,7 +57,8 @@ __all__ = ["MOBILE_DISPLAY_DEFAULTS", "SchemaAccess", "SearchHit", "SectionInfo"
 #: streaming toggles are ON when absent: every job's config snapshot gets the same default
 #: (``setting_writes.with_mobile_streaming_defaults``), the Streaming switch shows it.
 MOBILE_DISPLAY_DEFAULTS = {".".join(QUICK_SAMPLE_KEY): MOBILE_QUICK_SAMPLE_SIZE,
-                           **{key: MOBILE_STREAMING_DEFAULT for key in STREAMING_KEYS}}
+                           **{key: MOBILE_STREAMING_DEFAULT for key in STREAMING_KEYS},
+                           "glossary_dedupe_translations": True}
 
 log = logging.getLogger("glossarion.settings")
 
@@ -296,9 +297,12 @@ class SchemaAccess:
         if module is None:
             return None
         try:
-            return module.spec(key)
+            found = module.spec(key)
+            if found is not None:
+                return found
         except Exception:
-            return VIRTUAL_SPECS.get(key)  # U9: a control without a config key (the Context mode combo)
+            pass
+        return VIRTUAL_SPECS.get(key)  # mobile-only virtual controls have no desktop schema key
 
     def all_specs(self) -> list[Any]:
         module = self.module
