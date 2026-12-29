@@ -8,8 +8,9 @@ import pytest
 
 
 SRC = Path(__file__).resolve().parents[2]
+TESTS = SRC.parent / "tests"
 MOBILE_APP = Path(__file__).resolve().parents[1] / "app"
-for path in (str(SRC), str(MOBILE_APP)):
+for path in (str(TESTS), str(SRC), str(MOBILE_APP)):
     if path not in sys.path:
         sys.path.insert(0, path)
 
@@ -43,12 +44,11 @@ def test_pass2_setting_is_visible_as_switch_and_defaults_to_on():
         ({"glossary_dedupe_translations": "false"}, "0"),
     ],
 )
-def test_headless_owner_exports_pass2_preference(config, expected, monkeypatch):
-    from headless_owner import HeadlessOwner
+def test_headless_owner_exports_pass2_preference(config, expected, monkeypatch, tmp_path):
+    from _headless_env import headless_owner
 
-    monkeypatch.delenv("GLOSSARY_DEDUPE_TRANSLATIONS", raising=False)
-    HeadlessOwner(config)
-    assert os.environ["GLOSSARY_DEDUPE_TRANSLATIONS"] == expected
+    with headless_owner(tmp_path, monkeypatch, config):
+        assert os.environ["GLOSSARY_DEDUPE_TRANSLATIONS"] == expected
 
 
 def _set_dedup_environment(monkeypatch, enabled):
