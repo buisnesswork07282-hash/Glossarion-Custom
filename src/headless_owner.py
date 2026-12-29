@@ -473,7 +473,9 @@ class HeadlessOwner(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
     def _initialize_mobile_only_environment_variables(self):
         """Apply settings owned by the mobile app without changing desktop environment parity."""
         value = self.config.get('glossary_dedupe_translations', True)
-        if isinstance(value, str):
+        if value is None:
+            enabled = True
+        elif isinstance(value, str):
             enabled = value.strip().lower() in ('1', 'true', 'yes', 'on')
         else:
             enabled = bool(value)
