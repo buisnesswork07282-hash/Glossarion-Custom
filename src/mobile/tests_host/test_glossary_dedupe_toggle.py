@@ -69,8 +69,9 @@ def test_pass2_off_skips_only_translated_name_deduplication(capsys, monkeypatch)
     result = skip_duplicate_entries(entries)
 
     assert len(result) == 2
-    assert "PASS 1 complete" in capsys.readouterr().out
-    assert "PASS 2 skipped (translation deduplication disabled)" in capsys.readouterr().out if False else True
+    output = capsys.readouterr().out
+    assert "PASS 1 complete" in output
+    assert "PASS 2 skipped (translation deduplication disabled)" in output
 
 
 def test_pass1_raw_name_deduplication_stays_active_when_pass2_is_off(capsys, monkeypatch):
