@@ -1678,7 +1678,8 @@ def _wheelhouse_checks(project: Project, res: "CheckResult", wh: Wheelhouse, arc
         c = res.targets.get(target.key, {}).get(w.name)
         if c is None:
             status = f"not in the dependency tree of {target.key}"
-            errors.append(f"[{target.key}] {w.name}: {status}")
+            errors.append(f"[{target.key}] {w.name}: {status}"
+                          + (f" (nothing needs the hold in {INDEX_HOLDS_NAME} any more)" if w.held_build else ""))
         elif c.version is None:
             status = "not installable"
             errors.append(f"[{target.key}] {w.name}: nothing installable although the wheelhouse should provide "
