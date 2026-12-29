@@ -50,7 +50,7 @@ def test_headless_owner_exports_pass2_preference(config, expected, monkeypatch, 
 
     with headless_owner(tmp_path, monkeypatch, config) as owner:
         assert os.environ["GLOSSARY_DEDUPE_TRANSLATIONS"] == expected
-        source = tmp_path / "Book.epub"
+        source = str(tmp_path / "Book.epub")
         run_env.build_translation_env(owner, source, "sk-test")
         assert os.environ["GLOSSARY_DEDUPE_TRANSLATIONS"] == expected
         run_env.build_glossary_env(owner, source, "sk-test")
