@@ -45,11 +45,16 @@ def test_pass2_setting_is_visible_as_switch_and_defaults_to_on():
     ],
 )
 def test_headless_owner_exports_pass2_preference(config, expected, monkeypatch, tmp_path):
-    from _headless_env import run_envs
+    from _headless_env import headless_owner
+    import run_env
 
-    exported = run_envs(tmp_path, monkeypatch, config)
-    for scope in ("startup", "translation", "glossary"):
-        assert exported[scope]["GLOSSARY_DEDUPE_TRANSLATIONS"] == expected, scope
+    with headless_owner(tmp_path, monkeypatch, config) as owner:
+        assert os.environ["GLOSSARY_DEDUPE_TRANSLATIONS"] == expected
+        source = tmp_path / "Book.epub"
+        run_env.build_translation_env(owner, source, "sk-test")
+        assert os.environ["GLOSSARY_DEDUPE_TRANSLATIONS"] == expected
+        run_env.build_glossary_env(owner, source, "sk-test")
+        assert os.environ["GLOSSARY_DEDUPE_TRANSLATIONS"] == expected
 
 
 def _set_dedup_environment(monkeypatch, enabled):
