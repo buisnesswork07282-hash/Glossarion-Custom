@@ -1047,8 +1047,10 @@ def _env_keys(problems):
 def _without_mobile_pass2_env(snapshot):
     """The Android-only Pass 2 switch is not part of the desktop oracle's environment."""
     result = copy.deepcopy(snapshot)
-    if isinstance(result, dict) and isinstance(result.get("env"), dict):
-        result["env"].pop("GLOSSARY_DEDUPE_TRANSLATIONS", None)
+    if isinstance(result, dict):
+        result.pop("GLOSSARY_DEDUPE_TRANSLATIONS", None)
+        if isinstance(result.get("env"), dict):
+            result["env"].pop("GLOSSARY_DEDUPE_TRANSLATIONS", None)
     return result
 
 
