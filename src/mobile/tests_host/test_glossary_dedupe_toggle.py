@@ -45,10 +45,11 @@ def test_pass2_setting_is_visible_as_switch_and_defaults_to_on():
     ],
 )
 def test_headless_owner_exports_pass2_preference(config, expected, monkeypatch, tmp_path):
-    from _headless_env import headless_owner
+    from _headless_env import run_envs
 
-    with headless_owner(tmp_path, monkeypatch, config):
-        assert os.environ["GLOSSARY_DEDUPE_TRANSLATIONS"] == expected
+    exported = run_envs(tmp_path, monkeypatch, config)
+    for scope in ("startup", "translation", "glossary"):
+        assert exported[scope]["GLOSSARY_DEDUPE_TRANSLATIONS"] == expected, scope
 
 
 def _set_dedup_environment(monkeypatch, enabled):
