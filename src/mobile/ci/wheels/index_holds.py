@@ -49,7 +49,7 @@ def retag_wheel(source: Path, dest: Path, build_tag: int) -> None:
     wheel_name, record_name = wheel_names[0], record_names[0]
     contents = {info.filename: data for info, data in members}
     old_wheel = contents[wheel_name]
-    new_wheel, count = re.subn(rb"(?m)^Build:[ \\t]*[0-9]+[ \\t]*$",
+    new_wheel, count = re.subn(rb"(?m)^Build:[ \t]*[0-9]+[ \t]*$",
                                f"Build: {build_tag}".encode("ascii"), old_wheel)
     if count != 1:
         raise wheels.WheelsError(f"{source.name}: expected exactly one numeric WHEEL Build field, found {count}")
@@ -61,7 +61,7 @@ def retag_wheel(source: Path, dest: Path, build_tag: int) -> None:
     matches[0][1] = "sha256=" + digest
     matches[0][2] = str(len(new_wheel))
     record_out = io.StringIO(newline="")
-    csv.writer(record_out, lineterminator="\\n").writerows(rows)
+    csv.writer(record_out, lineterminator="\n").writerows(rows)
     new_record = record_out.getvalue().encode("utf-8")
     dest.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(dest, "w") as zout:
@@ -87,7 +87,7 @@ def compare_retag(source: Path, dest: Path, build_tag: int) -> list:
                 return ["expected one dist-info/WHEEL and RECORD"]
             wheel_name, record_name = wheel_names[0], record_names[0]
             old_wheel, new_wheel = a.read(wheel_name), b.read(wheel_name)
-            expected, count = re.subn(rb"(?m)^Build:[ \\t]*[0-9]+[ \\t]*$",
+            expected, count = re.subn(rb"(?m)^Build:[ \t]*[0-9]+[ \t]*$",
                                       f"Build: {build_tag}".encode("ascii"), old_wheel)
             if count != 1 or expected != new_wheel:
                 errors.append("WHEEL changed by more than its Build field")
