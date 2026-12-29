@@ -50,6 +50,9 @@
 name: Build Glossarion Custom (Android)
 
 on:
+  push:
+    tags:
+      - 'v*'  # preserve the upstream version-tag build trigger
   workflow_dispatch:
     inputs:
       targets:
@@ -436,14 +439,14 @@ jobs:
   wheels-android:
     name: Mobile wheels (Android)
     if: inputs.targets != 'ios'
-    uses: Shirochi-stack/Glossarion/.github/workflows/mobile-wheels.yml@v9.15.7
+    uses: ./.github/workflows/mobile-wheels.yml
     with:
       platform: android
 
   wheels-ios:
     name: Mobile wheels (iOS)
     if: inputs.targets != 'android'
-    uses: Shirochi-stack/Glossarion/.github/workflows/mobile-wheels.yml@v9.15.7
+    uses: ./.github/workflows/mobile-wheels.yml
     with:
       platform: ios
 
