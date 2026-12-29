@@ -2333,7 +2333,6 @@ class RunEnvMixin:
                 ('GLOSSARY_FORMAT_INSTRUCTIONS', self.config.get('glossary_format_instructions', '')),
                 ('GLOSSARY_USE_LEGACY_CSV', '1' if self.config.get('glossary_use_legacy_csv', False) else '0'),
                 ('GLOSSARY_MAX_SENTENCES', str(self.config.get('glossary_max_sentences', 10))),
-                ('GLOSSARY_DEDUPE_TRANSLATIONS', '1' if _bool_config('glossary_dedupe_translations', True) else '0'),
                 
                 # OpenRouter settings
                 ('OPENROUTER_USE_HTTP_ONLY', '1' if self.config.get('openrouter_use_http_only', False) else '0'),
