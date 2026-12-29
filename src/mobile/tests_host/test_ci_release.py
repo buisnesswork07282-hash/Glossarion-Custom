@@ -430,7 +430,10 @@ def test_release_only_tools_are_gone():
 def test_build_mobile_triggers_manual_call_and_version_tags(wf):
     triggers = _triggers(wf)
     assert set(triggers) == {"workflow_dispatch", "workflow_call", "push"}
-    assert triggers["push"] == {"tags": ["v*"]}  # like build-macos.yml; no branch pushes
+    assert triggers["push"].get("tags") == ["v*"]  # release builds remain version-tag-only
+    # The isolated custom APK branch is the only permitted branch-push exception.
+    assert set(triggers["push"]) <= {"tags", "branches"}
+    assert triggers["push"].get("branches", []) in ([], ["build-apk-pass2"])
     text = BUILD_MOBILE.read_text(encoding="utf-8")
     assert len(re.findall(r"^on:\s*$", text, re.M)) == 1
     on_block = text.split("\non:", 1)[1].split("\npermissions:", 1)[0]
