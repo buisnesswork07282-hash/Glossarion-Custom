@@ -990,6 +990,8 @@ def test_headless_owner_reproduces_golden_env(parity, name):
         if entry == "boot":  # GUI attrs differ by design (shims vs Qt widgets); env + config must not
             got = {"env": got["final"]["env"], "config": got["final"]["config"]}
             exp = {"env": exp["final"]["env"], "config": exp["final"]["config"]}
+            got = _without_mobile_pass2_env(got)
+            exp = _without_mobile_pass2_env(exp)
         problems += [f"[{entry}] {p}" for p in cg.diff(exp, got)]
     assert not problems, "\n".join(problems)
     if name == "fresh_install":
@@ -1042,6 +1044,14 @@ def _env_keys(problems):
     return keys
 
 
+def _without_mobile_pass2_env(snapshot):
+    """The Android-only Pass 2 switch is not part of the desktop oracle's environment."""
+    result = copy.deepcopy(snapshot)
+    if isinstance(result, dict) and isinstance(result.get("env"), dict):
+        result["env"].pop("GLOSSARY_DEDUPE_TRANSLATIONS", None)
+    return result
+
+
 @pytest.mark.parametrize("name", _scenario_names())
 def test_roundtrip_headless_equals_desktop_after_save(parity, name):
     from parity import scenarios
@@ -1056,7 +1066,10 @@ def test_roundtrip_headless_equals_desktop_after_save(parity, name):
     headless = _boot_and_observe(
         lambda scen, ctx, override: parity["headless"](scen, ctx, override), scenario, config_override=saved)
     r1 = cg.diff(cg.roundtrip(restart["observed"]), cg.roundtrip(headless["observed"]))
-    r1 += [f"[boot env] {p}" for p in cg.diff(cg.roundtrip(restart["boot_env"]), cg.roundtrip(headless["boot_env"]))]
+    r1 += [f"[boot env] {p}" for p in cg.diff(
+        cg.roundtrip(_without_mobile_pass2_env(restart["boot_env"])),
+        cg.roundtrip(_without_mobile_pass2_env(headless["boot_env"])),
+    )]
     assert not r1, "\n".join(r1)
     # R2: the first-run desktop differs from the restart only by the recorded desktop quirks
     r2 = cg.diff(cg.roundtrip(live["observed"]), cg.roundtrip(restart["observed"]), limit=200)
