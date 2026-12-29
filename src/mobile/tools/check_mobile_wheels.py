@@ -1100,6 +1100,11 @@ class PromisedWheel:
     held_build: str = ""
     py_abi: str = ""
 
+    @property
+    def built_targets(self) -> tuple:
+        """Targets built from source; retagged index wheels are supplied, not compiled."""
+        return tuple(target for target in self.targets if self.retag_source(target) is None)
+
     def retag_source(self, target_key: str):
         return next(((url, sha) for t, url, sha in self.retag if t == target_key), None)
 
