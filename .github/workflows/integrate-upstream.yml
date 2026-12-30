@@ -126,18 +126,18 @@ jobs:
               "Pass 2 environment initialization",
           )
           method_anchor = "    @classmethod\n    def from_config_store("
-          method = '''    def _initialize_mobile_only_environment_variables(self):
-              """Apply settings owned by the mobile app without changing desktop environment parity."""
-              value = self.config.get("glossary_dedupe_translations", True)
-              if value is None:
-                  enabled = True
-              elif isinstance(value, str):
-                  enabled = value.strip().lower() in ("1", "true", "yes", "on")
-              else:
-                  enabled = bool(value)
-              os.environ["GLOSSARY_DEDUPE_TRANSLATIONS"] = "1" if enabled else "0"
-
-          '''
+          method = (
+              '    def _initialize_mobile_only_environment_variables(self):\n'
+              '        """Apply settings owned by the mobile app without changing desktop environment parity."""\n'
+              '        value = self.config.get("glossary_dedupe_translations", True)\n'
+              '        if value is None:\n'
+              '            enabled = True\n'
+              '        elif isinstance(value, str):\n'
+              '            enabled = value.strip().lower() in ("1", "true", "yes", "on")\n'
+              '        else:\n'
+              '            enabled = bool(value)\n'
+              '        os.environ["GLOSSARY_DEDUPE_TRANSLATIONS"] = "1" if enabled else "0"\n\n'
+          )
           text = replace_once(text, method_anchor, method + method_anchor, "Pass 2 environment method")
           write(path, text)
 
