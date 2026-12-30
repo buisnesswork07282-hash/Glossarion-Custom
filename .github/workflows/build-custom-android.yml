@@ -17,5 +17,4 @@ jobs:
       targets: android
       emulator_smoke: true
       ui_tests: auto
-      ios_simulator_smoke: off
-    secrets: inherit
+      ios_simulator_smoke: 'off'
