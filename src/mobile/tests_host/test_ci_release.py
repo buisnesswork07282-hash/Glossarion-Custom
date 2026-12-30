@@ -49,6 +49,11 @@ WORKFLOWS = REPO / ".github" / "workflows"
 BUILD_MOBILE = WORKFLOWS / "build-mobile.yml"
 MOBILE_WHEELS = WORKFLOWS / "mobile-wheels.yml"
 WHEELHOUSE_ACTION = REPO / ".github" / "actions" / "mobile-wheelhouse" / "action.yml"
+#: Read version + Build metadata, shared with build-flet-mini.yml (the prepare step "meta" uses it)
+VERSION_ACTION = REPO / ".github" / "actions" / "mobile-version" / "action.yml"
+#: The release upload and the Python CI gate, shared with build-flet-mini.yml
+RELEASE_ACTION = REPO / ".github" / "actions" / "update-tag-release" / "action.yml"
+PYTHON_CI_ACTION = REPO / ".github" / "actions" / "require-python-ci" / "action.yml"
 APP_DIR = MOBILE_DIR / "app"
 for path in (MOBILE_DIR / "tools", MOBILE_DIR / "ci", APP_DIR):
     if str(path) not in sys.path:
@@ -69,6 +74,62 @@ def _load(path: Path) -> dict:
 def _triggers(workflow: dict) -> dict:
     # PyYAML (YAML 1.1) reads the bare key `on` as the boolean True.
     return workflow.get("on", workflow.get(True)) or {}
+
+
+def test_every_pytest_job_keeps_skip_details_even_on_failure():
+    count = 0
+    for workflow in (BUILD_MOBILE, WORKFLOWS / "python-app.yml"):
+        for job in _load(workflow)["jobs"].values():
+            steps = job.get("steps", [])
+            tests = [step for step in steps if re.search(r"\bpytest\b", step.get("run", ""))]
+            if not tests:
+                continue
+            count += len(tests)
+            assert all("-rs" in step["run"] and "--junitxml=" in step["run"] for step in tests)
+            reporters = [step for step in steps if "ci/pytest_report.py" in step.get("run", "")]
+            assert len(reporters) == 1 and reporters[0]["if"] == "always()"
+            assert all(steps.index(reporters[0]) > steps.index(step) for step in tests)
+            artifacts = [step for step in steps if "upload-artifact@" in step.get("uses", "")
+                         and "test-results/*.xml" in step.get("with", {}).get("path", "")]
+            assert len(artifacts) == 1 and artifacts[0]["if"] == "always()"
+    assert count == 4  # Python backend, CI policy, mobile offline and online
+
+
+def test_pytest_skip_report_lists_each_case_and_reason_after_a_failed_run(tmp_path):
+    sample = tmp_path / "test_sample.py"
+    sample.write_text('''import pytest
+@pytest.mark.parametrize("value", [1, 2])
+@pytest.mark.skip(reason="optional <model> missing")
+def test_optional(value): pass
+def test_pass(): pass
+def test_fail(): assert False
+''', encoding="utf-8")
+    xml = tmp_path / "results.xml"
+    run = subprocess.run([sys.executable, "-m", "pytest", str(sample), "-q", "--rootdir", str(tmp_path),
+                          f"--junitxml={xml}"],
+                         cwd=tmp_path, capture_output=True, text=True)
+    assert run.returncode == 1 and xml.exists(), run.stdout + run.stderr
+    summary = tmp_path / "summary.md"
+    summary.write_text("Existing summary\n", encoding="utf-8")
+    result = subprocess.run([sys.executable, str(MOBILE_DIR / "ci" / "pytest_report.py"), str(xml)],
+                            env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary)},
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "4 test cases, 2 skipped" in result.stdout
+    for value in (1, 2):
+        assert f"SKIPPED test_sample::test_optional[{value}]: optional <model> missing" in result.stdout
+    body = summary.read_text(encoding="utf-8")
+    assert body.startswith("Existing summary\n")
+    assert body.count("optional &lt;model&gt; missing") == 2
+    assert "test_optional[1]" in body and "test_optional[2]" in body
+
+
+def test_pytest_skip_report_explains_missing_reports(capsys):
+    from pytest_report import report
+
+    summary = report([])
+    assert "No pytest XML reports were produced" in summary
+    assert "No pytest XML reports were produced" in capsys.readouterr().out
 
 
 def _code(path: Path) -> str:
@@ -269,8 +330,8 @@ def test_expression_evaluator_semantics():
 
 BUILD_JOBS = {"prepare", "wheels-android", "wheels-ios", "android", "android-smoke", "android-ui-tests", "ios",
               "ios-signed", "ios-simulator-smoke"}
-DISPATCH_INPUTS = {"targets", "emulator_smoke", "ios_simulator_smoke", "ui_tests", "android_legacy_packaging",
-                   "llama_suite"}
+DISPATCH_INPUTS = {"rebuild", "targets", "emulator_smoke", "ios_simulator_smoke", "ui_tests", "android_legacy_packaging",
+                   "llama_suite", "require_python_ci"}
 CALL_INPUTS = {"targets", "emulator_smoke", "ios_simulator_smoke", "ui_tests"}
 SIGNING_SECRETS = {"ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD",
                    "IOS_DIST_CERT_P12_BASE64", "IOS_DIST_CERT_PASSWORD", "IOS_PROVISIONING_PROFILE_BASE64",
@@ -342,7 +403,11 @@ def test_only_update_release_touches_a_release_and_never_creates_one(wf):
     release = jobs[RELEASE_JOB]
     assert release["if"].replace(" ", "").startswith("${{always()&&startsWith(github.ref,'refs/tags/')")
     block = _job_text(RELEASE_JOB)
-    assert 'gh release view "$TAG"' in block and "--clobber" in block and "gh release upload" in block
+    attach = next(s for s in release["steps"] if s.get("name") == "Attach them to the existing release")
+    assert attach["uses"] == "./.github/actions/update-tag-release"
+    assert attach["with"]["tag"] == "${{ github.ref_name }}"
+    assert attach["with"]["files"].split() == ["*.apk", "*.ipa"] and attach["with"]["exclude"] == "*Simulator*"
+    assert_release_action_never_creates_a_release()
     code = _code(BUILD_MOBILE)
     assert not re.search(r"\bgh\s+release\s+(create|edit|delete)\b", code)
     for pattern in (r"action-gh-release", r"create-release", r"\bgit\s+(?:push|tag)\b", r"\baltool\b",
@@ -356,6 +421,20 @@ def test_only_update_release_touches_a_release_and_never_creates_one(wf):
     assert "# This workflow never creates a release." in header and "publish_release" not in header
 
 
+def assert_release_action_never_creates_a_release() -> None:
+    """The shared update-release step (build-mobile.yml and build-flet-mini.yml): gh release view first, no
+    release -> a notice and nothing uploaded, then gh release upload --clobber; never create / edit / delete."""
+    action = _load(RELEASE_ACTION)
+    run = "\n".join(s.get("run", "") for s in action["runs"]["steps"])
+    view, upload = run.index('gh release view "$TAG"'), run.index('gh release upload "$TAG"')
+    assert view < run.index("::notice title=No release::") < run.index("exit 0") < upload
+    assert "--clobber" in run[upload:]
+    code = _code(RELEASE_ACTION)
+    assert not re.search(r"\bgh\s+release\s+(create|edit|delete)\b", code)
+    assert not re.search(r"\bgh\s+api\b|\bgit\s+(?:push|tag)\b|action-gh-release|create-release", code)
+    assert "sleep" not in code  # no waiting for a release to appear: none means nothing is uploaded
+
+
 def _code_of(block: str) -> str:
     return "\n".join(line.split("#", 1)[0].rstrip() for line in block.splitlines() if line.split("#", 1)[0].strip())
 
@@ -365,6 +444,13 @@ def test_no_publish_release_input(wf):
     dispatch = triggers["workflow_dispatch"]["inputs"]
     call = triggers["workflow_call"] or {}
     assert set(dispatch) == DISPATCH_INPUTS
+    assert dispatch["rebuild"]["default"] == "0"
+    version = next(s for s in wf["jobs"]["prepare"]["steps"] if s.get("id") == "meta")
+    assert version["uses"] == "./.github/actions/mobile-version"
+    assert version["with"]["rebuild"] == "${{ inputs.rebuild || '0' }}"
+    action = yaml.safe_load(VERSION_ACTION.read_text(encoding="utf-8"))
+    read = next(s for s in action["runs"]["steps"] if s.get("id") == "version")
+    assert read["env"]["GLOSSARION_REBUILD"] == "${{ inputs.rebuild }}"
     assert set(call.get("inputs") or {}) == CALL_INPUTS
     for name in set(dispatch) | set(call.get("inputs") or {}):
         assert "publish" not in name and "release" not in name, name
@@ -383,6 +469,22 @@ def test_permissions_are_read_only_except_the_release_update(wf):
             assert "permissions" not in job, job_id
     assert sorted(_permission_values(wf)) == ["read", "write"]
     assert "write-all" not in _code(BUILD_MOBILE)
+
+
+def test_strict_dispatch_checks_python_ci_before_packaging(wf):
+    dispatch = _triggers(wf)["workflow_dispatch"]["inputs"]
+    assert dispatch["require_python_ci"]["default"] is False
+    steps = wf["jobs"]["prepare"]["steps"]
+    gate = next(i for i, step in enumerate(steps) if step.get("name") == "Require successful Python CI on this commit")
+    assert gate < next(i for i, step in enumerate(steps) if step.get("name") == "Upload prepared bundle")
+    assert steps[gate]["if"] == "inputs.require_python_ci"
+    assert steps[gate]["uses"] == "./.github/actions/require-python-ci"  # shared with build-flet-mini.yml
+    gate_run = "\n".join(s.get("run", "") for s in _load(PYTHON_CI_ACTION)["runs"]["steps"])
+    assert "head_sha=$GITHUB_SHA" in gate_run and "python-app.yml" in _code(PYTHON_CI_ACTION)
+    assert 'test "$conclusion" = success' in gate_run
+    host = [step for step in steps[:gate] if step.get("name", "").startswith("Host tests (")]
+    assert len(host) == 2
+    assert all("inputs.require_python_ci && '--runxfail'" in step["env"]["PYTEST_ADDOPTS"] for step in host)
 
 
 def test_workflow_call_cannot_publish(wf):
@@ -430,10 +532,7 @@ def test_release_only_tools_are_gone():
 def test_build_mobile_triggers_manual_call_and_version_tags(wf):
     triggers = _triggers(wf)
     assert set(triggers) == {"workflow_dispatch", "workflow_call", "push"}
-    assert triggers["push"].get("tags") == ["v*"]  # release builds remain version-tag-only
-    # The isolated custom APK branch is the only permitted branch-push exception.
-    assert set(triggers["push"]) <= {"tags", "branches"}
-    assert triggers["push"].get("branches", []) in ([], ["build-apk-pass2"])
+    assert triggers["push"] == {"tags": ["v*"]}  # like build-macos.yml; no branch pushes
     text = BUILD_MOBILE.read_text(encoding="utf-8")
     assert len(re.findall(r"^on:\s*$", text, re.M)) == 1
     on_block = text.split("\non:", 1)[1].split("\npermissions:", 1)[0]
@@ -549,9 +648,15 @@ def test_build_metadata_without_release_detection(tmp_path, wf):
     # every prepare output a job reads exists
     read = set(re.findall(r"needs\.prepare\.outputs\.([A-Za-z0-9_]+)", BUILD_MOBILE.read_text(encoding="utf-8")))
     assert read and read <= set(outputs), read - set(outputs)
+    assert _step(wf, "meta")["uses"] == "./.github/actions/mobile-version"
+    # the shared action's steps, run like the prepare job's own (default title "Glossarion Mobile")
+    action = yaml.safe_load(VERSION_ACTION.read_text(encoding="utf-8"))
+    assert set(action["outputs"]) == {"build_version", "build_number", "artifact_prefix"}
+    wf = {"env": {**wf.get("env", {}), "TITLE": action["inputs"]["title"]["default"]},
+          "jobs": {"prepare": {"steps": action["runs"]["steps"]}}}
     meta = _step(wf, "meta")
     assert meta["name"] == "Build metadata"
-    assert set(meta["env"]) == {"VI_BUILD_VERSION", "VI_BUILD_NUMBER", "VI_ARTIFACT_PREFIX"}
+    assert set(meta["env"]) == {"VI_BUILD_VERSION", "VI_BUILD_NUMBER", "VI_ARTIFACT_PREFIX", "TITLE"}
     # a tag run and a branch run produce the same three values, and nothing about a release
     for ref in ("refs/tags/v9.15.0", "refs/heads/main", "refs/tags/v1.0.0"):
         env = {"VI_BUILD_VERSION": "9.15.0", "VI_BUILD_NUMBER": "9150000", "VI_ARTIFACT_PREFIX": "",

@@ -36,11 +36,11 @@ needs_real_core = pytest.mark.skipif(
     reason="flet or the shared manga editor core is not importable")
 
 
-def _open_screen(tmp_path, pages, *, jobs=None):
+def _open_screen(tmp_path, pages, *, jobs=None, platform="android"):
     from glossarion_mobile.ui.router import parse_route
     from glossarion_mobile.ui.tools.manga.screen import MangaScreen
 
-    _conn, session = mu._tb()._fake_session("android")
+    _conn, session = mu._tb()._fake_session(platform)
     page = session.page
     ctx = mu._ctx(page, {}, jobs=jobs, files=mu.FakeFiles(), output_root=str(tmp_path / "Output"))
     manga = mu._session(tmp_path, {})
@@ -147,10 +147,8 @@ def test_moving_a_translated_box_carries_its_text_and_rerenders_it_where_it_went
         # a moment after the last move: the desktop's rectangle-moved render of the moved box
         await asyncio.sleep(0.3)
         await mu._settle()
-        spec = jobs.specs[-1]
-        assert spec.params["step"] == "rerender_boxes" and spec.params["boxes"] == [0] and tab.busy
-        jobs.finish(manga.step_job_id, result={"manga_step": "rerender_boxes"})
-        await mu._settle()
+        assert not jobs.specs and not tab.busy
+        assert ("local_overlay", (0,), pages[0]) in fake.calls
         assert tab.live == {} and tab.view == "translated"
         screen.dispose()
 
@@ -167,16 +165,327 @@ def _stub_renderer(monkeypatch, core):
             self.text, self.vertices, self.bounding_box = text, vertices, bounding_box
             self.confidence, self.region_type, self.translated_text = confidence, region_type, ""
 
-    monkeypatch.setitem(sys.modules, "manga_translator", mu._module("manga_translator", TextRegion=TextRegion))
+    monkeypatch.setitem(sys.modules, "manga_translator",
+                        mu._module("manga_translator", TextRegion=TextRegion, MangaTranslator=lambda **kw: object()))
 
     def render(self, base_image, regions, output_path=None, original_image_path=None, switch_tab=False, **kw):
         rendered.append(sorted((tuple(r.bounding_box), r.translated_text) for r in regions))
         state = self.image_state_manager.get_state(original_image_path) or {}
         state["rendered_image_path"] = output_path
         self.image_state_manager.set_state(original_image_path, state, save=True)
+        return output_path
 
     monkeypatch.setattr(core, "_render_with_manga_translator", render)
     return rendered
+
+
+@needs_flet_pil
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_release_remains_interactive_during_render_and_latest_move_wins(iso, tmp_path, monkeypatch, platform):
+    """A slow overlay must not remove touch targets or make release wait for the core's lock."""
+    import threading
+    from glossarion_mobile.ui.tools.manga import editor as me
+
+    pages = [mu.write_png(tmp_path / "in" / "1.png", 100, 200)]
+    translated = _color_png(tmp_path / "out" / "translated.png", BLUE, box=(10, 20, 40, 60), box_color=RED)
+    cleaned = _color_png(tmp_path / "out" / "cleaned.png", BLUE)
+    fake = _fake_editor(monkeypatch, tmp_path, pages)
+    entered, release = threading.Event(), threading.Event()
+    original_render = fake.rerender_boxes_locally
+
+    def slow_render(*args):
+        entered.set()
+        assert release.wait(10), "test did not release the renderer"
+        return original_render(*args)
+
+    monkeypatch.setattr(fake, "rerender_boxes_locally", slow_render)
+
+    async def scenario():
+        jobs = mu.FakeJobs()
+        ctx, manga, screen, tab = _open_screen(tmp_path, pages, jobs=jobs, platform=platform)
+        render_task = None
+        try:
+            await tab.open_page(0)
+            await _translated_page(tab, fake, pages[0], translated, cleaned)
+            old_image = tab.translated_view
+            tab.pan_start(30, 50)
+            tab.pan_update(35, 55)
+            old_strip = list(tab.strip.controls)
+            await tab.pan_end()
+            # A geometry save does not replace/redecode the page or rebuild its thumbnails.
+            assert tab.translated_view == old_image and tab.strip.controls == old_strip
+            tab._render_token += 1  # run the render now, not through the debounce timer
+            render_task = asyncio.create_task(tab._render_overlay())
+            for _ in range(500):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert entered.is_set() and tab._overlay_rendering
+            assert tab.hit_areas and tab._can_edit(geometry=True)
+            assert not tab._can_edit()  # destructive actions still wait for the renderer
+            updates_before = len([c for c in fake.calls if c[0] == "update_box"])
+            for start, end in [((35, 55), (40, 60)), ((40, 60), (45, 65))]:
+                tab.pan_start(*start)
+                assert tab.drag and tab.drag["mode"] == "move"
+                tab.pan_update(*end)
+                assert await asyncio.wait_for(tab.pan_end(), timeout=0.5) == 0
+            assert len([c for c in fake.calls if c[0] == "update_box"]) == updates_before
+            assert (tab.boxes[0]["x"], tab.boxes[0]["y"]) == (25, 35)
+            tab.pan_start(65, 95)  # the resize handle remains active too
+            assert tab.drag["mode"] == "resize"
+            tab.pan_update(70, 100)
+            assert await asyncio.wait_for(tab.pan_end(), timeout=0.5) == 0
+            assert tab._pulse_tokens and tab.hit_areas
+            pulse_widths = lambda: [s.paint.stroke_width for s in tab.canvas.shapes
+                                   if getattr(getattr(s, "paint", None), "color", None) == "#AA66FF"]
+            widths = pulse_widths()
+            assert widths and (5 in widths or 2 in widths)
+            for _ in range(40):  # the UI's pulse continues while the renderer is held
+                await asyncio.sleep(0.05)
+                if pulse_widths() != widths:
+                    break
+            assert pulse_widths() != widths
+            assert tab.translated_view == old_image and tab.live
+            release.set()
+            await asyncio.wait_for(render_task, timeout=3)
+            assert (fake.boxes[pages[0]][0]["x"], fake.boxes[pages[0]][0]["y"]) == (25, 35)
+            assert (fake.boxes[pages[0]][0]["width"], fake.boxes[pages[0]][0]["height"]) == (45, 65)
+            assert len([c for c in fake.calls if c[0] == "update_box"]) == updates_before + 1
+            assert tab.translated_view == old_image and tab.live  # stale render was not installed
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                if not tab.live and not tab.busy:
+                    break
+            assert not tab.live and not tab.busy and not tab._deferred_geometry
+            assert (tab.boxes[0]["x"], tab.boxes[0]["y"]) == (25, 35)
+            assert not jobs.specs  # auto move renders are not jobs
+            await asyncio.sleep(1.0)
+            assert not tab._pulse_tokens
+        finally:
+            release.set()
+            if render_task is not None:
+                await render_task
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet_pil
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_repeated_resizes_keep_transparent_preview_and_pulse_during_render(iso, tmp_path, monkeypatch, platform):
+    """Grow/shrink releases stay responsive and keep the latest size while rendering is blocked."""
+    import threading
+    from PIL import Image
+
+    pages = [mu.write_png(tmp_path / "in" / "1.png", 100, 200)]
+    translated = _color_png(tmp_path / "out" / "translated.png", BLUE,
+                            box=(25, 35, 5, 15), box_color=RED)
+    cleaned = _color_png(tmp_path / "out" / "cleaned.png", BLUE)
+    fake = _fake_editor(monkeypatch, tmp_path, pages)
+    entered, release = threading.Event(), threading.Event()
+    original_render = fake.rerender_boxes_locally
+
+    def slow_render(*args):
+        entered.set()
+        assert release.wait(10), "test did not release the renderer"
+        return original_render(*args)
+
+    monkeypatch.setattr(fake, "rerender_boxes_locally", slow_render)
+
+    async def scenario():
+        jobs = mu.FakeJobs()
+        ctx, manga, screen, tab = _open_screen(tmp_path, pages, jobs=jobs, platform=platform)
+        render_task = None
+        try:
+            await tab.open_page(0)
+            await _translated_page(tab, fake, pages[0], translated, cleaned)
+            tab.selected = 0
+            old_image = tab.translated_view
+            tab.pan_start(50, 80)
+            assert tab.drag["mode"] == "resize"
+            tab.pan_update(60, 90)
+            assert await asyncio.wait_for(tab.pan_end(), timeout=0.5) == 0
+            tab._render_token += 1
+            render_task = asyncio.create_task(tab._render_overlay())
+            for _ in range(500):
+                if entered.is_set() and tab.live[0]["text"] is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert entered.is_set() and tab._overlay_rendering
+            updates_before = len([c for c in fake.calls if c[0] == "update_box"])
+            for start, end, size in [((60, 90), (80, 110), (70, 90)),
+                                     ((80, 110), (75, 105), (65, 85))]:
+                tab.pan_start(*start)
+                assert tab.drag["mode"] == "resize"
+                tab.pan_update(*end)
+                live = tab.live[0]
+                assert (live["text"].x, live["text"].y) == (10, 20)
+                assert (live["text"].width, live["text"].height) == size
+                assert (live["hole"].width, live["hole"].height) == (40, 60)
+                with Image.open(io.BytesIO(live["text"].src)) as ink:
+                    assert ink.mode == "RGBA"
+                    assert ink.getpixel((5, 5))[3] == 0  # background must not stretch with the text
+                    assert ink.getpixel((17, 20)) == (*RED, 255)
+                assert await asyncio.wait_for(tab.pan_end(), timeout=0.5) == 0
+                assert tab._pulse_tokens and tab.hit_areas
+            assert len([c for c in fake.calls if c[0] == "update_box"]) == updates_before
+            pulse_widths = lambda: [s.paint.stroke_width for s in tab.canvas.shapes
+                                   if getattr(getattr(s, "paint", None), "color", None) == "#AA66FF"]
+            widths = pulse_widths()
+            assert widths and (5 in widths or 2 in widths)
+            for _ in range(40):
+                await asyncio.sleep(0.05)
+                if pulse_widths() != widths:
+                    break
+            assert pulse_widths() != widths
+            release.set()
+            await asyncio.wait_for(render_task, timeout=3)
+            assert tab.translated_view == old_image and tab.live  # reject the stale render
+            assert len([c for c in fake.calls if c[0] == "update_box"]) == updates_before + 1
+            assert tuple(fake.boxes[pages[0]][0][k] for k in ("x", "y", "width", "height")) == (10, 20, 65, 85)
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                if not tab.live and not tab.busy and not tab._pulse_tokens:
+                    break
+            assert not tab.live and not tab.busy and not tab._pulse_tokens and not tab._deferred_geometry
+            assert not jobs.specs
+        finally:
+            release.set()
+            if render_task is not None:
+                await render_task
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet_pil
+def test_move_during_display_preparation_cannot_install_an_old_render(iso, tmp_path, monkeypatch):
+    import threading
+    pages = [mu.write_png(tmp_path / "in" / "1.png", 100, 200)]
+    translated = _color_png(tmp_path / "out" / "translated.png", BLUE, box=(10, 20, 40, 60), box_color=RED)
+    cleaned = _color_png(tmp_path / "out" / "cleaned.png", BLUE)
+    fake = _fake_editor(monkeypatch, tmp_path, pages)
+    prepared, release = threading.Event(), threading.Event()
+
+    async def scenario():
+        ctx, manga, screen, tab = _open_screen(tmp_path, pages, jobs=mu.FakeJobs())
+        pending = None
+        try:
+            await tab.open_page(0)
+            await _translated_page(tab, fake, pages[0], translated, cleaned)
+            old_image = tab.translated_view
+            display = tab._display_translated
+
+            def slow_display(snap=None):
+                result = display(snap)
+                prepared.set()
+                assert release.wait(10)
+                return result
+
+            monkeypatch.setattr(tab, "_display_translated", slow_display)
+            fake.output_revision += 1
+            snap = fake.page_snapshot()
+            pending = asyncio.create_task(tab._apply_snapshot(snap, render_token=tab._render_token))
+            for _ in range(500):
+                if prepared.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert prepared.is_set()
+            assert Path(old_image).is_file()  # still needed for the next live ink crop
+            tab.pan_start(30, 50)
+            tab.pan_update(45, 65)
+            release.set()
+            await pending
+            assert tab.translated_view == old_image
+            assert (tab.boxes[0]["x"], tab.boxes[0]["y"]) == (25, 35)
+            assert tab.live and tab.drag
+        finally:
+            release.set()
+            if pending is not None:
+                await pending
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet_pil
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_a_slow_position_write_does_not_block_the_next_drag(iso, tmp_path, monkeypatch, platform):
+    import threading
+    pages = [mu.write_png(tmp_path / "in" / "1.png", 100, 200)]
+    fake = _fake_editor(monkeypatch, tmp_path, pages)
+    entered, release = threading.Event(), threading.Event()
+    update = fake.update_box
+
+    def slow_write(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(fake, "update_box", slow_write)
+
+    async def scenario():
+        ctx, manga, screen, tab = _open_screen(tmp_path, pages, jobs=mu.FakeJobs(), platform=platform)
+        saving = None
+        try:
+            await tab.open_page(0)
+            tab._on_viewport_size(types.SimpleNamespace(width=100.0, height=300.0))
+            fake.add_box(10, 20, 40, 60)
+            await tab._apply_snapshot(await tab._snapshot())
+            tab.pan_start(30, 50)
+            tab.pan_update(35, 55)
+            saving = asyncio.create_task(tab.pan_end())
+            for _ in range(500):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert entered.is_set() and tab._geometry_saving
+            assert tab.hit_areas and tab._can_edit(geometry=True)
+            for start, end in [((35, 55), (40, 60)), ((40, 60), (45, 65))]:
+                tab.pan_start(*start)
+                assert tab.drag is not None
+                tab.pan_update(*end)
+                assert await asyncio.wait_for(tab.pan_end(), timeout=0.5) == 0
+            release.set()
+            assert await asyncio.wait_for(saving, timeout=3) == 0
+            assert not tab.busy and not tab._deferred_geometry
+            assert (fake.boxes[pages[0]][0]["x"], fake.boxes[pages[0]][0]["y"]) == (25, 35)
+            assert (tab.boxes[0]["x"], tab.boxes[0]["y"]) == (25, 35)
+            assert len([c for c in fake.calls if c[0] == "update_box"]) == 2  # initial write + latest
+        finally:
+            release.set()
+            if saving is not None:
+                await saving
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet_pil
+@pytest.mark.parametrize("output_scale", [1, 2])
+def test_live_move_patch_contains_ink_without_the_rectangular_artwork(tmp_path, output_scale):
+    from PIL import Image, ImageDraw
+    from glossarion_mobile.ui.tools.manga.editor import crop_patches
+
+    # A patterned panel behind a text glyph must stay on the page, not follow the glyph.
+    base = Image.new("RGB", (100, 200), "white")
+    draw = ImageDraw.Draw(base)
+    for x in range(0, 100, 4):
+        draw.line((x, 0, x, 199), fill=(100, 100, 100))
+    cleaned = tmp_path / "cleaned.png"
+    base.save(cleaned)
+    rendered = base.resize((100 * output_scale, 200 * output_scale))
+    ImageDraw.Draw(rendered).rectangle((25 * output_scale, 35 * output_scale,
+                                      30 * output_scale, 50 * output_scale), fill="black")
+    translated = tmp_path / "translated.png"
+    rendered.save(translated)
+    text, hole = crop_patches(str(translated), str(cleaned), (10, 20, 40, 60), (100, 200))
+    with Image.open(io.BytesIO(text)) as ink, Image.open(io.BytesIO(hole)) as patch:
+        assert ink.mode == "RGBA"
+        assert ink.getpixel((17 * output_scale, 20 * output_scale)) == (0, 0, 0, 255)
+        assert ink.getpixel((5 * output_scale, 5 * output_scale))[3] == 0
+        assert ink.getpixel((10 * output_scale, 5 * output_scale))[3] == 0
+        assert patch.convert("RGB").tobytes() == base.crop((10, 20, 50, 80)).tobytes()
 
 
 @needs_real_core
@@ -189,7 +498,8 @@ def test_rerender_boxes_renders_a_moved_box_at_its_new_place_like_the_desktop(is
     rendered = _stub_renderer(monkeypatch, core)
     session = core.MangaEditorSession(None, state_file=str(tmp_path / "state.json"), image_paths=[page])
     # (no owner / settings needed for a render of known texts)
-    monkeypatch.setattr(session, "_begin", lambda owner, image_path: session.image_preview_widget.current_image_path)
+    monkeypatch.setattr(session, "_begin",
+                        lambda owner, image_path, **kw: session.image_preview_widget.current_image_path)
     try:
         session.open_page(page)
         session.add_box(10, 20, 40, 60)
@@ -203,7 +513,7 @@ def test_rerender_boxes_renders_a_moved_box_at_its_new_place_like_the_desktop(is
         session.save_and_update_overlay(page)
         assert ((10, 20, 40, 60), "Hi") in rendered[-1]
         # the desktop's rectangle-moved auto save: the moved box at its new place, the other one stays
-        assert session.rerender_boxes([0], page)
+        assert session.rerender_boxes_locally([0], page, {})
         assert rendered[-1] == [((10, 120, 40, 40), "Two"), ((50, 100, 40, 60), "Hi")]
     finally:
         session.close()
@@ -296,10 +606,8 @@ def test_deleting_a_translated_box_covers_its_text_and_rerenders_the_page(iso, t
         assert _colors(hole.src) == {BLUE}  # the cleaned page covers the deleted text at once
         await asyncio.sleep(0.3)
         await mu._settle()
-        spec = jobs.specs[-1]
-        assert spec.params["step"] == "rerender_boxes" and spec.params["boxes"] == []
-        jobs.finish(manga.step_job_id, result={"manga_step": "rerender_boxes"})
-        await mu._settle()
+        assert not jobs.specs and not tab.busy
+        assert ("local_overlay", (), pages[0]) in fake.calls
         assert tab.holes == []
         screen.dispose()
 

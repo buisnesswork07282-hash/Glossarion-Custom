@@ -28,6 +28,11 @@ moved verbatim out of ``TranslatorGUI`` (``translator_gui.py`` @ 1719fb59):
   shorter helper-process list and the glossary stop file -> log line) as
   ``request_glossary_stop`` / ``kill_glossary_helper_subprocesses``.
 
+Multi-instance translation: instances 2..N share the desktop GUI's watchdog folder, so
+``reset_api_watchdog`` keeps its desktop body (the GUI's full reset, every process's file)
+behind ``_scoped_to_this_instance``: inside instance N > 1 a run that ends or stops deletes only
+its own pid's file (``clear_own_watchdog_file``).
+
 Flag order matters (see the race comment kept in ``request_stop``): the environment
 mode flags are published before the ``set_stop_requested`` latch, so a graceful first
 click is never mistaken for an immediate stop by a worker polling both.
@@ -35,10 +40,16 @@ click is never mistaken for an immediate stop by a worker polling both.
 Rules: Python 3.10 compatible; never import PySide6, translator_gui or dpi_setup.
 """
 
+import functools
 import os
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 
+from instance_plan import current_instance
+# the instance processes of a desktop multi-instance run (and their helpers) are left to their
+# own instance's Stop by every "kill this process's helpers" sweep
+from instance_plan import in_instance_process_tree
 from mobile_runtime import subprocesses_available
 
 __all__ = [
@@ -49,6 +60,7 @@ __all__ = [
     "apply_force_stop_flags",
     "clear_client_cancellation",
     "clear_module_stop_flags",
+    "clear_own_watchdog_file",
     "kill_glossary_helper_subprocesses",
     "kill_helper_subprocesses",
     "make_glossary_stop_callback",
@@ -59,6 +71,7 @@ __all__ = [
     "request_stop",
     "reset_api_watchdog",
     "reset_for_new_run",
+    "run_stoppable",
     "reset_stop_env",
     "silence_http_loggers",
     "stop_epub_converter",
@@ -70,6 +83,8 @@ STOP_CLICK_WINDOW = 1.0
 
 #: HTTP client loggers a graceful stop silences (stop_translation).
 HTTP_LOGGER_NAMES = ['httpx', 'openai', 'google', 'google.api_core', 'google.generativeai', 'urllib3']
+#: The httpx2 logger (openai 3, anthropic 2, mistralai 3, google-genai 3), silenced with them.
+SDK_HTTP_LOGGER_NAMES = ['httpx2']
 
 
 # ---------------------------------------------------------------------------
@@ -286,8 +301,93 @@ def apply_force_stop_flags():
         pass
 
 
+#: Seconds a force stop gives the running workers to end before the run goes on without them.
+FORCE_STOP_GRACE_SECONDS = 1.0
+
+
+def run_stoppable(tasks, work, workers, stop_requested, poll_seconds=0.1):
+    """``work(task)`` for every task on *workers* threads, as (task, finished future) in the order they end.
+
+    Any Stop drops the tasks that have not started. A graceful stop still yields the running ones, so
+    their results are saved; a force stop only waits ``FORCE_STOP_GRACE_SECONDS`` for them and then leaves
+    their threads to end by themselves (``with ThreadPoolExecutor`` would wait for every one of them).
+    """
+    def start(task):
+        if stop_requested():
+            raise CancelledError()
+        return work(task)
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    pending = {}
+    force_stopped_at = None
+    try:
+        for task in tasks:
+            if stop_requested():
+                break
+            pending[pool.submit(start, task)] = task
+        while pending:
+            if stop_requested():
+                for future in [future for future in pending if future.cancel()]:
+                    del pending[future]
+                if os.environ.get('GRACEFUL_STOP') != '1':
+                    force_stopped_at = force_stopped_at or time.monotonic()
+                    if time.monotonic() - force_stopped_at > FORCE_STOP_GRACE_SECONDS:
+                        return
+            done, _running = wait(pending, timeout=poll_seconds, return_when=FIRST_COMPLETED)
+            for future in done:
+                task = pending.pop(future)
+                if not isinstance(future.exception(), CancelledError):
+                    yield task, future
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def clear_own_watchdog_file():
+    """Delete this process's own cross-process watchdog file (``api_watchdog_<pid>.json`` and
+    its ``.tmp``); every other process's file is left alone."""
+    try:
+        watchdog_dir = os.environ.get("GLOSSARION_WATCHDOG_DIR")
+        if watchdog_dir and os.path.isdir(watchdog_dir):
+            own = os.path.join(watchdog_dir, f"api_watchdog_{os.getpid()}.json")
+            for fp in (own, f"{own}.tmp"):
+                try:
+                    os.remove(fp)
+                except Exception:
+                    continue
+    except Exception:
+        pass
+
+
+def _scoped_to_this_instance(reset):
+    """Limit ``reset_api_watchdog``'s file sweep to the caller's own run in multi-instance mode.
+
+    ``all_processes=None`` (the default) keeps the desktop behaviour in instance 1 - the GUI
+    process, whose Stop / full reset deletes every process's watchdog file - and inside instance
+    N > 1 (a desktop child process or a mobile instance runtime) resets the counters and deletes
+    only this process's own file, so the other instances' watchdog bars keep their entries.
+    ``all_processes=True`` / ``False`` picks either sweep explicitly.
+    """
+    @functools.wraps(reset)
+    def scoped(clear_stale_external_files=True, *, all_processes=None):
+        if all_processes is None:
+            all_processes = current_instance() == 1
+        if all_processes:
+            return reset(clear_stale_external_files=clear_stale_external_files)
+        reset(clear_stale_external_files=False)
+        if clear_stale_external_files:
+            clear_own_watchdog_file()
+        return None
+
+    return scoped
+
+
+@_scoped_to_this_instance
 def reset_api_watchdog(clear_stale_external_files=True):
-    """Reset the API watchdog counters and (on Stop) delete every cross-process watchdog file."""
+    """Reset the API watchdog counters and (on Stop) delete every cross-process watchdog file.
+
+    Instance N > 1 of a multi-instance run deletes only its own file (``_scoped_to_this_instance``;
+    ``all_processes=`` overrides).
+    """
     # 1) Reset watchdog counters in unified_api_client (best effort)
     try:
         import unified_api_client
@@ -357,7 +457,7 @@ def kill_helper_subprocesses():
         processes_to_terminate = []
         for child in children:
             try:
-                if child.pid in _protected_pids:
+                if child.pid in _protected_pids or in_instance_process_tree(child):
                     continue
                 cmd_s = _cmdline_s(child)
                 if _is_mp_internal(cmd_s):
@@ -632,7 +732,7 @@ def kill_glossary_helper_subprocesses():
         processes_to_terminate = []
         for child in children:
             try:
-                if child.pid in _protected_pids:
+                if child.pid in _protected_pids or in_instance_process_tree(child):
                     continue
                 cmd_s = _cmdline_s(child)
                 if _is_mp_internal(cmd_s):
@@ -791,7 +891,7 @@ def silence_http_loggers():
     """A graceful stop silences the HTTP client loggers (``HTTP_LOGGER_NAMES``)."""
     try:
         import logging
-        for logger_name in HTTP_LOGGER_NAMES:
+        for logger_name in HTTP_LOGGER_NAMES + SDK_HTTP_LOGGER_NAMES:
             logging.getLogger(logger_name).setLevel(logging.CRITICAL)
     except Exception:
         pass

@@ -25,6 +25,7 @@ Python 3.10 compatible; never imports PySide6, translator_gui or dpi_setup.
 """
 
 import os
+from urllib.parse import unquote
 import sys
 import re
 from bs4 import BeautifulSoup
@@ -43,6 +44,7 @@ from enum import Enum
 import requests
 import uuid
 from pathlib import Path
+import auto_redaction
 from html_output_utils import ensure_utf8_html_document
 from epub_package import find_epub_opf_member
 
@@ -109,6 +111,16 @@ except ImportError:
 
 #: The desktop logger name is kept: the log file's format prints ``%(name)s``.
 logger = logging.getLogger("async_api_processor")
+
+def _read_glossary_text(path):
+    """A glossary file as the translation request sends it: JSON re-indented, any other format as it is."""
+    with open(path, 'r', encoding='utf-8') as f:
+        text = f.read()
+    try:
+        return json.dumps(json.loads(text), ensure_ascii=False, indent=2)
+    except ValueError:
+        return text
+
 
 class AsyncAPIStatus(Enum):
     """Status states for async API jobs"""
@@ -742,7 +754,8 @@ class AsyncAPIProcessor:
                             thinking_budget = int(env_budget)
                         except Exception:
                             thinking_budget = None
-                if thinking_budget is not None:
+                from gemini_policy import uses_gemini_thinking_level
+                if thinking_budget is not None and not uses_gemini_thinking_level(model):
                     thinking_cfg["budgetTokens"] = int(thinking_budget)
                 if thinking_cfg:
                     request["generateContentRequest"]["generationConfig"]["thinking"] = thinking_cfg
@@ -974,7 +987,8 @@ class AsyncAPIProcessor:
                 from google import genai
                 
                 api_key = self._get_api_key()
-                client = genai.Client(api_key=api_key)
+                from gemini_policy import new_gemini_api_client
+                client = new_gemini_api_client(api_key, genai)
                 
                 # Get batch job status
                 batch_job = client.batches.get(name=job.job_id)
@@ -1249,7 +1263,10 @@ class AsyncAPIProcessor:
             if model.lower().startswith('authgpt/'):
                 try:
                     from authgpt_auth import get_default_store
-                    token = get_default_store().get_valid_access_token(auto_login=True)
+                    from oauth_session import sign_in_scope
+                    # Stop flags left by an earlier translation run do not concern this window
+                    with sign_in_scope(should_stop=self.stop_flag.is_set):
+                        token = get_default_store().get_valid_access_token(auto_login=True)
                     if token:
                         return token
                 except Exception as e:
@@ -1286,13 +1303,19 @@ class AsyncAPIProcessor:
         provider = job.provider
         
         if provider == 'openai':
-            return self._retrieve_openai_results(job)
+            results = self._retrieve_openai_results(job)
         elif provider == 'gemini':
-            return self._retrieve_gemini_results(job)
+            results = self._retrieve_gemini_results(job)
         elif provider == 'anthropic':
-            return self._retrieve_anthropic_results(job)
+            results = self._retrieve_anthropic_results(job)
         else:
             raise ValueError(f"Unknown provider: {provider}")
+        # Auto Redaction: the words of each chapter were stored with the job when it was sent
+        mapping = (job.metadata or {}).get('chapter_mapping') or {}
+        for result in results:
+            saved = (mapping.get(result.get('custom_id')) or {}).get('auto_redaction')
+            result['content'] = auto_redaction.restore_saved(result.get('content'), saved)
+        return results
  
     def _retrieve_gemini_results(self, job: AsyncJobInfo) -> List[Dict[str, Any]]:
         """Retrieve Gemini batch results"""
@@ -1302,7 +1325,8 @@ class AsyncAPIProcessor:
             api_key = self._get_api_key()
             
             # Create client with API key
-            client = genai.Client(api_key=api_key)
+            from gemini_policy import new_gemini_api_client
+            client = new_gemini_api_client(api_key, genai)
             
             # Get the batch job
             batch_job = client.batches.get(name=job.job_id)
@@ -1814,7 +1838,7 @@ class AsyncBatchJobMixin:
             manifest = {}
             for item in root.findall(".//opf:manifest/opf:item", ns):
                 item_id = item.get("id")
-                href = item.get("href")
+                href = unquote(item.get("href") or "")
                 if item_id and href:
                     manifest[item_id] = href
 
@@ -2080,7 +2104,8 @@ class AsyncBatchJobMixin:
             from google import genai
             
             # Create client
-            client = genai.Client(api_key=api_key)
+            from gemini_policy import new_gemini_api_client
+            client = new_gemini_api_client(api_key, genai)
             
             # Try to cancel using the SDK
             # Note: The SDK might not have a cancel method yet
@@ -2198,11 +2223,7 @@ class AsyncBatchJobMixin:
                     logger.info(f"Loading glossary from: {glossary_path}")
                     
                     if os.path.exists(glossary_path):
-                        with open(glossary_path, 'r', encoding='utf-8') as f:
-                            glossary_data = json.load(f)
-                        
-                        # Format glossary same way as in translation
-                        #glossary_text = self._format_glossary_for_prompt(glossary_data)
+                        glossary_text = _read_glossary_text(glossary_path)
                         
                         # Add append prompt if available
                         append_prompt = self.gui.append_glossary_prompt if hasattr(self.gui, 'append_glossary_prompt') else ''
@@ -2771,10 +2792,10 @@ class AsyncBatchJobMixin:
         env_vars['TRANSLATION_TEMPERATURE'] = _text(getattr(self.gui, 'trans_temp', None), '0.3')
         env_vars['TRANSLATION_HISTORY_LIMIT'] = _text(getattr(self.gui, 'trans_history', None), '8')
         # Explicitly disable thought streaming for async jobs
-        env_vars['ENABLE_STREAMING'] = "1" if _val(getattr(self.gui, 'enable_streaming_var', None), self.gui.config.get('enable_streaming', False)) else "0"
-        env_vars['ALLOW_BATCH_STREAM_LOGS'] = "1" if _val(getattr(self.gui, 'allow_batch_stream_logs_var', None), self.gui.config.get('allow_batch_stream_logs', False)) else "0"
-        env_vars['ALLOW_AUTHGPT_BATCH_STREAM_LOGS'] = "1" if _val(getattr(self.gui, 'allow_authgpt_batch_stream_logs_var', None), self.gui.config.get('allow_authgpt_batch_stream_logs', False)) else "0"
-        env_vars['STREAM_THINKING_LOGS'] = "1" if _val(getattr(self.gui, 'stream_thinking_logs_var', None), self.gui.config.get('stream_thinking_logs', False)) else "0"
+        env_vars['ENABLE_STREAMING'] = "1" if _val(getattr(self.gui, 'enable_streaming_var', None), self.gui.config.get('enable_streaming', True)) else "0"
+        env_vars['ALLOW_BATCH_STREAM_LOGS'] = "1" if _val(getattr(self.gui, 'allow_batch_stream_logs_var', None), self.gui.config.get('allow_batch_stream_logs', True)) else "0"
+        env_vars['ALLOW_AUTHGPT_BATCH_STREAM_LOGS'] = "1" if _val(getattr(self.gui, 'allow_authgpt_batch_stream_logs_var', None), self.gui.config.get('allow_authgpt_batch_stream_logs', True)) else "0"
+        env_vars['STREAM_THINKING_LOGS'] = "1" if _val(getattr(self.gui, 'stream_thinking_logs_var', None), self.gui.config.get('stream_thinking_logs', True)) else "0"
         env_vars['ENABLE_THOUGHTS'] = '0'
         
         # API settings - handle both PySide6 and tkinter
@@ -3007,10 +3028,10 @@ class AsyncBatchJobMixin:
         glossary_request_merge_count = str(self.gui.config.get('glossary_request_merge_count', 10) or 10)
         if output_mode == "vision" and auto_glossary_mode == "balanced":
             env_vars['GLOSSARY_REQUEST_MERGING_ENABLED'] = "1"
-            env_vars['GLOSSARY_ENABLE_CHAPTER_SPLIT'] = "1" if self.gui.config.get('glossary_enable_chapter_split', False) else "0"
+            env_vars['GLOSSARY_ENABLE_CHAPTER_SPLIT'] = "1" if self.gui.config.get('glossary_enable_chapter_split', True) else "0"
         else:
             env_vars['GLOSSARY_REQUEST_MERGING_ENABLED'] = "1" if self.gui.config.get('glossary_request_merging_enabled', False) else "0"
-            env_vars['GLOSSARY_ENABLE_CHAPTER_SPLIT'] = "1" if self.gui.config.get('glossary_enable_chapter_split', False) else "0"
+            env_vars['GLOSSARY_ENABLE_CHAPTER_SPLIT'] = "1" if self.gui.config.get('glossary_enable_chapter_split', True) else "0"
         env_vars['GLOSSARY_REQUEST_MERGE_COUNT'] = glossary_request_merge_count
         
         # Advanced settings
@@ -3325,7 +3346,7 @@ class AsyncBatchJobMixin:
                             } if base_atx_headings else {}
                             chunk_heading_offset += chunk_heading_count
                             part_custom_id = f"{ordered_num:04d}_{base_slug}_part{chunk_idx}"
-                            messages = self._prepare_chapter_messages(chunk_html, env_vars)
+                            messages, redaction = auto_redaction.redact_messages(self._prepare_chapter_messages(chunk_html, env_vars))
                             chapter_data = {
                                 'id': part_custom_id,
                                 'number': ordered_num + ci * 0.001,  # slight offset to preserve order
@@ -3355,13 +3376,15 @@ class AsyncBatchJobMixin:
                                 'chunk_index': chunk_idx,
                                 'chunk_total': total
                             }
+                            if redaction is not None:
+                                chapter_mapping[part_custom_id]['auto_redaction'] = redaction.saved()
                         continue  # handled splitting; skip default add
                     except Exception as split_err:
                         self._log(f"[ASYNC] Chunk splitting failed for chapter {ordered_num}: {split_err}", level="warning")
                         # fall through to add original as-is (will be marked needs_chunking)
 
                 # Prepare messages format
-                messages = self._prepare_chapter_messages(content, env_vars)
+                messages, redaction = auto_redaction.redact_messages(self._prepare_chapter_messages(content, env_vars))
                 # Use ordered number (spine-aware) for the custom id to keep IDs unique and aligned with spine order
                 base_slug = Path(original_filename).stem if original_filename else f"ch{ordered_num}"
                 custom_id = f"{ordered_num:04d}_{base_slug}"
@@ -3394,6 +3417,8 @@ class AsyncBatchJobMixin:
                     'opf_spine_position': spine_pos,
                     'detected_chapter_num': chapter_num
                 }
+                if redaction is not None:
+                    chapter_mapping[custom_id]['auto_redaction'] = redaction.saved()
                 
         except Exception as e:
             print(f"Failed to extract chapters: {e}")
@@ -3477,15 +3502,10 @@ class AsyncBatchJobMixin:
         
         # Add glossary if enabled
         if (env_vars.get('MANUAL_GLOSSARY') and 
-            env_vars.get('APPEND_GLOSSARY') == '1' and 
-            env_vars.get('DISABLE_GLOSSARY_TRANSLATION') != '1'):
+            env_vars.get('APPEND_GLOSSARY') == '1'):
             try:
                 glossary_path = env_vars['MANUAL_GLOSSARY']
-                with open(glossary_path, 'r', encoding='utf-8') as f:
-                    glossary_data = json.load(f)
-                
-                # TRUE BRUTE FORCE: Just dump the entire JSON
-                glossary_text = json.dumps(glossary_data, ensure_ascii=False, indent=2)
+                glossary_text = _read_glossary_text(glossary_path)
                 original_glossary_text = glossary_text  # Store for compression stats
                 
                 # Apply glossary compression if enabled
@@ -3528,6 +3548,7 @@ class AsyncBatchJobMixin:
                 # Use the append prompt format if provided
                 append_prompt = env_vars.get('APPEND_GLOSSARY_PROMPT', '')
                 if glossary_text and glossary_text.strip():
+                    auto_redaction.register_glossary_text(glossary_text)
                     if append_prompt:
                         # Replace placeholder with actual glossary
                         if '{glossary}' in append_prompt:
@@ -3551,8 +3572,6 @@ class AsyncBatchJobMixin:
                         
             except FileNotFoundError:
                 print(f"Glossary file not found: {env_vars.get('MANUAL_GLOSSARY')}")
-            except json.JSONDecodeError:
-                print(f"Invalid JSON in glossary file")
             except Exception as e:
                 print(f"Failed to load glossary: {e}")
         else:
@@ -3561,8 +3580,6 @@ class AsyncBatchJobMixin:
                 logger.info("No glossary path specified")
             elif env_vars.get('APPEND_GLOSSARY') != '1':
                 logger.info("Glossary append is disabled")
-            elif env_vars.get('DISABLE_GLOSSARY_TRANSLATION') == '1':
-                logger.info("Glossary translation is disabled")
         
         messages.append({
             'role': 'system',
@@ -3608,7 +3625,8 @@ class AsyncBatchJobMixin:
             from google.genai import types
             
             # Configure client with API key
-            client = genai.Client(api_key=api_key)
+            from gemini_policy import new_gemini_api_client
+            client = new_gemini_api_client(api_key, genai)
             
             # Log for debugging
             logger.info(f"Submitting Gemini batch with model: {model}")

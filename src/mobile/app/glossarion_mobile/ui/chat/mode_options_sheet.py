@@ -33,7 +33,7 @@ from glossarion_mobile.ui.chat.output_modes import mode_label, normalize_mode, o
 from glossarion_mobile.ui.components.dialogs import close_dialog
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.components.sheet import fits_compact, scroll_column, sheet_frame
-from glossarion_mobile.ui.theme import icon_data
+from glossarion_mobile.ui.theme import icon_data, toggle
 
 __all__ = [
     "GENERATE_LABEL",
@@ -54,7 +54,7 @@ MODE_HINTS = {
     "vision": "Vision OCR prompt · Skip translation (OCR only) · Batch Vision API requests · Keep OCR image · "
     "Process long images · Hide labels · OCR source prepass · Vision keys",
     "image": "Output resolution 1K / 2K / 4K · Batch requests · Image keys · Custom image-edit endpoint",
-    "video": "Duration 5 / 10 / 15 / 20 / 30 / 60 s · Resolution 360p / 480p / 720p / 1080p",
+    "video": "Duration 5 / 10 / 15 / 20 / 30 / 60 s · Resolution 240p to 2160p (4K)",
     "audio": "TTS voice · TTS keys",
     "refinement": "Refinement mode (Full / Full + raw / Failed / Partial / Partial.b / Partial.b2) · "
     "Raw prompt role · Refine prompt",
@@ -183,7 +183,7 @@ class ModeOptionsContent:
                  ft.Text(mode_label(self.mode), theme_style=ft.TextThemeStyle.TITLE_LARGE, weight=ft.FontWeight.W_600)],
                 spacing=8,
             ))
-        self.this_chat_switch = ft.Switch(label="This chat only", value=bool(this_chat),
+        self.this_chat_switch = toggle(label="This chat only", value=bool(this_chat),
                                           disabled=on_this_chat is None, on_change=self._this_chat_changed,
                                           key="mode-this-chat")
         if show_header:

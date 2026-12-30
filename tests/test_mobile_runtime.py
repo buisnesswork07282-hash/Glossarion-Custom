@@ -280,12 +280,12 @@ def test_stdlib_only_imports():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"os", "sys", "concurrent"}, imported
+    assert imported <= {"os", "sys", "concurrent", "threading"}, imported
 
 
 def test_public_api():
     for name in ("is_mobile", "processes_available", "subprocesses_available", "data_dir", "config_file",
-                 "make_pool_executor"):
+                 "make_pool_executor", "stop_requested", "call_unless_stopped"):
         assert callable(getattr(mobile_runtime, name)), name
 
 
@@ -320,7 +320,7 @@ U3_SHARED_MODULES = (
 # GlossaryManager_GUI (mode locks), multi_api_key_manager / unified_api_client (key pools,
 # refusal defaults) and authgem/authcd/authgrok (the shared OAuth session) import these.
 U4_SHARED_MODULES = (
-    "settings_rules", "model_catalog_core", "prompt_profiles", "key_pool_service", "oauth_session",
+    "settings_rules", "model_catalog_core", "prompt_profiles", "key_pool_service", "auto_redaction", "oauth_session",
 )
 
 # U5: epub_library re-imports the Library cover / reader document / live stream moves,
@@ -368,14 +368,14 @@ U7_IMPORTERS = {
 # in the Lite/standard specs, where translator_gui's find_spec("manga_integration") must stay False.
 U8_MANGA_MODULES = (
     "manga_settings_defaults", "manga_env", "manga_files_core", "manga_runner", "manga_editor_core",
-    "manga_models", "google_vision_rest", "azure_document_intelligence_rest",
+    "google_vision_rest", "azure_document_intelligence_rest",
     # the Hayai OCR provider's onnxruntime recognizer (ocr_manager imports it lazily)
     "hayai_ocr",
 )
 # U9: authnd_auth and gemini_free import the browser-driver seam (the mobile WebViewBridge registers
 # a driver; the desktop keeps its QtWebEngine helpers) and update_manager.UpdateManager inherits the
 # GUI-free release check (update_core), all at module level, so every tier ships them.
-U9_SHARED_MODULES = ("browser_driver", "update_core")
+U9_SHARED_MODULES = ("browser_driver", "update_core", "custom_endpoint_discovery")
 #: Desktop or shared module -> the U9 cores it imports at module level.
 U9_IMPORTERS = {
     "authnd_auth": ("browser_driver",),
@@ -384,7 +384,10 @@ U9_IMPORTERS = {
 }
 # 7e767a19 ("auth"): the Mac NoCuda specs ship the manga stack as modules too (full manga tier)
 MANGA_FULL_SPECS = ("translator_Heavy.spec", "translator_NoCuda.spec", "translator_linux_NoCuda.spec",
-                    "translator_lite_mac_NoCuda.spec", "translator_lite_mac_intel_NoCuda.spec")
+                    "translator_lite_mac_NoCuda.spec", "translator_lite_mac_intel_NoCuda.spec",
+                    # the Windows folder build (the setup installer's PySide6 app) ships the manga scripts;
+                    # onnxruntime / OpenCV come from the manga runtime package
+                    "translatoronefileoff.spec")
 MANGA_FILES_ONLY_SPECS = ()
 #: Manga module -> the U8 cores it imports at module level.
 U8_IMPORTERS = {
@@ -494,6 +497,8 @@ def test_u8_manga_modules_follow_the_manga_spec_tiers():
         for name in U8_MANGA_MODULES:
             assert (SRC_DIR / f"{name}.py").is_file(), name
             assert (files.count(name), modules.count(name)) == want, (spec.name, name)
+        # the model catalog and downloader has no manga dependency: subtitle OCR uses it in every build
+        assert (files.count("manga_models"), modules.count("manga_models")) == (1, 1), spec.name
         if want == (0, 0):
             for shipped in set(files) | set(modules):
                 if (SRC_DIR / f"{shipped}.py").is_file():

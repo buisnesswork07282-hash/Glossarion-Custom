@@ -62,6 +62,7 @@ from glossarion_mobile.ui.library.models import (
 from glossarion_mobile.ui.library.organize import clear_raw_link_flow
 from glossarion_mobile.ui.library.selection_bar import BulkAction, BulkActionBar, SelectionTopBar
 from glossarion_mobile.ui.library.translate_sheet import open_translate_sheet
+from glossarion_mobile.ui.library.update_epub import update_epub_flow
 from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.theme import HIT_TARGET
 
@@ -418,7 +419,8 @@ class LibraryScreen(Screen):
         book = self.books_by_key.get(key) or self._book(key)
         return card_model_for(self.service, book, key=key, views=self.snapshot.views,
                               signatures=self.snapshot.signatures, raw_titles=self.raw_titles, dark=self.ctx.dark,
-                              selected=key in self.selected[self.shelf], has_continue=self._has_continue(book))
+                              selected=key in self.selected[self.shelf], has_continue=self._has_continue(book),
+                              can_read=bool(reader_actions(book)) or bool(self.service.workspace_for(book)))
 
     def _make_card(self, key: str) -> Any:
         model = self._card_model(key)
@@ -559,6 +561,12 @@ class LibraryScreen(Screen):
         self._render(structural=True)
         self.ctx.push(self.shelf_row, self.list_holder, self.fab, self.count_text)
 
+    def keyboard_search(self) -> Any:
+        """Ctrl+F (``ui.keyboard``): open the search field and focus it."""
+        if not self.searching:
+            self._toggle_search()
+        return self.search_field.focus()
+
     def _toggle_search(self, e: Any = None) -> None:
         self.searching = not self.searching or bool(self.filter.query)
         self.search_field.visible = self.searching
@@ -584,11 +592,36 @@ class LibraryScreen(Screen):
                             show_language=self.show_language, show_progress=self.show_progress,
                             page_size=str(self.page_size_raw).lower(), on_change=self.apply_filter_change,
                             initial_tab=tab if isinstance(tab, int) else 0,
-                            series=self._series_choices(), series_selected=self.series_filter)
+                            series=self._series_choices(), series_selected=self.series_filter,
+                            cloud_tab=self._cloud_tab())
         self.sheet = sheet
         if self.ctx.page is not None:
             sheet.show(self.ctx.page)
         return sheet
+
+    def _cloud_tab(self) -> Any:
+        """Library settings › Cloud over the app's services (``ctx.extras``: read late, they install after the
+        Library): the same Drive sync / cloud copy / share-link state as Settings › Cloud sync & sharing."""
+        from glossarion_mobile.ui.screens.cloud_sync import LibraryCloudTab
+
+        extras = self.ctx.extras
+        return LibraryCloudTab(drive=extras.get("drive_sync"), cloud=extras.get("cloud_sync"),
+                               shares=extras.get("share_links"), platform=self.ctx.platform, page=self.ctx.page,
+                               say=self.ctx.say, spawn=self.ctx.spawn, io=self.ctx.io, go=self.ctx.go)
+
+    def _drive_sync(self) -> Any:
+        from glossarion_mobile.ui.screens.cloud_sync import DriveSyncFacade
+
+        return DriveSyncFacade(self.ctx.extras.get("drive_sync"))
+
+    def sync_to_drive(self, book: Mapping[str, Any]) -> bool:
+        """Card ⋯ › Sync to Drive now: queue the book's upload (the mode chosen in the Cloud settings)."""
+        facade = self._drive_sync()
+        service = facade.service
+        queued = bool(service is not None and service.sync_book(dict(book)))
+        self.ctx.say(f"Uploading “{book.get('name') or 'the book'}” to Google Drive" if queued
+                     else "Google Drive sync is not set up")
+        return queued
 
     def apply_filter_change(self, name: str, value: Any) -> None:
         service = self.service
@@ -737,10 +770,10 @@ class LibraryScreen(Screen):
         if not epubs:
             metadata_reason = "No raw EPUB resolves for the selection"
         primary = [
-            BulkAction("translate", f"Load {count} for translation" if count != 1 else "Load for translation",
+            BulkAction("translate", "Load Translation",
                        "TRANSLATE", lambda: self.ctx.spawn(open_translate_sheet(self.ctx, books)),
                        None if with_raw else "No raw source file resolves for the selection"),
-            BulkAction("metadata", f"Translate Metadata for {len(epubs)} EPUB{'s' if len(epubs) != 1 else ''}",
+            BulkAction("metadata", "Translate Metadata",
                        "LABEL", lambda: self.ctx.spawn(self.translate_metadata(epubs)), metadata_reason),
             BulkAction("compile", "Compile", "MENU_BOOK", lambda: self.compile_menu(workspaces),
                        None if workspaces else "No output workspace in the selection"),
@@ -828,7 +861,7 @@ class LibraryScreen(Screen):
             items.append(ActionItem("\U0001f4d6 Open in Reader", lambda: None, icon="AUTO_STORIES",
                                     disabled_reason=reason))
         items += [
-            ActionItem("\U0001f501 Load for translation",
+            ActionItem("\U0001f501 Load Translation",
                        lambda: self.ctx.spawn(open_translate_sheet(self.ctx, [book])), icon="TRANSLATE",
                        disabled_reason=None if has_raw else "The raw source file can't be found"),
             ActionItem("\U0001f310 Translate Metadata", lambda: self.ctx.spawn(self.translate_metadata([book])),
@@ -844,6 +877,14 @@ class LibraryScreen(Screen):
             ActionItem("\U0001f4c1 Files", lambda: self.open_files(book), icon="FOLDER_OPEN",
                        disabled_reason=None if folder else "No output folder"),
             ActionItem("↗ Share", lambda: self.ctx.spawn(self.share_books([book])), icon="IOS_SHARE"),
+        ]
+        if self._drive_sync().active():  # only while Google Drive sync is on and connected (Library settings › Cloud)
+            from glossarion_mobile.ui.screens.cloud_sync import DRIVE_SYNC_NOW_LABEL
+
+            items.append(ActionItem(DRIVE_SYNC_NOW_LABEL, lambda: self.sync_to_drive(book), icon="CLOUD_UPLOAD"))
+        items += [
+            ActionItem("🖥 Migrate Job to PC", lambda: self.ctx.spawn(self.ctx.migrate_job(book, folder)),
+                       icon="DESKTOP_WINDOWS", disabled_reason=None if folder else "No output folder"),
             ActionItem("\U0001f4cb Copy Path", lambda: self.copy_path(book), icon="CONTENT_COPY",
                        disabled_reason=None if self._developer() else "Developer setting"),
             ActionItem("✂️ Clear saved raw link", lambda: self.ctx.spawn(clear_raw_link_flow(self.ctx, [book])),
@@ -856,6 +897,14 @@ class LibraryScreen(Screen):
                        icon="DELETE_OUTLINE", destructive=True),
         ]
         return ActionSheet(items, title=str(book.get("name") or ""), tablet=self.ctx.tablet)
+
+    async def update_epub(self, book: Mapping[str, Any]) -> Any:
+        """Card ⋯ › 🔄 Update EPUB…: a newer source EPUB (any name) for this book (``update_epub_flow``); the
+        Library rescans after it."""
+        result = await update_epub_flow(self.ctx, book)
+        if result is not None:
+            self._update_card(book_key(book))
+        return result
 
     def _developer(self) -> bool:
         return bool(self._pref("developer_mode", False))
@@ -966,6 +1015,6 @@ class LibraryScreen(Screen):
             return []
         if not imported:
             return []
-        self.service.mark_dirty()
+        self.service.mark_dirty()  # the refreshed list shows the new books (owner 2026-11-18: no pop-up)
         await self.service.refresh(reason="import")
         return imported

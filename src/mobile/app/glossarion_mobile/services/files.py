@@ -61,6 +61,8 @@ import shutil
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 
+from glossarion_mobile.services.media_types import MEDIA_EXTENSIONS
+
 __all__ = [
     "BOOK_EXTENSIONS",
     "DOWNLOADS_SUBDIR",
@@ -88,8 +90,9 @@ log = logging.getLogger("glossarion.files")
 
 #: Desktop input filter (translator_gui Browse + the Direct Text attachment extras).
 IMPORT_EXTENSIONS = (
-    "epub", "zip", "cbz", "pdf", "txt", "json", "csv", "md", "sdlxliff", "xliff", "srt", "ass", "lrc", "vtt",
-    "html", "htm", "xhtml", "png", "jpg", "jpeg", "gif", "bmp", "webp", "mp4",
+    "epub", "zip", "cbz", "pdf", "txt", "json", "csv", "md", "sdlxliff", "xliff", "srt", "ass", "ssa", "lrc", "vtt", "sbv",
+    "html", "htm", "xhtml", "png", "jpg", "jpeg", "gif", "bmp", "webp",
+    *(extension.lstrip(".") for extension in MEDIA_EXTENSIONS),
 )
 #: What the Library accepts as raw books (epub_library ``_import_paths`` raw target).
 LIBRARY_EXTENSIONS = (".epub", ".txt", ".pdf", ".html", ".htm")
@@ -207,6 +210,18 @@ def unique_destination(directory: str, name: str, *, folder: bool = False) -> st
         if not os.path.exists(candidate):
             return candidate
         counter += 1
+
+
+def _is_epub_zip(path: str) -> bool:
+    """``image_archive_epub.is_epub_zip`` (shared): a ZIP with EPUB structure, whatever its name."""
+    try:
+        from image_archive_epub import is_epub_zip  # shared (archive inputs)
+    except Exception:
+        return False
+    try:
+        return bool(is_epub_zip(path))
+    except Exception:
+        return False
 
 
 def _sha1(path: str) -> str:
@@ -434,6 +449,12 @@ class FileBridge:
                 log.warning("import skipped, not a file: %s", source)
                 continue
             display = names[index] if index < len(names) and names[index] else os.path.basename(source)
+            display_stem, display_ext = os.path.splitext(display)
+            if display_ext.lower().lstrip(".") not in IMPORT_EXTENSIONS and _is_epub_zip(source):
+                # An EPUB under another extension (or none): its app-storage copy is named .epub,
+                # like the desktop input rename (translation_pipeline._windows_supported_input_path).
+                log.info("%s is an EPUB; importing it as %s.epub", display, display_stem)
+                display = f"{display_stem or 'book'}.epub"
             kept = None
             if (target in ("library", "translated") and self.library_import is not None
                     and self._record_library_input is None and not self.is_cache_copy(source)
@@ -515,10 +536,14 @@ class FileBridge:
         return self._share
 
     async def pick_files(self, *, target: str = "inbox", allowed_extensions: Optional[Sequence[str]] = None,
-                         allow_multiple: bool = True, dialog_title: Optional[str] = None) -> list[ImportedFile]:
-        """FilePicker -> copies in the Inbox / Library (empty list when cancelled)."""
+                         allow_multiple: bool = True, dialog_title: Optional[str] = None,
+                         initial_directory: Optional[str] = None) -> list[ImportedFile]:
+        """FilePicker -> copies in the Inbox / Library (empty list when cancelled). ``initial_directory``: the
+        folder a desktop picker opens in (phones ignore it)."""
         picker = self._get_picker()
         kwargs: dict = {"allow_multiple": allow_multiple, "dialog_title": dialog_title}
+        if initial_directory and self.platform not in ("android", "ios") and os.path.isdir(initial_directory):
+            kwargs["initial_directory"] = initial_directory
         # The desktop filter list on desktop; the mobile pickers map extensions to MIME types / UTIs
         # and reject unknown ones (sdlxliff, lrc, ass...), so they show every file unless a caller
         # asks for specific extensions.
@@ -562,7 +587,7 @@ class FileBridge:
         options = [ExportOption("share", "Share…", "IOS_SHARE"), ExportOption("save", "Save to…", "SAVE_ALT")]
         if self.platform == "android":
             options.append(ExportOption("downloads", "Save to Downloads", "DOWNLOAD"))
-        else:
+        elif self.platform not in ("windows", "macos", "linux", "desktop"):
             options.append(ExportOption("downloads", "Save to Downloads", "DOWNLOAD",
                                         disabled_reason="Android only"))
         if self.platform == "ios":

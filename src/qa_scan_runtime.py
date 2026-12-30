@@ -161,6 +161,8 @@ def default_qa_scan_settings():
         "check_glossary_names": False,
         "check_potential_truncation": False,
         "check_missing_images": True,
+        "check_link_targets": False,
+        "auto_repair_image_links": False,
         "min_file_length": 0,
         "min_duplicate_word_count": 500,
         "report_format": "detailed",
@@ -174,6 +176,7 @@ def default_qa_scan_settings():
         "check_all_text_in_header": True,
         "check_invalid_tag_mismatch": False,
         "check_invalid_nesting": False,
+        "check_missing_tag_bracket": True,
         "check_silent_truncation": False,
         "truncation_cheap_threshold": 12,
         "truncation_borderline_score": 40,
@@ -181,6 +184,8 @@ def default_qa_scan_settings():
         "truncation_embed_threshold": 30,
         "check_ai_truncation_detection": False,
         "ai_truncation_tail_chars": 400,
+        "check_ai_image_review": False,
+        "ai_image_review_redo": True,
         "check_word_count_ratio": True,
         "check_multiple_headers": True,
         "warn_name_mismatch": True,
@@ -241,25 +246,26 @@ def _json_list_from_env(name):
         return []
 
 
-#: Glossarion Mobile runs QA scans on a thread pool (Android / iOS have no process pools) with at
-#: most this many workers (``AI_HUNTER_MAX_WORKERS``). The desktop never applies either.
-MOBILE_QA_MAX_WORKERS = 2
-
-
+# Glossarion Mobile runs QA scans on a thread pool (Android / iOS have no process pools) with
+# ``mobile_qa_max_workers`` workers (``AI_HUNTER_MAX_WORKERS``). The desktop never applies either.
 def mobile_qa_forcing_active():
     """True on Glossarion Mobile (wherever ``mobile_runtime`` reports no process pools)."""
     return not mobile_runtime.processes_available()
 
 
-def mobile_qa_max_workers():
-    """Worker cap of a mobile scan: a smaller positive ``AI_HUNTER_MAX_WORKERS`` wins."""
+def mobile_qa_max_workers(configured=None):
+    """Workers of a mobile scan: the setting (``AI_HUNTER_MAX_WORKERS`` unless given) up to the device's
+    cores. No setting, or the desktop's 0 ("all cores"), means half the cores."""
+    if configured is None:
+        configured = os.getenv("AI_HUNTER_MAX_WORKERS", "")
+    cores = os.cpu_count() or 4
     try:
-        configured = int(str(os.getenv("AI_HUNTER_MAX_WORKERS", "") or "").strip() or 0)
+        configured = int(str(configured or "").strip() or 0)
     except (TypeError, ValueError):
         configured = 0
-    if 0 < configured < MOBILE_QA_MAX_WORKERS:
-        return configured
-    return MOBILE_QA_MAX_WORKERS
+    if configured > 0:
+        return min(configured, cores)
+    return max(1, cores // 2)
 
 
 def mobile_qa_env_overrides():
@@ -333,6 +339,8 @@ def apply_qa_scan_env_from_settings(qa_settings):
         "QA_CHECK_GLOSSARY_LEAKAGE": "1" if settings.get("check_glossary_leakage", True) else "0",
         "QA_CHECK_GLOSSARY_NAMES": "1" if settings.get("check_glossary_names", False) else "0",
         "QA_CHECK_MISSING_IMAGES": "1" if settings.get("check_missing_images", True) else "0",
+        "QA_CHECK_LINK_TARGETS": "1" if settings.get("check_link_targets", False) else "0",
+        "QA_AUTO_REPAIR_IMAGE_LINKS": "1" if settings.get("auto_repair_image_links", False) else "0",
         "QA_MIN_FILE_LENGTH": str(settings.get("min_file_length", 0)),
         "QA_MIN_DUPLICATE_WORD_COUNT": str(settings.get("min_duplicate_word_count", 500)),
         "QA_REPORT_FORMAT": str(settings.get("report_format", "detailed")),
@@ -355,6 +363,7 @@ def apply_qa_scan_env_from_settings(qa_settings):
         "QA_CHECK_MISSING_HEADER_TAGS": "1" if settings.get("check_missing_header_tags", False) else "0",
         "QA_CHECK_MISSING_BEAUTIFULSOUP_TAGS": "1" if settings.get("check_missing_beautifulsoup_tags", False) else "0",
         "QA_CHECK_INVALID_NESTING": "1" if settings.get("check_invalid_nesting", False) else "0",
+        "QA_CHECK_MISSING_TAG_BRACKET": "1" if settings.get("check_missing_tag_bracket", True) else "0",
         "QA_CHECK_SILENT_TRUNCATION": "1" if settings.get("check_silent_truncation", False) else "0",
         "QA_CHECK_POTENTIAL_TRUNCATION": "1" if settings.get("check_potential_truncation", False) else "0",
         "QA_CHECK_AI_TRUNCATION_DETECTION": "1" if settings.get("check_ai_truncation_detection", False) else "0",
@@ -545,6 +554,17 @@ def _live_config_from_owner(owner):
     cfg.setdefault("ai_truncation_detection_keys", cfg.get("ai_truncation_detection_keys", []))
     cfg.setdefault("force_key_rotation", cfg.get("force_key_rotation", True))
     cfg.setdefault("rotation_frequency", cfg.get("rotation_frequency", 1))
+    # Multi-instance: under a key scope the scan runs as that instance (its keys in every pool; an
+    # instance >= 2 on its own key in place of the main GUI key, which is instance 1's)
+    import instance_plan
+
+    scope = instance_plan.key_scope()
+    if scope is not None:
+        try:
+            cfg = instance_plan.config_for_instance(cfg, scope)
+            api_key, model = cfg.get("api_key", api_key), cfg.get("model", model)
+        except ValueError:
+            pass  # no Translation key of its own: the API client's key scope still applies
     return cfg, api_key, model
 
 
@@ -621,12 +641,10 @@ def prepare_qa_scan_settings(qa_settings, owner=None, config=None, output_mode=N
     )
 
     if settings.get("check_glossary_names"):
-        # Glossary name check: Emergency Glossary Compliance's entry types, its own minimum length / NER
+        # Glossary name check: Emergency Glossary Compliance's entry types, its own minimum length
         try:
-            from glossary_name_check import (layer_settings_from_config, settings_from_config, use_ner_from_config,
-                                             workers_from_config)
+            from glossary_name_check import layer_settings_from_config, settings_from_config, workers_from_config
             settings["_glossary_name_scope"] = settings_from_config(live_config)
-            settings["_glossary_name_use_ner"] = use_ner_from_config(live_config)
             settings["_glossary_name_workers"] = workers_from_config(live_config)  # 0 = Auto
             # the glossaries a request adds (Add Additional Glossary / Enable Unified Glossary)
             settings["_glossary_name_layers"] = layer_settings_from_config(live_config)

@@ -31,6 +31,7 @@ This guide explains **every button, box, and toggle** in Glossarion in plain Eng
 19. [When things go wrong (troubleshooting)](#19-when-things-go-wrong-troubleshooting)
 20. [One-page cheat sheet](#20-one-page-cheat-sheet)
 21. [Arena proxy setup, accounts, and streaming](#21-arena-proxy-setup-accounts-and-streaming)
+22. [Interactive Images (AI illustrations and interactive styles)](#22-interactive-images-ai-illustrations-and-interactive-styles) — full guide: [Interactive_Images_Guide.md](Interactive_Images_Guide.md)
 
 ---
 
@@ -778,6 +779,7 @@ After translating, this stitches your translated HTML chapters into a real `.epu
 1. **Open EPUB Converter** and select the folder of translated HTML files.
 2. **Options worth knowing:**
    - **Attach CSS** — keep the book's styling (fonts, margins). Usually leave on.
+   - **Interactive styles** — a separate, CSS-only stylesheet for the parts Interactive Images marks; it never conflicts with Attach CSS. See the [Interactive Images guide](Interactive_Images_Guide.md#15-how-it-works-with-attach-css).
    - **Force NCX only** — make an old-style, maximally-compatible table of contents. Turn on only if your e-reader chokes on modern EPUBs.
    - **EPUB structure (Auto / EPUB2 / EPUB3)** — leave on **Auto** unless you have a reason; it copies the source layout.
    - **Retain source extension** — keep `.xhtml` if the original used it (helps compatibility).
@@ -869,15 +871,15 @@ Besides translating from scratch, Glossarion can **edit and review existing tran
 | **HTML** | Translate/scan folders of HTML chapters. |
 | **CBZ / images** | Manga & comics (in the `N_` builds). |
 | **SDLXLIFF** (`.sdlxliff`) | Professional bilingual translation files (see below). |
-| **Subtitles and synchronized lyrics** (`.srt`, `.ass`, `.lrc`) | Translates dialogue or lyrics while preserving cue timing, numbering, ASS styles/event fields, LRC timestamps/metadata, line endings, and inline formatting tags. |
+| **Subtitles and synchronized lyrics** (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sbv`, `.lrc`) | Translates dialogue or lyrics while preserving cue timing, numbering, ASS styles/event fields, LRC timestamps/metadata, line endings, and inline formatting tags. |
 
 ### Subtitle and synchronized-lyrics ZIPs
 
-Subtitle ZIP archives are also accepted through **Input File(s)**. Glossarion safely extracts every `.srt`, `.ass`, and `.lrc` member into one combined translation job while ignoring unrelated archive contents, allowing subtitle files to use the normal parallel batch pool. Each valid subtitle or synchronized-lyrics file is written under its original filename as soon as its own API batches finish, and all translated files from one ZIP are placed in a single output folder named after the archive alongside file-level `translation_progress.json` tracking. Incomplete or malformed subtitle batches do not produce a misleading final file. Changing to ZIP/subtitle input clears a stale automatically selected EPUB glossary while preserving a glossary the user explicitly loaded. A built-in **Subtitle Translation** prompt profile is available for concise, natural dialogue and lyrics.
+Subtitle ZIP archives are also accepted through **Input File(s)**. Glossarion safely extracts every `.srt`, `.ass`, `.ssa`, `.vtt`, `.sbv`, and `.lrc` member into one combined translation job while ignoring unrelated archive contents, allowing subtitle files to use the normal parallel batch pool. Each valid subtitle or synchronized-lyrics file is written under its original filename as soon as its own API batches finish, and all translated files from one ZIP are placed in a single output folder named after the archive alongside file-level `translation_progress.json` tracking. Incomplete or malformed subtitle batches do not produce a misleading final file. Changing to ZIP/subtitle input clears a stale automatically selected EPUB glossary while preserving a glossary the user explicitly loaded. A built-in **Subtitle Translation** prompt profile is available for concise, natural dialogue and lyrics.
 
 ZIPs may place their subtitle files beneath a wrapper subfolder. EPUB-formatted ZIPs continue through the EPUB workflow, while encrypted entries, unsafe paths, and archives beyond the extraction limits are rejected. Duplicate subtitle basenames receive stable numeric suffixes, and Glossarion does not create a new translated ZIP.
 
-**Extract Glossary** also accepts direct `.srt`, `.ass`, and `.lrc` files plus nested subtitle ZIPs. Only visible dialogue or lyrics are analyzed; timestamps, cue numbers, ASS headers/styles, LRC metadata, drawing commands, and formatting tags are excluded. A subtitle ZIP creates one archive-level glossary while its member files remain independently batchable glossary chapters.
+**Extract Glossary** also accepts direct `.srt`, `.ass`, `.ssa`, `.vtt`, `.sbv`, and `.lrc` files plus nested subtitle ZIPs. Only visible dialogue or lyrics are analyzed; timestamps, cue numbers, ASS headers/styles, LRC metadata, drawing commands, and formatting tags are excluded. A subtitle ZIP creates one archive-level glossary while its member files remain independently batchable glossary chapters.
 
 ### The SDLXLIFF reviewer / editor
 
@@ -1200,6 +1202,18 @@ The general **Enable streaming responses** and **Allow streaming logs during bat
 - **Download/setup failed:** check the app log and internet access, then retry **Arena Login**. Successful cached installations are reused.
 
 For runtime details and standalone commands, see [Arena proxy documentation](autharena_proxy.md).
+
+---
+
+## 22. Interactive Images (AI illustrations and interactive styles)
+
+**New in 9.15.26, desktop and mobile.** After a book is translated, Interactive Images can add **AI illustrations** right after the paragraphs they show, plus **CSS-only interactive styles**: status-window tables, glowing system messages, animated level-up lines. It runs as its own step, so it never touches a translation, and it checks that every chapter's text stays exactly the same.
+
+- **Where:** ⚙️ Other Setting → EPUB section (**Interactive styles**, **🎨 Styles & Preview…**, **🖼 Interactive Images…**), and **Progress Manager → 🖼 Interactive Images** tab.
+- **Quick start:** open **🖼 Interactive Images…**, choose an image model, add reference pictures of the main characters, 💾 Save, then **▶ Build pending** in the Progress Manager tab.
+- **It does not conflict with Attach CSS:** it is a separate stylesheet that only styles its own `.glx-` parts.
+
+➡️ **Full step-by-step guide: [Interactive Images Guide](Interactive_Images_Guide.md)** — settings, reference images, gender, prompts and placeholders, the 22 styles and the preview panel, the Gallery, batch mode, Image Gen/Edit keys, file locations and troubleshooting.
 
 ---
 

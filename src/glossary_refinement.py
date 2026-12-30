@@ -22,6 +22,36 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field as dataclass_field
 from typing import Callable, Dict, Iterable, List, Optional
 
+#: What {surname_tracking_instruction} expands to while an enabled Surnames entry type exists (word for word the
+#: rule the built-in Refinement system prompt had inline until 2026-12-13); without one its line is removed.
+#: Owner 2026-12-13: "for new users remove the surname active entry type, and update the balanced / minimal /
+#: glossary refinement to not mention it. do not change anything for current users".
+_SURNAME_TRACKING_INSTRUCTION_TEXT = (
+    "Strictly follow a Character & Surname Tracking and Resolution process. If a Surnames entry type exists, "
+    "check EVERY character against the surname entries. Actively cross-reference raw_name, translated_name, "
+    "descriptions, family membership, and relationship clues to resolve each character's surname; a pre-existing "
+    "full name is NOT required when the provided glossary's evidence establishes the connection. For EVERY resolved "
+    "match, you MUST combine surname and given name into ONE canonical full-name character entry, replacing the "
+    "given-name-only entry and merging duplicate character entries for that person. Leaving a resolved character "
+    "with only a given name is an error. Preserve shared surname entries; they do NOT replace the required "
+    "full-name character entry. Never append a surname twice or include titles, nicknames, or aliases. Use the "
+    "source-language full name in raw_name and its target-language equivalent in translated_name, respecting each "
+    "language's name order. Keep unresolved names unchanged; never guess a surname. Splitting a character's full "
+    "name into separate given-name and surname entries is allowed ONLY when no Surnames type exists. Before "
+    "returning the glossary, verify that no resolved character remains in a given-name-only entry."
+)
+SURNAME_TRACKING_PLACEHOLDER = "{surname_tracking_instruction}"
+
+#: What {relations_linking_instruction} expands to while the Relations Tracker is on ({field}: the relations
+#: column's name); with the tracker off its line is removed. Owner 2026-12-17: entries that are the same character
+#: (nicknames, titles) get a note in the relations column that links them, based on the description column.
+_RELATIONS_LINKING_INSTRUCTION_TEXT = (
+    "Entries that the descriptions show are the same character (nicknames, titles, aliases) get a note in the "
+    "`{field}` column naming the main entry, written as `main raw_name: Nickname` (or Title, Alias), so they "
+    "are linked."
+)
+RELATIONS_LINKING_PLACEHOLDER = "{relations_linking_instruction}"
+
 DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT = """You are refining an already extracted translation glossary.
 
 Your job is cleanup, not broad re-extraction. Preserve useful entries and return only the refined glossary entries for the provided entry type or entry types.
@@ -37,9 +67,11 @@ Critical refinement rules:
 - Keep the exact same column order, do not rearrange it.
 - Remove duplicate entries, near-duplicates, and entries that only differ by trivial spacing, casing, honorifics, or punctuation.
 - Remove generic or unnecessary entries that are not useful for translation consistency.
-- Strictly follow a Character & Surname Tracking and Resolution process. If a Surnames entry type exists, check EVERY character against the surname entries. Actively cross-reference raw_name, translated_name, descriptions, family membership, and relationship clues to resolve each character's surname; a pre-existing full name is NOT required when the provided glossary's evidence establishes the connection. For EVERY resolved match, you MUST combine surname and given name into ONE canonical full-name character entry, replacing the given-name-only entry and merging duplicate character entries for that person. Leaving a resolved character with only a given name is an error. Preserve shared surname entries; they do NOT replace the required full-name character entry. Never append a surname twice or include titles, nicknames, or aliases. Use the source-language full name in raw_name and its target-language equivalent in translated_name, respecting each language's name order. Keep unresolved names unchanged; never guess a surname. Splitting a character's full name into separate given-name and surname entries is allowed ONLY when no Surnames type exists. Before returning the glossary, verify that no resolved character remains in a given-name-only entry.
+- {surname_tracking_instruction}
 - Reject useless entries where raw_name and translated_name are essentially the same word or duplicate text.
 - Do not invent entries, translations, genders, descriptions, aliases, or facts that are not present in the provided glossary content.
+- In the description column, fix pronouns that contradict a character's gender column and translate the same name or term the same way everywhere.
+- {relations_linking_instruction}
 - If two entries conflict, keep the more specific and translation-useful one.
 - Keep active custom entry types separate; do not move entries into another type unless the current entry type is plainly wrong.
 
@@ -70,13 +102,18 @@ def refinement_reopens_on_source_change() -> bool:
     )
 
 
-def selected_refinement_types(active_types: Iterable[str]) -> List[str]:
+def selected_refinement_types(active_types: Iterable[str], mode: Optional[str] = None,
+                              selected: Optional[Iterable[str]] = None) -> List[str]:
+    """The active entry types refinement sends; ``mode`` ('all'/'selected') and ``selected`` default to
+    GLOSSARY_REFINEMENT_TYPE_MODE / GLOSSARY_REFINEMENT_SELECTED_TYPES (the hover preview passes live ones)."""
     active = [str(t).strip() for t in active_types if str(t).strip()]
-    mode = os.getenv("GLOSSARY_REFINEMENT_TYPE_MODE", "all").strip().lower()
-    if mode != "selected":
+    if mode is None:
+        mode = os.getenv("GLOSSARY_REFINEMENT_TYPE_MODE", "all")
+    if str(mode).strip().lower() != "selected":
         return active
-    raw = os.getenv("GLOSSARY_REFINEMENT_SELECTED_TYPES", "")
-    selected = [t.strip() for t in raw.split(",") if t.strip()]
+    if selected is None:
+        selected = os.getenv("GLOSSARY_REFINEMENT_SELECTED_TYPES", "").split(",")
+    selected = [str(t).strip() for t in selected if str(t).strip()]
     selected_lc = {_refinement_type_key(t) for t in selected}
     return [t for t in active if _refinement_type_key(t) in selected_lc]
 
@@ -235,10 +272,12 @@ def _partition_prioritized_types(
         if tokens(entries) <= budget:
             return [entries]
         if len(entries) == 1:
-            raise ValueError(
-                f"A {entries[0].get('type', 'glossary')} entry exceeds the refinement "
-                f"chunk budget of {budget:,} tokens. Increase the budget or shorten the entry."
+            # A row cannot be split, so it goes alone: the budget only sizes the chunks
+            print(
+                f"⚠️ Glossary refinement: {entries[0].get('raw_name', 'an entry')} is larger than the chunk budget "
+                f"of {budget:,} tokens; sending it as its own request."
             )
+            return [entries]
         middle = len(entries) // 2
         return fit_rows(entries[:middle]) + fit_rows(entries[middle:])
 
@@ -573,11 +612,15 @@ def _refinement_budget_label(available_tokens: int, mtoks: int) -> str:
     return f"budget {int(budget):,}" + (f" ({', '.join(parts)})" if parts else "")
 
 
-def _entry_columns(entries: List[Dict]) -> List[str]:
+def _entry_columns(entries: List[Dict], custom_fields: Optional[List[str]] = None) -> List[str]:
+    """The refinement column schema of ``entries``; ``custom_fields``: the configured custom columns
+    (default: GLOSSARY_CUSTOM_FIELDS; the Glossary Manager's hover preview passes its live list)."""
     from glossary_usage import INTERNAL_ENTRY_FIELDS
 
     columns = ["type", "raw_name", "translated_name"]
-    custom_fields = _active_custom_fields()
+    if custom_fields is None:
+        custom_fields = _active_custom_fields()
+    custom_fields = [str(field).strip() for field in custom_fields if str(field).strip()]
     description_active = _description_active(custom_fields)
     discovered = []
     for entry in entries or []:
@@ -681,6 +724,48 @@ def _payload_type_counts(payload_text: str, columns: List[str], delimiter: str =
     except Exception:
         return counts
     return counts
+
+
+def _payload_entries(payload_text: str, columns: List[str], delimiter: str = ",") -> List[Dict]:
+    """A chunk's payload rows as entry dicts (the columns it was built with), for its diff history version."""
+    try:
+        if delimiter == "\x1F":
+            rows = [line.split(delimiter) for line in str(payload_text or "").splitlines() if str(line or "").strip()]
+        else:
+            rows = list(csv.reader(io.StringIO(str(payload_text or ""))))
+        return [dict(zip(columns, row)) for row in rows if row]
+    except Exception:
+        return []
+
+
+def _record_refinement_chunk(history_path, result, chunks, chunk_types, columns, delimiter) -> None:
+    """One refinement chunk as a diff history version per entry type in it: its input rows -> the rows the
+    model returned, named by the request's own chunk number. Never raises; tracking off: nothing."""
+    try:
+        import glossary_history
+        if not glossary_history.dedup_tracking(history_path):
+            return
+        idx = result.get("chunk_idx")
+        chunk = next((c for c in chunks if c[1] == idx), None)
+        if chunk is None:
+            return
+        text, _idx, total, _chunk_type, _whole = chunk
+        before_all = _payload_entries(text, columns, delimiter)
+        after_all = [row for row in (result.get("entries") or []) if isinstance(row, dict)]
+        types = list(chunk_types.get(idx) or [])
+        for selected_type in types:
+            if len(types) > 1:
+                key = _refinement_type_key(selected_type)
+                before = [row for row in before_all if _refinement_type_key(row.get("type", "")) == key]
+                after = [row for row in after_all if _refinement_type_key(row.get("type", "")) == key]
+            else:
+                before, after = before_all, after_all
+            glossary_history.record_dedup(
+                history_path, before, after, operation="dedup_refinement",
+                context=f"Glossary refinement – {selected_type} chunk {idx}/{total} ({len(before)} entries)",
+                chunk=f"{idx}/{total}")
+    except Exception:
+        pass
 
 
 def _format_type_counts(counts: Dict[str, int]) -> str:
@@ -951,6 +1036,8 @@ def update_refinement_progress(
             existing = refinement.get(key, {}) if isinstance(refinement.get(key), dict) else {}
             merged = dict(existing)
             merged.update(entry or {})
+            if merged.get("reason") == "stopped" and "reason" not in (entry or {}):
+                merged.pop("reason")   # a later run's record: the earlier Stop no longer applies
             merged["last_updated"] = time.time()
             refinement[key] = merged
 
@@ -1008,9 +1095,167 @@ def remove_refinement_progress(
             _atomic_replace_file(temp_path, progress_file, atomic_replace_fn)
 
 
-def _render_prompt_placeholders(prompt_text: str, columns: List[str], entry_type: str, chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None) -> str:
+def surname_type_enabled(entry_types=None) -> bool:
+    """An enabled Surnames entry type is configured. ``entry_types``: {type: {'enabled': ...}}; None reads the
+    run's (``get_custom_entry_types``: GLOSSARY_CUSTOM_ENTRY_TYPES, else its default); empty means that default."""
+    import extract_glossary_from_epub as _extractor
+    if entry_types is None:
+        entry_types = _extractor.get_custom_entry_types()
+    if not isinstance(entry_types, dict) or not entry_types:
+        entry_types = _extractor.DEFAULT_CUSTOM_ENTRY_TYPES
+    return _extractor._entry_type_enabled("surnames", entry_types)
+
+
+def surname_tracking_instruction_text(entry_types=None, placeholder_texts=None) -> str:
+    """What {surname_tracking_instruction} expands to: the stored ("Edit placeholder text…") or built-in text
+    while its conditions hold (built in: an enabled Surnames entry type exists), else '' (its line is removed).
+    ``placeholder_texts``: {name: text} used instead of the stored texts and conditions (the editor's unsaved ones)."""
+    import extract_glossary_from_epub as _extractor
+    conditions = (_extractor.placeholder_conditions(
+        "surname_tracking_instruction", _extractor.stored_placeholder_conditions(placeholder_texts))
+        if placeholder_texts is not None else None)
+    if not _extractor.placeholder_conditions_met("surname_tracking_instruction", conditions=conditions,
+                                                 entry_types=entry_types):
+        return ""
+    if placeholder_texts is not None:
+        stored = _extractor.placeholder_text_overrides(json.dumps(placeholder_texts, ensure_ascii=False))
+        text = stored.get("surname_tracking_instruction")
+        return _SURNAME_TRACKING_INSTRUCTION_TEXT if text is None else text
+    return _extractor.placeholder_text("surname_tracking_instruction", _SURNAME_TRACKING_INSTRUCTION_TEXT)
+
+
+def _apply_surname_tracking_placeholder(prompt_text: str, entry_types=None) -> str:
+    """Expand {surname_tracking_instruction} (and {{...}}); an empty expansion removes its line."""
+    double = "{" + SURNAME_TRACKING_PLACEHOLDER + "}"
+    if SURNAME_TRACKING_PLACEHOLDER not in prompt_text:
+        return prompt_text
+    from extract_glossary_from_epub import _expand_line_placeholder
+    text = surname_tracking_instruction_text(entry_types)
+    prompt_text = _expand_line_placeholder(prompt_text, double, text)
+    return _expand_line_placeholder(prompt_text, SURNAME_TRACKING_PLACEHOLDER, text)
+
+
+def relations_linking_instruction_text(placeholder_texts=None, settings=None) -> str:
+    """What {relations_linking_instruction} expands to: the stored ("Edit placeholder text…") or built-in text
+    with ``{field}`` = the relations column's name, while its conditions hold (always: the Relations Tracker is
+    on), else '' (its line is removed). ``placeholder_texts``: {name: text} used instead of the stored texts and
+    conditions (the editor's unsaved ones); ``settings``: live values by ENV name (the tracker toggle and field)."""
+    import extract_glossary_from_epub as _extractor
+    import relations_tracking
+    name = "relations_linking_instruction"
+    conditions = (_extractor.placeholder_conditions(name, _extractor.stored_placeholder_conditions(placeholder_texts))
+                  if placeholder_texts is not None else None)
+    relations_on = relations_tracking.tracking_enabled(settings)
+    if not _extractor.placeholder_conditions_met(name, conditions=conditions, relations=relations_on):
+        return ""
+    if placeholder_texts is not None:
+        stored = _extractor.placeholder_text_overrides(json.dumps(placeholder_texts, ensure_ascii=False))
+        text = stored.get(name)
+        text = _RELATIONS_LINKING_INSTRUCTION_TEXT if text is None else text
+    else:
+        text = _extractor.placeholder_text(name, _RELATIONS_LINKING_INSTRUCTION_TEXT)
+    return text.replace("{field}", relations_tracking.field_name(settings))
+
+
+def _apply_relations_linking_placeholder(prompt_text: str) -> str:
+    """Expand {relations_linking_instruction} (and {{...}}); an empty expansion removes its line."""
+    if RELATIONS_LINKING_PLACEHOLDER not in prompt_text:
+        return prompt_text
+    from extract_glossary_from_epub import _expand_line_placeholder
+    text = relations_linking_instruction_text()
+    prompt_text = _expand_line_placeholder(prompt_text, "{" + RELATIONS_LINKING_PLACEHOLDER + "}", text)
+    return _expand_line_placeholder(prompt_text, RELATIONS_LINKING_PLACEHOLDER, text)
+
+
+def _refinement_relations_field(output_path: Optional[str]) -> str:
+    """The relations column refinement reads from and writes back to the Relations Tracker sidecar of the
+    glossary at ``output_path``: the column name while the tracker is on, else '' (the column is never saved
+    in the glossary file, so without the tracker refinement has nothing to read or keep)."""
+    import relations_tracking
+    if not output_path or not relations_tracking.tracking_enabled():
+        return ""
+    return relations_tracking.field_name()
+
+
+def _with_tracker_relations(entries: List[Dict], field: str, output_path: str) -> List[Dict]:
+    """Copies of ``entries`` whose relations column holds what the tracker knows (empty when nothing)."""
+    import relations_tracking
+    tracker = relations_tracking.load_tracker(relations_tracking.tracker_path_for_glossary(output_path))
+    cells = relations_tracking.refinement_cells(tracker)
+    result = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        row = {key: value for key, value in entry.items() if not relations_tracking.is_relations_field(key)}
+        row[field] = cells.get(relations_tracking.tracker_key(entry.get("raw_name") or ""), "")
+        result.append(row)
+    return result
+
+
+def _record_refinement_relations(entries: List[Dict], field: str, output_path: str, log=print) -> None:
+    """Take the relations column off the refined ``entries`` and record the links refinement added in the
+    tracker sidecar (relations_tracking.record_refinement_links)."""
+    import relations_tracking
+    rows = [e for e in entries or [] if isinstance(e, dict)]
+    if any(relations_tracking.is_relations_field(k) and str(v or "").strip() for e in rows for k, v in e.items()):
+        tracker_path = relations_tracking.tracker_path_for_glossary(output_path)
+        try:
+            with relations_tracking.tracker_guard(tracker_path):
+                tracker = relations_tracking.load_tracker(tracker_path)
+                stats = relations_tracking.record_refinement_links(tracker, rows, field=field,
+                                                                   glossary_path=output_path)
+                if stats.get("pairs"):
+                    relations_tracking.write_tracker(tracker_path, tracker)
+            if stats.get("new"):
+                log(f"🔗 Relations tracker: glossary refinement linked {stats['new']} new pair(s).")
+        except Exception as exc:
+            log(f"⚠️ Could not record the relations glossary refinement returned: {exc}")
+    for entry in rows:  # the column is never saved in the glossary file
+        for key in [k for k in entry if relations_tracking.is_relations_field(k)]:
+            entry.pop(key, None)
+
+
+def _refinement_description_field(output_path: Optional[str]) -> str:
+    """The ``previous_descriptions`` column refinement sends from the Description tracker sidecar of the glossary
+    at ``output_path``: its name while the tracker is on and keeps any earlier description, else '' (also while
+    "Max previous descriptions" is 0)."""
+    import description_tracking
+    if not output_path or not description_tracking.tracking_enabled() or description_tracking.max_previous() == 0:
+        return ""
+    tracker = description_tracking.load_tracker(description_tracking.tracker_path_for_glossary(output_path))
+    return description_tracking.FIELD if description_tracking.has_entries(tracker) else ""
+
+
+def _with_previous_descriptions(entries: List[Dict], output_path: str) -> List[Dict]:
+    """Copies of ``entries`` whose ``previous_descriptions`` column holds the earlier descriptions the tracker kept
+    (the newest "Max previous descriptions" of them, oldest first, joined with ' | '), for the selected entry types
+    only (empty otherwise)."""
+    import description_tracking
+    tracker = description_tracking.load_tracker(description_tracking.tracker_path_for_glossary(output_path))
+    result = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        row = {key: value for key, value in entry.items() if key != description_tracking.FIELD}
+        row[description_tracking.FIELD] = (description_tracking.refinement_cell(tracker, entry)
+                                           if description_tracking.type_selected(entry.get("type")) else "")
+        result.append(row)
+    return result
+
+
+def _strip_previous_descriptions(entries: List[Dict]) -> List[Dict]:
+    """``entries`` without the ``previous_descriptions`` column (it is never saved in the glossary file)."""
+    import description_tracking
+    for entry in entries or []:
+        description_tracking.strip_field(entry)
+    return entries
+
+
+def _render_prompt_placeholders(prompt_text: str, columns: List[str], entry_type: str, chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None, entry_types=None) -> str:
     if not prompt_text:
         return ""
+    prompt_text = _apply_surname_tracking_placeholder(str(prompt_text), entry_types)
+    prompt_text = _apply_relations_linking_placeholder(prompt_text)
     sep = "\x1F"
     fields1 = f"Columns (separated by Unit Separator character \\x1F):\n{sep.join(columns)}"
     fields = f"Columns:\n{', '.join(columns)}"
@@ -1037,10 +1282,65 @@ def _render_prompt_placeholders(prompt_text: str, columns: List[str], entry_type
     return rendered
 
 
-def _build_messages(system_prompt: str, user_prompt: str, entry_type: str, chunk_text: str, columns: List[str], chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None) -> List[Dict]:
+#: The refinement prompt placeholders (_render_prompt_placeholders) and what each is (display only: the
+#: desktop hover tooltips and the mobile value sheet).
+REFINEMENT_PROMPT_PLACEHOLDERS = {
+    'fields': "comma-separated glossary column schema, including active custom columns.",
+    'columns': "alias for {fields}.",
+    'fields1': "\\x1F-separated glossary column schema, only for prompts that explicitly want Unit Separator.",
+    'entries': "comma-separated active refinement entry types.",
+    'entry_type': "the entry type of the refinement chunk.",
+    'chunk_index': "current refinement chunk number.",
+    'total_chunks': "total chunks for this entry type.",
+    'surname_tracking_instruction': "the Character & Surname Tracking rule, while an enabled Surnames entry type "
+                                    "exists; its line is removed otherwise.",
+    'relations_linking_instruction': "the rule that links entries of the same character in the relations column, "
+                                     "while the Relations Tracker is on; its line is removed otherwise.",
+}
+
+
+def refinement_placeholder_value(name, *, custom_fields=None, entry_types=None, chunking_mode=None,
+                                 type_mode=None, selected=None, placeholder_texts=None, settings=None):
+    """What a refinement prompt placeholder says now (_render_prompt_placeholders with the live settings).
+
+    ``custom_fields``: the configured custom columns; ``entry_types``: {type: {'enabled': ...}};
+    ``chunking_mode``: the request mode ('all' sends every entry type in one request); ``type_mode`` /
+    ``selected``: "Selected Entry Types"; ``placeholder_texts``: the edited placeholder texts to use instead of
+    the stored ones; ``settings``: live values by ENV name (GLOSSARY_ENABLE_RELATIONS_TRACKER,
+    GLOSSARY_RELATIONS_FIELD; a missing one is read from the environment). Returns a str or a value dict
+    (prompt_defaults.placeholder_value_parts).
+    """
+    if name in ('entry_type', 'chunk_index', 'total_chunks'):
+        return {'per_request': True, 'text': REFINEMENT_PROMPT_PLACEHOLDERS[name]}
+    if name == 'surname_tracking_instruction':
+        text = surname_tracking_instruction_text(entry_types, placeholder_texts)
+        if text:
+            return text
+        return {'active': False, 'text': '',
+                'inactive': "Inactive right now: no enabled Surnames entry type, so its line is removed."}
+    if name == 'relations_linking_instruction':
+        text = relations_linking_instruction_text(placeholder_texts, settings)
+        if text:
+            return text
+        return {'active': False, 'text': '',
+                'inactive': "Inactive right now: the Relations Tracker is off, so its line is removed."}
+    if name in ('fields', 'columns', 'fields1'):
+        columns = _entry_columns([], custom_fields=list(custom_fields or []))
+        text = _render_prompt_placeholders('{' + name + '}', columns, '')
+        return {'text': text.replace('\x1f', '\\x1F'),
+                'extra': "Columns the glossary being refined has beyond these (such as gender) are added in "
+                         "their place."}
+    if _canonical_refinement_mode(chunking_mode) != 'all':
+        return {'per_request': True, 'text': "the entry type of the request (each entry type is sent in a "
+                                             "separate request)."}
+    active = [t for t, cfg in (entry_types or {}).items() if not isinstance(cfg, dict) or cfg.get('enabled', True)]
+    return ", ".join(selected_refinement_types(active, type_mode or 'all', list(selected or [])))
+
+
+def _build_messages(system_prompt: str, user_prompt: str, entry_type: str, chunk_text: str, columns: List[str], chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None, entry_types=None) -> List[Dict]:
     messages = []
-    system_prompt = _render_prompt_placeholders(system_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types)
-    user_prompt = _render_prompt_placeholders(user_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types)
+    system_prompt = _render_prompt_placeholders(system_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types, entry_types)
+    user_prompt = _render_prompt_placeholders(user_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types, entry_types)
     if system_prompt and system_prompt.strip():
         messages.append({"role": "system", "content": system_prompt.strip()})
     user_parts = []
@@ -1097,6 +1397,15 @@ def _actual_request_model_name(client=None) -> str:
         return str(getattr(client, "model", "") or "").strip()
     except Exception:
         return ""
+
+
+def _register_actual_model_refresher(refresher) -> bool:
+    """unified_api_client.register_actual_model_refresher (a no-op without it)."""
+    try:
+        from unified_api_client import register_actual_model_refresher
+    except Exception:
+        return False
+    return register_actual_model_refresher(refresher)
 
 
 def _key_pool_from_identifier(key_identifier: str) -> str:
@@ -1220,7 +1529,12 @@ def refine_glossary_entries(
     log: Callable[[str], None] = print,
     options: Optional[RefinementRunOptions] = None,
     plan: Optional[RefinementPlan] = None,
+    history_path: Optional[str] = None,
 ) -> List[Dict]:
+    # history_path: the glossary file whose diff history gets this run's dedup passes (default: output_path's)
+    if history_path is None and output_path:
+        import glossary_history
+        history_path = glossary_history.glossary_file_for(output_path)
     options = options or RefinementRunOptions()
     if not refinement_enabled() and not options.run_when_disabled:
         return glossary
@@ -1445,6 +1759,12 @@ def refine_glossary_entries(
             for entry_type in selected_types
         ]
 
+    # With the Relations Tracker on, the relations column is sent filled from the tracker sidecar (the glossary
+    # file never holds it) and the links refinement adds are recorded back (_record_refinement_relations).
+    relations_field = _refinement_relations_field(output_path)
+    # With the Description tracker on, the earlier descriptions it kept go along as one more column (data only;
+    # the reply's copy of it is dropped before the glossary is rebuilt)
+    description_field = _refinement_description_field(output_path)
     effective_plan = plan
     plan_types_lc = {
         _refinement_type_key(entry_type)
@@ -1452,16 +1772,24 @@ def refine_glossary_entries(
     }
     if (
         effective_plan is None
+        or relations_field
+        or description_field
         or plan_types_lc != {_refinement_type_key(entry_type) for entry_type in selected_types}
         or _canonical_refinement_mode(getattr(effective_plan, "chunking_mode", "")) != canonical_mode
     ):
+        target_chunk_count = options.target_chunk_count
+        if target_chunk_count is None and (relations_field or description_field) and plan is not None:
+            target_chunk_count = getattr(plan, "requested_chunk_count", None)
+        plan_entries = _with_tracker_relations(glossary, relations_field, output_path) if relations_field else glossary
+        if description_field:
+            plan_entries = _with_previous_descriptions(plan_entries, output_path)
         effective_plan = plan_refinement(
-            glossary,
+            plan_entries,
             selected_types=selected_types,
             chunking_mode=canonical_mode,
             chapter_splitter=chapter_splitter,
             available_tokens=available_tokens,
-            target_chunk_count=options.target_chunk_count,
+            target_chunk_count=target_chunk_count,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             custom_entry_types=custom_types,
@@ -1592,13 +1920,19 @@ def refine_glossary_entries(
                 log(f"✨ Refining {chunk_entry_type} entries ({chunk_idx}/{total_chunks})...")
             else:
                 log(f"✨ Refining glossary chunks ({chunk_idx}/{total_chunks})...")
-            msgs = _build_messages(system_prompt, user_prompt, chunk_entry_type, chunk_text, payload_columns, chunk_idx, total_chunks, selected_types)
+            msgs = _build_messages(system_prompt, user_prompt, chunk_entry_type, chunk_text, payload_columns, chunk_idx, total_chunks, selected_types,
+                                  custom_types)
             msgs = _sanitize_messages_for_api(msgs, chunk_text)
             context_label = "glossary_refinement"
-            def record_dispatched_model():
+            def record_dispatched_model(_served_model_refresh=False):
                 # Runs in the API worker after the multi-key pool has selected
                 # its concrete client. Never infer the selection from the main
                 # model or another concurrently completing chunk.
+                if not _served_model_refresh:
+                    # Another model may answer (authgem/): record that one again when it is known.
+                    _register_actual_model_refresher(
+                        lambda _model, _key: record_dispatched_model(_served_model_refresh=True)
+                    )
                 model_update = _actual_request_key_context(client)
                 model_name = _actual_request_model_name(client)
                 if model_name:
@@ -1668,7 +2002,7 @@ def refine_glossary_entries(
                         entry for entry in parsed
                         if isinstance(entry, dict) and _refinement_type_key(entry.get("type", "")) in allowed_types_lc
                     ]
-                    parsed = _strip_inactive_description(parsed)
+                    parsed = _strip_previous_descriptions(_strip_inactive_description(parsed))
                 except (TypeError, ValueError):
                     parsed = []
                 error = None
@@ -1677,6 +2011,8 @@ def refine_glossary_entries(
                 elif _issue_from_finish_reason(finish_reason, None) == "TRUNCATED":
                     error = "TRUNCATED"
                 if error is None:
+                    if relations_field:
+                        _record_refinement_relations(parsed, relations_field, output_path, log)
                     return {
                         "status": "ok",
                         "chunk_idx": chunk_idx,
@@ -1786,6 +2122,8 @@ def refine_glossary_entries(
 
         def _mark_type_chunk_success(result):
             successful_results[result["chunk_idx"]] = result
+            # the diff history: this chunk's own version (its input rows -> what the model returned)
+            _record_refinement_chunk(history_path, result, chunks, chunk_types, payload_columns, payload_delimiter)
             if send_all_types:
                 broad_update = {
                     "entry_type": "all selected entry types",
@@ -1820,7 +2158,12 @@ def refine_glossary_entries(
                     ]
                     original_entries = entries_by_type[selected_type]
                     if not skip_dedupe:
-                        typed_entries = dedupe_fn(typed_entries)
+                        import glossary_history  # the dedup pass goes into the glossary's diff history
+                        typed_entries = glossary_history.run_dedup(
+                            dedupe_fn, typed_entries, history_path, operation="dedup_refinement",
+                            context=(f"Glossary refinement – {selected_type} entries dedup "
+                                     f"({per_type_total_chunks[selected_type]} chunk(s) of "
+                                     f"{len(original_entries)} entries)"))
                     typed_entries = typed_entries or original_entries
                     completed_type_results[selected_type] = typed_entries
                     chunk_update.update({
@@ -1842,13 +2185,17 @@ def refine_glossary_entries(
                 )
 
         def _mark_all_pending_stopped():
+            # A stopped type is not running any more: it reads "Not Refined" (reason "stopped", with the chunks it
+            # got through), not "In Progress" (owner 2026-12-06: "why are my refinement glossary entries still
+            # marked as in progress after a stop flag has been raised"). A rerun redoes every type not completed.
             if send_all_types:
                 update_refinement_progress(
                     progress_file,
                     broad_type_key,
                     {
                         "entry_type": "all selected entry types",
-                        "status": "in_progress",
+                        "status": "not_refined",
+                        "reason": "stopped",
                         "error": None,
                         "completed_chunks": len(successful_results),
                         "total_chunks": len(chunks),
@@ -1863,7 +2210,8 @@ def refine_glossary_entries(
                     type_keys[selected_type],
                     {
                         "entry_type": selected_type,
-                        "status": "in_progress",
+                        "status": "not_refined",
+                        "reason": "stopped",
                         "error": None,
                         "completed_chunks": completed_by_type.get(selected_type, 0),
                         "total_chunks": per_type_total_chunks.get(selected_type, 0),
@@ -2060,6 +2408,8 @@ def refine_glossary_entries(
                 break
 
     if not refined_by_type:
+        if stopped:
+            _record_refinement_stop(history_path, original_glossary, original_glossary, refined_by_type, selected_types)
         return original_glossary if stopped else glossary
 
     selected_lc = {_refinement_type_key(t) for t in refined_by_type}
@@ -2068,6 +2418,39 @@ def refine_glossary_entries(
         rebuilt.extend(refined_by_type.get(entry_type, []))
     rebuilt = _strip_inactive_description(rebuilt)
     if not skip_dedupe:
-        rebuilt = dedupe_fn(rebuilt)
+        import glossary_history  # the dedup pass goes into the glossary's diff history
+        rebuilt = glossary_history.run_dedup(
+            dedupe_fn, rebuilt, history_path, operation="dedup_refinement",
+            context=f"Glossary refinement – final merge dedup ({', '.join(refined_by_type)})")
         rebuilt = _strip_inactive_description(rebuilt)
+    _record_refinement_descriptions(history_path or output_path, original_glossary, rebuilt, log)
+    if stopped:
+        _record_refinement_stop(history_path, original_glossary, rebuilt, refined_by_type, selected_types)
     return rebuilt
+
+
+def _record_refinement_descriptions(glossary_path, before, after, log=print) -> None:
+    """Keep the descriptions refinement rewrote or dropped in the glossary's Description tracker (when it is on)."""
+    if not glossary_path:
+        return
+    try:
+        import description_tracking
+        kept = description_tracking.record_replaced(glossary_path, before, after, source="refinement")
+        if kept:
+            log(f"📝 Description tracker: kept {kept} earlier description(s) refinement replaced.")
+    except Exception as exc:
+        log(f"⚠️ Description tracker not updated: {exc}")
+
+
+def _record_refinement_stop(history_path, before, after, refined_by_type, selected_types) -> None:
+    """A stopped refinement's diff history version: the glossary it was given -> what it returns (the entry
+    types it finished). Never raises; tracking off: nothing."""
+    try:
+        import glossary_history
+        done = [entry_type for entry_type in selected_types if entry_type in refined_by_type]
+        where = (f"with {len(done)} of {len(selected_types)} entry types done"
+                 + (f" ({', '.join(done)})" if done else ""))
+        glossary_history.record_stop(history_path, before, after, operation="stop_refinement",
+                                     source="Glossary refinement", where=where)
+    except Exception:
+        pass

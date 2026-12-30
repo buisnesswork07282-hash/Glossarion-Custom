@@ -1,11 +1,18 @@
 # extract_glossary_from_epub.py
 import os
+# Multi-instance: an instance >= 2 keeps its payload folders under Payloads/Instance N
+from instance_plan import instance_payloads_dir, has_enabled_key
+from urllib.parse import unquote
 import json
 import contextlib
+import contextvars
+import functools
 import hashlib
 import re
 import argparse
-from glossary_matching import section_name_for_type, type_for_section
+from glossary_matching import (
+    HAN, _has_japanese_prose, recover_glossary_row_breaks, script_of, section_name_for_type, type_for_section,
+)
 from gender_tracking import display_gender as _display_gender, normalize_entries_gender as _normalize_entries_gender
 from gender_tracking import looks_like_gender_value as _shared_looks_like_gender_value
 from gender_tracking import is_name_only_header as _is_name_only_header, name_only_row as _name_only_row
@@ -46,25 +53,31 @@ from glossary_paths import (
 )
 from glossary_refinement import (
     DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT,
+    _SURNAME_TRACKING_INSTRUCTION_TEXT,
+    _RELATIONS_LINKING_INSTRUCTION_TEXT,
     locked_progress_file as _locked_glossary_progress_file,
     refine_glossary_entries,
     refinement_enabled as _glossary_refinement_enabled,
     refinement_waits_for_completion as _glossary_refinement_waits_for_completion,
 )
-from glossary_usage import compact_extracted_entries
+from glossary_usage import compact_extracted_entries, split_head_desc
 from epub_package import find_epub_opf_member, source_epub_content_fingerprint
-from epub_special_files import special_file_flags
+from epub_special_files import glossary_special_file_flags, glossary_special_file_settings
 from gender_tracking import (
     BINARY_GENDERS,
     collapse_tracked_gender_variants,
     normalize_gender as _shared_normalize_gender,
     tracker_path_for_glossary as _shared_gender_tracker_path,
 )
+import gender_tracking as _gender_tracking
+import relations_tracking
 
 # Thread submission throttling (glossary batch) — mirrors translation behavior
 _glossary_thread_submit_lock = threading.Lock()
 _glossary_last_thread_submit = 0.0
-_gender_tracker_lock = threading.RLock()
+# The trackers' in-process locks are the shared modules' own (the GUI and mobile edit through them).
+_gender_tracker_lock = _gender_tracking.TRACKER_LOCK
+_relations_tracker_lock = relations_tracking.TRACKER_LOCK
 _glossary_stop_summary_lock = threading.Lock()
 _glossary_stopped_request_labels = set()
 
@@ -259,8 +272,10 @@ def _emit_direct_text_glossary_stream_start(label, source_thread=""):
     response has no reasoning block. Without an explicit request boundary the
     GUI treats those otherwise-unlabelled lines as application logs and only
     sees the authoritative response payload at completion.
+    ``GLOSSARY_STREAM_CARDS``: a host that lists a run's requests outside Direct
+    Text (the mobile job page) gets the same boundary, with the chapter's file.
     """
-    if os.getenv("DIRECT_TEXT_ACTIVE", "0") != "1":
+    if os.getenv("DIRECT_TEXT_ACTIVE", "0") != "1" and os.getenv("GLOSSARY_STREAM_CARDS", "0") != "1":
         return
     payload = json.dumps(
         {
@@ -424,15 +439,37 @@ def _peek_live_pool_output_limit():
 
     return None
 
-def _effective_glossary_output_limit(config, model_name=None):
-    raw_output_env = os.getenv("GLOSSARY_MAX_OUTPUT_TOKENS", os.getenv("MAX_OUTPUT_TOKENS", "0"))
+def _config_pool(config, toggle_key, keys_key):
+    """A key pool as the GUI holds it right now: ``(on, keys)`` from the in-memory config only."""
+    if not hasattr(config, "get"):
+        return False, []
+    keys = config.get(keys_key, [])
+    return bool(config.get(toggle_key, False)), (keys if isinstance(keys, list) else [])
+
+
+def _effective_glossary_output_limit(config, model_name=None, output_tokens=None, from_config=False):
+    """``output_tokens``: the base limit to use instead of the environment. ``from_config``: read the
+    glossary / translation key pools from ``config`` only, not the environment or the live pool. The
+    environment and the live pool hold what the previous run (or startup) set; the GUI's config holds
+    what the Multi API Key Manager shows now (the refinement preview and run pass both)."""
+    raw_output_env = output_tokens if output_tokens is not None else os.getenv(
+        "GLOSSARY_MAX_OUTPUT_TOKENS", os.getenv("MAX_OUTPUT_TOKENS", "0"))
     effective = _positive_int(str(raw_output_env).strip())
     if effective is None:
         effective = _positive_int(os.getenv("MAX_OUTPUT_TOKENS", str(config.get("max_tokens", 65536)))) or 65536
 
-    # ── Priority 1: Live key pool (runtime truth for multi-key rotation) ──
-    live_limit = _peek_live_pool_output_limit()
-    if live_limit is not None:
+    if from_config:
+        use_glossary, glossary_keys = _config_pool(config, "use_glossary_keys", "glossary_keys")
+        use_multi, multi_keys = _config_pool(config, "use_multi_api_keys", "multi_api_keys")
+        # the glossary pool wins while it has an enabled key (create_client_with_multi_key_support)
+        if use_glossary and _pool_output_limit_override(glossary_keys, effective) is not None:
+            effective = _pool_output_limit_override(glossary_keys, effective)
+        elif use_multi:
+            pool_limit = _pool_output_limit_override(multi_keys, effective)
+            if pool_limit is not None:
+                effective = pool_limit
+    elif (live_limit := _peek_live_pool_output_limit()) is not None:
+        # ── Priority 1: Live key pool (runtime truth for multi-key rotation) ──
         effective = live_limit
     else:
         # ── Priority 2: Env / config JSON fallback ──
@@ -456,6 +493,25 @@ def _effective_glossary_output_limit(config, model_name=None):
         pass
 
     return effective
+
+def _refinement_pool_output_limit(config, fallback, from_config=False):
+    """The output limit of a refinement request: the refinement key pool's while it is on (the client sends each
+    key's own limit), else ``fallback``. A key without its own limit counts as ``fallback``. ``from_config``: the
+    pool from ``config`` only (see :func:`_effective_glossary_output_limit`)."""
+    if from_config:
+        use_refinement, keys = _config_pool(config, "use_glossary_refinement_keys", "glossary_refinement_keys")
+        if use_refinement:
+            pool_limit = _pool_output_limit_override(keys, fallback)
+            if pool_limit is not None:
+                return pool_limit
+        return fallback
+    if _pool_switch_from_env_or_config("USE_GLOSSARY_REFINEMENT_KEYS", "use_glossary_refinement_keys", config):
+        keys = _load_key_pool_from_env_or_config("GLOSSARY_REFINEMENT_API_KEYS", "glossary_refinement_keys", config)
+        pool_limit = _pool_output_limit_override(keys, fallback)
+        if pool_limit is not None:
+            return pool_limit
+    return fallback
+
 
 def interruptible_sleep(duration, check_stop_fn, interval=0.1):
     """Sleep that can be interrupted by stop request or graceful stop"""
@@ -572,7 +628,8 @@ def create_client_with_multi_key_support(api_key, model, output_dir, config, con
         if not glossary_keys:
             glossary_keys = config.get('glossary_keys', [])
     
-    if use_glossary_keys and glossary_keys:
+    # A glossary pool whose keys are all disabled is an empty pool: not enabled.
+    if use_glossary_keys and has_enabled_key(glossary_keys):
         # ── GLOSSARY KEYS MODE ──────────────────────────────────────────
         # Use glossary-specific keys for rotation, NOT the translation multi-keys
         if context == 'glossary':
@@ -704,6 +761,39 @@ def _glossary_watchdog_request_label(context, chunk_idx=None, total_chunks=None)
     if chunk_num and chunk_total and chunk_total > 1:
         label += f" (chunk {chunk_num}/{chunk_total})"
     return label
+
+
+def _actual_model_refresh_scope():
+    """unified_api_client.actual_model_refresh_scope for one API request on this thread."""
+    try:
+        from unified_api_client import actual_model_refresh_scope
+    except Exception:
+        return contextlib.nullcontext()
+    return actual_model_refresh_scope()
+
+
+def _register_actual_model_refresher(refresher):
+    """Refresh a row this request marked in progress if another model serves it (see
+    unified_api_client.register_actual_model_refresher)."""
+    try:
+        from unified_api_client import register_actual_model_refresher
+    except Exception:
+        return False
+    return register_actual_model_refresher(refresher)
+
+
+def _register_glossary_model_refresh(indices, in_progress, completed, save_fn):
+    """If another model answers this request, ``save_fn(rows)`` again for the rows of *indices*
+    still in progress: the save reads the request's actual model, by then the served one. No
+    list changes, no dispatch."""
+    indices = tuple(indices)
+
+    def _refresh(_model, _key):
+        live = [idx for idx in indices if idx in in_progress and idx not in completed]
+        if live:
+            save_fn(live)
+
+    return _register_actual_model_refresher(_refresh)
 
 
 def send_with_interrupt(messages, client, temperature, max_tokens, stop_check_fn, chunk_timeout=None, chapter_idx=None, chapter_num=None, chunk_idx=None, total_chunks=None, merged_chapters=None, before_send_callback=None, context='glossary'):
@@ -953,7 +1043,9 @@ def send_with_interrupt(messages, client, temperature, max_tokens, stop_check_fn
                         chapter_label,
                         threading.current_thread().name,
                     )
-                    result = client.send(messages, temperature=temperature, max_tokens=max_tokens, context=context or 'glossary')
+                    # Rows marked in progress during this send follow the model that really answers.
+                    with _actual_model_refresh_scope():
+                        result = client.send(messages, temperature=temperature, max_tokens=max_tokens, context=context or 'glossary')
                 finally:
                     if tls_for_callback is not None:
                         try:
@@ -1325,29 +1417,9 @@ _glossary_csv_lock = threading.Lock()
 _progress_lock = threading.Lock()
 _history_lock = threading.Lock()  # For thread-safe history access in batch mode
 
-def _atomic_replace_file(temp_path: str, target_path: str, max_retries: int = 3, delay: float = 0.5):
-    """Atomically replace target_path with temp_path, retrying on Windows lock errors.
-    
-    Uses os.replace() which is atomic on Windows (unlike os.remove+os.rename).
-    Retries with a short delay to handle transient file locks from antivirus,
-    editors, or other processes that briefly hold the file open.
-    """
-    last_err = None
-    for attempt in range(max_retries):
-        try:
-            os.replace(temp_path, target_path)
-            return  # Success
-        except (PermissionError, OSError) as e:
-            last_err = e
-            if attempt < max_retries - 1:
-                time.sleep(delay)
-    # All retries exhausted — clean up temp file and raise
-    if os.path.exists(temp_path):
-        try:
-            os.remove(temp_path)
-        except Exception:
-            pass
-    raise last_err
+# The atomic replace (with retries for Windows file locks) lives in gender_tracking with the
+# other tracker sidecar writers; other modules still call it as extractor._atomic_replace_file.
+_atomic_replace_file = _gender_tracking.atomic_replace_file
 # Global book title cache (set in main)
 BOOK_TITLE_RAW = None
 BOOK_TITLE_TRANSLATED = None
@@ -2654,32 +2726,63 @@ def load_config(path: str) -> Dict:
 
     return cfg
 
+# Settings the glossary prompt builders read. A placeholder preview (placeholder_preview) sets them
+# for its own call only; the extraction itself never sets them, so it reads the environment as before.
+_PROMPT_SETTINGS = contextvars.ContextVar('glossary_prompt_settings', default=None)
+
+
+def _prompt_settings():
+    """The preview's settings mapping (ENV names), or None outside a preview."""
+    return _PROMPT_SETTINGS.get()
+
+
+def _prompt_env(name, default=''):
+    """A prompt setting by ENV name: the preview's value when it has one, else os.environ."""
+    settings = _PROMPT_SETTINGS.get()
+    if settings is not None and settings.get(name) is not None:
+        value = settings[name]
+        if isinstance(value, bool):
+            return '1' if value else '0'
+        if isinstance(value, (list, tuple, dict)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+    return os.getenv(name, default)
+
+
+#: The entry types a run uses when none are configured (get_custom_entry_types' default).
+DEFAULT_CUSTOM_ENTRY_TYPES = {
+    'character': {'enabled': True, 'has_gender': True},
+    'term': {'enabled': True, 'has_gender': False},
+    'surnames': {'enabled': True, 'has_gender': False},
+    'titles': {'enabled': True, 'has_gender': True},
+    'locations': {'enabled': True, 'has_gender': False},
+    'nicknames': {'enabled': True, 'has_gender': True}
+}
+
+
+def fresh_custom_entry_types():
+    """The ``custom_entry_types`` a fresh config starts with (no config.json yet, or Reset Settings to Defaults;
+    desktop and mobile): DEFAULT_CUSTOM_ENTRY_TYPES with Surnames listed but not active, so Entry Type
+    Configuration still offers it to tick back on. Owner 2026-12-13: "for new users remove the surname active
+    entry type ... do not change anything for current users": a config without ``custom_entry_types`` keeps
+    running on DEFAULT_CUSTOM_ENTRY_TYPES (Surnames active), as before."""
+    types = {name: dict(cfg) for name, cfg in DEFAULT_CUSTOM_ENTRY_TYPES.items()}
+    types['surnames']['enabled'] = False
+    return types
+
+
 def get_custom_entry_types():
     """Get custom entry types configuration from environment"""
     try:
-        types_json = os.getenv('GLOSSARY_CUSTOM_ENTRY_TYPES', '{}')
+        types_json = _prompt_env('GLOSSARY_CUSTOM_ENTRY_TYPES', '{}')
         result = json.loads(types_json)
         # If empty, return defaults
         if not result:
-            return {
-                'character': {'enabled': True, 'has_gender': True},
-                'term': {'enabled': True, 'has_gender': False},
-                'surnames': {'enabled': True, 'has_gender': False},
-                'titles': {'enabled': True, 'has_gender': True},
-                'locations': {'enabled': True, 'has_gender': False},
-                'nicknames': {'enabled': True, 'has_gender': True}
-            }
+            return {name: dict(cfg) for name, cfg in DEFAULT_CUSTOM_ENTRY_TYPES.items()}
         return result
     except:
         # Default configuration
-        return {
-            'character': {'enabled': True, 'has_gender': True},
-            'term': {'enabled': True, 'has_gender': False},
-            'surnames': {'enabled': True, 'has_gender': False},
-            'titles': {'enabled': True, 'has_gender': True},
-            'locations': {'enabled': True, 'has_gender': False},
-            'nicknames': {'enabled': True, 'has_gender': True}
-        }
+        return {name: dict(cfg) for name, cfg in DEFAULT_CUSTOM_ENTRY_TYPES.items()}
 
 def _normalize_gender_value(value) -> str:
     return _shared_normalize_gender(value)
@@ -2725,6 +2828,9 @@ def _strip_private_glossary_keys(entry: Dict) -> Dict:
     if not isinstance(entry, dict):
         return entry
     cleaned = {k: v for k, v in entry.items() if not str(k).startswith("_gender_tracker_")}
+    if relations_tracking.tracking_enabled():
+        # The relations column lives in the relations tracker, never in the glossary file.
+        cleaned = {k: v for k, v in cleaned.items() if not relations_tracking.is_relations_field(k)}
     if cleaned.get("gender"):
         # One spelling per column: the tracker resolves to `male`, the AI
         # returns `Male`; both are written as `Male`.
@@ -2751,106 +2857,19 @@ def _alias_entry_allowed(entry: Dict) -> bool:
         return _entry_type_has_active_gender(entry)
     return _entry_type_is_active(entry)
 
-def _load_gender_tracker(path: str) -> Dict:
-    if not path or not os.path.exists(path):
-        return {"version": 2, "entries": {}}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            data.setdefault("version", 1)
-            data.setdefault("entries", {})
-            return data
-    except Exception:
-        pass
-    return {"version": 2, "entries": {}}
-
-def _tracker_int(value, fallback=10**9):
-    try:
-        if value is None or value == "":
-            return fallback
-        return int(value)
-    except Exception:
-        return fallback
-
-def _tracker_occurrence_sort_key(occurrence: Dict):
-    chapter_file = str(occurrence.get("chapter_file", "") or "")
-    file_num_match = re.search(r"(\d+)", chapter_file)
-    file_num = int(file_num_match.group(1)) if file_num_match else 10**9
-    return (
-        _tracker_int(occurrence.get("chapter_index")),
-        _tracker_int(occurrence.get("chapter_num")),
-        file_num,
-        chapter_file,
-        str(occurrence.get("gender", "") or ""),
-    )
-
-def _normalize_gender_tracker_order(tracker: Dict):
-    if not isinstance(tracker, dict):
-        return tracker
-    entries = tracker.get("entries", {})
-    if not isinstance(entries, dict):
-        return tracker
-
-    def first_occurrence_key(item):
-        occurrences = item.get("occurrences", []) if isinstance(item, dict) else []
-        occurrences = [o for o in occurrences if isinstance(o, dict)]
-        return _tracker_occurrence_sort_key(occurrences[0]) if occurrences else (10**9, 10**9, 10**9, "", "")
-
-    normalized_entries = []
-    for key, item in entries.items():
-        if not isinstance(item, dict):
-            normalized_entries.append((key, item))
-            continue
-        occurrences = [o for o in item.get("occurrences", []) if isinstance(o, dict)]
-        occurrences.sort(key=_tracker_occurrence_sort_key)
-        item["occurrences"] = occurrences
-
-        changes = []
-        previous = None
-        for occurrence in occurrences:
-            if previous and previous.get("gender") != occurrence.get("gender"):
-                changes.append({
-                    "from": previous.get("gender"),
-                    "to": occurrence.get("gender"),
-                    "chapter_index": occurrence.get("chapter_index"),
-                    "chapter_num": occurrence.get("chapter_num"),
-                    "chapter_file": occurrence.get("chapter_file", ""),
-                })
-            previous = occurrence
-        item["changes"] = changes
-
-        genders = item.setdefault("genders", {})
-        if isinstance(genders, dict):
-            for gender, meta in genders.items():
-                if not isinstance(meta, dict):
-                    continue
-                first = next((o for o in occurrences if o.get("gender") == gender), None)
-                if first:
-                    meta["first_seen_chapter"] = first.get("chapter_num")
-                    meta["first_seen_file"] = first.get("chapter_file", "")
-
-        normalized_entries.append((key, item))
-
-    normalized_entries.sort(key=lambda pair: (first_occurrence_key(pair[1]), str(pair[0])))
-    tracker["entries"] = {key: item for key, item in normalized_entries}
-    return tracker
+# The gender tracker's load / order / atomic write live in gender_tracking (one writer for the
+# extractor, the Glossary Editor and the Relations & Gender Tracker window).
+_load_gender_tracker = _gender_tracking.load_tracker
+_tracker_int = _gender_tracking.tracker_int
+_tracker_occurrence_sort_key = _gender_tracking.tracker_occurrence_sort_key
+_normalize_gender_tracker_order = _gender_tracking.normalize_tracker_order
+_atomic_dump_tracker_json = _gender_tracking.atomic_write_json
 
 def _write_gender_tracker(path: str, tracker: Dict):
     if not path or not isinstance(tracker, dict):
         return
     try:
-        output_dir = os.path.dirname(path) or "."
-        os.makedirs(output_dir, exist_ok=True)
-        tracker["version"] = max(2, _tracker_int(tracker.get("version"), fallback=2))
-        tracker["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        tracker = _normalize_gender_tracker_order(tracker)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_dir, delete=False, suffix=".tmp") as temp_f:
-            temp_path = temp_f.name
-            json.dump(tracker, temp_f, ensure_ascii=False, indent=2)
-            temp_f.flush()
-            os.fsync(temp_f.fileno())
-        _atomic_replace_file(temp_path, path)
+        _gender_tracking.write_tracker(path, tracker)
     except Exception as e:
         print(f"⚠️ Could not write gender tracker: {e}")
 
@@ -2861,7 +2880,7 @@ def update_gender_tracker(entries: List[Dict], output_path: str, source_path: st
         return
     tracker_path = _gender_tracker_path_for_output(output_path)
     source_path = source_path or os.getenv("EPUB_PATH", "")
-    with _gender_tracker_lock:
+    with _gender_tracking.tracker_file_guard(tracker_path):
         tracker = _load_gender_tracker(tracker_path)
         tracker["source_path"] = source_path
         tracker["glossary_path"] = output_path
@@ -2877,6 +2896,8 @@ def update_gender_tracker(entries: List[Dict], output_path: str, source_path: st
                 continue
 
             key = _raw_tracker_key(raw_name)
+            if _gender_tracking.chapter_has_manual_gender(tracker_entries.get(key), chapter_num, chapter_file):
+                continue  # the gender set by hand for this chapter (Relations & Gender Tracker) stays
             item = tracker_entries.setdefault(key, {
                 "raw_name": raw_name,
                 "translated_name": entry.get("translated_name", ""),
@@ -2935,24 +2956,23 @@ def set_gender_tracker_decisions(output_path: str, decisions: Dict[str, str]) ->
     tracker_path = _gender_tracker_path_for_output(output_path)
     if not os.path.exists(tracker_path):
         return False
-    changed = False
-    with _gender_tracker_lock:
-        tracker = _load_gender_tracker(tracker_path)
-        tracker_entries = tracker.get("entries", {})
+
+    def _apply(tracker):
+        changed = False
         for raw_name, requested in decisions.items():
-            key = _raw_tracker_key(raw_name)
-            item = tracker_entries.get(key)
-            if not isinstance(item, dict):
+            if not isinstance(_gender_tracking.tracker_entry_for_raw(tracker, raw_name), dict):
                 continue
             decision = _normalize_gender_value(requested)
-            if decision not in {"auto", *BINARY_GENDERS}:
+            if decision not in _gender_tracking.VALID_DECISIONS:
                 decision = "auto"
-            if item.get("decision", "auto") != decision:
-                item["decision"] = decision
-                changed = True
-        if changed:
-            _write_gender_tracker(tracker_path, tracker)
-    return changed
+            changed = _gender_tracking.set_tracker_gender(tracker, raw_name, decision) or changed
+        return changed
+
+    try:
+        return bool(_gender_tracking.update_tracker_file(tracker_path, _apply)["changed"])
+    except Exception as e:
+        print(f"⚠️ Could not write gender tracker: {e}")
+        return False
 
 
 def resolve_glossary_gender_variants(glossary: List[Dict], output_path: str = None,
@@ -2994,7 +3014,7 @@ def sync_gender_tracker_with_glossary(glossary: List[Dict], output_path: str):
     if not canonical_by_key:
         return
 
-    with _gender_tracker_lock:
+    with _gender_tracking.tracker_file_guard(tracker_path):
         tracker = _load_gender_tracker(tracker_path)
         tracker_entries = tracker.get("entries", {})
         changed = False
@@ -3019,6 +3039,279 @@ def sync_gender_tracker_with_glossary(glossary: List[Dict], output_path: str):
                     changed = True
         if changed:
             _write_gender_tracker(tracker_path, tracker)
+
+
+# ── Relations tracker (write side) ──────────────────────────────────
+# The rules, the lock and the writer live in relations_tracking; this side loads the
+# sidecar, records and writes it back under the shared guard.
+
+def _relations_tracker_path_for_output(output_path: str) -> str:
+    return relations_tracking.tracker_path_for_glossary(output_path)
+
+# One load -> modify -> write at a time: relations_tracking.tracker_guard (this process's lock
+# plus a lock file per tracker in the temp folder), shared with the diagram's editing.
+_relations_tracker_guard = relations_tracking.tracker_guard
+
+def _write_relations_tracker(path: str, tracker: Dict):
+    if not path or not isinstance(tracker, dict):
+        return
+    try:
+        relations_tracking.write_tracker(path, tracker)
+    except Exception as e:
+        print(f"⚠️ Could not write relations tracker: {e}")
+
+def _relations_name_key(raw_name: str) -> str:
+    """The raw-name key the dedup pass compares (honorifics removed, NFC)."""
+    return unicodedata.normalize('NFC', remove_honorifics(str(raw_name or "")))
+
+def _relations_chapter_label(chapter_num) -> str:
+    try:
+        number = float(chapter_num)
+        return str(int(number)) if number == int(number) else str(number)
+    except (TypeError, ValueError):
+        return str(chapter_num)
+
+def _relations_tracker_log_line(stats: Dict, chapter_num) -> str:
+    """'🔗 Relations tracker: Ch. 40 +3 new, 1 changed (서윤 → 하린: Best Friend → Enemy)', or ''."""
+    if not isinstance(stats, dict):
+        return ""
+    new = int(stats.get("new") or 0)
+    changes = [c for c in stats.get("changes") or [] if isinstance(c, dict)]
+    if not new and not changes:
+        return ""
+    parts = []
+    if new:
+        parts.append(f"+{new} new")
+    if changes:
+        parts.append(f"{len(changes)} changed")
+    line = f"🔗 Relations tracker: Ch. {_relations_chapter_label(chapter_num)} {', '.join(parts)}"
+    if changes:
+        shown = [
+            f"{c.get('raw_name')} → {c.get('target_raw')}: {c.get('from')} → {c.get('to')}"
+            for c in changes[:3]
+        ]
+        more = f"; +{len(changes) - 3} more" if len(changes) > 3 else ""
+        line += f" ({'; '.join(shown)}{more})"
+    return line
+
+def _row_has_description(entry) -> bool:
+    return isinstance(entry, dict) and any(
+        isinstance(k, str) and k.strip().casefold() == "description" and isinstance(v, str) and v.strip()
+        for k, v in entry.items())
+
+def _record_relations_batches(batches, output_path: str, source_path: str = None) -> List[Dict]:
+    """Record several chapters' relations cells with one load -> record -> write.
+
+    ``batches`` is a list of ``(entries, chapter_index, chapter_num, chapter_file)``.
+    The relations field is removed from every entry. Returns one stats dict per batch.
+    """
+    if not relations_tracking.tracking_enabled() or not output_path:
+        return []
+    batches = [b for b in batches or [] if b and b[0]]
+    if not batches:
+        return []
+    tracker_path = _relations_tracker_path_for_output(output_path)
+    if not any(cell for b in batches for _raw, _translated, cell in _peek_relations_cells(b[0])) and not (
+            os.path.exists(tracker_path) and any(_row_has_description(e) for b in batches for e in b[0])):
+        # Nothing to record: drop the (empty) fields without touching the sidecar. (A chapter
+        # with descriptions but no relations is still recorded once a tracker exists: the
+        # diagram shows the description written at each chapter.)
+        for b in batches:
+            _pop_relations_cells(b[0])
+        return [{"new": 0, "changed": 0, "changes": [], "pairs": 0, "descriptions": 0} for _b in batches]
+    field = relations_tracking.field_name()
+    source_path = source_path or os.getenv("EPUB_PATH", "")
+    results = []
+    with _relations_tracker_guard(tracker_path):
+        tracker = relations_tracking.load_tracker(tracker_path)
+        recorded = 0
+        for entries, chapter_index, chapter_num, chapter_file in batches:
+            stats = relations_tracking.record_relations(
+                tracker,
+                entries,
+                field=field,
+                chapter_index=chapter_index,
+                chapter_num=chapter_num,
+                chapter_file=chapter_file or "",
+                source_path=source_path or None,
+                glossary_path=output_path,
+            )
+            recorded += int(stats.get("pairs") or 0) + int(stats.get("descriptions") or 0)
+            results.append((chapter_num, stats))
+        if recorded:
+            _write_relations_tracker(tracker_path, tracker)
+    for chapter_num, stats in results:
+        line = _relations_tracker_log_line(stats, chapter_num)
+        if line:
+            print(line)
+    return [stats for _num, stats in results]
+
+def update_relations_tracker(entries: List[Dict], output_path: str, source_path: str = None,
+                             chapter_index=None, chapter_num=None, chapter_file: str = None) -> Dict:
+    """Record one chapter's relations cells and remove the field from ``entries``.
+
+    With the Relations Tracker off the entries are left untouched.
+    """
+    if not relations_tracking.tracking_enabled() or not entries or not output_path:
+        return {}
+    results = _record_relations_batches(
+        [(entries, chapter_index, chapter_num, chapter_file)], output_path, source_path=source_path
+    )
+    return results[0] if results else {}
+
+def _bucket_relations_by_chapter(cells, units, fallback_index, field: str = None) -> Dict:
+    """File each relation under the chapter that shows it.
+
+    ``cells`` is ``[(raw_name, translated_name, cell_text)]`` and ``units`` is
+    ``[(chapter_index, chapter_text)]`` in chapter order. A relation goes to the first
+    chapter whose text contains both raw names, else the first one containing the
+    entry's own raw name, else ``fallback_index``. Returns ``{chapter_index: [entries]}``
+    where each entry carries only raw_name, translated_name and the relations field.
+    """
+    field = field or relations_tracking.field_name()
+    units = [(idx, str(text or "")) for idx, text in units or []]
+    buckets: Dict = {}
+    for raw_name, translated_name, cell in cells or []:
+        raw = str(raw_name or "").strip()
+        if not raw or not cell:
+            continue
+        own_index = next((idx for idx, text in units if raw in text), fallback_index)
+        per_chapter: Dict = {}
+        for target, label in relations_tracking.parse_relations_cell(cell):
+            index = next((idx for idx, text in units if raw in text and target in text), own_index)
+            per_chapter.setdefault(index, []).append(f"{target}: {label}")
+        for index, items in per_chapter.items():
+            buckets.setdefault(index, []).append({
+                "raw_name": raw,
+                "translated_name": translated_name or "",
+                field: "; ".join(items),
+            })
+    return buckets
+
+def _peek_relations_cells(entries: List[Dict], pop: bool = False) -> List[Tuple[str, str, str]]:
+    """The relations cell of each entry: ``[(raw_name, translated_name, cell)]`` (``pop`` removes the field)."""
+    cells = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        keys = [k for k in list(entry.keys()) if isinstance(k, str) and relations_tracking.is_relations_field(k)]
+        cell = next((entry[k] for k in keys if isinstance(entry.get(k), str) and entry[k].strip()), "")
+        if pop:
+            for k in keys:
+                entry.pop(k, None)
+        if cell:
+            cells.append((str(entry.get("raw_name") or "").strip(), str(entry.get("translated_name") or ""), cell))
+    return cells
+
+def _pop_relations_cells(entries: List[Dict]) -> List[Tuple[str, str, str]]:
+    """Take the relations cell off each entry: ``[(raw_name, translated_name, cell)]``."""
+    return _peek_relations_cells(entries, pop=True)
+
+def record_relations_for_chapters(cells, units, fallback_index, output_path: str, source_path: str = None,
+                                  chapter_positions=None, chapter_filenames=None, names=None) -> List[Dict]:
+    """Bucket relations cells by chapter (see _bucket_relations_by_chapter) and record them.
+
+    ``names`` are extra ``{raw_name, translated_name}`` dicts used only to fill in the
+    targets' translated names. Chapter numbers come from ``chapter_positions`` (else
+    index + 1) and files from ``chapter_filenames``.
+    """
+    described = [n for n in names or [] if _row_has_description(n) and str(n.get("raw_name") or "").strip()]
+    if not relations_tracking.tracking_enabled() or not (cells or described) or not output_path:
+        return []
+    chapter_positions = chapter_positions or {}
+    chapter_filenames = chapter_filenames or {}
+    field = relations_tracking.field_name()
+    buckets = _bucket_relations_by_chapter(cells, units, fallback_index, field=field)
+    # A row's description is filed under the first chapter of the group that names the entry.
+    unit_texts = [(idx, str(text or "")) for idx, text in units or []]
+    for row in described:
+        raw = str(row.get("raw_name")).strip()
+        index = next((idx for idx, text in unit_texts if raw in text), fallback_index)
+        buckets.setdefault(index, []).append({
+            "type": row.get("type", ""),
+            "raw_name": raw,
+            "translated_name": row.get("translated_name", ""),
+            "description": next(v for k, v in row.items()
+                                if isinstance(k, str) and k.strip().casefold() == "description"
+                                and isinstance(v, str) and v.strip()),
+        })
+    name_entries = [
+        {"raw_name": n.get("raw_name", ""), "translated_name": n.get("translated_name", "")}
+        for n in names or [] if isinstance(n, dict) and n.get("raw_name")
+    ]
+    batches = []
+    for index in sorted(buckets, key=lambda i: (i is None, i if isinstance(i, (int, float)) else 0)):
+        position = chapter_positions.get(index, (index + 1) if isinstance(index, int) else index)
+        batches.append((
+            buckets[index] + [dict(n) for n in name_entries],
+            index,
+            position,
+            chapter_filenames.get(index, ""),
+        ))
+    return _record_relations_batches(batches, output_path, source_path=source_path)
+
+def update_relations_tracker_for_group(entries: List[Dict], output_path: str, units, parent_index,
+                                       source_path: str = None, chapter_positions=None,
+                                       chapter_filenames=None) -> List[Dict]:
+    """Merged request: record each relation under the child chapter that shows it.
+
+    The relations field is removed from every entry. With the Relations Tracker off
+    the entries are left untouched.
+    """
+    if not relations_tracking.tracking_enabled() or not entries or not output_path:
+        return []
+    cells = _pop_relations_cells(entries)
+    if not cells and not any(_row_has_description(e) for e in entries):
+        return []
+    return record_relations_for_chapters(
+        cells,
+        units,
+        parent_index,
+        output_path,
+        source_path=source_path,
+        chapter_positions=chapter_positions,
+        chapter_filenames=chapter_filenames,
+        names=[e for e in entries if isinstance(e, dict)],
+    )
+
+def sync_relations_tracker_with_glossary(glossary: List[Dict], output_path: str, enabled=None):
+    """Re-key relations tracker names that the dedup pass merged into another entry.
+
+    ``enabled`` overrides the environment toggle (the editor passes its config's value).
+    """
+    if enabled is None:
+        enabled = relations_tracking.tracking_enabled()
+    if not enabled or not glossary or not output_path:
+        return None
+    tracker_path = _relations_tracker_path_for_output(output_path)
+    if not os.path.exists(tracker_path):
+        return None
+    with _relations_tracker_guard(tracker_path):
+        tracker = relations_tracking.load_tracker(tracker_path)
+        before = json.dumps(tracker, ensure_ascii=False, sort_keys=True)
+        stats = relations_tracking.sync_tracker_with_glossary(
+            tracker, glossary, strip_honorifics=_relations_name_key
+        )
+        if json.dumps(tracker, ensure_ascii=False, sort_keys=True) != before:
+            _write_relations_tracker(tracker_path, tracker)
+    return stats
+
+def _persisted_custom_fields(fields):
+    """Custom fields written to glossary files: the relations field never is."""
+    if not relations_tracking.tracking_enabled():
+        return fields
+    return relations_tracking.persisted_custom_fields(fields)
+
+def _extraction_custom_fields(fields):
+    """Custom fields the model is asked for; with the Relations Tracker on this always
+    includes the relations field (added last when the user's list lacks it)."""
+    settings = _prompt_settings()
+    if not relations_tracking.tracking_enabled(settings):
+        return fields
+    current = list(fields) if isinstance(fields, (list, tuple)) else []
+    if any(relations_tracking.is_relations_field(f, settings) for f in current):
+        return current
+    return relations_tracking.apply_relations_field(current, True, relations_tracking.field_name(settings))
 
 def _align_gender_variant_translation(existing_entry: Dict, new_entry: Dict):
     canonical = existing_entry.get("translated_name") or new_entry.get("translated_name")
@@ -3239,7 +3532,8 @@ def save_glossary_csv(glossary: List[Dict], output_path: str):
             x.get('raw_name', '').lower()
         ))
         sync_gender_tracker_with_glossary(sorted_glossary, output_path)
-        
+        sync_relations_tracker_with_glossary(sorted_glossary, output_path)
+
         use_legacy_format = os.getenv('GLOSSARY_USE_LEGACY_CSV', '0') == '1'
         csv_dir = os.path.dirname(csv_path) or '.'
         
@@ -3251,7 +3545,7 @@ def save_glossary_csv(glossary: List[Dict], output_path: str):
                     header = ['type', 'raw_name', 'translated_name', 'gender']
                     custom_fields_json = os.getenv('GLOSSARY_CUSTOM_FIELDS', '[]')
                     try:
-                        custom_fields = json.loads(custom_fields_json)
+                        custom_fields = _persisted_custom_fields(json.loads(custom_fields_json))
                         header.extend(custom_fields)
                     except:
                         custom_fields = []
@@ -3310,10 +3604,10 @@ def save_glossary_csv(glossary: List[Dict], output_path: str):
                 
                 custom_fields_json = os.getenv('GLOSSARY_CUSTOM_FIELDS', '[]')
                 try:
-                    custom_fields = json.loads(custom_fields_json)
+                    custom_fields = _persisted_custom_fields(json.loads(custom_fields_json))
                 except:
                     custom_fields = []
-                
+
                 # Custom Fields is the authoritative source for whether description
                 # should appear in the output at all. Removing "description" from
                 # Custom Fields in the GUI must fully suppress the column even if
@@ -3412,7 +3706,7 @@ def save_glossary_csv(glossary: List[Dict], output_path: str):
                         writer = csv.writer(f)
                         header = ['type', 'raw_name', 'translated_name', 'gender']
                         try:
-                            custom_fields = json.loads(os.getenv('GLOSSARY_CUSTOM_FIELDS', '[]'))
+                            custom_fields = _persisted_custom_fields(json.loads(os.getenv('GLOSSARY_CUSTOM_FIELDS', '[]')))
                             header.extend(custom_fields)
                         except:
                             custom_fields = []
@@ -3457,7 +3751,7 @@ def save_glossary_csv(glossary: List[Dict], output_path: str):
                         # Write column header
                         custom_fields_json = os.getenv('GLOSSARY_CUSTOM_FIELDS', '[]')
                         try:
-                            custom_fields_list = json.loads(custom_fields_json)
+                            custom_fields_list = _persisted_custom_fields(json.loads(custom_fields_json))
                         except:
                             custom_fields_list = []
                         column_headers = ['raw_name', 'translated_name']
@@ -3524,7 +3818,7 @@ def is_subtitle_glossary_source(path: str) -> bool:
     try:
         from subtitle_processor import SUBTITLE_EXTENSIONS
     except Exception:
-        SUBTITLE_EXTENSIONS = {".srt", ".ass", ".lrc"}
+        SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".vtt", ".sbv", ".lrc"}
     if extension in SUBTITLE_EXTENSIONS:
         return True
     if extension != ".zip" or not os.path.isfile(path):
@@ -3625,55 +3919,10 @@ _GLOSSARY_STRUCTURAL_SKIP_STATUSES = {
 }
 
 
-def _classify_glossary_html_document(raw_html) -> Dict[str, str]:
-    """Extract text while identifying documents that need no glossary request."""
-    soup = BeautifulSoup(raw_html or b"", "html.parser")
-    for tag in soup.find_all(["script", "style", "noscript", "template"]):
-        tag.decompose()
-
-    text = soup.get_text("\n", strip=True)
-    has_images = bool(soup.find(["img", "image"]))
-
-    content_soup = BeautifulSoup(str(soup), "html.parser")
-    for tag in content_soup.find_all(["title", "h1", "h2", "h3", "h4", "h5", "h6"]):
-        tag.decompose()
-    remaining_text = content_soup.get_text("\n", strip=True)
-
-    if has_images and not remaining_text:
-        structural_kind = "image_only"
-    elif text and not remaining_text:
-        structural_kind = "title_header_only"
-    elif not text:
-        structural_kind = "empty"
-    else:
-        structural_kind = ""
-
-    return {
-        "text": text,
-        "structural_kind": structural_kind,
-    }
-
-
-def _glossary_structural_progress_statuses(
-    chapter_kinds,
-    *,
-    skip_title_header_only=True,
-):
-    """Map structural EPUB classifications to distinct skip statuses."""
-    statuses = {}
-    for raw_idx, raw_kind in (chapter_kinds or {}).items():
-        try:
-            idx = int(raw_idx)
-        except (TypeError, ValueError):
-            continue
-        kind = str(raw_kind or "").strip().lower()
-        if kind == "image_only":
-            statuses[idx] = "skipped_image_only"
-        elif kind == "empty":
-            statuses[idx] = "skipped_empty"
-        elif kind == "title_header_only" and skip_title_header_only:
-            statuses[idx] = "skipped_title_header_only"
-    return statuses
+from epub_special_files import (  # noqa: E402  (one definition, shared with Interactive Images)
+    classify_glossary_html_document as _classify_glossary_html_document,
+    glossary_structural_progress_statuses as _glossary_structural_progress_statuses,
+)
 
 
 # Bump when text extraction, document ordering, or structural classification changes.
@@ -3681,52 +3930,15 @@ _GLOSSARY_EPUB_TEXT_CACHE_VERSION = 2
 
 
 def _glossary_epub_extraction_settings(*, include_special_files=False):
-    """Capture only settings applied while building glossary document records."""
-    keywords = os.getenv('SPECIAL_FILE_KEYWORDS', '')
-    exact = os.getenv('SPECIAL_FILE_EXACT', '')
-    translate_special = include_special_files or os.getenv('TRANSLATE_SPECIAL_FILES', '0') == '1'
-    return {
-        'parser': 'html.parser',
-        'translate_special_files': translate_special,
-        'protect_interior_special_files': not translate_special and os.getenv(
-            'GLOSSARY_NEVER_CONSIDER_IN_BETWEEN_FILES_AS_SPECIAL', '1',
-        ) == '1',
-        'special_file_keywords': [] if translate_special else sorted(set(
-            [k.strip().lower() for k in keywords.split(',') if k.strip()]
-            if keywords else [
-                'title', 'toc', 'copyright', 'preface', 'nav',
-                'message', 'notice', 'colophon', 'dedication', 'epigraph',
-                'foreword', 'acknowledgment', 'author', 'appendix', 'bibliography',
-            ]
-        )),
-        'special_file_exact': [] if translate_special else sorted(set(
-            [k.strip().lower() for k in exact.split(',') if k.strip()]
-            if exact else ['index', 'glossary', 'glossary_extension', 'glossary_unified']
-        )),
-    }
+    """Capture only settings applied while building glossary document records (from the environment;
+    ``epub_special_files.glossary_special_file_settings``, which a file list shares)."""
+    return glossary_special_file_settings(include_special_files=include_special_files)
 
 
 def _glossary_epub_special_file_flags(filenames, signature):
-    """Use the same reading-order exclusions for extraction and numbering."""
-    def is_special(filename):
-        if signature['translate_special_files']:
-            return False
-        name = os.path.splitext(os.path.basename(filename or ''))[0].lower()
-        if not name:
-            return False
-        if name in signature['special_file_exact']:
-            return True
-        keywords = signature['special_file_keywords']
-        if not any(keyword in name for keyword in keywords):
-            return False
-        # Preserve the configured matching rules for numbered variants.
-        stripped = re.sub(r'\d+$', '', name).rstrip('_- ')
-        return not re.search(r'\d', name) or any(keyword in stripped for keyword in keywords)
-
-    return special_file_flags(
-        filenames, is_special,
-        protect_interior=signature['protect_interior_special_files'],
-    )
+    """Use the same reading-order exclusions for extraction and numbering
+    (``epub_special_files.glossary_special_file_flags``)."""
+    return glossary_special_file_flags(filenames, signature)
 
 
 def _glossary_epub_documents_digest(documents):
@@ -4043,8 +4255,9 @@ def trim_context_history(history: List[Dict], limit: int, rolling_window: bool =
     api_type = os.getenv("API_TYPE", "gemini").lower()
     
     # Check for models that support thought signatures
+    from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
     is_thought_signature_model = (
-        "gemini-3" in model or 
+        "gemini-3" in model or uses_gemini_thinking_level(model) or
         "gemini-exp-1206" in model or
         "gemini-2.0-flash-thinking" in model or
         (api_type == "vertex" and "thinking" in model)  # Vertex AI thinking models
@@ -4378,7 +4591,7 @@ def _strip_unwanted_description_keys(entries):
     return entries
 
 
-def parse_api_response(response_text: str) -> List[Dict]:
+def parse_api_response(response_text: str, *, _recover_rows: bool = True) -> List[Dict]:
     """Parse API response to extract glossary entries - handles custom types"""
     entries = []
     import csv
@@ -4623,7 +4836,7 @@ def parse_api_response(response_text: str) -> List[Dict]:
                 has_gender_field = bool(type_config.get('has_gender', False))
                 custom_fields_json = os.getenv('GLOSSARY_CUSTOM_FIELDS', '[]')
                 try:
-                    custom_fields = json.loads(custom_fields_json)
+                    custom_fields = _extraction_custom_fields(json.loads(custom_fields_json))
                 except Exception:
                     custom_fields = []
                 description_active = _find_description_field_casing(custom_fields) is not None
@@ -4688,6 +4901,20 @@ def parse_api_response(response_text: str) -> List[Dict]:
             rejected = before - len(entries)
             if rejected:
                 print(f"🚫 [CJK Filter] Rejected {rejected} entries with no CJK in raw_name (auto-detected CJK source, non-CJK output)")
+
+    # Last resort only: a repeated type column can reveal CSV rows whose newlines
+    # the model omitted. Re-run all normal validation, once, and require 2+ entries.
+    valid_count = sum(bool(str(e.get('raw_name') or '').strip())
+                      and bool(str(e.get('translated_name') or '').strip()) for e in entries)
+    if _recover_rows and valid_count <= 1:
+        repaired = recover_glossary_row_breaks(response_text, enabled_types)
+        if repaired is not None:
+            recovered = parse_api_response(repaired, _recover_rows=False)
+            recovered_count = sum(bool(str(e.get('raw_name') or '').strip())
+                                  and bool(str(e.get('translated_name') or '').strip()) for e in recovered)
+            if recovered_count > max(1, valid_count):
+                print(f"[Glossary] Recovered missing row breaks: {len(recovered)} entries")
+                return recovered
 
     # Post-filter: if the user did NOT include ``description`` in their
     # custom fields list, strip any description value the AI may have
@@ -4912,7 +5139,7 @@ def _glossary_description_active(custom_fields=None):
     """
     if custom_fields is None:
         try:
-            custom_fields = json.loads(os.getenv('GLOSSARY_CUSTOM_FIELDS', '[]'))
+            custom_fields = json.loads(_prompt_env('GLOSSARY_CUSTOM_FIELDS', '[]'))
         except Exception:
             custom_fields = []
     return any(
@@ -4977,6 +5204,616 @@ _NAME_SPLIT_EXAMPLE_TEXT = (
     '  character,김,Kim,\n'
     '  Do NOT create a single combined full-name entry (e.g. character,김상현,Kim Sang-hyun,male) — always split into given name + surname.'
 )
+# {gender_instruction} (Balanced/Full): {gender_types} is the comma list of the entry types with gender.
+_GENDER_INSTRUCTION_TEXT = (
+    "The gender column applies only to {gender_types} entries — determine gender from context clues, leave empty if insufficient.\n"
+    "For all other entry types, leave gender empty."
+)
+
+# ── User-edited placeholder texts ──────────────────────────────────
+# Glossary Manager > right-click "Available placeholders" > "Edit placeholder text…" stores
+# {name: text} in the config key glossary_placeholder_texts; run_env passes it as JSON in
+# GLOSSARY_PLACEHOLDER_TEXTS. A stored text replaces the built-in default above; an empty text
+# makes the placeholder expand to nothing (a placeholder that owns its line drops the line).
+PLACEHOLDER_TEXTS_ENV = 'GLOSSARY_PLACEHOLDER_TEXTS'
+PLACEHOLDER_TEXTS_CONFIG_KEY = 'glossary_placeholder_texts'
+_placeholder_overrides_cache = (None, {})
+
+# (what is said when the conditions do not hold, the rest of the note) per kind of placeholder
+_LINE_NOTE = ("; its line is removed otherwise.", " An empty text removes the line. No tokens.")
+_INLINE_NOTE = ("; empty otherwise (the sentence stays).", " No tokens. Inline: keep the leading space.")
+
+
+# ── Placeholder conditions ──────────────────────────────────────────
+# Owner 2026-12-13: each editable placeholder is active only while all of its conditions hold; the
+# Placeholder Text dialog edits them. They are stored with the texts, in the same config key, as
+# {PLACEHOLDER_CONDITIONS_KEY: {name: [condition, ...]}} (absent: the built-in conditions below).
+# A condition is a flag or "entry_type:<type>" (an enabled entry type of that name); "!" in front negates it.
+PLACEHOLDER_CONDITIONS_KEY = '@conditions'
+PLACEHOLDER_CONDITION_FLAGS = ('description', 'gender_types', 'gender_context', 'relations')
+ENTRY_TYPE_CONDITION = 'entry_type:'
+DEFAULT_PLACEHOLDER_CONDITIONS = {
+    'description_mandatory': ('description',),
+    'description_detailed': ('description',),
+    'description_in_language': ('description',),
+    'description_excluded_note': ('description',),
+    'description_example': ('description',),
+    'example': ('!description',),
+    'description_name_split_example': ('description', 'entry_type:surnames'),
+    'name_split_example': ('!description', 'entry_type:surnames'),
+    'gender_instruction': ('gender_types',),
+    'subject_tracking_instruction': ('gender_context',),
+    'relations_instruction': ('relations',),
+    'surname_tracking_instruction': ('entry_type:surnames',),
+    'relations_linking_instruction': ('relations',),
+}
+#: Conditions a placeholder always has: the relations column is only read with the tracker on.
+LOCKED_PLACEHOLDER_CONDITIONS = {'relations_instruction': ('relations',),
+                                 'relations_linking_instruction': ('relations',)}
+_CONDITION_PHRASES = {
+    'description': "the description column is on (Balanced/Full: 'description' in Custom Fields; "
+                   "Minimal: Include Description Column)",
+    '!description': "the description column is off (Balanced/Full: no 'description' in Custom Fields; "
+                    "Minimal: Include Description Column off)",
+    'gender_types': "at least one enabled entry type has gender",
+    '!gender_types': "no enabled entry type has gender",
+    'gender_context': "Include Gender Context is on",
+    '!gender_context': "Include Gender Context is off",
+    'relations': "the Relations Tracker is on (Minimal: and its Include Relations Column)",
+    '!relations': "the Relations Tracker is off (Minimal: or its Include Relations Column)",
+}
+#: Short labels for the condition pickers.
+CONDITION_LABELS = {
+    'description': "Description column is on",
+    '!description': "Description column is off",
+    'gender_types': "An enabled entry type has gender",
+    '!gender_types': "No enabled entry type has gender",
+    'gender_context': "Include Gender Context is on",
+    '!gender_context': "Include Gender Context is off",
+    'relations': "Relations Tracker is on",
+    '!relations': "Relations Tracker is off",
+}
+
+
+def normalize_placeholder_condition(value):
+    """``value`` as a stored condition ("description", "!entry_type:surnames", ...), or None when it is not one."""
+    text = str(value or '').strip()
+    negated = text.startswith('!')
+    body = text[1:].strip() if negated else text
+    if body.startswith(ENTRY_TYPE_CONDITION):
+        type_name = body[len(ENTRY_TYPE_CONDITION):].strip()
+        if not type_name:
+            return None
+        body = ENTRY_TYPE_CONDITION + type_name
+    elif body not in PLACEHOLDER_CONDITION_FLAGS:
+        return None
+    return ('!' if negated else '') + body
+
+
+def stored_placeholder_conditions(raw=None):
+    """{name: [condition, ...]} as stored (``raw``: the placeholder texts JSON or dict; None reads
+    GLOSSARY_PLACEHOLDER_TEXTS). Unknown names and conditions are left out."""
+    if raw is None:
+        raw = _prompt_env(PLACEHOLDER_TEXTS_ENV, '') or ''
+    data = raw
+    if not isinstance(raw, dict):
+        try:
+            data = json.loads(raw) if str(raw).strip() else {}
+        except Exception:
+            data = {}
+    stored = data.get(PLACEHOLDER_CONDITIONS_KEY) if isinstance(data, dict) else None
+    result = {}
+    for name, conditions in (stored.items() if isinstance(stored, dict) else ()):
+        if name not in DEFAULT_PLACEHOLDER_CONDITIONS or not isinstance(conditions, (list, tuple)):
+            continue
+        cleaned = []
+        for condition in conditions:
+            condition = normalize_placeholder_condition(condition)
+            if condition and condition not in cleaned:
+                cleaned.append(condition)
+        result[name] = cleaned
+    return result
+
+
+def placeholder_conditions(name, stored=None):
+    """The conditions of placeholder ``name`` now: stored ones (``stored``: {name: [...]}, None reads them),
+    else the built-in ones; a locked condition is always there."""
+    if stored is None:
+        stored = stored_placeholder_conditions()
+    conditions = list(stored[name]) if name in stored else list(DEFAULT_PLACEHOLDER_CONDITIONS.get(name, ()))
+    for locked in reversed(LOCKED_PLACEHOLDER_CONDITIONS.get(name, ())):
+        if locked not in conditions:
+            conditions.insert(0, locked)
+    return conditions
+
+
+def _entry_type_label(type_name):
+    label = str(type_name).replace('_', ' ').strip()
+    return label[:1].upper() + label[1:]
+
+
+def describe_placeholder_condition(condition, label=False):
+    """A condition in words: a sentence part, or (``label``) the picker's short label."""
+    if condition in _CONDITION_PHRASES:
+        return CONDITION_LABELS[condition] if label else _CONDITION_PHRASES[condition]
+    negated = condition.startswith('!')
+    type_name = _entry_type_label(condition.lstrip('!')[len(ENTRY_TYPE_CONDITION):])
+    if label:
+        return f"{type_name} entry type is {'not ' if negated else ''}enabled"
+    return f"{'no' if negated else 'an'} enabled {type_name} entry type exists"
+
+
+def describe_placeholder_conditions(conditions):
+    """"Active when A and B", or "Always active" with no conditions."""
+    if not conditions:
+        return "Always active"
+    return "Active when " + " and ".join(describe_placeholder_condition(c) for c in conditions)
+
+
+def _entry_type_enabled(type_name, entry_types):
+    """An enabled entry type named ``type_name`` (singular/plural and case ignored) is in ``entry_types``."""
+    from glossary_refinement import _refinement_type_key
+    key = _refinement_type_key(type_name)
+    return any(_refinement_type_key(name) == key and (not isinstance(cfg, dict) or cfg.get('enabled', True))
+               for name, cfg in (entry_types or {}).items())
+
+
+class PlaceholderConditionFacts:
+    """What the conditions are checked against, read when first needed: ``mode`` 'balanced' (Balanced/Full and
+    Glossary Refinement) or 'minimal'; a value given here is used instead of the settings'."""
+
+    def __init__(self, mode='balanced', description=None, gender_context=None, relations=None, entry_types=None):
+        self.mode = _preview_mode(mode)
+        self._values = {'description': description, 'gender_context': gender_context, 'relations': relations}
+        self._entry_types = entry_types
+
+    def entry_types(self):
+        if self._entry_types is None:
+            self._entry_types = get_custom_entry_types()
+        if not isinstance(self._entry_types, dict) or not self._entry_types:
+            self._entry_types = {name: dict(cfg) for name, cfg in DEFAULT_CUSTOM_ENTRY_TYPES.items()}
+        return self._entry_types
+
+    def value(self, flag):
+        if self._values.get(flag) is None:
+            if flag == 'description':
+                value = _preview_description_on(self.mode)
+            elif flag == 'gender_types':
+                value = bool(gender_entry_type_names(self.entry_types()))
+            elif flag == 'gender_context':
+                value = _prompt_env('GLOSSARY_INCLUDE_GENDER_CONTEXT', '0') == '1'
+            else:
+                value = _preview_relations_on(self.mode)
+            self._values[flag] = bool(value)
+        return bool(self._values[flag])
+
+    def holds(self, condition):
+        negated = condition.startswith('!')
+        body = condition[1:] if negated else condition
+        if body.startswith(ENTRY_TYPE_CONDITION):
+            value = _entry_type_enabled(body[len(ENTRY_TYPE_CONDITION):], self.entry_types())
+        else:
+            value = self.value(body)
+        return value != negated
+
+
+def unmet_placeholder_conditions(name, facts=None, conditions=None, **facts_kwargs):
+    """The conditions of ``name`` that do not hold (``conditions``: instead of its own)."""
+    facts = facts if facts is not None else PlaceholderConditionFacts(**facts_kwargs)
+    if conditions is None:
+        conditions = placeholder_conditions(name)
+    return [condition for condition in conditions if not facts.holds(condition)]
+
+
+def placeholder_conditions_met(name, facts=None, conditions=None, **facts_kwargs):
+    """All conditions of placeholder ``name`` hold (see PlaceholderConditionFacts for ``facts_kwargs``)."""
+    return not unmet_placeholder_conditions(name, facts, conditions, **facts_kwargs)
+
+
+def placeholder_condition_status(name, *, mode='balanced', settings=None, conditions=None):
+    """``(active, unmet)`` for ``name`` in ``mode`` with ``settings`` (by ENV name, as in placeholder_preview):
+    whether its conditions hold, and the ones that do not."""
+    token = _PROMPT_SETTINGS.set(dict(settings or {}))
+    try:
+        unmet = unmet_placeholder_conditions(name, PlaceholderConditionFacts(mode), conditions)
+    finally:
+        _PROMPT_SETTINGS.reset(token)
+    return not unmet, unmet
+
+
+def placeholder_text_overrides(raw=None):
+    """The stored placeholder texts ({name: text}) from GLOSSARY_PLACEHOLDER_TEXTS; bad JSON is ignored."""
+    global _placeholder_overrides_cache
+    if raw is None:
+        raw = _prompt_env(PLACEHOLDER_TEXTS_ENV, '') or ''
+    if _placeholder_overrides_cache[0] == raw:
+        return dict(_placeholder_overrides_cache[1])
+    try:
+        data = json.loads(raw) if str(raw).strip() else {}
+    except Exception:
+        data = {}
+    overrides = {}
+    if isinstance(data, dict):
+        overrides = {str(name): text for name, text in data.items() if isinstance(text, str)}
+    _placeholder_overrides_cache = (raw, overrides)
+    return dict(overrides)
+
+
+def placeholder_text(name, default):
+    """The text placeholder ``name`` (no braces) expands to: the stored text, else ``default``."""
+    text = placeholder_text_overrides().get(name)
+    return default if text is None else text
+
+
+#: (name, default text, note parts) of the editable placeholders, in the order of the placeholder line.
+_EDITABLE_PLACEHOLDERS = (
+    ('description_mandatory', lambda: _DESCRIPTION_MANDATORY_TEXT, _LINE_NOTE),
+    ('description_detailed', lambda: _DESCRIPTION_DETAILED_TEXT, _LINE_NOTE),
+    ('description_in_language', lambda: _DESCRIPTION_IN_LANGUAGE_TEXT, _INLINE_NOTE),
+    ('description_excluded_note', lambda: _DESCRIPTION_EXCLUDED_NOTE_TEXT, _INLINE_NOTE),
+    ('description_example', lambda: _DESCRIPTION_EXAMPLE_TEXT, _LINE_NOTE),
+    ('example', lambda: _EXAMPLE_TEXT, _LINE_NOTE),
+    ('description_name_split_example', lambda: _DESCRIPTION_NAME_SPLIT_EXAMPLE_TEXT, _LINE_NOTE),
+    ('name_split_example', lambda: _NAME_SPLIT_EXAMPLE_TEXT, _LINE_NOTE),
+    ('gender_instruction', lambda: _GENDER_INSTRUCTION_TEXT,
+     ("; empty otherwise.", " Token: {gender_types} (the entry types with gender, comma-separated).")),
+    ('subject_tracking_instruction', lambda: _SUBJECT_TRACKING_INSTRUCTION_TEXT, _LINE_NOTE),
+    ('relations_instruction', lambda: relations_tracking._INSTRUCTION_TEMPLATE,
+     ("; its line is removed otherwise.",
+      " Tokens (all optional): "
+      "{field} (the relations column name), {language} (target language), {gender_types} (the entry "
+      "types with gender, comma-separated; \"character\" when none has gender), {column_rule} (the sentence "
+      "that says which column the relations go in), {example_row_1} and "
+      "{example_row_2} (two example rows in the prompt's column layout). Minimal: when the prompt's "
+      "own column list does not include the relations column, \"Add a `{field}` column as one extra "
+      "LAST column of every row. \" is put in front.")),
+    # Glossary Refinement prompts only (glossary_refinement._render_prompt_placeholders)
+    ('surname_tracking_instruction', lambda: _SURNAME_TRACKING_INSTRUCTION_TEXT, _LINE_NOTE),
+    ('relations_linking_instruction', lambda: _RELATIONS_LINKING_INSTRUCTION_TEXT,
+     ("; its line is removed otherwise.", " An empty text removes the line. Token: {field} (the relations "
+                                          "column name).")),
+)
+#: Placeholders of the Glossary Refinement prompts only (their note says so).
+REFINEMENT_ONLY_PLACEHOLDERS = ('surname_tracking_instruction', 'relations_linking_instruction')
+
+
+def placeholder_note(name, conditions=None):
+    """The editor's note for ``name``: when it is active (``conditions``, default its own) and what it takes."""
+    parts = next(item[2] for item in _EDITABLE_PLACEHOLDERS if item[0] == name)
+    if conditions is None:
+        conditions = placeholder_conditions(name)
+    when = describe_placeholder_conditions(conditions)
+    note = when + parts[0] + parts[1] if conditions else when + "." + parts[1]
+    if name in REFINEMENT_ONLY_PLACEHOLDERS:
+        note = "Glossary Refinement prompts: " + note[:1].lower() + note[1:]
+    return note
+
+
+def editable_placeholders():
+    """[{name, default, note, conditions, default_conditions, locked}] for the placeholder text editor, in the
+    order of the placeholder line."""
+    stored = stored_placeholder_conditions()
+    items = []
+    for name, default, _parts in _EDITABLE_PLACEHOLDERS:
+        conditions = placeholder_conditions(name, stored)
+        items.append({'name': name, 'default': default(), 'note': placeholder_note(name, conditions),
+                      'conditions': conditions,
+                      'default_conditions': placeholder_conditions(name, {}),
+                      'locked': list(LOCKED_PLACEHOLDER_CONDITIONS.get(name, ()))})
+    return items
+
+
+def gender_entry_type_names(custom_types=None):
+    """The enabled entry types with gender, in their configured order: what ``{gender_types}`` lists in
+    the ``{gender_instruction}`` and ``{relations_instruction}`` texts."""
+    if custom_types is None:
+        custom_types = get_custom_entry_types()
+    return [t for t, cfg in (custom_types or {}).items()
+            if (cfg or {}).get('enabled', True) and (cfg or {}).get('has_gender', False)]
+
+
+def gender_instruction_text(custom_types=None, mode='balanced'):
+    """The ``{gender_instruction}`` expansion (Balanced/Full and Minimal): the stored or built-in text with
+    ``{gender_types}`` = the enabled entry types with gender; empty unless its conditions hold (built in: an
+    entry type has gender)."""
+    gender_types = gender_entry_type_names(custom_types)
+    if not placeholder_conditions_met('gender_instruction', mode=mode, entry_types=custom_types):
+        return ""
+    return placeholder_text('gender_instruction', _GENDER_INSTRUCTION_TEXT).replace(
+        '{gender_types}', ', '.join(gender_types))
+
+
+# ── Placeholder preview: what a placeholder says right now ─────────
+# The desktop shows it on hover. Each preview runs the real prompt builder (build_prompt for
+# Balanced/Full, GlossaryManager.build_minimal_system_prompt for Minimal) on the prompt with the
+# placeholder fenced by two marker characters, and returns what the builder put between them.
+
+#: The placeholders each prompt builder replaces ('balanced' = Balanced/Full, 'minimal' = Minimal).
+PREVIEW_PLACEHOLDER_NAMES = {
+    'balanced': ('fields', 'fields1', 'language', 'entries', 'description_mandatory', 'description_detailed',
+                 'description_in_language', 'description_excluded_note', 'description_example', 'example',
+                 'description_name_split_example', 'name_split_example', 'gender_instruction',
+                 'subject_tracking_instruction', 'relations_instruction', 'chapter_text', 'text'),
+    'minimal': ('fields', 'fields1', 'language', 'entries', 'min_frequency', 'max_names', 'max_titles', 'marker',
+                'description_mandatory', 'description_detailed', 'description_in_language',
+                'description_excluded_note', 'description_example', 'example', 'description_name_split_example',
+                'name_split_example', 'gender_instruction', 'subject_tracking_instruction', 'relations_instruction'),
+}
+#: Tokens inside placeholder texts: {gender_types} ({gender_instruction} and {relations_instruction}) and
+#: the {relations_instruction} ones. {language} is a token there too, with the same value as the placeholder.
+PREVIEW_TOKEN_NAMES = ('gender_types', 'field', 'column_rule', 'example_row_1', 'example_row_2')
+#: Placeholders filled with data of each request (nothing to show before a request is sent).
+_PER_REQUEST_NOTES = {
+    ('minimal', 'marker'): "context window marker count (the \"=== CONTEXT N END ===\" windows in the text "
+                           "of each request)",
+}
+#: Placeholders the builder always replaces with nothing (``inactive``: why, shown on hover).
+_ALWAYS_EMPTIED_NOTES = {
+    ('balanced', 'chapter_text'): "Replaced with nothing in the system prompt: the chapter text is sent as the "
+                                  "user message",
+    ('balanced', 'text'): "Replaced with nothing in the system prompt: the chapter text is sent as the user message",
+}
+#: The Glossary Manager tooltip descriptions of the placeholders that have no editable text.
+_DYNAMIC_PLACEHOLDER_NOTES = {
+    'fields': "comma-separated columns/entry types list",
+    'fields1': "\\x1F-separated columns/entry types list (recommended)",
+    'language': "target language",
+    'entries': "enabled custom entry types (comma list with ampersand)",
+    'min_frequency': "minimum term frequency",
+    'max_names': "max character names",
+    'max_titles': "max titles",
+}
+_PROBE_BEGIN = '\x02'
+_PROBE_END = '\x03'
+_DESCRIPTION_ON_PLACEHOLDERS = ('description_mandatory', 'description_detailed', 'description_in_language',
+                                'description_excluded_note', 'description_example',
+                                'description_name_split_example')
+
+
+def _preview_mode(mode):
+    return 'minimal' if str(mode or '').strip().lower() in ('minimal', 'auto') else 'balanced'
+
+
+def known_placeholder_names(mode='balanced', tokens=True):
+    """The names (no braces) placeholder_preview knows for ``mode``; ``tokens`` adds PREVIEW_TOKEN_NAMES."""
+    names = PREVIEW_PLACEHOLDER_NAMES[_preview_mode(mode)]
+    return names + PREVIEW_TOKEN_NAMES if tokens else names
+
+
+def _preview_description_on(mode):
+    if mode == 'minimal':
+        return _prompt_env('GLOSSARY_INCLUDE_DESCRIPTION', '0') == '1'
+    return _glossary_description_active()
+
+
+def _preview_relations_on(mode):
+    if mode == 'minimal':
+        return relations_tracking.minimal_tracking_enabled(_prompt_settings())
+    return relations_tracking.tracking_enabled(_prompt_settings())
+
+
+def _preview_active(name, mode):
+    """Whether the builder puts ``{name}`` in the prompt now (False: its line is removed / it is emptied)."""
+    if name in DEFAULT_PLACEHOLDER_CONDITIONS:
+        return placeholder_conditions_met(name, mode=mode)
+    return True
+
+
+def _preview_build(mode, prompt_text):
+    """The system prompt the real builder makes from ``prompt_text`` with the current settings."""
+    if mode == 'minimal':
+        import GlossaryManager
+        system, _sink = GlossaryManager.build_minimal_system_prompt(
+            prompt_text, '', *GlossaryManager.minimal_prompt_limits())
+        return system
+    values = dict(_prompt_settings() or {})
+    values['GLOSSARY_SYSTEM_PROMPT'] = prompt_text
+    token = _PROMPT_SETTINGS.set(values)
+    try:
+        system, _user = build_prompt('')
+    finally:
+        _PROMPT_SETTINGS.reset(token)
+    return system
+
+
+def _preview_probe(mode, prompt, name, overrides=None, fence=True):
+    """What the builder writes for ``{name}`` in ``prompt`` (the current prompt of ``mode`` when None).
+
+    ``overrides``: placeholder texts used instead of the stored ones; ``fence`` False leaves the
+    placeholder itself alone (a token preview fences the token inside the placeholder text instead).
+    """
+    placeholder = '{' + name + '}'
+    if not isinstance(prompt, str):
+        if mode == 'minimal':
+            prompt = DEFAULT_AUTO_GLOSSARY_PROMPT
+        else:
+            prompt = _prompt_env('GLOSSARY_SYSTEM_PROMPT', '').strip() or DEFAULT_GLOSSARY_PROMPT
+    if placeholder not in prompt:
+        prompt = prompt.rstrip('\n') + '\n' + placeholder
+    if fence:
+        prompt = prompt.replace(placeholder, f'{_PROBE_BEGIN}\n{placeholder}\n{_PROBE_END}', 1)
+    if overrides is not None:
+        values = dict(_prompt_settings() or {})
+        values[PLACEHOLDER_TEXTS_ENV] = json.dumps(overrides, ensure_ascii=False)
+        token = _PROMPT_SETTINGS.set(values)
+        try:
+            built = _preview_build(mode, prompt)
+        finally:
+            _PROMPT_SETTINGS.reset(token)
+    else:
+        built = _preview_build(mode, prompt)
+    start = built.find(_PROBE_BEGIN)
+    end = built.find(_PROBE_END, start + 1)
+    if start < 0 or end < 0:
+        return ''
+    inner = built[start + 1:end]
+    if inner.startswith('\n'):
+        inner = inner[1:]
+    if inner.endswith('\n'):
+        inner = inner[:-1]
+    return inner
+
+
+def _preview_token(name, mode, prompt):
+    """``(active, text)`` for a token inside a placeholder text."""
+    if name == 'gender_types' and not _preview_relations_on(mode):
+        if not gender_entry_type_names():
+            return False, ''
+        parent = 'gender_instruction'
+    elif _preview_relations_on(mode):
+        parent = 'relations_instruction'
+    else:
+        return False, ''
+    overrides = placeholder_text_overrides()
+    overrides[parent] = f'{_PROBE_BEGIN}\n{{{name}}}\n{_PROBE_END}'
+    return True, _preview_probe(mode, prompt, parent, overrides=overrides, fence=False)
+
+
+def placeholder_preview(name, *, mode='balanced', prompt=None, settings=None, custom_types=None,
+                        language=None, fields=None):
+    """What ``{name}`` (braces optional) says in the ``mode`` prompt right now.
+
+    Returns ``{'name', 'mode', 'known', 'active', 'per_request', 'text', 'note'}``:
+    ``text`` is exactly what the prompt builder puts in place of the placeholder (or token);
+    ``active`` False means the builder removes it (its line, or the inline text), ``text`` is then '';
+    ``per_request`` True means it is filled from each request's own text, ``text`` then describes it.
+    An always-emptied placeholder ({chapter_text}/{text} in Balanced/Full) has ``active`` False and an extra
+    ``inactive`` key that says why. ``note`` says when the placeholder is active (editable placeholders) or what it is.
+
+    ``mode``: 'balanced' (Balanced/Full) or 'minimal'. ``prompt``: the prompt being edited (default: the
+    current prompt of the mode); its own wording matters for some placeholders ({fields} is a CSV or a
+    JSON spec, the relations example rows follow its columns). ``settings``: live values by ENV name
+    (GLOSSARY_TARGET_LANGUAGE, GLOSSARY_CUSTOM_FIELDS, GLOSSARY_CUSTOM_ENTRY_TYPES,
+    GLOSSARY_INCLUDE_DESCRIPTION, GLOSSARY_INCLUDE_GENDER_CONTEXT, GLOSSARY_ENABLE_RELATIONS_TRACKER,
+    GLOSSARY_MINIMAL_INCLUDE_RELATIONS, GLOSSARY_RELATIONS_FIELD, GLOSSARY_PLACEHOLDER_TEXTS,
+    GLOSSARY_MIN_FREQUENCY, GLOSSARY_MAX_NAMES, GLOSSARY_MAX_TITLES, GLOSSARY_SYSTEM_PROMPT; lists and dicts
+    may be given as such); a missing one is read from the environment, as the extraction reads it.
+    ``custom_types``, ``language`` and ``fields`` are shortcuts for the first three.
+    """
+    name = str(name or '').strip()
+    if name.startswith('{') and name.endswith('}'):
+        name = name[1:-1].strip()
+    mode = _preview_mode(mode)
+    values = dict(settings or {})
+    if custom_types is not None:
+        values['GLOSSARY_CUSTOM_ENTRY_TYPES'] = custom_types
+    if language is not None:
+        values['GLOSSARY_TARGET_LANGUAGE'] = language
+    if fields is not None:
+        values['GLOSSARY_CUSTOM_FIELDS'] = fields
+    notes = {item['name']: item['note'] for item in editable_placeholders()}
+    result = {'name': name, 'mode': mode, 'known': name in known_placeholder_names(mode), 'active': True,
+              'per_request': False, 'text': '', 'note': notes.get(name) or _DYNAMIC_PLACEHOLDER_NOTES.get(name, '')}
+    if name in PREVIEW_TOKEN_NAMES:
+        result['note'] = notes['gender_instruction' if name == 'gender_types' else 'relations_instruction']
+    if not result['known']:
+        result['active'] = False
+        return result
+    per_request = _PER_REQUEST_NOTES.get((mode, name))
+    if per_request:
+        result.update(per_request=True, text=per_request, note=per_request)
+        return result
+    emptied = _ALWAYS_EMPTIED_NOTES.get((mode, name))
+    if emptied:
+        result.update(active=False, inactive=emptied, note='')
+        return result
+    token = _PROMPT_SETTINGS.set(values)
+    try:
+        if name in PREVIEW_TOKEN_NAMES:
+            active, text = _preview_token(name, mode, prompt)
+        else:
+            active = _preview_active(name, mode)
+            text = _preview_probe(mode, prompt, name) if active else ''
+    finally:
+        _PROMPT_SETTINGS.reset(token)
+    result.update(active=active, text=text)
+    return result
+
+
+def balanced_system_prompt_preview(prompt=None, settings=None):
+    """The Balanced/Full system prompt build_prompt makes now from ``prompt`` (default: the current one)
+    with ``settings`` (as in placeholder_preview): what {glossary_prompt} of the Single Pass Header becomes."""
+    token = _PROMPT_SETTINGS.set(dict(settings or {}))
+    try:
+        if not isinstance(prompt, str) or not prompt.strip():
+            prompt = _prompt_env('GLOSSARY_SYSTEM_PROMPT', '').strip() or DEFAULT_GLOSSARY_PROMPT
+        return _preview_build('balanced', prompt)
+    finally:
+        _PROMPT_SETTINGS.reset(token)
+
+
+def placeholder_expansion(name, *, mode='balanced', prompt=None, settings=None, custom_types=None,
+                          language=None, fields=None):
+    """The text ``{name}`` expands to right now ('' when inactive); see placeholder_preview."""
+    return placeholder_preview(name, mode=mode, prompt=prompt, settings=settings, custom_types=custom_types,
+                               language=language, fields=fields)['text']
+
+
+def placeholder_is_active(name, *, mode='balanced', prompt=None, settings=None, custom_types=None,
+                          language=None, fields=None):
+    """False when the prompt builder removes ``{name}`` now (see placeholder_preview)."""
+    return placeholder_preview(name, mode=mode, prompt=prompt, settings=settings, custom_types=custom_types,
+                               language=language, fields=fields)['active']
+
+
+#: Placeholders an inactive prompt build replaces with nothing (the others lose their whole line).
+PLACEHOLDERS_EMPTIED_WHEN_INACTIVE = ('description_in_language', 'description_excluded_note', 'gender_instruction')
+
+
+def placeholder_value(name, *, mode='balanced', prompt=None, settings=None):
+    """placeholder_preview of ``{name}`` with an ``inactive`` text that says what inactive means for it (its
+    line removed, replaced with nothing, or the placeholder text holding a token not in the prompt): the
+    value the desktop hover tooltip and the mobile value sheet show."""
+    value = dict(placeholder_preview(name, mode=mode, prompt=prompt, settings=settings))
+    if not value['active'] and not value.get('inactive'):
+        if value['name'] in PLACEHOLDERS_EMPTIED_WHEN_INACTIVE:
+            value['inactive'] = "Inactive right now: replaced with nothing."
+        elif value['name'] in PREVIEW_TOKEN_NAMES + ('language',):
+            value['inactive'] = "Inactive right now: the placeholder text that holds it is not in the prompt."
+        else:
+            value['inactive'] = "Inactive right now: its line is removed from the prompt."
+    return value
+
+
+#: Single Pass Header Prompt placeholders (build_single_pass_prompt) and what they are.
+SINGLE_PASS_HEADER_PLACEHOLDERS = {
+    'glossary_prompt': "the Balanced/Full glossary extraction prompt with its placeholders filled in.",
+    'translation_prompt': "the translation system prompt of the request.",
+}
+
+
+def single_pass_header_placeholder_value(name, *, glossary_prompt=None, settings=None, translation_prompt='',
+                                         target_lang=''):
+    """What a Single Pass Header placeholder says now: ``{glossary_prompt}`` is the Balanced/Full system prompt
+    build_prompt makes from ``glossary_prompt`` with ``settings``; ``{translation_prompt}`` the translation system
+    prompt with ``{target_lang}`` filled in."""
+    if name == 'glossary_prompt':
+        return balanced_system_prompt_preview(glossary_prompt, settings)
+    text = str(translation_prompt or '')
+    if target_lang:
+        text = text.replace('{target_lang}', target_lang)
+    return {'text': text, 'extra': "As the request sends it: anything the request adds to the system prompt "
+                                   "(such as the appended glossary) is included."}
+
+
+def _strip_placeholder_line(prompt_text, placeholder):
+    """Remove every line that holds only ``placeholder`` (with an optional "- " bullet)."""
+    import re as _re_pl
+    return _re_pl.sub(
+        r'^[ \t]*-?[ \t]*'
+        + _re_pl.escape(placeholder)
+        + r'[ \t]*\r?\n?',
+        '',
+        prompt_text,
+        flags=_re_pl.MULTILINE,
+    )
+
+
+def _expand_line_placeholder(prompt_text, placeholder, text):
+    """Expand a line-owning placeholder; an empty text removes its line instead."""
+    if text == '':
+        prompt_text = _strip_placeholder_line(prompt_text, placeholder)
+    return prompt_text.replace(placeholder, text)
 
 # ── Canonical default glossary prompt ──────────────────────────────
 # This is the **single source of truth** for the Balanced/Full default
@@ -5003,6 +5840,7 @@ The translated_name column must be a direct translation or transliteration of th
 CRITICAL EXTRACTION RULES:
 - Extract All {entries}
 - Strictly follow a Subject Tracking & Pronoun Resolution process when extracting character data: track omitted or ambiguous subjects/pronouns from surrounding context, titles, relationships, dialogue, and repeated mentions so gender/person fields and descriptions stay consistent instead of defaulting to "he", "she", or "it".
+- {relations_instruction}
 - Do NOT extract sentences, dialogue, actions, questions, or statements as glossary entries
 - REJECT entries that contain verbs or end with punctuation (?, !, .)
 - REJECT entries starting with: "Me", "How", "What", "Why", "I", "He", "She", "They", "That's", "So", "Therefore", "Still", "But"{description_excluded_note}
@@ -5039,6 +5877,7 @@ The translated_name column must be a direct translation or transliteration of th
 CRITICAL EXTRACTION RULES:
 - Extract All Character names, Terms, Location names, Ability/Skill names, Item names, Organization names, and Titles/Ranks
 - {subject_tracking_instruction}
+- {relations_instruction}
 - Do NOT extract sentences, dialogue, actions, questions, or statements as glossary entries
 - REJECT entries that contain verbs or end with punctuation (?, !, .)
 - REJECT entries starting with: "Me", "How", "What", "Why", "I", "He", "She", "They", "That's", "So", "Therefore", "Still", "But" (The description column is excluded from this restriction)
@@ -5079,27 +5918,70 @@ _NO_DESCRIPTION_LINE_PLACEHOLDERS = (
 )
 
 
-def _apply_subject_tracking_placeholder(prompt_text, include_gender_context=None):
-    """Expand subject-tracking guidance only when gender context is enabled."""
+def _apply_subject_tracking_placeholder(prompt_text, include_gender_context=None, mode='balanced'):
+    """Expand subject-tracking guidance only while its conditions hold (built in: gender context is enabled)."""
     if not isinstance(prompt_text, str) or '{subject_tracking_instruction}' not in prompt_text:
         return prompt_text
-    if include_gender_context is None:
-        include_gender_context = os.getenv("GLOSSARY_INCLUDE_GENDER_CONTEXT", "0") == "1"
-    if include_gender_context:
-        return prompt_text.replace('{subject_tracking_instruction}', _SUBJECT_TRACKING_INSTRUCTION_TEXT)
+    if placeholder_conditions_met('subject_tracking_instruction', mode=mode, gender_context=include_gender_context):
+        return _expand_line_placeholder(
+            prompt_text, '{subject_tracking_instruction}',
+            placeholder_text('subject_tracking_instruction', _SUBJECT_TRACKING_INSTRUCTION_TEXT))
+    return _strip_placeholder_line(prompt_text, '{subject_tracking_instruction}')
 
-    import re as _re_st
-    return _re_st.sub(
-        r'^[ \t]*-?[ \t]*'
-        + _re_st.escape('{subject_tracking_instruction}')
-        + r'[ \t]*\r?\n?',
-        '',
+
+def relations_instruction_active(enabled=None, mode='balanced'):
+    """``{relations_instruction}`` is expanded: the tracker (``enabled``: whether this prompt is asked for
+    relations, None reads the toggle) and the placeholder's other conditions."""
+    return placeholder_conditions_met('relations_instruction', mode=mode, relations=enabled)
+
+
+def _apply_relations_placeholder(prompt_text, enabled=None, declare_column=False, columns=None, mode='balanced'):
+    """Expand ``{relations_instruction}`` when the Relations Tracker is on; drop its line when off.
+
+    The instruction is written for the glossary target language. ``declare_column``
+    adds "one extra LAST column" for prompts with a fixed column list (Minimal).
+    ``columns`` is the row layout the prompt asks for: the instruction's example rows
+    follow it, so the relations sit in their own column and not in the description's.
+    A stored ``relations_instruction`` text (see ``placeholder_text``) replaces the built-in one.
+    Its ``{gender_types}`` lists the enabled entry types with gender (``gender_entry_type_names``).
+    """
+    settings = _prompt_settings()
+    if enabled is None:
+        enabled = relations_tracking.tracking_enabled(settings)
+    if (isinstance(prompt_text, str) and relations_tracking.RELATIONS_PLACEHOLDER in prompt_text
+            and enabled and not relations_instruction_active(enabled, mode)):
+        enabled = False  # one of the placeholder's own conditions does not hold
+    return relations_tracking.apply_relations_placeholder(
         prompt_text,
-        flags=_re_st.MULTILINE,
+        enabled=enabled,
+        field=relations_tracking.field_name(settings),
+        language=_prompt_env('GLOSSARY_TARGET_LANGUAGE', 'English'),
+        declare_column=declare_column,
+        columns=columns,
+        template=placeholder_text_overrides().get('relations_instruction'),
+        gender_types=gender_entry_type_names(),
     )
 
 
-def _apply_description_rule_placeholders(prompt_text, custom_fields=None, description_active=None):
+def warn_missing_relations_placeholder(prompt_text, enabled=None) -> bool:
+    """Print one warning when the Relations Tracker is on but the prompt cannot ask for relations.
+
+    ``enabled``: whether this prompt is asked for relations (default: the tracker toggle).
+    """
+    if enabled is None:
+        enabled = relations_tracking.tracking_enabled()
+    if not enabled:
+        return False
+    if isinstance(prompt_text, str) and relations_tracking.RELATIONS_PLACEHOLDER in prompt_text:
+        return False
+    print(
+        f"⚠️ Relations Tracker is on, but the glossary prompt has no {relations_tracking.RELATIONS_PLACEHOLDER}. "
+        f"Add the line \"{relations_tracking.RELATIONS_PLACEHOLDER_LINE}\" or reset the prompt to record relations."
+    )
+    return True
+
+
+def _apply_description_rule_placeholders(prompt_text, custom_fields=None, description_active=None, mode=None):
     """Replace description-rule placeholders in glossary prompts.
 
     Line-owning placeholders (`{description_mandatory}`, `{description_detailed}`,
@@ -5134,55 +6016,42 @@ def _apply_description_rule_placeholders(prompt_text, custom_fields=None, descri
         active = bool(description_active)
     else:
         active = _glossary_description_active(custom_fields)
+    if mode is None:
+        mode = 'minimal' if description_active is not None else 'balanced'
     import re as _re_dr
-    if active:
-        result = prompt_text
-        result = result.replace('{description_mandatory}', _DESCRIPTION_MANDATORY_TEXT)
-        result = result.replace('{description_detailed}', _DESCRIPTION_DETAILED_TEXT)
-        result = result.replace('{description_in_language}', _DESCRIPTION_IN_LANGUAGE_TEXT)
-        result = result.replace('{description_excluded_note}', _DESCRIPTION_EXCLUDED_NOTE_TEXT)
-        result = result.replace('{description_example}', _DESCRIPTION_EXAMPLE_TEXT)
-        result = result.replace('{description_name_split_example}', _DESCRIPTION_NAME_SPLIT_EXAMPLE_TEXT)
-        # Strip the no-description placeholders (they are the inverse)
-        for placeholder in _NO_DESCRIPTION_LINE_PLACEHOLDERS:
-            result = _re_dr.sub(
-                r'^[ \t]*-?[ \t]*'
-                + _re_dr.escape(placeholder)
-                + r'[ \t]*\r?\n?',
-                '',
-                result,
-                flags=_re_dr.MULTILINE,
-            )
-        result = _re_dr.sub(r'\n{3,}', '\n\n', result)
-        return result
-    # Inactive path: strip description line-owners, expand no-description ones.
-    cleaned = prompt_text
-    for placeholder in _DESCRIPTION_LINE_PLACEHOLDERS:
-        cleaned = _re_dr.sub(
-            r'^[ \t]*-?[ \t]*'
-            + _re_dr.escape(placeholder)
-            + r'[ \t]*\r?\n?',
-            '',
-            cleaned,
-            flags=_re_dr.MULTILINE,
-        )
-    for placeholder in _DESCRIPTION_INLINE_PLACEHOLDERS:
-        cleaned = cleaned.replace(placeholder, '')
-    # Expand the no-description placeholders
-    cleaned = cleaned.replace('{example}', _EXAMPLE_TEXT)
-    cleaned = cleaned.replace('{name_split_example}', _NAME_SPLIT_EXAMPLE_TEXT)
-    cleaned = _re_dr.sub(r'\n{3,}', '\n\n', cleaned)
-    return cleaned
+    # Each one is expanded while its conditions hold (Placeholder Text dialog; built in: the description column,
+    # and for the name-split examples an enabled Surnames entry type too, owner 2026-12-13) and removed otherwise:
+    # its whole line, or just itself when it sits inside a sentence.
+    facts = PlaceholderConditionFacts(mode, description=active)
+    defaults = {
+        '{description_mandatory}': _DESCRIPTION_MANDATORY_TEXT,
+        '{description_detailed}': _DESCRIPTION_DETAILED_TEXT,
+        '{description_in_language}': _DESCRIPTION_IN_LANGUAGE_TEXT,
+        '{description_excluded_note}': _DESCRIPTION_EXCLUDED_NOTE_TEXT,
+        '{description_example}': _DESCRIPTION_EXAMPLE_TEXT,
+        '{description_name_split_example}': _DESCRIPTION_NAME_SPLIT_EXAMPLE_TEXT,
+        '{example}': _EXAMPLE_TEXT,
+        '{name_split_example}': _NAME_SPLIT_EXAMPLE_TEXT,
+    }
+    result = prompt_text
+    for placeholder in all_placeholders:
+        if placeholder not in result:
+            continue
+        name = placeholder[1:-1]
+        inline = placeholder in _DESCRIPTION_INLINE_PLACEHOLDERS
+        if placeholder_conditions_met(name, facts):
+            text = placeholder_text(name, defaults[placeholder])
+            result = result.replace(placeholder, text) if inline else _expand_line_placeholder(
+                result, placeholder, text)
+        else:
+            result = result.replace(placeholder, '') if inline else _strip_placeholder_line(result, placeholder)
+    return _re_dr.sub(r'\n{3,}', '\n\n', result)
 
 
 def build_prompt(chapter_text: str) -> tuple:
     """Build the extraction prompt with custom types - returns (system_prompt, user_prompt)"""
-    custom_prompt = os.getenv('GLOSSARY_SYSTEM_PROMPT', '').strip()
-    
-    # Replace {language} placeholder with target language
-    target_language = os.getenv('GLOSSARY_TARGET_LANGUAGE', 'English')
-    if custom_prompt and '{language}' in custom_prompt:
-        custom_prompt = custom_prompt.replace('{language}', target_language)
+    custom_prompt = _prompt_env('GLOSSARY_SYSTEM_PROMPT', '').strip()
+    target_language = _prompt_env('GLOSSARY_TARGET_LANGUAGE', 'English')
 
     # Build entries phrase from enabled custom entry types (manual prompt only)
     custom_types = get_custom_entry_types()
@@ -5207,22 +6076,17 @@ def build_prompt(chapter_text: str) -> tuple:
     entries_str = _entries_phrase(custom_types)
 
     # Build dynamic gender instruction based on which types have has_gender
-    _gender_types = [t for t, cfg in custom_types.items()
-                     if cfg.get('enabled', True) and cfg.get('has_gender', False)]
-    if _gender_types:
-        _gender_labels = ', '.join(_gender_types)
-        _gender_instruction = (
-            f"The gender column applies only to {_gender_labels} entries — determine gender from context clues, leave empty if insufficient.\n"
-            f"For all other entry types, leave gender empty."
-        )
-    else:
-        _gender_instruction = ""
+    _gender_instruction = gender_instruction_text(custom_types)
     
     if not custom_prompt:
         # If no custom prompt, use the canonical default defined at module level.
         # GlossaryManager_GUI.py imports this same constant so there is only
         # one authoritative copy of the default prompt.
         custom_prompt = DEFAULT_GLOSSARY_PROMPT
+
+    # Replace {language} placeholder with target language (after the default is chosen,
+    # so the built-in prompt gets it too)
+    custom_prompt = custom_prompt.replace('{language}', target_language)
 
     # Replace {entries} placeholder now that we have the enabled custom entry types
     custom_prompt = custom_prompt.replace('{entries}', entries_str)
@@ -5240,22 +6104,24 @@ def build_prompt(chapter_text: str) -> tuple:
     # Check if the prompt contains {fields} or {fields1} placeholders
     has_fields = '{fields}' in custom_prompt
     has_fields1 = '{fields1}' in custom_prompt
+    relations_columns = None
     if has_fields or has_fields1:
         # Get enabled types
         enabled_types = [(t, cfg) for t, cfg in custom_types.items() if cfg.get('enabled', True)]
         
         # Get custom fields
-        custom_fields_json = os.getenv('GLOSSARY_CUSTOM_FIELDS', '[]')
+        custom_fields_json = _prompt_env('GLOSSARY_CUSTOM_FIELDS', '[]')
         try:
-            custom_fields = json.loads(custom_fields_json)
+            custom_fields = _extraction_custom_fields(json.loads(custom_fields_json))
         except:
             custom_fields = []
-        
+
         # Build header parts (shared between {fields} and {fields1})
         header_parts = ['type', 'raw_name', 'translated_name', 'gender']
         if custom_fields:
             header_parts.extend(custom_fields)
-        
+        relations_columns = list(header_parts)
+
         # List valid entry types
         type_names = [t[0] for t in enabled_types]
 
@@ -5266,7 +6132,7 @@ def build_prompt(chapter_text: str) -> tuple:
             fields1_spec.append(f"Columns (separated by Unit Separator character \\x1F):\n{_sep_joined}")
             if type_names:
                 fields1_spec.append(f"Entry Types:\n{', '.join(type_names)}")
-            fields1_str = '\\n'.join(fields1_spec)
+            fields1_str = '\n'.join(fields1_spec)
             custom_prompt = custom_prompt.replace('{fields1}', fields1_str)
 
         # {fields} → comma-separated columns (legacy/backward compatible)
@@ -5277,7 +6143,7 @@ def build_prompt(chapter_text: str) -> tuple:
                 fields_spec.append(f"Columns:\n{', '.join(header_parts)}")
                 if type_names:
                     fields_spec.append(f"Entry Types:\n{', '.join(type_names)}")
-                fields_str = '\\n'.join(fields_spec)
+                fields_str = '\n'.join(fields_spec)
             else:
                 # JSON format (fallback for prompts that don't mention CSV)
                 fields_spec = []
@@ -5332,7 +6198,11 @@ def build_prompt(chapter_text: str) -> tuple:
     else:
         # No {fields} or {fields1} placeholder - use the prompt as-is
         system_prompt = custom_prompt
-    
+
+    # Expanded after {fields} so its wording cannot change the CSV/JSON choice above.
+    # The relations column itself comes from {fields} (the relations custom field).
+    system_prompt = _apply_relations_placeholder(system_prompt, columns=relations_columns)
+
     # Remove any {chapter_text} placeholders from system prompt
     system_prompt = system_prompt.replace('{chapter_text}', '')
     system_prompt = system_prompt.replace('{{chapter_text}}', '')
@@ -5526,6 +6396,9 @@ def _dedup_field_count(entry):
       description in their Custom Fields.  This prevents a leaked AI
       description from giving a newer entry an unfair field-count advantage
       over a manually-reviewed older entry.
+    - a ``gender`` that says nothing ("Unknown", "N/A", "-"): otherwise the
+      first "Unknown" copy of a name outweighs every later copy that read the
+      gender, and the glossary keeps no gender for it.
     """
     count = 0
     for k, v in entry.items():
@@ -5533,6 +6406,8 @@ def _dedup_field_count(entry):
         if k_str.startswith("_"):
             continue
         if not _dedup_description_active_cached() and k_str.strip().lower() == 'description':
+            continue
+        if k_str.strip().lower() == 'gender' and not _gender_is_trackable(_normalize_gender_value(v)):
             continue
         if v and str(v).strip():
             count += 1
@@ -5576,12 +6451,60 @@ def _dedup_replacement_entry(existing_entry, new_entry):
     return replacement
 
 
+def _skip_identical_entries(glossary, dedup_log=None):
+    """"Skip identical entries (translated = raw)" (GLOSSARY_SKIP_IDENTICAL_ENTRIES) on a whole glossary: the parser
+    only sees a new response, so this also covers entries saved while the toggle was off. A book title entry stays:
+    a title can stay unchanged."""
+    if os.getenv('GLOSSARY_SKIP_IDENTICAL_ENTRIES', '1') != '1':
+        return glossary
+    kept = []
+    for entry in glossary:
+        raw = str(entry.get('raw_name', '') or '').strip() if isinstance(entry, dict) else ''
+        trans = str(entry.get('translated_name', '') or '').strip() if isinstance(entry, dict) else ''
+        if raw and raw == trans and str(entry.get('type', '') or '').strip().lower() != 'book':
+            if dedup_log is not None:
+                dedup_log.append({"pass": 0, "action": "removed_identical", "kept": "", "dropped": raw,
+                                  "reason": "translated name equals raw name"})
+            continue
+        kept.append(entry)
+    return kept
+
+
+def _filter_cjk_script_entries(glossary, dedup_log=None):
+    """"Filter CJK script entries" (GLOSSARY_CJK_SCRIPT_FILTER) on a whole glossary, with the parser's two rules: the
+    parser only sees a new response, so this also covers entries saved while the toggle was off. A book title entry
+    stays: a title can stay unchanged."""
+    if not _glossary_cjk_filter_active():
+        return glossary
+    cjk_source = _is_cjk_source_detected([str(e.get('raw_name', '') or '') for e in glossary if isinstance(e, dict)])
+    kept = []
+    for entry in glossary:
+        raw = str(entry.get('raw_name', '') or '').strip() if isinstance(entry, dict) else ''
+        trans = str(entry.get('translated_name', '') or '').strip() if isinstance(entry, dict) else ''
+        is_book = isinstance(entry, dict) and str(entry.get('type', '') or '').strip().lower() == 'book'
+        reason = ""
+        if not is_book and trans and _contains_cjk(trans):
+            reason = "CJK in translated name"
+        elif not is_book and raw and cjk_source and not _contains_cjk(raw):
+            reason = "no CJK in raw name"
+        if reason:
+            if dedup_log is not None:
+                dedup_log.append({"pass": 0, "action": "removed_cjk_filter", "kept": "", "dropped": raw,
+                                  "reason": reason})
+            continue
+        kept.append(entry)
+    return kept
+
+
 def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_path=None,
-                           gender_tracker=None):
+                           gender_tracker=None, history_operation=None, history_context="",
+                           history_path=None, chapter=None, description_settings=None):
     """
     Skip entries with duplicate raw names and translated names using 2-pass deduplication.
     
-    Pass 1: Remove entries with similar raw names (fuzzy matching)
+    First, "Skip identical entries" removes entries whose translated name equals their raw name, and
+    "Filter CJK script entries" removes the entries its rules reject.
+    Pass 1: Remove later entries only when raw_name is exactly identical
     Pass 2: Remove entries with identical translated names (exact matching)
     
     Args:
@@ -5590,60 +6513,63 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
         output_dir: Accepted for caller compatibility; no report file is written.
         glossary_path: Optional glossary path used to load its gender tracker.
         gender_tracker: Optional already-loaded tracker data.
-    
+        history_operation / history_context: record this pass in the glossary's diff history
+            (glossary_history.record_dedup, when tracking is on) with that operation and the
+            caller's context ("Glossary extraction - batch 3/12 dedup").
+        history_path: the glossary file whose history gets the pass (default glossary_path; a
+            .json output means the .csv saved beside it, glossary_history.glossary_file_for).
+        chapter: the chapter being deduplicated, when there is one (the Description tracker notes it with the
+            descriptions it keeps).
+        description_settings: the Description tracker settings (a config dict) when the caller does not run with
+            them in os.environ (an editor tool of the Flet app); None = os.environ.
+
     Returns:
         list: Deduplicated entries (when dry_run=False)
         tuple: (original_entries, dedup_log) when dry_run=True
     """
-    # Try to use RapidFuzz for speed, fallback to difflib
-    # Reset the description-active cache so it picks up the current setting
-    global _DEDUP_DESCRIPTION_ACTIVE
-    _DEDUP_DESCRIPTION_ACTIVE = None
-    try:
-        from rapidfuzz import fuzz
-        use_rapidfuzz = True
-    except ImportError:
-        import difflib
-        use_rapidfuzz = False
-    
-    # Get configuration
-    fuzzy_threshold = float(os.getenv('GLOSSARY_FUZZY_THRESHOLD', '0.9'))
-    # GLOSSARY_DEDUPE_TRANSLATIONS: "1" = enable Pass 2 (remove entries with identical translations)
-    #                              : "0" = disable Pass 2 (only remove entries with similar raw names)
-    dedupe_translations = os.getenv('GLOSSARY_DEDUPE_TRANSLATIONS', '1') == '1'
-    
+    fuzzy_threshold = 0.90
+    use_rapidfuzz = False
+    dedupe_translations = os.getenv("GLOSSARY_DEDUPE_TRANSLATIONS", "1") == "1"
+
     # Structured dedup log — records all decisions for auditing
     dedup_log = []
     
     original_count = len(glossary)
     print(f"[Dedup] Starting 2-pass deduplication with {original_count} entries...")
     
-    # Show which algorithm mode is configured
-    algo_mode = os.getenv('GLOSSARY_DUPLICATE_ALGORITHM', 'auto')
-    use_advanced = os.getenv('GLOSSARY_USE_ADVANCED_DETECTION', '1') == '1'
-    if use_advanced:
-        print(f"[Dedup] Algorithm Mode: {algo_mode.upper()} (Multi-algorithm detection enabled)")
-    else:
-        print(f"[Dedup] Algorithm Mode: BASIC (Advanced detection disabled)")
-    
-    # Show which method we're using
-    if use_rapidfuzz:
-        print(f"[Dedup] Using RapidFuzz (C++ speed) with threshold {fuzzy_threshold:.2f}")
-    else:
-        print(f"[Dedup] Using difflib (fallback) with threshold {fuzzy_threshold:.2f}")
-    
+    print("[Dedup] Pass 1 matching: exact raw_name equality only")
+
     if dedupe_translations:
         print(f"[Dedup] Pass 2 (translated name deduplication): ENABLED")
     else:
         print(f"[Dedup] Pass 2 (translated name deduplication): DISABLED")
     
+    source_entries = glossary
+    history_before = None
+    if history_operation and not dry_run:
+        try:
+            import glossary_history
+            history_path = glossary_history.glossary_file_for(history_path or glossary_path)
+            history_before = glossary_history.dedup_snapshot(history_path, glossary)
+        except Exception:
+            history_before = None
+    description_before = _description_tracker_snapshot(glossary, dry_run, history_path or glossary_path,
+                                                       description_settings)
+    glossary = _skip_identical_entries(glossary, dedup_log)
+    if len(glossary) != original_count:
+        print(f"[Dedup] ⏭️ Skip identical entries: {original_count - len(glossary)} removed (translated = raw)")
+    before_cjk_filter = len(glossary)
+    glossary = _filter_cjk_script_entries(glossary, dedup_log)
+    if len(glossary) != before_cjk_filter:
+        print(f"[Dedup] 🚫 CJK Filter: {before_cjk_filter - len(glossary)} removed")
+
     # PASS 1: Raw name deduplication
     print(f"[Dedup] 🔄 PASS 1: Raw name deduplication...")
     pass1_stats = {"missing_raw_name_count": 0}
     pass1_results = _skip_raw_name_duplicates(
         glossary, fuzzy_threshold, use_rapidfuzz, dedup_log, pass1_stats
     )
-    pass1_removed = original_count - len(pass1_results)
+    pass1_removed = len(glossary) - len(pass1_results)
     missing_raw_name_count = int(pass1_stats.get("missing_raw_name_count", 0) or 0)
     pass1_duplicates_removed = max(0, pass1_removed - missing_raw_name_count)
     if missing_raw_name_count:
@@ -5675,9 +6601,47 @@ def skip_duplicate_entries(glossary, dry_run=False, output_dir=None, glossary_pa
     print(f"[Dedup] ✨ Deduplication complete: {total_removed} total duplicates removed, {len(final_results)} unique entries kept")
     
     if dry_run:
-        return glossary, dedup_log
-    
+        return source_entries, dedup_log
+
+    if history_before is not None:
+        import glossary_history
+        glossary_history.record_dedup(history_path, history_before, final_results,
+                                      operation=history_operation, context=history_context)
+    if description_before is not None:
+        _record_dedup_descriptions(history_path or glossary_path, description_before, final_results, dedup_log,
+                                   chapter=chapter, settings=description_settings)
     return final_results
+
+
+def _description_tracker_snapshot(glossary, dry_run, glossary_path, settings=None):
+    """Copies of the entries a deduplication starts from, when the Description tracker is on (``settings``, else
+    os.environ) and the glossary file is known (None otherwise): what :func:`_record_dedup_descriptions` compares
+    the result with."""
+    if dry_run or not glossary_path:
+        return None
+    try:
+        import description_tracking
+        if not description_tracking.tracking_enabled(settings):
+            return None
+    except Exception:
+        return None
+    return [dict(entry) for entry in glossary or () if isinstance(entry, dict)]
+
+
+def _record_dedup_descriptions(glossary_path, before, after, dedup_log, chapter=None, settings=None):
+    """Keep the descriptions a deduplication dropped in the glossary's Description tracker (with ``chapter`` when
+    the caller knows it; ``settings``: the tracker settings, None = os.environ)."""
+    try:
+        import description_tracking
+        import glossary_history
+        kept = description_tracking.record_replaced(
+            glossary_history.glossary_file_for(glossary_path), before, after, source='dedup',
+            dedup_log=dedup_log, entry_types=get_custom_entry_types(), chapter=chapter,
+            settings=dict(settings) if isinstance(settings, dict) else None)
+        if kept:
+            print(f"[Dedup] 📝 Description tracker: kept {kept} earlier description(s)")
+    except Exception as exc:
+        print(f"[Dedup] ⚠️ Description tracker not updated: {exc}")
 
 
 def _skip_raw_name_duplicates(glossary, fuzzy_threshold, use_rapidfuzz, dedup_log=None, stats=None):
@@ -5691,159 +6655,9 @@ def _skip_raw_name_duplicates(glossary, fuzzy_threshold, use_rapidfuzz, dedup_lo
     return _skip_raw_name_duplicates_serial(glossary, fuzzy_threshold, use_rapidfuzz, dedup_log, stats)
 
 
-def _skip_raw_name_duplicates_matrix(glossary, fuzzy_threshold):
-    """Ultra-fast matrix-based deduplication for large datasets.
-    
-    Uses config-driven similarity scoring and compares entries within
-    adjacent length buckets to avoid missing near-boundary pairs.
-    """
-    from duplicate_detection_config import calculate_similarity_with_config, get_duplicate_detection_config
-    config = get_duplicate_detection_config()
-    
-    print(f"[Dedup] Using matrix-based deduplication (optimized for {len(glossary)} entries)")
-    
-    # Pre-process all entries with Unicode normalization
-    processed = []
-    for entry in glossary:
-        raw_name = entry.get('raw_name', '')
-        if raw_name:
-            cleaned_name = unicodedata.normalize('NFC', remove_honorifics(raw_name))
-            processed.append((entry, raw_name, cleaned_name))
-    
-    if not processed:
-        return []
-    
-    # Extract just the cleaned names for comparison
-    cleaned_names = [cleaned.lower() for _, _, cleaned in processed]
-    
-    print(f"[Dedup] Building similarity groups...")
-    
-    # Group by length bucket for faster comparison (only compare similar lengths)
-    length_buckets = {}
-    for idx, (entry, raw, cleaned) in enumerate(processed):
-        length = len(cleaned)
-        bucket = length // 3  # Group by length/3 (e.g., 6-8 chars in same bucket)
-        if bucket not in length_buckets:
-            length_buckets[bucket] = []
-        length_buckets[bucket].append(idx)
-    
-    # Track duplicates
-    is_duplicate = [False] * len(processed)
-    duplicate_of = [None] * len(processed)  # Index of the entry this is a duplicate of
-    
-    total_comparisons = 0
-    
-    # Build unique bucket pairs to compare: each bucket with itself AND adjacent buckets (±1).
-    # This catches near-boundary misses (e.g., 11-char vs 12-char names in different buckets).
-    sorted_buckets = sorted(length_buckets.keys())
-    bucket_pairs_done = set()
-    
-    for bucket in sorted_buckets:
-        for neighbor in (bucket, bucket + 1):
-            if neighbor not in length_buckets:
-                continue
-            pair_key = (min(bucket, neighbor), max(bucket, neighbor))
-            if pair_key in bucket_pairs_done:
-                continue
-            bucket_pairs_done.add(pair_key)
-            
-            indices_a = length_buckets[bucket]
-            indices_b = length_buckets[neighbor]
-            
-            if bucket == neighbor:
-                # Intra-bucket: compare all pairs within same bucket
-                for i, idx1 in enumerate(indices_a):
-                    if is_duplicate[idx1]:
-                        continue
-                    for j in range(i + 1, len(indices_a)):
-                        idx2 = indices_a[j]
-                        if is_duplicate[idx2]:
-                            continue
-                        
-                        compare_config = config
-                        if _partial_ratio_gender_only() and not (
-                            _entry_type_has_active_gender(processed[idx1][0])
-                            and _entry_type_has_active_gender(processed[idx2][0])
-                        ):
-                            compare_config = dict(config)
-                            compare_config["algorithms"] = [a for a in config.get("algorithms", []) if a != "partial"]
-                        score = calculate_similarity_with_config(
-                            cleaned_names[idx1], cleaned_names[idx2], compare_config
-                        )
-                        total_comparisons += 1
-                        
-                        if score >= fuzzy_threshold:
-                            is_duplicate[idx2] = True
-                            duplicate_of[idx2] = idx1
-            else:
-                # Cross-bucket: compare entries from adjacent buckets
-                for idx1 in indices_a:
-                    if is_duplicate[idx1]:
-                        continue
-                    for idx2 in indices_b:
-                        if is_duplicate[idx2]:
-                            continue
-                        
-                        compare_config = config
-                        if _partial_ratio_gender_only() and not (
-                            _entry_type_has_active_gender(processed[idx1][0])
-                            and _entry_type_has_active_gender(processed[idx2][0])
-                        ):
-                            compare_config = dict(config)
-                            compare_config["algorithms"] = [a for a in config.get("algorithms", []) if a != "partial"]
-                        score = calculate_similarity_with_config(
-                            cleaned_names[idx1], cleaned_names[idx2], compare_config
-                        )
-                        total_comparisons += 1
-                        
-                        if score >= fuzzy_threshold:
-                            # Mark the later entry as duplicate
-                            if idx2 > idx1:
-                                is_duplicate[idx2] = True
-                                duplicate_of[idx2] = idx1
-                            else:
-                                is_duplicate[idx1] = True
-                                duplicate_of[idx1] = idx2
-        
-        if total_comparisons % 1000 == 0 and total_comparisons > 0:
-            print(f"[Dedup] Processed {total_comparisons} comparisons...")
-    
-    print(f"[Dedup] Completed {total_comparisons} comparisons (reduced from {len(processed) * (len(processed)-1) // 2})")
-    
-    # Build deduplicated list with the same preference rules as the serial path.
-    deduplicated = []
-    raw_name_to_idx = {}
-    skipped_count = 0
-    replaced_count = 0
-    
-    for idx, (entry, raw_name, cleaned_name) in enumerate(processed):
-        if is_duplicate[idx]:
-            original_idx = duplicate_of[idx]
-            original_raw = processed[original_idx][1]
-            
-            # Check whether the duplicate should replace the original.
-            existing_idx = raw_name_to_idx.get(original_raw)
-            if existing_idx is not None:
-                existing_entry = deduplicated[existing_idx]
-                current_score = _dedup_preference_score(entry)
-                existing_score = _dedup_preference_score(existing_entry)
-                
-                if current_score > existing_score:
-                    replacement_entry = _dedup_replacement_entry(existing_entry, entry)
-                    replacement_raw = replacement_entry.get('raw_name', raw_name)
-                    deduplicated[existing_idx] = replacement_entry
-                    raw_name_to_idx[replacement_raw] = existing_idx
-                    if original_raw in raw_name_to_idx and original_raw != replacement_raw:
-                        del raw_name_to_idx[original_raw]
-                    replaced_count += 1
-                    
-            skipped_count += 1
-        else:
-            raw_name_to_idx[raw_name] = len(deduplicated)
-            deduplicated.append(entry)
-    
-    print(f"[Dedup] ✅ Matrix deduplication complete: {skipped_count} duplicates removed ({replaced_count} replaced), {len(deduplicated)} remaining")
-    return deduplicated
+def _skip_raw_name_duplicates_matrix(glossary, fuzzy_threshold=None):
+    """Compatibility path: Pass 1 is exact raw-name matching in every algorithm mode."""
+    return _skip_raw_name_duplicates_serial(glossary, fuzzy_threshold, False)
 
 def _parse_token_efficient_glossary(text: str) -> List[Dict]:
     """
@@ -5891,23 +6705,7 @@ def _parse_token_efficient_glossary(text: str) -> List[Dict]:
         body = line[2:].strip()
         custom_values = {}
 
-        def _split_head_desc(text):
-            paren_depth = 0
-            bracket_depth = 0
-            for idx, ch in enumerate(text):
-                if ch == '(' and bracket_depth == 0:
-                    paren_depth += 1
-                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                    paren_depth -= 1
-                elif ch == '[' and paren_depth == 0:
-                    bracket_depth += 1
-                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                    bracket_depth -= 1
-                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                    return text[:idx].rstrip(), text[idx + 1:].strip()
-            return text, ""
-
-        head, desc = _split_head_desc(body)
+        head, desc = split_head_desc(body)
 
         def _pull_custom_tails(text):
             while True:
@@ -6077,10 +6875,31 @@ def _dedupe_worker(item, all_items, fuzzy_threshold, use_rapidfuzz):
     return (entry, raw_name, cleaned_name, is_dup, best_score, best_match)
 
 
+def _raw_names_are_chinese(raw_names):
+    """True unless kana make up a real share of the names: names in kanji are told from Chinese ones by the rest
+    of the glossary."""
+    return not _has_japanese_prose("".join(str(name) for name in raw_names))
+
+
+def _extends_short_chinese_name(name_a, name_b):
+    """True when one of two names in Chinese characters is the other plus more characters and the shorter one has
+    at most two: 乔治 (George) and 乔治娜 (Georgina) are two people, however high the similarity of such short
+    names."""
+    short, long = sorted((name_a, name_b), key=len)
+    return (
+        0 < len(short) <= 2 and len(short) < len(long) and short in long
+        and all(script_of(ch) == HAN for ch in long)
+    )
+
+
 def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, use_rapidfuzz, current_entry=None,
                                 _config=None, _partial_gender_only=None, _config_no_partial=None,
-                                _seen_lower_names=None):
+                                _seen_lower_names=None, _chinese=None):
     """Find the best duplicate match using multi-algorithm fuzzy matching.
+
+    Two very short Chinese names of which one only extends the other (_extends_short_chinese_name)
+    never match. ``_chinese``: the glossary's names are Chinese (_raw_names_are_chinese; None = decide
+    from ``seen_raw_names``).
     
     Performance: when RapidFuzz is available, uses C++ batch comparison
     (process.extract) as a pre-filter, reducing full multi-algorithm
@@ -6090,6 +6909,14 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
         return (False, 0.0, None)
     
     name_lower = cleaned_name.lower()
+
+    def kept_apart(seen_clean):
+        nonlocal _chinese
+        if _chinese is False or not _extends_short_chinese_name(cleaned_name, seen_clean):
+            return False
+        if _chinese is None:
+            _chinese = _raw_names_are_chinese([cleaned_name] + [item[1] for item in seen_raw_names])
+        return _chinese
     
     # Use advanced multi-algorithm detection if configured
     use_advanced = os.getenv('GLOSSARY_USE_ADVANCED_DETECTION', '1') == '1'
@@ -6144,6 +6971,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
                 for idx in candidate_indices:
                     seen_item = seen_raw_names[idx]
                     seen_clean = seen_item[0]
+                    if kept_apart(seen_clean):
+                        continue
                     seen_original = seen_item[1]
                     seen_entry = seen_item[2] if len(seen_item) > 2 else None
                     
@@ -6163,6 +6992,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
             # ── Small list fallback: Python loop is acceptable for ≤10 items ──
             for seen_item in seen_raw_names:
                 seen_clean = seen_item[0]
+                if kept_apart(seen_clean):
+                    continue
                 seen_original = seen_item[1]
                 seen_entry = seen_item[2] if len(seen_item) > 2 else None
                 compare_config = config
@@ -6205,12 +7036,14 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
                 score_cutoff=fuzzy_threshold * 100
             )
             
-            if result:
-                matched_name, score, idx = result
+            if not result:
+                return (False, 0.0, None)
+            matched_name, score, idx = result
+            if not kept_apart(seen_raw_names[idx][0]):
                 best_score = score / 100.0
                 best_match = seen_raw_names[idx][1]  # Get original name
                 return (True, best_score, best_match)
-            return (False, 0.0, None)
+            # the best name is kept apart: look through the others below
         
         # For smaller lists, use simple loop (less overhead)
         best_score = 0.0
@@ -6218,6 +7051,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
         
         for seen_item in seen_raw_names:
             seen_clean = seen_item[0]
+            if kept_apart(seen_clean):
+                continue
             seen_original = seen_item[1]
             score = fuzz.ratio(name_lower, seen_clean.lower()) / 100.0
             if score >= fuzzy_threshold and score > best_score:
@@ -6234,6 +7069,8 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
         
         for seen_item in seen_raw_names:
             seen_clean = seen_item[0]
+            if kept_apart(seen_clean):
+                continue
             seen_original = seen_item[1]
             score = difflib.SequenceMatcher(None, name_lower, seen_clean.lower()).ratio()
             if score >= fuzzy_threshold and score > best_score:
@@ -6243,212 +7080,34 @@ def _find_best_duplicate_match(cleaned_name, seen_raw_names, fuzzy_threshold, us
         return (best_score >= fuzzy_threshold, best_score, best_match)
 
 
-def _skip_raw_name_duplicates_serial(glossary, fuzzy_threshold, use_rapidfuzz, dedup_log=None, stats=None):
-    """Serial version of Pass 1: raw name fuzzy deduplication.
-    
-    Fixes:
-    - Stale seen_raw_names: when replacing an entry, update the seen list so
-      future fuzzy comparisons use the current cleaned name.
-    - Unicode normalization: NFC-normalizes cleaned names before comparison.
-    - Structured logging: appends decisions to dedup_log list.
-    """
-    if use_rapidfuzz:
-        from rapidfuzz import fuzz
-    else:
-        import difflib
-    
-    seen_raw_names = []  # List of (cleaned_name, original_raw_name) tuples
-    seen_lower_names = []  # Pre-lowered names for C++ batch comparison
-    raw_name_to_indices = {}  # raw_name -> list of indices in deduplicated
-    # Reverse map: for a given index in deduplicated, which index in seen_raw_names?
-    dedup_idx_to_seen_idx = {}
+def _skip_raw_name_duplicates_serial(glossary, fuzzy_threshold=None, use_rapidfuzz=None,
+                                dedup_log=None, stats=None):
+    """Pass 1: drop later rows only when raw_name is exactly identical."""
+    seen_raw_names = set()
     deduplicated = []
-    skipped_count = 0
-    
-    # ── Cache configuration once before the hot loop ──
-    # Avoids millions of os.getenv / dict construction calls inside _find_best_duplicate_match
-    _cached_config = None
-    _cached_config_no_partial = None
-    _cached_partial_gender_only = None
-    try:
-        from duplicate_detection_config import get_duplicate_detection_config
-        _cached_config = get_duplicate_detection_config()
-        _cached_config_no_partial = dict(_cached_config)
-        _cached_config_no_partial["algorithms"] = [
-            a for a in _cached_config.get("algorithms", []) if a != "partial"
-        ]
-        _cached_partial_gender_only = _partial_ratio_gender_only()
-    except ImportError:
-        pass
-    _cached_alias_enabled = _alias_aware_name_matching_enabled()
-    
     for entry in glossary:
-        # Get raw_name and clean it
-        raw_name = entry.get('raw_name', '')
-        if not raw_name:
-            if stats is not None:
-                stats["missing_raw_name_count"] = stats.get("missing_raw_name_count", 0) + 1
-            continue
-            
-        # Remove honorifics + NFC normalize for comparison (unless disabled)
-        cleaned_name = unicodedata.normalize('NFC', remove_honorifics(raw_name))
-        
-        exact_indices = raw_name_to_indices.get(raw_name, [])
-        if exact_indices:
-            same_gender_idx = None
-            variant_idx = None
-            current_gender = _entry_gender(entry)
-            for candidate_idx in exact_indices:
-                candidate = deduplicated[candidate_idx]
-                if _entry_gender(candidate) == current_gender:
-                    same_gender_idx = candidate_idx
-                    break
-                if _is_exact_raw_gender_variant(candidate, entry):
-                    variant_idx = candidate_idx
-
-            if same_gender_idx is None and variant_idx is not None:
-                _align_gender_variant_translation(deduplicated[variant_idx], entry)
-                deduplicated.append(entry)
-                raw_name_to_indices.setdefault(raw_name, []).append(len(deduplicated) - 1)
-                if dedup_log is not None:
-                    dedup_log.append({
-                        "pass": 1,
-                        "action": "kept_gender_variant",
-                        "kept": raw_name,
-                        "gender": current_gender,
-                        "reason": "exact raw_name match with different gender",
-                    })
-                continue
-
-            existing_index = same_gender_idx if same_gender_idx is not None else exact_indices[0]
-            existing_entry = deduplicated[existing_index]
-            current_score = _dedup_preference_score(entry)
-            existing_score = _dedup_preference_score(existing_entry)
-            if current_score > existing_score:
-                deduplicated[existing_index] = _dedup_replacement_entry(existing_entry, entry)
-                skipped_count += 1
-                if dedup_log is not None:
-                    dedup_log.append({
-                        "pass": 1, "action": "replaced",
-                        "kept": raw_name, "dropped": raw_name,
-                        "score": 1.0,
-                        "reason": _dedup_preference_reason(current_score, existing_score)
-                    })
-            else:
-                skipped_count += 1
-                if dedup_log is not None:
-                    dedup_log.append({
-                        "pass": 1, "action": "dropped",
-                        "kept": raw_name, "dropped": raw_name,
-                        "score": 1.0,
-                        "reason": "exact raw duplicate"
-                    })
-            continue
-
-        # Check for fuzzy matches with seen names
-        alias_matched = False
-        if _cached_alias_enabled and _alias_entry_allowed(entry):
-            for existing_idx, existing_entry in enumerate(deduplicated):
-                if not _alias_entry_allowed(existing_entry):
-                    continue
-                if _align_alias_variant_translation(existing_entry, entry):
-                    alias_matched = True
-                    if dedup_log is not None:
-                        dedup_log.append({
-                            "pass": 1,
-                            "action": "kept_alias_variant",
-                            "kept": entry.get("raw_name", ""),
-                            "matched": existing_entry.get("raw_name", ""),
-                            "reason": "alias-aware raw-name containment",
-                        })
-                    break
-            if alias_matched:
-                seen_idx = len(seen_raw_names)
-                seen_raw_names.append((cleaned_name, raw_name, entry))
-                seen_lower_names.append(cleaned_name.lower())
-                dedup_idx = len(deduplicated)
-                raw_name_to_indices.setdefault(raw_name, []).append(dedup_idx)
-                dedup_idx_to_seen_idx[dedup_idx] = seen_idx
-                deduplicated.append(entry)
-                continue
-
-        is_duplicate, best_score, best_match = _find_best_duplicate_match(
-            cleaned_name, seen_raw_names, fuzzy_threshold, use_rapidfuzz, entry,
-            _config=_cached_config, _partial_gender_only=_cached_partial_gender_only,
-            _config_no_partial=_cached_config_no_partial, _seen_lower_names=seen_lower_names
-        )
-        
-        if is_duplicate:
-            # Use O(1) dictionary lookup
-            best_indices = raw_name_to_indices.get(best_match, [])
-            existing_index = best_indices[0] if best_indices else None
-            
-            if existing_index is not None:
-                existing_entry = deduplicated[existing_index]
-                current_score = _dedup_preference_score(entry)
-                existing_score = _dedup_preference_score(existing_entry)
-                
-                # Replace only when the current entry is preferred by active dedup rules.
-                if current_score > existing_score:
-                    # Replace existing entry in deduplicated list
-                    replacement_entry = _dedup_replacement_entry(existing_entry, entry)
-                    replacement_raw = replacement_entry.get('raw_name', raw_name)
-                    replacement_cleaned = unicodedata.normalize('NFC', remove_honorifics(replacement_raw))
-                    deduplicated[existing_index] = replacement_entry
-                    if replacement_raw != best_match:
-                        raw_name_to_indices[replacement_raw] = [existing_index]
-                        del raw_name_to_indices[best_match]
-                    elif replacement_raw not in raw_name_to_indices:
-                        raw_name_to_indices[replacement_raw] = [existing_index]
-                    # FIX: Update seen_raw_names at the correct index so future
-                    # fuzzy comparisons use the kept entry's cleaned name / raw name.
-                    seen_idx = dedup_idx_to_seen_idx.get(existing_index)
-                    if seen_idx is not None:
-                        seen_raw_names[seen_idx] = (replacement_cleaned, replacement_raw, replacement_entry)
-                        seen_lower_names[seen_idx] = replacement_cleaned.lower()
-                    skipped_count += 1
-                    if skipped_count <= 10:
-                        unit = _dedup_preference_label()
-                        print(f"[Skip] Pass 1: Merging fields from {raw_name} ({current_score} {unit}) into {replacement_raw} ({existing_score} {unit}) - {best_score*100:.1f}% match, preserving original names")
-                    if dedup_log is not None:
-                        dedup_log.append({
-                            "pass": 1, "action": "replaced",
-                            "kept": replacement_raw, "dropped": raw_name,
-                            "score": round(best_score, 4),
-                            "reason": _dedup_preference_reason(current_score, existing_score)
-                        })
-                else:
-                    # Keep existing entry
-                    skipped_count += 1
-                    if dedup_log is not None:
-                        dedup_log.append({
-                            "pass": 1, "action": "dropped",
-                            "kept": best_match, "dropped": raw_name,
-                            "score": round(best_score, 4),
-                            "reason": "duplicate"
-                        })
-            else:
-                # Fallback if we can't find the existing entry in the index
-                skipped_count += 1
-                if dedup_log is not None:
-                    dedup_log.append({
-                        "pass": 1, "action": "dropped",
-                        "kept": best_match or "?", "dropped": raw_name,
-                        "score": round(best_score, 4),
-                        "reason": "duplicate (index miss)"
-                    })
-        else:
-            # Add to seen list and keep the entry
-            seen_idx = len(seen_raw_names)
-            seen_raw_names.append((cleaned_name, raw_name, entry))
-            seen_lower_names.append(cleaned_name.lower())
-            dedup_idx = len(deduplicated)
-            raw_name_to_indices.setdefault(raw_name, []).append(dedup_idx)
-            dedup_idx_to_seen_idx[dedup_idx] = seen_idx
+        if not isinstance(entry, dict):
             deduplicated.append(entry)
-    
+            continue
+        raw_name = entry.get("raw_name", "")
+        # Missing or non-string names are not duplicates; preserve them unchanged.
+        if not isinstance(raw_name, str) or raw_name == "":
+            deduplicated.append(entry)
+            continue
+        if raw_name in seen_raw_names:
+            if dedup_log is not None:
+                dedup_log.append({
+                    "pass": 1,
+                    "action": "dropped",
+                    "kept": raw_name,
+                    "dropped": raw_name,
+                    "score": 1.0,
+                    "reason": "exact raw_name duplicate",
+                })
+            continue
+        seen_raw_names.add(raw_name)
+        deduplicated.append(entry)
     return deduplicated
-
 
 def _skip_translated_name_duplicates(glossary, dedup_log=None):
     """Pass 2: Remove entries with identical translated names (optimized with indexing)"""
@@ -6506,7 +7165,7 @@ def _skip_translated_name_duplicates(glossary, dedup_log=None):
                 if dedup_log is not None:
                     dedup_log.append({
                         "pass": 2, "action": "replaced",
-                        "kept": replacement_raw, "dropped": raw_name,
+                        "kept": replacement_raw, "dropped": raw_name, "replaced": existing_raw,
                         "translation": replacement_translated,
                         "reason": _dedup_preference_reason(current_score, existing_score)
                     })
@@ -6769,7 +7428,7 @@ def process_single_chapter_api_call(idx: int, chap: str, msgs: List[Dict],
     # Thread-safe payload directory
     thread_name = threading.current_thread().name
     thread_id = threading.current_thread().ident
-    thread_dir = os.path.join("Payloads", "glossary", f"{thread_name}_{thread_id}")
+    thread_dir = os.path.join(instance_payloads_dir("Payloads"), "glossary", f"{thread_name}_{thread_id}")
     try:
         os.makedirs(thread_dir, exist_ok=True)
     except (PermissionError, OSError):
@@ -7080,9 +7739,14 @@ def process_merged_group_api_call(merge_group: list, msgs_builder_fn,
                                    client, temp: float, mtoks: int,
                                    stop_check_fn, chunk_timeout: int = None,
                                    before_send_callback=None,
-                                   chapter_num_map=None) -> Dict:
+                                   chapter_num_map=None,
+                                   single_chapter_fn=None) -> Dict:
     """
     Process a merged group of chapters in a single API call.
+
+    ``single_chapter_fn(idx, chap, chapter_num)``: how a group of one chapter is sent (batch mode passes
+    :func:`process_single_chapter_with_split`, so a chapter too large to merge is split by the chunk
+    budget like an unmerged one instead of going out whole).
     
     Args:
         merge_group: List of (idx, chap) tuples
@@ -7105,11 +7769,14 @@ def process_merged_group_api_call(merge_group: list, msgs_builder_fn,
     if len(merge_group) == 1:
         # Single chapter, use normal processing
         idx, chap = merge_group[0]
+        chapter_num = (chapter_num_map or {}).get(idx, _glossary_chapter_actual_num(idx))
+        if single_chapter_fn is not None:
+            return {'results': [single_chapter_fn(idx, chap, chapter_num)], 'merged_indices': []}
         system_prompt, user_prompt = msgs_builder_fn(chap)
         msgs = [{"role": "system", "content": system_prompt}] + assistant_prefill_msgs + [{"role": "user", "content": user_prompt}]
         result = process_single_chapter_api_call(
             idx, chap, msgs, client, temp, mtoks, stop_check_fn, chunk_timeout,
-            chapter_num=(chapter_num_map or {}).get(idx, _glossary_chapter_actual_num(idx)),
+            chapter_num=chapter_num,
             before_send_callback=before_send_callback,
         )
         return {'results': [result], 'merged_indices': []}
@@ -7137,7 +7804,7 @@ def process_merged_group_api_call(merge_group: list, msgs_builder_fn,
     # Thread-safe payload directory
     thread_name = threading.current_thread().name
     thread_id = threading.current_thread().ident
-    thread_dir = os.path.join("Payloads", "glossary", f"{thread_name}_{thread_id}")
+    thread_dir = os.path.join(instance_payloads_dir("Payloads"), "glossary", f"{thread_name}_{thread_id}")
     try:
         os.makedirs(thread_dir, exist_ok=True)
     except (PermissionError, OSError):
@@ -7595,14 +8262,54 @@ def _minimal_pass_environment():
     Neither is a real reason to skip: the user asked for this pass explicitly.
     Both are overridden for the duration and restored afterwards.
     """
-    return _environment_overrides({
+    overrides = {
         "ENABLE_AUTO_GLOSSARY": "1",
         # Removed, not blanked: save_glossary checks os.path.exists on it.
         "MANUAL_GLOSSARY": None,
-    })
+    }
+    if relations_tracking.tracking_enabled() and not relations_tracking.minimal_tracking_enabled():
+        # Minimal's "Include Relations Column" is off: the extra pass only finds names.
+        # The relations field leaves the custom fields too, or the pass (tracker off)
+        # would ask for it and save it as an ordinary column. With that toggle on the
+        # pass asks for relations exactly as standalone Minimal does.
+        overrides[relations_tracking.ENV_ENABLE] = "0"
+        try:
+            fields = json.loads(os.environ.get("GLOSSARY_CUSTOM_FIELDS") or "[]")
+        except Exception:
+            fields = None
+        if isinstance(fields, list):
+            kept = relations_tracking.persisted_custom_fields(fields)
+            if kept != fields:
+                overrides["GLOSSARY_CUSTOM_FIELDS"] = json.dumps(kept)
+    return _environment_overrides(overrides)
 
 
-def _run_minimal_glossary_pass(chapters, glossary_dir, check_stop=None, context=None):
+def _minimal_pass_chapters(chapters, chapter_refs=None):
+    """The chapter dicts save_glossary is given.
+
+    save_glossary reads chapter["body"]; plain text is wrapped. ``chapter_refs(index,
+    chapter)`` gives ``(chapter_index, chapter_num, chapter_file)``, the refs the book's
+    own requests date relations with; GlossaryManager._record_minimal_relations reads
+    them back from chapter_index / actual_chapter_num / original_basename.
+    """
+    result = []
+    for index, chapter in enumerate(chapters or []):
+        item = dict(chapter) if isinstance(chapter, dict) else {"body": chapter}
+        refs = chapter_refs(index, chapter) if callable(chapter_refs) else None
+        if refs:
+            ref_index, ref_num, ref_file = refs
+            if ref_index is not None:
+                item["chapter_index"] = ref_index
+            if ref_num not in (None, ""):
+                item["actual_chapter_num"] = ref_num
+            if ref_file:
+                item["original_basename"] = ref_file
+        result.append(item)
+    return result
+
+
+def _run_minimal_glossary_pass(chapters, glossary_dir, check_stop=None, context=None,
+                               output_file=None, chapter_refs=None):
     """Run the Minimal extractor first and return its entries.
 
     Minimal (GlossaryManager.save_glossary) is pattern/frequency based, so it
@@ -7610,6 +8317,10 @@ def _run_minimal_glossary_pass(chapters, glossary_dir, check_stop=None, context=
     per-chapter extraction. Its results are merged into the Balanced/Full
     glossary rather than kept in a separate file, which is why the pass is run
     inside a subfolder of the same book glossary directory.
+
+    With Minimal's "Include Relations Column" on, the relations it returns are
+    recorded in the book's tracker (the one beside ``output_file``), dated by
+    ``chapter_refs`` (see _minimal_pass_chapters).
 
     Returns a list of entry dicts, or [] when the pass produced nothing. Never
     raises: a failed extra pass must not take down the main extraction.
@@ -7632,13 +8343,9 @@ def _run_minimal_glossary_pass(chapters, glossary_dir, check_stop=None, context=
         _record_minimal_pass_progress("failed", context=context, error=str(e)[:200])
         return []
 
-    # save_glossary() consumes chapter dicts and reads chapter["body"]; this
-    # module carries chapters as plain extracted text, so wrap them. `body` is
-    # the only field it touches, and clean_html() leaves tag-free text alone.
-    minimal_chapters = [
-        {"body": text} if not isinstance(text, dict) else text
-        for text in chapters
-    ]
+    minimal_chapters = _minimal_pass_chapters(chapters, chapter_refs)
+    # The pass's relations go to the book's tracker, not minimal_pass/.
+    save_kwargs = {"relations_output": output_file} if output_file else {}
 
     try:
         if callable(check_stop) and check_stop():
@@ -7654,9 +8361,16 @@ def _run_minimal_glossary_pass(chapters, glossary_dir, check_stop=None, context=
         if callable(set_hook):
             set_hook(_stamp_minimal_pass_request_model)
         run_started = time.time()
+        # The pass's dedup passes go into the book glossary's diff history, not minimal_pass/'s.
+        import glossary_history
+        history_target = getattr(GlossaryManager, "dedup_history_target", None)
+        history_scope = (
+            history_target(glossary_history.glossary_file_for(output_file), "dedup_minimal",
+                           "Minimal glossary pass")
+            if output_file and callable(history_target) else contextlib.nullcontext())
         try:
-            with _minimal_pass_environment():
-                GlossaryManager.save_glossary(pass_dir, minimal_chapters, "")
+            with _minimal_pass_environment(), history_scope:
+                GlossaryManager.save_glossary(pass_dir, minimal_chapters, "", **save_kwargs)
         finally:
             if callable(set_hook):
                 set_hook(None)
@@ -7738,13 +8452,15 @@ def _run_minimal_glossary_pass(chapters, glossary_dir, check_stop=None, context=
 
 def seed_glossary_with_minimal_pass(
     chapters, glossary_dir, output_file, existing=None, check_stop=None,
-    context=None,
+    context=None, chapter_refs=None,
 ):
     """Run the Minimal pass and merge its entries into an existing glossary.
 
     Shared by every mode that can seed a glossary this way: Balanced/Full and
     the standalone Extract Glossary button both go through main(), while
     Single Pass extracts during translation and calls this directly.
+    ``chapter_refs(index, chapter)`` gives ``(chapter_index, chapter_num,
+    chapter_file)`` for the pass's relations (see _minimal_pass_chapters).
 
     Returns the merged entry list, or None when nothing was seeded (toggle
     off, the pass already ran for this book, or it produced no entries).
@@ -7764,15 +8480,26 @@ def seed_glossary_with_minimal_pass(
     existing = [e for e in (existing or []) if isinstance(e, dict)]
 
     entries = _run_minimal_glossary_pass(
-        chapters, glossary_dir, check_stop=check_stop, context=context
+        chapters, glossary_dir, check_stop=check_stop, context=context,
+        output_file=output_file, chapter_refs=chapter_refs,
     )
+    stopped = _minimal_pass_was_stopped(check_stop)
     if not entries:
+        if stopped:
+            _record_minimal_pass_stop(output_file, existing, existing, "before it found any entries")
         return None
 
     # Merged into whatever is already there; deduplication resolves the
     # overlap, so running against a populated glossary only adds what the AI
     # pass missed.
-    merged = skip_duplicate_entries(existing + entries, glossary_path=output_file)
+    if output_file:
+        # the diff history: the glossary before the pass first, so the pass's version shows only the pass
+        import glossary_history
+        glossary_history.catch_up(glossary_history.glossary_file_for(output_file), None)
+    merged = skip_duplicate_entries(
+        existing + entries, glossary_path=output_file, history_operation="dedup_minimal",
+        history_context=(f"Minimal glossary pass – merge dedup ({len(entries)} pass entries into "
+                         f"{len(existing)} existing)"))
     print(f"📑 Glossary seeded with {len(merged)} entries from the Minimal pass")
     if output_file:
         try:
@@ -7780,12 +8507,130 @@ def seed_glossary_with_minimal_pass(
             save_glossary_csv(merged, output_file)
         except Exception as exc:
             print(f"⚠️ Could not persist the Minimal pass seed: {exc}")
+        else:
+            import glossary_history
+            glossary_history.record(glossary_history.glossary_file_for(output_file), "minimal_pass", None)
+    if stopped:
+        _record_minimal_pass_stop(output_file, existing, merged, f"with {len(entries)} entries found")
     return merged
 
 
+def _minimal_pass_was_stopped(check_stop=None) -> bool:
+    """Whether a stop flag ended the Minimal pass (as _run_minimal_glossary_pass decides it)."""
+    try:
+        if callable(check_stop) and check_stop():
+            return True
+        import GlossaryManager
+        return bool(GlossaryManager.is_stop_requested())
+    except Exception:
+        return False
+
+
+def _record_minimal_pass_stop(output_file, before, after, where) -> None:
+    """A stopped Minimal pass's diff history version: the book glossary before it -> what it merged."""
+    if not output_file:
+        return
+    try:
+        import glossary_history
+        glossary_history.record_stop(glossary_history.glossary_file_for(output_file), before, after,
+                                     operation="stop_minimal", source="Minimal glossary pass", where=where)
+    except Exception:
+        pass
+
+
+def _apply_gemini_thinking_env(config):
+    """Use Gemini thinking settings exactly as saved in Other Settings / config.
+
+    An unsaved switch is the settings schema's default (on), which is what Settings shows: Glossarion
+    Mobile writes only changed settings, so a profile that never touched the switch has no key."""
+    enable_thinking = bool(config.get("enable_gemini_thinking", True))
+    model_name = (os.getenv("MODEL") or config.get("model", "") or "").lower()
+    is_gemini_flash = "gemini-3" in model_name and "flash" in model_name
+    is_gemini_pro = "gemini-3" in model_name and "pro" in model_name
+
+    if enable_thinking:
+        os.environ["ENABLE_GEMINI_THINKING"] = "1"
+        thinking_level = config.get("thinking_level")
+        if thinking_level is not None:
+            os.environ["GEMINI_THINKING_LEVEL"] = str(thinking_level)
+        if "thinking_budget_tokens" in config or "thinking_budget" in config:
+            budget_val = config.get("thinking_budget_tokens", config.get("thinking_budget"))
+            try:
+                os.environ["THINKING_BUDGET"] = str(int(budget_val))
+            except Exception:
+                pass
+    else:
+        # Explicitly disable and set fallback level per TransateKRtoEN behavior
+        os.environ["ENABLE_GEMINI_THINKING"] = "0"
+        if is_gemini_flash:
+            os.environ["GEMINI_THINKING_LEVEL"] = "minimal"
+        elif is_gemini_pro:
+            os.environ["GEMINI_THINKING_LEVEL"] = "low"
+        else:
+            os.environ.pop("GEMINI_THINKING_LEVEL", None)
+        os.environ.pop("THINKING_BUDGET", None)
+
+
+def _record_extraction_chunk(output_path, glossary, data, chapter_num, batch_num, total_batches) -> None:
+    """One request of a parallel extraction batch as a diff history version: the run's entries before its
+    result joined -> with them, named by the request's own chapter (out-of-order results keep theirs).
+    Never raises; tracking off: nothing is copied."""
+    try:
+        import glossary_history
+        path = glossary_history.glossary_file_for(output_path)
+        if not glossary_history.dedup_tracking(path):
+            return
+        before = list(glossary)
+        glossary_history.record_dedup(
+            path, before, before + list(data or []), operation="dedup_extraction",
+            context=(f"Glossary extraction – batch {batch_num + 1}/{total_batches} chapter {chapter_num} "
+                     f"({len(data or [])} entries, parallel requests)"),
+            chunk=f"{batch_num + 1}/{total_batches}:{chapter_num}")
+    except Exception:
+        pass
+
+
+#: the running extraction's stop tracker (glossary_history.RunStop): main() sets it, a stop records it
+_extraction_run_stop = None
+
+
+def _extraction_was_stopped(stop_callback=None) -> bool:
+    """Whether a stop flag ended the extraction: the Stop button (graceful or not) or the stop callback."""
+    try:
+        return bool(
+            is_stop_requested()
+            or os.environ.get('TRANSLATION_CANCELLED') == '1'
+            or os.environ.get('GRACEFUL_STOP') == '1'
+            or (stop_callback and stop_callback())
+        )
+    except Exception:
+        return False
+
+
+def _records_stopped_extraction(main_fn):
+    """A run that a stop flag ended gets a diff history version: the glossary when it started -> the glossary
+    it left behind (glossary_history.RunStop). Every return of main() goes through here; never raises."""
+    @functools.wraps(main_fn)
+    def wrapper(log_callback=None, stop_callback=None):
+        global _extraction_run_stop
+        _extraction_run_stop = None
+        try:
+            return main_fn(log_callback=log_callback, stop_callback=stop_callback)
+        finally:
+            run_stop, _extraction_run_stop = _extraction_run_stop, None
+            try:
+                if run_stop is not None and run_stop.tracking and _extraction_was_stopped(stop_callback):
+                    run_stop.record()
+            except Exception:
+                pass
+    return wrapper
+
+
+@_records_stopped_extraction
 def main(log_callback=None, stop_callback=None):
     # Declare global variables at the very start of the function
     global _skipped_chapters
+    global _extraction_run_stop
     global GLOSSARY_SOURCE_LANGUAGE, GLOSSARY_SOURCE_LANGUAGE_PATH
     global _GLOSSARY_SOURCE_LANGUAGE_LOADED, _GLOSSARY_SOURCE_LANGUAGE_LOGGED
     global GLOSSARY_SOURCE_SCRIPT, GLOSSARY_SOURCE_SCRIPT_IS_CJK
@@ -7838,7 +8683,7 @@ def main(log_callback=None, stop_callback=None):
         parser.add_argument(
             '--epub',
             required=True,
-            help='Path to EPUB/TXT/PDF/SDLXLIFF/SRT/ASS/LRC/subtitle ZIP file',
+            help='Path to EPUB/TXT/PDF/SDLXLIFF/SRT/ASS/SSA/VTT/SBV/LRC/subtitle ZIP file',
         )
         parser.add_argument('--output', required=True, help='Output glossary path')
         parser.add_argument('--config', help='Config file path')
@@ -7857,6 +8702,11 @@ def main(log_callback=None, stop_callback=None):
         args.epub = epub_path
         args.output = os.getenv("OUTPUT_PATH", "glossary.json")
         args.config = os.getenv("CONFIG_PATH", "config.json")
+
+    # the diff history: the glossary as this run starts, for the version a stop records
+    import glossary_history
+    _extraction_run_stop = glossary_history.RunStop(
+        glossary_history.glossary_file_for(args.output), "stop_extraction", "Glossary extraction")
 
     is_text_file = epub_path.lower().endswith('.txt')
     is_pdf_file = epub_path.lower().endswith('.pdf')
@@ -7950,6 +8800,9 @@ def main(log_callback=None, stop_callback=None):
         "GLOSSARY_REFINEMENT_SKIP_DEDUPE": "1" if config.get("glossary_refinement_skip_dedupe", False) else "0",
         "GLOSSARY_REFINEMENT_WAIT_FOR_COMPLETION": "1" if config.get("glossary_refinement_wait_for_completion", False) else "0",
         "GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE": "1" if config.get("glossary_refinement_reopen_on_source_change", False) else "0",
+        "GLOSSARY_DESCRIPTION_TRACKER": "1" if config.get("glossary_description_tracker", False) else "0",
+        "GLOSSARY_DESCRIPTION_TRACKER_MODE": config.get("glossary_description_tracker_mode", "characters"),
+        "GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES": ",".join(config.get("glossary_description_tracker_custom_types", []) or []),
     }
     for _env_key, _env_value in refinement_env_defaults.items():
         if os.getenv(_env_key) is None:
@@ -7967,34 +8820,8 @@ def main(log_callback=None, stop_callback=None):
     if os.getenv("MAX_RETRY_TOKENS") is None:
         os.environ["MAX_RETRY_TOKENS"] = str(config.get("max_retry_tokens", -1))
 
-    # Use Gemini thinking settings exactly as saved in Other Settings / config
-    enable_thinking = bool(config.get("enable_gemini_thinking", False))
-    model_name = (os.getenv("MODEL") or config.get("model", "") or "").lower()
-    is_gemini_flash = "gemini-3" in model_name and "flash" in model_name
-    is_gemini_pro = "gemini-3" in model_name and "pro" in model_name
+    _apply_gemini_thinking_env(config)
 
-    if enable_thinking:
-        os.environ["ENABLE_GEMINI_THINKING"] = "1"
-        thinking_level = config.get("thinking_level")
-        if thinking_level is not None:
-            os.environ["GEMINI_THINKING_LEVEL"] = str(thinking_level)
-        if "thinking_budget_tokens" in config or "thinking_budget" in config:
-            budget_val = config.get("thinking_budget_tokens", config.get("thinking_budget"))
-            try:
-                os.environ["THINKING_BUDGET"] = str(int(budget_val))
-            except Exception:
-                pass
-    else:
-        # Explicitly disable and set fallback level per TransateKRtoEN behavior
-        os.environ["ENABLE_GEMINI_THINKING"] = "0"
-        if is_gemini_flash:
-            os.environ["GEMINI_THINKING_LEVEL"] = "minimal"
-        elif is_gemini_pro:
-            os.environ["GEMINI_THINKING_LEVEL"] = "low"
-        else:
-            os.environ.pop("GEMINI_THINKING_LEVEL", None)
-        os.environ.pop("THINKING_BUDGET", None)
-    
     # Skip thinking / lightweight thinking for title & metadata
     # (env vars may not be set if glossary runs in-process before user opens settings)
     if os.getenv('SKIP_BOOK_TITLE_THINKING') is None:
@@ -8175,7 +9002,7 @@ def main(log_callback=None, stop_callback=None):
     print(f"📐 Compression Factor: {compression_factor}")
 
     # Toggle for chapter splitting (manual glossary tab)
-    chapter_split_enabled = os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "0") == "1"
+    chapter_split_enabled = os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "1") == "1"
     if chapter_split_enabled or os.getenv("DEBUG_CHAPTER_SPLIT_LOG", "0") == "1":
         print(f"✂️  Chapter Split Enabled: {'✅' if chapter_split_enabled else '❌'}")
 
@@ -8213,7 +9040,8 @@ def main(log_callback=None, stop_callback=None):
         "GLOSSARY_REFINEMENT_COMPRESSION_FACTOR",
         os.getenv("COMPRESSION_FACTOR", str(compression_factor)),
     ))
-    refinement_available_tokens = _compute_safe_input_tokens(effective_output_tokens, refinement_compression_factor)
+    refinement_output_tokens = _refinement_pool_output_limit(config, effective_output_tokens)
+    refinement_available_tokens = _compute_safe_input_tokens(refinement_output_tokens, refinement_compression_factor)
     refinement_splitter = ChapterSplitter(model_name=model, compression_factor=refinement_compression_factor)
 
     # Get temperature from environment or config
@@ -8292,6 +9120,7 @@ def main(log_callback=None, stop_callback=None):
         print("📑 Using custom extraction prompt")
     else:
         print("📑 Using default extraction prompt")
+    warn_missing_relations_placeholder(os.getenv('GLOSSARY_SYSTEM_PROMPT', '').strip() or DEFAULT_GLOSSARY_PROMPT)
 
     # Keep one source snapshot for progress mapping and glossary processing.
     if check_stop():
@@ -8363,7 +9192,7 @@ def main(log_callback=None, stop_callback=None):
                     _manifest2 = {}
                     for _item in _opf_root2.findall('.//opf:manifest/opf:item', _ns2):
                         _iid = _item.get('id')
-                        _href = _item.get('href')
+                        _href = unquote(_item.get('href') or '')
                         _mtype = _item.get('media-type', '')
                         if _iid and _href and ('html' in _mtype.lower() or _href.endswith(('.html', '.xhtml', '.htm'))):
                             _manifest2[_iid] = os.path.basename(_href)
@@ -8494,6 +9323,8 @@ def main(log_callback=None, stop_callback=None):
         existing=glossary,
         check_stop=check_stop,
         context=progress_context,
+        # the refs the chapter requests below give update_relations_tracker
+        chapter_refs=lambda i, _chap: (i, _chapter_positions.get(i, i + 1), _chapter_filenames.get(i, "")),
     )
     if _seeded is not None:
         glossary[:] = _seeded
@@ -8607,6 +9438,21 @@ def main(log_callback=None, stop_callback=None):
                 context=progress_context,
                 model_update_indices=model_update_indices,
             )
+        if model_update_indices:
+            _register_glossary_model_refresh(
+                model_update_indices,
+                in_progress,
+                completed,
+                lambda live: save_progress(
+                    completed,
+                    glossary,
+                    merged_indices,
+                    failed=failed,
+                    in_progress=in_progress,
+                    context=progress_context,
+                    model_update_indices=live,
+                ),
+            )
 
     def _clear_glossary_in_progress(indices):
         remove = set()
@@ -8696,6 +9542,10 @@ def main(log_callback=None, stop_callback=None):
         print(f"📊 Processing {len(chapters_to_process)} out of {total_chapters} {source_unit}")
     
     _prime_glossary_source_script_from_chapters(chapters_to_process)
+
+    # An expired browser sign-in shows here, before the chapters are queued behind their send delays.
+    if chapters_to_process and hasattr(client, 'check_sign_in') and not client.check_sign_in(context='glossary'):
+        return
 
     # Get chunk timeout (respect RETRY_TIMEOUT toggle)
     retry_timeout_enabled = os.getenv("RETRY_TIMEOUT", "0") == "1"
@@ -8807,6 +9657,9 @@ def main(log_callback=None, stop_callback=None):
         total_batches = 1 if aggressive_mode else (len(units_to_process) + effective_batch_group_size - 1) // effective_batch_group_size
         
         for batch_num in range(total_batches):
+            if _extraction_run_stop is not None:  # where a stop leaves the run
+                _extraction_run_stop.where = (f"after batch {batch_num}/{total_batches}" if batch_num
+                                              else f"before batch 1/{total_batches}")
             # Check for graceful stop completion at START of each batch iteration
             # This allows the previous batch to fully complete (including save) before stopping
             if os.environ.get('GRACEFUL_STOP_COMPLETED') == '1':
@@ -8814,7 +9667,9 @@ def main(log_callback=None, stop_callback=None):
                 # Apply deduplication before stopping
                 if glossary:
                     print("\U0001F500 Applying deduplication and sorting before exit...")
-                    glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                    glossary[:] = skip_duplicate_entries(
+                        glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                        history_context=f"Glossary extraction – graceful stop dedup (after batch {batch_num}/{total_batches})")
                     save_progress(completed, glossary, merged_indices, failed=failed, context=progress_context)
                     save_glossary_json(glossary, args.output)
                     save_glossary_csv(glossary, args.output)
@@ -8826,7 +9681,9 @@ def main(log_callback=None, stop_callback=None):
                 # Apply deduplication before stopping
                 if glossary:
                     print("\U0001F500 Applying deduplication and sorting before exit...")
-                    glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                    glossary[:] = skip_duplicate_entries(
+                        glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                        history_context=f"Glossary extraction \u2013 graceful stop dedup (before batch {batch_num + 1}/{total_batches})")
                     
                     custom_types = get_custom_entry_types()
                     type_order = {'book': -1, 'character': 0, 'term': 1}
@@ -8850,7 +9707,9 @@ def main(log_callback=None, stop_callback=None):
                 # Apply deduplication before stopping
                 if glossary:
                     print("🔀 Applying deduplication and sorting before exit...")
-                    glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                    glossary[:] = skip_duplicate_entries(
+                        glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                        history_context=f"Glossary extraction – stop dedup (before batch {batch_num + 1}/{total_batches})")
                     
                     # Sort glossary
                     custom_types = get_custom_entry_types()
@@ -8941,6 +9800,16 @@ def main(log_callback=None, stop_callback=None):
                             callback(dispatch_order)
 
                     if is_merged_mode:
+                        def _single_with_split(s_idx, s_chap, s_num,
+                                               on_send=_mark_unit_progress_on_send):
+                            # a chapter too large to merge with its neighbours: the chunk budget split
+                            return process_single_chapter_with_split(
+                                s_idx, s_chap, build_prompt, chapter_splitter, available_tokens,
+                                chapter_split_enabled, contextual_enabled, history, ctx_limit,
+                                rolling_window, client, temp, mtoks, check_stop, chunk_timeout,
+                                on_send, chapter_num=s_num,
+                            )
+
                         future = executor.submit(
                             process_merged_group_api_call,
                             unit, build_prompt, client, temp, mtoks, check_stop, chunk_timeout,
@@ -8949,6 +9818,7 @@ def main(log_callback=None, stop_callback=None):
                                 u_idx: _glossary_chapter_actual_num(u_idx, context=progress_context)
                                 for u_idx, _ in unit
                             },
+                            single_chapter_fn=_single_with_split,
                         )
                     else:
                         idx, chap = unit[0]
@@ -9090,6 +9960,15 @@ def main(log_callback=None, stop_callback=None):
                                 
                                 # Process entries
                                 if data and len(data) > 0:
+                                    update_relations_tracker_for_group(
+                                        data,
+                                        args.output,
+                                        unit,
+                                        idx,
+                                        source_path=epub_path,
+                                        chapter_positions=_chapter_positions,
+                                        chapter_filenames=_chapter_filenames,
+                                    )
                                     tracker_buckets = {}
                                     for entry in data:
                                         raw_for_tracker = str(entry.get("raw_name", "")).strip()
@@ -9112,6 +9991,8 @@ def main(log_callback=None, stop_callback=None):
                                         )
                                     total_ent = len(data)
                                     batch_entry_count += total_ent
+                                    # the diff history: this request's own version (its entries joining the run's)
+                                    _record_extraction_chunk(args.output, glossary, data, display_idx, batch_num, total_batches)
                                     
                                     for eidx, entry in enumerate(data, start=1):
                                         elapsed = time.time() - start
@@ -9193,6 +10074,14 @@ def main(log_callback=None, stop_callback=None):
                             
                             # Process entries as each chapter completes
                             if data and len(data) > 0:
+                                update_relations_tracker(
+                                    data,
+                                    args.output,
+                                    source_path=epub_path,
+                                    chapter_index=idx,
+                                    chapter_num=_chapter_positions.get(idx, idx + 1),
+                                    chapter_file=_chapter_filenames.get(idx, ""),
+                                )
                                 update_gender_tracker(
                                     data,
                                     args.output,
@@ -9203,6 +10092,8 @@ def main(log_callback=None, stop_callback=None):
                                 )
                                 total_ent = len(data)
                                 batch_entry_count += total_ent
+                                # the diff history: this request's own version (its entries joining the run's)
+                                _record_extraction_chunk(args.output, glossary, data, display_idx, batch_num, total_batches)
                                 
                                 for eidx, entry in enumerate(data, start=1):
                                     elapsed = time.time() - start
@@ -9586,7 +10477,10 @@ def main(log_callback=None, stop_callback=None):
                 original_size = len(glossary)
                 
                 # Apply deduplication to entire glossary
-                glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                glossary[:] = skip_duplicate_entries(
+                    glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                    history_context=(f"Glossary extraction – batch {batch_num + 1}/{total_batches} dedup "
+                                     f"({chapters_in_batch} {source_unit}, parallel requests)"))
                 
                 # Sort glossary by type and name
                 custom_types = get_custom_entry_types()
@@ -9624,7 +10518,9 @@ def main(log_callback=None, stop_callback=None):
                 if glossary:
                     print(f"\n🔀 Deduplicating {len(glossary)} entries before exit...")
                     original_size = len(glossary)
-                    glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                    glossary[:] = skip_duplicate_entries(
+                        glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                        history_context=f"Glossary extraction – stopped during batch {batch_num + 1}/{total_batches} dedup")
                     
                     custom_types = get_custom_entry_types()
                     type_order = {'book': -1, 'character': 0, 'term': 1}
@@ -9661,7 +10557,10 @@ def main(log_callback=None, stop_callback=None):
                     if glossary:
                         print("🔀 Applying deduplication and sorting before exit...")
                         original_size = len(glossary)
-                        glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                        glossary[:] = skip_duplicate_entries(
+                            glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                            history_context=(f"Glossary extraction – stopped in the delay after batch "
+                                             f"{batch_num + 1}/{total_batches} dedup"))
                         
                         # Sort glossary
                         custom_types = get_custom_entry_types()
@@ -9784,6 +10683,9 @@ def main(log_callback=None, stop_callback=None):
                 print(f"   📊 Created {len(merge_groups)} merge groups total ({mode_label})")
         
         for idx, chap in enumerate(chapters):
+            if _extraction_run_stop is not None:  # where a stop leaves the run
+                _extraction_run_stop.where = (f"after chapter {idx}/{len(chapters)}" if idx
+                                              else f"before chapter 1/{len(chapters)}")
             # Check for graceful stop completion at START of each chapter iteration
             # This allows the previous chapter to fully complete (including save) before stopping
             if os.environ.get('GRACEFUL_STOP_COMPLETED') == '1':
@@ -9905,7 +10807,8 @@ def main(log_callback=None, stop_callback=None):
                     
                     # Check if we're using Gemini 3 (natural conversation format)
                     model = os.getenv("MODEL", "gemini-2.0-flash").lower()
-                    is_gemini_3 = "gemini-3" in model or "gemini-exp-1206" in model
+                    from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
+                    is_gemini_3 = "gemini-3" in model or "gemini-exp-1206" in model or uses_gemini_thinking_level(model)
                     
                     if is_gemini_3:
                         # For Gemini 3, context_msgs is the natural conversation history
@@ -10018,7 +10921,9 @@ def main(log_callback=None, stop_callback=None):
                             
                             # Check if we're using Gemini 3 (natural conversation format)
                             model = os.getenv("MODEL", "gemini-2.0-flash").lower()
-                            is_gemini_3 = "gemini-3" in model or "gemini-exp-1206" in model
+                            from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
+                            is_gemini_3 = ("gemini-3" in model or "gemini-exp-1206" in model
+                                           or uses_gemini_thinking_level(model))
                             
                             if is_gemini_3:
                                 # For Gemini 3, context_msgs is the natural conversation history
@@ -10128,7 +11033,7 @@ def main(log_callback=None, stop_callback=None):
                         # Save chunk response with thread-safe location
                         thread_name = threading.current_thread().name
                         thread_id = threading.current_thread().ident
-                        thread_dir = os.path.join("Payloads", "glossary", f"{thread_name}_{thread_id}")
+                        thread_dir = os.path.join(instance_payloads_dir("Payloads"), "glossary", f"{thread_name}_{thread_id}")
                         try:
                             os.makedirs(thread_dir, exist_ok=True)
                         except (PermissionError, OSError):
@@ -10307,7 +11212,7 @@ def main(log_callback=None, stop_callback=None):
                     # Save the raw response with thread-safe location
                     thread_name = threading.current_thread().name
                     thread_id = threading.current_thread().ident
-                    thread_dir = os.path.join("Payloads", "glossary", f"{thread_name}_{thread_id}")
+                    thread_dir = os.path.join(instance_payloads_dir("Payloads"), "glossary", f"{thread_name}_{thread_id}")
                     try:
                         os.makedirs(thread_dir, exist_ok=True)
                     except (PermissionError, OSError):
@@ -10392,6 +11297,15 @@ def main(log_callback=None, stop_callback=None):
                 else:
                     # Apply skip logic and save
                     tracker_units = merge_groups.get(idx, [(idx, chap)]) if isinstance(merge_groups, dict) else [(idx, chap)]
+                    update_relations_tracker_for_group(
+                        data,
+                        args.output,
+                        tracker_units,
+                        idx,
+                        source_path=epub_path,
+                        chapter_positions=_chapter_positions,
+                        chapter_filenames=_chapter_filenames,
+                    )
                     tracker_buckets = {}
                     for entry in data:
                         raw_for_tracker = str(entry.get("raw_name", "")).strip()
@@ -10413,7 +11327,10 @@ def main(log_callback=None, stop_callback=None):
                             chapter_file=_chapter_filenames.get(tracker_idx, ""),
                         )
                     glossary.extend(data)
-                    glossary[:] = skip_duplicate_entries(glossary, glossary_path=args.output)
+                    glossary[:] = skip_duplicate_entries(
+                        glossary, glossary_path=args.output, history_operation="dedup_extraction",
+                        history_context=f"Glossary extraction – chapter {_chap_num} dedup (sequential)",
+                        chapter=_chap_num)
                     current_extracted_entry_updates.setdefault(int(idx), list(data or []))
                     completed.append(idx)
                     
@@ -10609,14 +11526,19 @@ def main(log_callback=None, stop_callback=None):
     if refinement_allowed:
         print(
             f"📊 Glossary refinement chunk budget: {refinement_available_tokens:,} tokens "
-            f"(output limit {effective_output_tokens:,}, margin 500, compression {refinement_compression_factor})"
+            f"(output limit {refinement_output_tokens:,}, margin 500, compression {refinement_compression_factor})"
         )
         before_refinement_count = len(glossary)
+        # the diff history: the extraction's file first, so the refinement version shows only the refinement;
+        # the extraction finished, so a stop from here on is the refinement's (it records its own)
+        _extraction_run_stop = None
+        import glossary_history
+        glossary_history.catch_up(glossary_history.glossary_file_for(args.output), config, "extraction")
         glossary = refine_glossary_entries(
             glossary,
             client=client,
             temp=temp,
-            mtoks=mtoks,
+            mtoks=refinement_output_tokens,
             check_stop=check_stop,
             chapter_splitter=refinement_splitter,
             available_tokens=refinement_available_tokens,
@@ -10633,6 +11555,8 @@ def main(log_callback=None, stop_callback=None):
             save_progress(completed, glossary, merged_indices, failed=failed, in_progress=in_progress, context=progress_context)
             save_glossary_json(glossary, args.output)
             save_glossary_csv(glossary, args.output)
+            import glossary_history
+            glossary_history.record(glossary_history.glossary_file_for(args.output), "refinement", config)
     
     print(f"\nDone. Glossary saved to {args.output}")
     

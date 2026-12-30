@@ -6,6 +6,8 @@
   output" (``qa_scanner_settings.quick_scan_sample_size`` / ``qa_auto_search_output``,
   saved like the desktop dialog saves them). On mobile the sample size shows 0 (duplicate
   check off) when none is saved (owner 2026-10-08); the chat's scans use the same value.
+  "Maximum parallel workers:" (``ai_hunter_config.ai_hunter_max_workers``, owner 2026-11-01): half
+  the device's cores when none is saved, up to its cores.
 * **Source**: the SourcePicker (multi-select = bulk scan). Library rows carry the output
   folder and the raw source; Browse finds a picked file's folder with the auto-search.
   Direct Text workspaces are listed but not picked here (desktop rule); a chat scans its own
@@ -32,18 +34,18 @@ from typing import Any, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.field_commit import commit_on_blur
 from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subtitle
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
-from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard
+from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard, toggle
 from glossarion_mobile.ui.tools import qa_model as qm
 from glossarion_mobile.ui.tools import targets as tg
 from glossarion_mobile.ui.tools.common import JobWatch, action_button, ask, card, hint_text
 from glossarion_mobile.ui.tools.qa_custom import CustomModeSheet
-from glossarion_mobile.ui.tools.qa_glossary_names import GlossaryNameFixSheet
-from glossarion_mobile.ui.tools.qa_glossary_names import check_enabled as check_name_fix_enabled
+from glossarion_mobile.ui.tools.qa_glossary_names import start_name_check
 from glossarion_mobile.ui.tools.source_picker import SourcePicker
 
 __all__ = ["QaScannerScreen", "open_qa_report", "qa_eligibility"]
@@ -52,7 +54,11 @@ log = logging.getLogger("glossarion.tools.qa")
 
 EMBEDDINGS_REASON = ("The embeddings method of silent truncation needs sentence-transformers (torch), which "
                      "cannot run on Android/iOS. The heuristic method always works.")
-THREADS_REASON = "Android and iOS have no process pools: QA scans always use threads (at most 2 workers)."
+THREADS_REASON = ("Android and iOS have no process pools. A QA scan runs its workers in separate Python interpreters "
+                  "inside the app: they do not hold up the screen and more of them scan faster. If this device cannot "
+                  "start them, or has too little free memory, the scan's log says so and it uses threads: the same "
+                  "findings, but one worker at a time. How many: Maximum parallel workers under Scan options "
+                  "(default: half of this device's cores).")
 
 
 def qa_eligibility(target: tg.ToolTarget) -> Optional[str]:
@@ -115,7 +121,6 @@ class QaScannerScreen(Screen):
         self.last_spec: Any = None
         self.picker: Optional[SourcePicker] = None
         self.custom_sheet: Optional[CustomModeSheet] = None
-        self.name_fix_sheet: Optional[GlossaryNameFixSheet] = None
 
     # ---- layout -----------------------------------------------------------------------------------
 
@@ -126,18 +131,19 @@ class QaScannerScreen(Screen):
     def build_body(self) -> ft.Control:
         self.mode_row = ft.ResponsiveRow(spacing=8, run_spacing=8, key="qa-modes")
         self._render_modes()
-        # owner 2026-10-08: nothing saved shows the mobile default 0 (duplicate check off) - the value
-        # the job scans with
-        sample = self.ctx.cfg(qm.QUICK_SAMPLE_KEY, None)
-        if sample is None:
-            sample = qm.MOBILE_QUICK_SAMPLE_SIZE
         self.sample_field = commit_on_blur(
-            ft.TextField(label=qm.QUICK_SAMPLE_LABEL, value=str(sample), dense=True, keyboard_type=number_keyboard(),
+            ft.TextField(label=qm.QUICK_SAMPLE_LABEL, value=str(self._saved_sample()), dense=True,
+                         keyboard_type=number_keyboard(),
                          helper=qm.QUICK_SAMPLE_HINT, key="qa-sample"),
             lambda _text: self._on_sample(), current=lambda: self.ctx.cfg(qm.QUICK_SAMPLE_KEY, None))
-        self.auto_search = ft.Switch(label="Auto-search output", value=bool(self.ctx.cfg("qa_auto_search_output", True)),
+        self.workers_field = commit_on_blur(
+            ft.TextField(label=qm.WORKERS_LABEL, value=str(qm.workers_shown(self.ctx.config_snapshot())), dense=True,
+                         keyboard_type=number_keyboard(), helper=qm.workers_hint(), key="qa-workers"),
+            lambda _text: self._on_workers(), current=lambda: self.ctx.cfg(qm.WORKERS_KEY, None))
+        self.auto_search = toggle(label="Auto-search output", value=bool(self.ctx.cfg("qa_auto_search_output", True)),
                                      on_change=self._on_auto_search, key="qa-auto-search")
-        fields = card("Scan options", [self.sample_field, self.auto_search], icon="TUNE", key="qa-fields")
+        fields = card("Scan options", [self.sample_field, self.workers_field, self.auto_search], icon="TUNE",
+                      key="qa-fields")
         self.targets_column = ft.Column(spacing=4, key="qa-targets")
         self.choose_button = ft.FilledTonalButton(content="Choose…", icon=ft.Icons.FOLDER_OPEN,
                                                   on_click=lambda e: self.open_picker(), key="qa-choose")
@@ -154,10 +160,9 @@ class QaScannerScreen(Screen):
         self.log_button = ft.TextButton(content="View log", icon=ft.Icons.TERMINAL, on_click=self._on_view_log,
                                         visible=False, key="qa-log")
         self.progress = ft.ProgressBar(visible=False, key="qa-progress")
-        # QA Scanner Settings › "Check glossary names with NER (Experimental)" shows it (desktop: the same toggle)
-        self.name_fix_button = ft.OutlinedButton(content="Check glossary names…", icon=ft.Icons.SPELLCHECK,
+        self.name_fix_button = ft.OutlinedButton(content="Check glossary names in existing output…", icon=ft.Icons.SPELLCHECK,
                                                  on_click=lambda e: self.open_name_fix(),
-                                                 visible=check_name_fix_enabled(self.ctx), key="qa-name-fix")
+                                                 key="qa-name-fix")
         run = card("Run", [ft.Row([self.start_button, self.stop_button, self.log_button], wrap=True),
                            self.progress, self.run_status, self.name_fix_button], icon="PLAY_CIRCLE", key="qa-run")
         settings = card("Settings", [
@@ -185,8 +190,7 @@ class QaScannerScreen(Screen):
         self._render_targets()
         self._render_run()
         self.body_list = ft.ListView(
-            controls=[ft.Text("Detection mode", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                              weight=ft.FontWeight.W_600),
+            controls=[section_title("Detection mode"),
                       hint_text("Choose how sensitive the duplicate detection should be"),
                       self.mode_row, fields, source, run, settings, reports],
             expand=True, spacing=tokens.SPACING["md"], padding=ft.Padding.symmetric(horizontal=12, vertical=8),
@@ -297,6 +301,22 @@ class QaScannerScreen(Screen):
             self.ctx.spawn(self.preselect_book(out))
         self.ctx.spawn(self.load_reports())
         self._render_name_fix()
+        self._show_saved_fields()
+
+    def _saved_sample(self) -> Any:
+        # owner 2026-10-08: nothing saved shows the mobile default 0 (duplicate check off) - the value
+        # the job scans with
+        sample = self.ctx.cfg(qm.QUICK_SAMPLE_KEY, None)
+        return qm.MOBILE_QUICK_SAMPLE_SIZE if sample is None else sample
+
+    def _show_saved_fields(self) -> None:
+        """Back on top after Settings saved these values (the buttons on this screen): Start must not write back the
+        numbers this screen was built with. A text the field refused stays for the owner to fix."""
+        for field, saved in ((self.sample_field, self._saved_sample()),
+                             (self.workers_field, qm.workers_shown(self.ctx.config_snapshot()))):
+            if not field.error and field.value != str(saved):
+                field.value = str(saved)
+                self.ctx.push(field)
 
     def dispose(self) -> None:
         self.watch.stop()
@@ -327,20 +347,15 @@ class QaScannerScreen(Screen):
             self.open_custom()
 
     def _render_name_fix(self) -> None:
-        self.name_fix_button.visible = check_name_fix_enabled(self.ctx)
-        self.name_fix_button.disabled = not any(t.folder for t in self.targets)
+        self.name_fix_button.disabled = not any(t.folder and not t.direct_text for t in self.targets)
         self.ctx.push(self.name_fix_button)
 
-    def open_name_fix(self) -> Optional[GlossaryNameFixSheet]:
+    def open_name_fix(self) -> Any:
         """Review names that differ from the glossary in the chosen folders and fix the checked ones."""
-        folders = [t.folder for t in self.targets if t.folder and not t.direct_text]
-        if not folders:
-            self.ctx.say("Choose a folder first")
-            return None
-        self.name_fix_sheet = GlossaryNameFixSheet(self.ctx, folders)
-        if self.ctx.page is not None:
-            self.name_fix_sheet.show(self.ctx.page)
-        return self.name_fix_sheet
+        targets = [t for t in self.targets if t.folder and not t.direct_text]
+        target = targets[0] if len(targets) == 1 else None
+        return self.ctx.spawn(start_name_check(self.ctx, [t.folder for t in targets],
+                                               title=target.title if target else "", bid=target.bid if target else ""))
 
     def open_custom(self, on_saved: Any = None) -> Optional[CustomModeSheet]:
         if qm.custom_defaults() is None:
@@ -369,6 +384,27 @@ class QaScannerScreen(Screen):
         if self.ctx.cfg(qm.QUICK_SAMPLE_KEY, None) is None and value == qm.MOBILE_QUICK_SAMPLE_SIZE:
             return True
         self.ctx.set_cfg(qm.QUICK_SAMPLE_KEY, value)
+        return True
+
+    def _on_workers(self, e: Any = None) -> bool:
+        """Persist the workers field (blur / submit, and at Start like the sample size). False when the text
+        is not a whole number from 1 to the device's cores."""
+        low, high = qm.workers_range()
+        try:
+            value = int(str(self.workers_field.value or "").strip())
+        except ValueError:
+            value = 0
+        if not low <= value <= high:
+            self.workers_field.error = f"Whole number from {low} to {high}"
+            self.ctx.push(self.workers_field)
+            return False
+        self.workers_field.error = None
+        self.ctx.push(self.workers_field)
+        # the number the scan already uses stays unsaved: the untouched default, or a saved number above this
+        # device's cores (a desktop import), which the scan lowers for the run
+        if value == qm.workers_shown(self.ctx.config_snapshot()):
+            return True
+        self.ctx.set_cfg(qm.WORKERS_KEY, value)
         return True
 
     def _on_auto_search(self, e: Any = None) -> None:
@@ -449,6 +485,9 @@ class QaScannerScreen(Screen):
             return None
         if not self._on_sample():  # the value typed last, even when the field still has focus
             self.ctx.say("Fix the Quick Scan sample size first")
+            return None
+        if not self._on_workers():
+            self.ctx.say("Fix the maximum parallel workers first")
             return None
         if self.mode == "custom" and not self.ctx.cfg(("qa_scanner_settings", "custom_mode_settings"), None):
             # Desktop: Custom always goes through its dialog; nothing saved yet means "Save" first.

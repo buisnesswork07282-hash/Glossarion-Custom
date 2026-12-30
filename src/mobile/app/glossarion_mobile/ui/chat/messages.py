@@ -27,6 +27,7 @@ from typing import Any, Callable, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.context_menu import context_menu
 from glossarion_mobile.ui.chat.media_model import display_content
 from glossarion_mobile.ui.chat.direct_text_rules import (
     attachment_icon,
@@ -36,7 +37,7 @@ from glossarion_mobile.ui.chat.direct_text_rules import (
     split_long_output,
     timestamp_label,
 )
-from glossarion_mobile.ui.chat.stream_bridge import segment_processing_label
+from glossarion_mobile.ui.chat.stream_bridge import request_label_text, segment_processing_label
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_AVATAR
 from glossarion_mobile.ui.theme import HIT_TARGET, icon_data
 
@@ -96,7 +97,8 @@ class UserBubble(ft.Row):
         )
         self.more = ft.TextButton(content="Show more", visible=self.collapsible, on_click=self._toggle)
         bubble = ft.Container(
-            content=ft.Column([self.body, self.more], spacing=2, tight=True),
+            content=context_menu(ft.Column([self.body, self.more], spacing=2, tight=True),
+                                 (lambda e: on_long_press(self)) if on_long_press else None),
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
             border_radius=ft.BorderRadius.only(top_left=18, top_right=18, bottom_left=18, bottom_right=6),
             padding=ft.Padding.symmetric(horizontal=14, vertical=10),
@@ -171,7 +173,8 @@ class UserFileCard(ft.Row):
             rows.append(ft.Text(ROLE_LABELS[self.role], theme_style=ft.TextThemeStyle.LABEL_SMALL, color=_MUTED))
             rows.append(ft.Text(self.prompt, theme_style=ft.TextThemeStyle.BODY_MEDIUM, selectable=False))
         card = ft.Container(
-            content=ft.Column(rows, spacing=2, tight=True),
+            content=context_menu(ft.Column(rows, spacing=2, tight=True),
+                                 (lambda e: on_long_press(self)) if on_long_press else None),
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
             border_radius=tokens.RADII["user_file_card"],
             padding=ft.Padding.all(12),
@@ -310,7 +313,7 @@ class AssistantMessage(ft.Column):
     def _header(self) -> str:
         parts = ["GLOSSARION"]
         if self.request_label:
-            parts.append(self.request_label)
+            parts.append(request_label_text(self.request_label))
         stamp = timestamp_label(self.created_at)
         if stamp:
             parts.append(stamp)

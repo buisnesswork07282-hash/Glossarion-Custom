@@ -16,6 +16,44 @@ if str(SRC) not in sys.path:
 import authnd_auth as authnd
 
 
+@pytest.fixture(autouse=True)
+def offline_catalog_endpoints(monkeypatch):
+    """No test polls NVIDIA's catalog by accident: an empty, just-fetched endpoint map."""
+    monkeypatch.setattr(authnd, "_catalog_endpoint_names", {})
+    monkeypatch.setattr(authnd, "_catalog_endpoint_fetched_at", authnd.time.time())
+
+
+def test_send_uses_catalog_endpoint_name_for_build_page(monkeypatch):
+    # NVIDIA's real record (2026-12-15): z-ai/glm-5.3-flash lives at glm-5-3-flash, not the
+    # glm-5_3-flash that the dotted-version rule builds, whose page has no endpoint metadata
+    entry = _catalog_endpoint("glm-5.3-flash", "z-ai", values=("chat", "Free Endpoint"))
+    entry["name"] = "glm-5-3-flash"
+    monkeypatch.setattr(authnd.requests, "get", lambda *a, **k: _CatalogResponse(
+        {"resultTotal": 1, "results": [{"resources": [entry]}]}))
+    monkeypatch.setattr(authnd, "_catalog_endpoint_fetched_at", 0.0)
+    pages = []
+    monkeypatch.setattr(authnd, "_resolve_model_metadata", lambda page: pages.append(page) or {})
+    monkeypatch.setattr(authnd, "_get_captcha_token_for_request", lambda page, timeout, log_fn=None: "t")
+    monkeypatch.setattr(authnd, "_post_prediction", lambda **kw: {"content": "ok", "finish_reason": "stop"})
+
+    result = authnd.send_chat_completion(
+        messages=[{"role": "user", "content": "x"}], model="authnd/z-ai/glm-5.3-flash", stream=False)
+
+    assert result["content"] == "ok"
+    assert pages == [f"{authnd.BUILD_BASE_URL}/z-ai/glm-5-3-flash"]
+
+
+def test_send_keeps_built_page_when_catalog_lacks_model(monkeypatch):
+    pages = []
+    monkeypatch.setattr(authnd, "_resolve_model_metadata", lambda page: pages.append(page) or {})
+    monkeypatch.setattr(authnd, "_get_captcha_token_for_request", lambda page, timeout, log_fn=None: "t")
+    monkeypatch.setattr(authnd, "_post_prediction", lambda **kw: {"content": "ok", "finish_reason": "stop"})
+
+    authnd.send_chat_completion(messages=[{"role": "user", "content": "x"}], model="z-ai/glm-5.1", stream=False)
+
+    assert pages == [f"{authnd.BUILD_BASE_URL}/z-ai/glm-5_1"]
+
+
 @pytest.mark.parametrize(
     ("selected", "expected"),
     [
@@ -786,13 +824,14 @@ def test_authnd_retries_nearest_effort(reasoning_transport, monkeypatch, request
     assert any(line.startswith('📝') and f'retrying with {expected}' in line for line in logs)
     progress = [line for line in logs if 'API call in progress' in line]
     if calls[1]['stream']:
-        assert progress == [f'Chapter 1 API call in progress (reasoning_effort: {expected})']
+        word = 'raised' if requested == 'none' else 'lowered'
+        assert progress == [f'Chapter 1 API call in progress (reasoning_effort: {expected}, {word} from {requested})']
 
 
 @pytest.mark.parametrize('model,expected', [
     ('moonshotai/kimi-k3', ' (reasoning_effort: max)'),
     ('moonshotai/kimi-k2.5', ' (thinking enabled)'),
-    ('openai/gpt-oss-120b', ' (reasoning_effort: high)'),
+    ('openai/gpt-oss-120b', ' (reasoning_effort: high, lowered from max)'),
     ('deepseek-ai/deepseek-v4-flash', ' (reasoning_effort: max)'),
     ('nvidia/nemotron-3-nano', ' (parallel reasoning: heavy)'),
 ])
@@ -823,7 +862,8 @@ def test_kimi_k3_uses_documented_effort_with_note(monkeypatch, selected, expecte
     payload = {}
     authnd._apply_reasoning_payload(payload, 'moonshotai/kimi-k3', log_fn=logs.append)
     assert payload == {'reasoning_effort': expected}
-    assert authnd.reasoning_status_label('moonshotai/kimi-k3') == f' (reasoning_effort: {expected})'
+    note = '' if selected == expected else f", {'raised' if selected == 'none' else 'lowered'} from {selected}"
+    assert authnd.reasoning_status_label('moonshotai/kimi-k3') == f' (reasoning_effort: {expected}{note})'
     assert logs == ([f'📝 Kimi K3 does not support {selected}, using {expected} instead'] if selected != expected else [])
 
 

@@ -110,20 +110,123 @@ def test_module_helpers_are_verbatim(name):
     assert "\n".join(lines[node.lineno - 1:node.end_lineno]) == _legacy_lines(start, end, 0)
 
 
+#: Owner fix 2026-12-13 ("why is the glossary progress manager incrementing the refinement progress, when
+#: glossary refinement is toggled off?"): while 'Enable Glossary Refinement' is off, refinement rows that
+#: never ran stay out of the totals (the rows themselves still show). The toggle lookup the Minimal pass
+#: used becomes a shared helper so both toggles read the checkbox / config / env the same way.
+REFINEMENT_OFF_EDITS = [
+    ('''    def _gp_minimal_pass_toggle_enabled():
+        """Whether 'Add minimal glossary pass' is currently on.
+
+        Read live rather than cached: the dialog can be open while the
+        setting is flipped in Glossary Manager, and the row should
+        appear or vanish on the next refresh.
+        """
+        try:
+            checkbox = getattr(self, 'glossary_add_minimal_pass_checkbox', None)
+            if checkbox is not None:
+                return bool(checkbox.isChecked())
+        except Exception:
+            pass
+        try:
+            config = getattr(self, 'config', None)
+            if isinstance(config, dict) and 'glossary_add_minimal_pass' in config:
+                return bool(config.get('glossary_add_minimal_pass'))
+        except Exception:
+            pass
+        return str(os.environ.get('GLOSSARY_ADD_MINIMAL_PASS', '0')).strip().lower() in (
+            '1', 'true', 'yes', 'on'
+        )
+''', '''    def _gp_toggle_enabled(checkbox_attr, config_key, env_name):
+        """Whether a Glossary Manager toggle is currently on.
+
+        Read live rather than cached: the dialog can be open while the
+        setting is flipped in Glossary Manager, and the rows and totals
+        should follow on the next refresh.
+        """
+        try:
+            checkbox = getattr(self, checkbox_attr, None)
+            if checkbox is not None:
+                return bool(checkbox.isChecked())
+        except Exception:
+            pass
+        try:
+            config = getattr(self, 'config', None)
+            if isinstance(config, dict) and config_key in config:
+                return bool(config.get(config_key))
+        except Exception:
+            pass
+        return str(os.environ.get(env_name, '0')).strip().lower() in (
+            '1', 'true', 'yes', 'on'
+        )
+
+    def _gp_minimal_pass_toggle_enabled():
+        """Whether 'Add minimal glossary pass' is currently on."""
+        return _gp_toggle_enabled(
+            'glossary_add_minimal_pass_checkbox',
+            'glossary_add_minimal_pass',
+            'GLOSSARY_ADD_MINIMAL_PASS',
+        )
+
+    def _gp_refinement_toggle_enabled():
+        """Whether 'Enable Glossary Refinement' is currently on."""
+        return _gp_toggle_enabled(
+            'glossary_refinement_enabled_checkbox',
+            'glossary_refinement_enabled',
+            'GLOSSARY_REFINEMENT_ENABLED',
+        )
+'''),
+    ('''    def _gp_refinement_rows(_d):
+        from glossary_refinement''', '''    def _gp_refinement_rows(_d, include_unrun=True):
+        """Refinement rows for the panel.
+
+        include_unrun=False leaves out rows no refinement ever touched
+        (no saved progress), which is what the totals use while
+        'Enable Glossary Refinement' is off.
+        """
+        from glossary_refinement'''),
+    ('''        rows = []
+        for key, info in merged_rows.items():
+            if not isinstance(info, dict):
+                continue
+''', '''        rows = []
+        for key, info in merged_rows.items():
+            if not isinstance(info, dict):
+                continue
+            if not include_unrun and not info.get('_has_saved_progress'):
+                continue
+'''),
+    ('''    def _gp_refinement_status_counts(_d):
+        counts = {}
+        for _key, _display, status in _gp_refinement_rows(_d):''', '''    def _gp_refinement_status_counts(_d):
+        # With refinement off, rows that never ran are not work the user
+        # asked for, so they stay out of Total/Completed; rows a manual
+        # "Refine this" (or an earlier run) touched still count.
+        counts = {}
+        include_unrun = _gp_refinement_toggle_enabled()
+        for _key, _display, status in _gp_refinement_rows(_d, include_unrun):'''),
+]
+
 #: (frozen RG range, strip, add, edits) blocks the two factories hold verbatim.
 BLOCKS = [
     (22030, 22110, 4, 0, [("            from translator_gui import _get_app_dir\n",
                            "            from app_paths import _get_app_dir\n")]),
     (22136, 22159, 4, 0, []),
     (22543, 22649, 4, 0, []),
-    (23524, 23574, 8, 0, []),
+    (23524, 23574, 8, 0, [  # m5 2026-11-16: '' = no file yet (mobile glossary_special_preview_rows), no warning
+        ("    gp_data = _gp_load_progress_dict(gp_path)",
+         "    # '' (no file): the mobile list before any glossary progress file exists (``glossary_special_preview_rows``)\n"
+         "    gp_data = _gp_load_progress_dict(gp_path) if gp_path else {}")]),
     (23575, 24546, 8, 0, [("(_d or gp_data).get('chapter_numbers', {})",
                            "(_d or _current_gp_data()).get('chapter_numbers', {})"),
+                          # 2026-11-02: an OPF href is a URL, decoded when read
+                          ("href = item.get('href', '')", "href = unquote(item.get('href', ''))"),
                           # owner fix 2026-10-18: a removed Minimal pass goes back to Not Translated
                           ("            if not _gp_minimal_pass_toggle_enabled():\n                return None\n",
                            "            # Removed from progress by the user lands here too: the row goes\n"
                            "            # back to Not Translated (owner 2026-10-18), it does not vanish.\n"
-                           "            if not _gp_minimal_pass_toggle_enabled():\n                return None\n")]),
+                           "            if not _gp_minimal_pass_toggle_enabled():\n                return None\n"),
+                          *REFINEMENT_OFF_EDITS]),
     (24872, 24896, 8, 0, []),
     (24932, 25139, 8, 0, [("        if changed:\n            with open(_rp, 'w', encoding='utf-8') as _f:\n"
                            "                json.dump(_d, _f, ensure_ascii=False, indent=2)\n",
@@ -279,7 +382,10 @@ def test_panel_closures_fuzz_match_the_frozen_panel(tmp_path):
     for case in range(500):
         data = _random_gp(rng, count)
         gp_path.write_text(json.dumps(data), encoding="utf-8")
+        # The frozen panel always counted refinement rows: it matches with refinement on
+        # (refinement off: test_refinement_off_keeps_unrun_rows_out_of_the_totals).
         config = {"glossary_add_minimal_pass": rng.random() < 0.5,
+                  "glossary_refinement_enabled": True,
                   "glossary_refinement_chunking_mode": rng.choice(["all", "separate"])}
         if rng.random() < 0.5:
             config["custom_entry_types"] = {"character": {"enabled": True}, "terms": {"enabled": rng.random() < 0.7},
@@ -315,6 +421,49 @@ def test_panel_closures_fuzz_match_the_frozen_panel(tmp_path):
     assert checked == 500
 
 
+def test_refinement_off_keeps_unrun_rows_out_of_the_totals(tmp_path):
+    """Owner 2026-12-13: with 'Enable Glossary Refinement' off, refinement rows that never ran
+    do not count toward Total; a row a manual refine (or an earlier run) touched still does."""
+    fp = tmp_path / "Book.epub"
+    _epub(fp, 3)
+    gdir = tmp_path / "Glossary" / "Book"
+    gdir.mkdir(parents=True)
+    (gdir / "Book_glossary.csv").write_text(pl.GLOSSARY_CSV, encoding="utf-8")
+    gp_path = gdir / "Book_glossary_progress.json"
+    data = {"completed": [0, 1, 2], "chapters": {str(i): {"chapter_index": i, "status": "completed"}
+                                                 for i in range(3)}}
+    gp_path.write_text(json.dumps(data), encoding="utf-8")
+
+    def model_for(config):
+        owner = _Owner(dict({"glossary_refinement_chunking_mode": "separate"}, **config))
+        locator = gpc.glossary_progress_locator(owner, str(fp))
+        return gpc.make_glossary_progress_model(
+            owner, str(fp), str(gp_path),
+            find_gp_for_file=lambda _fp, _p=str(gp_path): _p,
+            glossary_refinement_expected_entries=locator._glossary_refinement_expected_entries,
+            refinement_type_key=locator._refinement_type_key,
+        )
+
+    on = model_for({"glossary_refinement_enabled": True})
+    off = model_for({"glossary_refinement_enabled": False})
+    refinement_rows = on._gp_refinement_rows(data)
+    assert refinement_rows, "the fixture glossary must produce refinement rows"
+    on_stats = on._gp_stats_for_dict(data)
+    off_stats = off._gp_stats_for_dict(data)
+    assert off_stats["total"] == on_stats["total"] - len(refinement_rows)
+    assert off_stats["completed"] == on_stats["completed"]
+    assert off_stats["not_refined"] == 0
+    # The rows themselves still show (manual "Refine this" stays available).
+    assert off._gp_refinement_rows(data) == refinement_rows
+
+    # A row that did run counts again, toggle off or not.
+    key = next(key for key, _display, _status in refinement_rows if key.startswith("type::"))
+    ran = dict(data, refinement={key: {"entry_type": key.split("::", 1)[1], "status": "completed",
+                                       "entry_count_before": 1, "entry_count_after": 1}})
+    assert off._gp_stats_for_dict(ran)["total"] == on_stats["total"] - len(refinement_rows) + 1
+    assert off._gp_stats_for_dict(ran)["completed"] == on_stats["completed"] + 1
+
+
 # ===========================================================================
 # Tier F: the real dialogs
 # ===========================================================================
@@ -325,7 +474,8 @@ def gp_fixture(tmp_path_factory):
     base = tmp_path_factory.mktemp("gp")
     source, _out, config = pl.epub_workspace(base)
     pl.glossary_progress_fixture(base, source)
-    return base, Path(source).name, config
+    # Refinement on: the frozen desktop counted refinement rows whatever the toggle said.
+    return base, Path(source).name, dict(config, glossary_refinement_enabled=True)
 
 
 def _open_gp(module, fixture, work, *, remove_progress=False):
@@ -353,6 +503,22 @@ def _gp_snapshot(gp_dialog, work):
     return rows, labels
 
 
+GP_HEADER = ("<span style='color:#52b788; font-size:11pt; font-weight:bold;'>Glossary Extraction Progress</span>"
+             "<span style='color:#7a8a9e; font-size:8pt; font-style:italic;'> &nbsp;·&nbsp; Balanced / Full auto "
+             "modes</span>")
+
+
+def _approved_header(snapshot):
+    """Owner 2026-12-06: "our glossary progress manager has 3 lines, make it more concise and merge into one. book
+    title line is not needed there": the frozen title, mode note and 📖 book-title labels become one header label."""
+    rows, labels = snapshot
+    kept = [label for label in labels if label != "Glossary Extraction Progress"
+            and not label.startswith("ℹ️ Tracks Balanced") and not label.startswith("📖 ")]
+    if len(kept) != len(labels):
+        kept = sorted(kept + [GP_HEADER])
+    return rows, kept
+
+
 @pytest.mark.parametrize("remove_progress", (False, True))
 def test_glossary_progress_dialog_matches_frozen_desktop(remove_progress, gp_fixture, tmp_path):
     snapshots = []
@@ -361,7 +527,7 @@ def test_glossary_progress_dialog_matches_frozen_desktop(remove_progress, gp_fix
         snapshots.append(_gp_snapshot(gp_dialog, work))
         gp_dialog.hide()
         data["dialog"].hide()
-    assert snapshots[0] == snapshots[1]
+    assert _approved_header(snapshots[0]) == snapshots[1]
     assert snapshots[0][0][0], "no rows"
 
 
@@ -425,11 +591,33 @@ def test_glossary_progress_actions_match_frozen_desktop(action, gp_fixture, tmp_
     assert current == results[0][1]
     # owner fix 2026-10-17: the removed Minimal pass row now disappears at once; the frozen
     # desktop left it on screen until a restart.
-    legacy_rows, legacy_labels = results[0][2]
+    legacy_rows, legacy_labels = _approved_header(results[0][2])
     if action == "remove":
         legacy_rows = [[row for row in rows if not row[0].startswith("Minimal")] for rows in legacy_rows]
         assert not any(row[0].startswith("Minimal") for rows in results[1][2][0] for row in rows)
     assert results[1][2] == (legacy_rows, legacy_labels)
+
+
+@pytest.mark.parametrize("action", sorted(GP_ACTIONS))
+def test_glossary_progress_actions_are_refused_while_a_job_runs(action, gp_fixture, tmp_path):
+    """Owner 2026-12-13 ("tie it to the entire PySide6 stop logic"): while the window runs any job (its Stop
+    buttons' _is_any_process_running) Mark as Completed / Remove from progress write nothing and say why."""
+    label, rows = GP_ACTIONS[action]
+    work, host, data, gp_dialog = _open_gp(pl.current_rg(), gp_fixture, tmp_path / "busy")
+    host._is_any_process_running = lambda: True
+    gp_file = work / "out" / "Glossary" / "Book" / "Book_glossary_progress.json"
+    before = gp_file.read_bytes()
+    pl.MESSAGES.clear()
+    assert _gp_context_action(gp_dialog, label, rows)
+    pl.pump(30, timeout=0.8)
+    assert gp_file.read_bytes() == before
+    assert list(pl.MESSAGES) == [("info", "Process Running", pc.PROCESS_RUNNING_MESSAGE)]
+    host._is_any_process_running = lambda: False   # idle: the write goes ahead
+    assert _gp_context_action(gp_dialog, label, rows)
+    pl.pump(30, until=lambda: gp_file.read_bytes() != before, timeout=5)
+    assert gp_file.read_bytes() != before
+    gp_dialog.hide()
+    data["dialog"].hide()
 
 
 # ===========================================================================

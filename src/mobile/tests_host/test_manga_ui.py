@@ -221,11 +221,15 @@ def test_value_rules_come_from_the_schema_and_never_apply_on_desktop():
     assert svc.value_reason("manga_settings.ocr.detector_type", "rtdetr_onnx", mobile=True) is None
     # U12 item 1: what can never run on mobile is not listed at all (the stored value still round-trips)
     rows = {r.value: r for r in svc.local_model_rows(mobile=True)}
-    assert list(rows) == ["aot_onnx", "lama_onnx", "anime_onnx", "custom-image-edit"]
+    assert list(rows) == ["aot_onnx", "lama_onnx", "anime_onnx"]  # custom-image-edit is the API method
     assert not any(r.disabled for r in rows.values())
     detectors = {r.value for r in svc.detector_rows(mobile=True)}
     assert "rtdetr_onnx" in detectors and not detectors & {"rtdetr", "yolo", "custom"}
     assert "hybrid" not in [r.value for r in svc.inpaint_method_rows(mobile=True)]
+    assert [(r.value, r.label) for r in svc.inpaint_method_rows(mobile=True)] == [
+        ("skip", "Skip"), ("cloud", "Replicate (Bad)"), ("local", "Local (Light-weight)"), ("api", "API (Recommended)")]
+    assert [r.label for r in svc.inpaint_method_rows(mobile=False)][1:] == [
+        "Replicate (Bad)", "Local (Light-weight)", "API (Recommended)", "Hybrid (Trash)"]
     assert svc.chip_text("x" * 40).endswith("…") and len(svc.chip_text("x" * 40)) <= 32
 
 
@@ -237,8 +241,12 @@ def test_ocr_provider_rows_follow_the_desktop_status_rules(tmp_path, monkeypatch
     monkeypatch.setitem(sys.modules, "azure.ai.vision.imageanalysis", _module("azure.ai.vision.imageanalysis"))
     monkeypatch.setitem(sys.modules, "pyclipper", None)  # RapidOCR without its geometry wheels
     rows = {r.value: r for r in svc.ocr_provider_rows({}, mobile=True)}
-    # U12 item 1: PyTorch-only providers and those not in this build are not listed on mobile
-    assert list(rows) == ["custom-api", "google", "azure", "azure-document-intelligence", "hayai-ocr"]
+    # U12 item 1: PyTorch-only providers and those not in this build are not listed on mobile. Qota-OCR
+    # and PP-OCRv5 Korean need RapidOCR (no pyclipper here); PaddleOCR-VL is listed where the app's
+    # llama.cpp engine reads images
+    vl_reason = svc.core_attr("paddleocr_vl", "available")
+    vl = ["paddleocr-vl"] if vl_reason is not None and vl_reason() is None else []
+    assert list(rows) == ["custom-api", "google", "azure", "azure-document-intelligence", "hayai-ocr", *vl]
     assert rows["custom-api"].status == "ready"
     assert rows["google"].status == "needs_key" and "REST" in rows["google"].detail
     assert rows["azure"].status == "needs_key"
@@ -284,6 +292,35 @@ def test_inpaint_status_and_choice_writes(monkeypatch):
     assert svc.inpaint_choice_updates("skip") == {"manga_skip_inpainting": True}
     # desktop migration of the old local model name
     assert svc.current_inpaint_choice({"manga_local_inpaint_model": "qwen_image_edit"})[1] == "custom-image-edit"
+
+
+def test_custom_image_edit_is_the_api_method_and_old_configs_migrate():
+    """Owner: Local and API are separate radios; an old 'local' + 'custom-image-edit' config is the API one."""
+    old = {"manga_inpaint_method": "local", "manga_local_inpaint_model": "custom-image-edit",
+           "manga_settings": {"inpainting": {"method": "local", "local_method": "custom-image-edit"}}}
+    assert svc.current_inpaint_choice(old) == ("api", "custom-image-edit")
+    assert svc.inpaint_migration_updates(old) == {
+        "manga_inpaint_method": "api", ("manga_settings", "inpainting", "method"): "api"}
+    migrated = {"manga_inpaint_method": "api", "manga_local_inpaint_model": "custom-image-edit",
+                "manga_settings": {"inpainting": {"method": "api", "local_method": "custom-image-edit"}}}
+    assert svc.inpaint_migration_updates(migrated) == {}
+    # a real local model stays on Local; Replicate keeps its stored model
+    lama = {"manga_inpaint_method": "local", "manga_local_inpaint_model": "lama_onnx"}
+    assert svc.current_inpaint_choice(lama) == ("local", "lama_onnx") and svc.inpaint_migration_updates(lama) == {}
+    cloud = {"manga_inpaint_method": "cloud", "manga_local_inpaint_model": "custom-image-edit"}
+    assert svc.current_inpaint_choice(cloud)[0] == "cloud" and svc.inpaint_migration_updates(cloud) == {}
+    # Skip stays on, the method underneath still moves
+    skipped = dict(old, manga_skip_inpainting=True)
+    assert svc.current_inpaint_choice(skipped) == ("skip", "custom-image-edit")
+    assert svc.inpaint_migration_updates(skipped)["manga_inpaint_method"] == "api"
+    # picking API writes the custom-image-edit model with it
+    assert svc.inpaint_choice_updates("api") == {
+        "manga_skip_inpainting": False, "manga_inpaint_method": "api", ("manga_settings", "inpainting", "method"): "api",
+        "manga_local_inpaint_model": "custom-image-edit",
+        ("manga_settings", "inpainting", "local_method"): "custom-image-edit"}
+    status = svc.inpaint_status({"manga_inpaint_method": "api", "custom_image_edit_endpoint": "http://h/v1"}, mobile=True)
+    assert (status.label, status.status, status.detail) == ("Custom image edit endpoint", "ready", "http://h/v1")
+    assert svc.inpaint_status({"manga_inpaint_method": "api"}, mobile=True).chip == "Needs key"
 
 
 @pytest.mark.skipif(not (_has("manga_settings_defaults") and _has("manga_models")), reason="manga cores missing")
@@ -371,6 +408,10 @@ def test_batch_spec_hands_the_runner_the_whole_visible_list(iso, tmp_path):
     assert params["skipped"] == [files.skip_key(files.files[0])] and params["editor_session"] == "es1"
     assert params["imported_ocr"] == ""
     assert svc.batch_spec(files, imported_ocr="/x/ocr.json").params["imported_ocr"] == "/x/ocr.json"
+    # Import OCR's merge option (desktop "Merge with detection") goes with the import, off by default
+    assert params["imported_ocr_merge"] is False
+    assert svc.batch_spec(files, imported_ocr="/x/ocr.json", imported_ocr_merge=True).params["imported_ocr_merge"] is True
+    assert svc.batch_spec(files, imported_ocr_merge=True).params["imported_ocr_merge"] is False
     assert params["cbz_jobs"] and params["cbz_image_to_job"] and params["glossary_only"] is False
     json.dumps(spec.to_dict())  # persisted with the job
     assert svc.batch_spec(files, glossary_only=True).title.startswith("Glossary · ")
@@ -523,7 +564,7 @@ def test_model_manager_maps_the_registry_states(monkeypatch):
 def test_real_registry_statuses_stay_in_the_tmp_caches(iso):
     manager = svc.ModelManager()
     entries = manager.entries()
-    assert {e.kind for e in entries} == {"detector", "inpaint", "ocr", "ner"}
+    assert {e.kind for e in entries} == {"detector", "inpaint", "ocr", "ner", "subtitle_ocr"}
     assert all(e.status == "missing" for e in entries)  # nothing downloaded in the tmp caches
     assert all(str(iso["models"]) in e.path for e in entries)
     # RapidOCR's reading models (rapidocr_language auto: both readers) and the provider chip's status
@@ -616,13 +657,17 @@ def test_batch_adapter_runs_the_headless_runner_with_the_selection(tmp_path, mon
     # an imported OCR JSON goes to the runner before Start (manga_env.import_ocr_session, desktop batch import)
     imports: list = []
     monkeypatch.setitem(sys.modules, "manga_env", _module(
-        "manga_env", import_ocr_session=lambda state, path=None, *, document=None, files=None:
-        imports.append((state, path, list(files))) or {p: {} for p in files[:1]}))
+        "manga_env", import_ocr_session=lambda state, path=None, *, document=None, files=None, merge=False:
+        imports.append((state, path, list(files), merge)) or {p: {} for p in files[:1]}))
     ocr = tmp_path / "session.json"
     ocr.write_text("{}", encoding="utf-8")
     ctx = FakeCtx(owner, params={"files": pages, "run_files": pages[1:], "imported_ocr": str(ocr)}, inputs=pages)
     manga_kind.run_batch(ctx)
-    assert imports == [(FakeRunner.instances[-1], str(ocr), pages[1:])] and not ctx.logs
+    assert imports == [(FakeRunner.instances[-1], str(ocr), pages[1:], False)] and not ctx.logs
+    ctx = FakeCtx(owner, params={"files": pages, "run_files": pages[1:], "imported_ocr": str(ocr),
+                                 "imported_ocr_merge": True}, inputs=pages)
+    manga_kind.run_batch(ctx)
+    assert imports[-1] == (FakeRunner.instances[-1], str(ocr), pages[1:], True) and not ctx.logs
     ctx = FakeCtx(owner, params={"files": pages, "imported_ocr": str(tmp_path / "gone.json")}, inputs=pages)
     assert manga_kind.run_batch(ctx)["ok"] is True and "Imported OCR not reused" in ctx.logs[0]
     # failures and a refused start
@@ -732,6 +777,18 @@ class FakeEditorSession:
     def set_box_iterations(self, index, value):
         self.calls.append(("set_box_iterations", index, value))
 
+    def set_box_style(self, index, style=None, *, reset=False):
+        self.calls.append(("set_box_style", index, style, reset))
+        box = self.boxes[self.current_page][index]
+        merged = {} if reset else dict(box.get("style") or {})
+        for key, value in (style or {}).items():
+            if value is None or value is False:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+        box["style"] = merged
+        return merged
+
     def edit_box_text(self, index, *, ocr_text=None, translation=None):
         self.calls.append(("edit_box_text", index, ocr_text, translation))
         box = self.boxes[self.current_page][index]
@@ -782,8 +839,14 @@ class FakeEditorSession:
         self._step("rerender_boxes", image_path, owner)
         self.calls.append(("rerender_boxes_indexes", tuple(indexes)))
 
-    def import_ocr(self, path, images=None, *, owner=None, render=True):
+    def rerender_boxes_locally(self, indexes, image_path, config):
+        self.calls.append(("local_overlay", tuple(indexes), image_path))
+        self.output_revision += 1
+        return self.rendered.get(image_path)
+
+    def import_ocr(self, path, images=None, *, owner=None, render=True, merge=False):
         self._step("import_ocr", path, owner)
+        self.calls.append(("import_ocr_merge", merge))
         return {"matched": 1, "files": len(images or ()), "translated_regions": 2, "rendered": {}}
 
     def ocr_box(self, index, *, owner=None):
@@ -845,6 +908,10 @@ def test_step_adapter_calls_the_session_with_the_job_owner(tmp_path, monkeypatch
     ctx = FakeCtx(owner, params=svc.step_spec("import_ocr", token, page, images=[page], extra={"path": str(ocr)}).params)
     manga_kind.run_step(ctx)
     assert ctx.results["manga_import"] == {"matched": 1, "files": 1, "translated_regions": 2}
+    assert session.calls[-1] == ("import_ocr_merge", False)
+    manga_kind.run_step(FakeCtx(owner, params=svc.step_spec("import_ocr", token, page, images=[page],
+                                                            extra={"path": str(ocr), "merge": True}).params))
+    assert session.calls[-1] == ("import_ocr_merge", True)
     # the session's log lines go to the job log while the step runs, then back
     session._log_callback = None
 
@@ -1401,8 +1468,7 @@ def test_settings_tab_providers_inpainting_rendering_and_schema_groups(iso, tmp_
         keys = [str(getattr(c, "key", "") or "").rsplit("-g", 1)[0] for c in tab.ocr_card.content.controls]
         assert "ms-azure-key" in keys and "ms-azure-endpoint" in keys
         tab.select_provider("custom-api")
-        disable = next(c for c in tab.ocr_card.content.controls
-                       if str(getattr(c, "key", "") or "").startswith("ms-ocr-no-thinking-g"))
+        disable = _by_key(tab.ocr_card)["ms-ocr-no-thinking"]  # the switch inside its switch_row
         disable.value = False
         disable.on_change(types.SimpleNamespace(control=disable))
         assert store.get(("manga_settings", "ocr", "manga_ocr_disable_thinking")) is False
@@ -1484,6 +1550,52 @@ def test_settings_tab_providers_inpainting_rendering_and_schema_groups(iso, tmp_
         tab._expand_group("advanced", keys)
         assert tile.controls and "advanced" in tab.group_built
         assert not set(keys) & ms.CURATED_KEYS
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_cores
+def test_settings_image_edit_prompt_profiles(iso, tmp_path, monkeypatch):
+    """The custom image edit card has the desktop Custom Image Edit Prompt dialog's profile row (the shared
+    manga_env.ImageEditPromptProfiles in the Glossary settings' ProfileBar); Edit Prompt edits the selected
+    profile, whose prompts are the ones the runs read."""
+    import manga_env
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.settings.context import SettingsContext
+    from glossarion_mobile.ui.tools.manga.screen import MangaScreen
+
+    monkeypatch.setenv("GLOSSARION_MOBILE", "1")
+    monkeypatch.setitem(sys.modules, "manga_models", FakeModels())
+    store, schema = _settings_store(tmp_path)
+    store.set("custom_image_edit_system_prompt", "My own edit prompt")
+
+    async def scenario():
+        _conn, session = _tb()._fake_session("android")
+        page = session.page
+        settings = SettingsContext(page=page, store=store, schema=schema)
+        ctx = _ctx(page, store, settings=settings, output_root=str(iso["Output"]))
+        screen = MangaScreen(parse_route("/tools/manga?tab=settings"), ctx, session=_session(tmp_path, {}))
+        _mount(page, screen.get_body())
+        tab = screen.settings_tab
+        tab.did_show()
+        assert tab.select_inpaint("local", "custom-image-edit")
+        bar = tab.image_edit_profile_bar
+        assert bar.names == ["Default", "Translate SFX", "Translate SFX + background text"]
+        assert bar.selected == "Default" and bar.profiles.texts["system"] == "My own edit prompt"
+        assert store.get("custom_image_edit_system_prompt") == "My own edit prompt"  # nothing changed
+        bar.select("Translate SFX")
+        assert store.get("active_custom_image_edit_prompt_profile") == "Translate SFX"
+        assert store.get("custom_image_edit_system_prompt") == manga_env.IMAGE_EDIT_TRANSLATE_SFX_PROMPT
+        assert store.get("custom_image_edit_prompt_profile_default")["system"] == "My own edit prompt"
+        editor = tab.edit_image_edit_prompts()
+        assert editor.field.value == manga_env.IMAGE_EDIT_TRANSLATE_SFX_PROMPT
+        assert editor.default == manga_env.IMAGE_EDIT_TRANSLATE_SFX_PROMPT
+        editor.field.value = "Redraw the sound effects in {target_lang}."
+        assert editor.save()
+        assert store.get("custom_image_edit_system_prompt") == "Redraw the sound effects in {target_lang}."
+        assert store.get("custom_image_edit_prompt_profiles")["Translate SFX"]["system"] == \
+            "Redraw the sound effects in {target_lang}."
         screen.dispose()
 
     asyncio.run(scenario())
@@ -1680,8 +1792,12 @@ def test_editor_tab_boxes_steps_sheet_and_ocr(iso, tmp_path, monkeypatch):
         assert path and path.startswith(str(iso["Output"])) and fake_session.calls[-1][0] == "export_ocr"
         ocr = tmp_path / "ocr.json"
         ocr.write_text("{}", encoding="utf-8")
+        files_tab = screen.files_tab
+        assert files_tab.import_merge_switch.value is False and manga.ocr_import_merge is False
+        files_tab._set_import_merge(True)  # "Import OCR: merge with detection"
         job_id = await tab.import_ocr()
         assert jobs.specs[-1].params["step"] == "import_ocr" and jobs.specs[-1].params["path"] == str(ocr)
+        assert jobs.specs[-1].params["merge"] is True
         jobs.finish(job_id, result={"manga_step": "import_ocr",
                                     "manga_import": {"matched": 1, "files": 2, "translated_regions": 0}})
         await _settle()
@@ -1691,11 +1807,16 @@ def test_editor_tab_boxes_steps_sheet_and_ocr(iso, tmp_path, monkeypatch):
         files_tab = screen.files_tab
         assert files_tab.imported_row.visible and files_tab._imported_ocr_path() == str(ocr)
         assert svc.batch_spec(manga.files, imported_ocr=files_tab._imported_ocr_path()).params["imported_ocr"] == str(ocr)
+        assert "merged with detection" in files_tab.imported_row.controls[1].value
+        files_tab._set_import_merge(False)
         files_tab.clear_imported_ocr()
         assert manga.imported_ocr is None and not files_tab.imported_row.visible
         await tab.step_page(1)
         assert tab.image_path == pages[1] and tab.boxes == []
-        assert tab.handle_back() is True and tab.tool == "pan"  # back leaves the edit tool first
+        # (an old "select" is Pan / move, the default tool: Back has nothing to leave in the editor)
+        assert tab.tool == "pan" and tab.handle_back() is False
+        tab.set_tool("box")
+        assert tab.handle_back() is True and tab.tool == "pan"  # back leaves a drawing tool first
         await tab.delete_selected()
         screen.dispose()
 
@@ -1816,16 +1937,22 @@ def test_settings_tab_builds_every_provider_inpainting_and_rendering_branch(iso,
         assert "ms-rapidocr-det" not in _by_key(tab.ocr_card) and tab._model_status("rapidocr") is None
         assert tab.select_inpaint("cloud")
         assert {"ms-replicate-key", "ms-inpaint-quality"} <= set(_by_key(tab.inpaint_card))
-        assert tab.select_inpaint("local", "custom-image-edit")
+        assert tab.select_inpaint("api")
+        assert store.get("manga_inpaint_method") == "api"
+        assert store.get("manga_local_inpaint_model") == "custom-image-edit"
         inpaint = _by_key(tab.inpaint_card)
+        assert not any(k.startswith("ms-local-") for k in inpaint) and "ms-model-info" not in inpaint  # no model list
         assert inpaint["ms-edit-batch"].value is True
         shared_test = callable(svc.core_attr("manga_env", "test_custom_image_edit_endpoint"))
         assert inpaint["ms-edit-test"].disabled is (not shared_test)  # the shared desktop test (manga_env)
         assert "ms-edit-keys" in inpaint  # Image keys -> the inpainter key pool
         inpaint["ms-edit-keys"].on_click(None)
         assert ctx.navigated[-1][:2] == ("settings.keys.pool", {"pool": "inpainter"})
-        # U9: Model information ⓘ, the mask presets of the desktop dialog (B&W Manga / Colored / Uniform)
-        assert {"ms-model-info", "ms-mask-bw_manga", "ms-mask-colored", "ms-mask-uniform"} <= set(inpaint)
+        # U9: Model information ⓘ (Local), the mask presets of the desktop dialog (B&W Manga / Colored / Uniform)
+        assert {"ms-mask-bw_manga", "ms-mask-colored", "ms-mask-uniform"} <= set(inpaint)
+        assert tab.select_inpaint("local")  # from API: the phone model, never custom-image-edit
+        assert store.get("manga_local_inpaint_model") == svc.phone_local_model()
+        assert "ms-model-info" in _by_key(tab.inpaint_card) and "ms-edit-test" not in _by_key(tab.inpaint_card)
         assert tab.show_model_info("aot")
         assert tab.apply_mask_preset("uniform")
         assert store.get(("manga_settings", "mask_dilation")) == 0
@@ -1860,6 +1987,39 @@ def test_settings_tab_builds_every_provider_inpainting_and_rendering_branch(iso,
         assert tab._gen == gen
         tab._on_config_changed("manga_bg_style")
         assert tab._gen == gen + 1
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+@pytest.mark.skipif(not _has("settings_schema"), reason="settings_schema not importable")
+def test_settings_tab_moves_an_old_custom_image_edit_config_to_the_api_method(iso, tmp_path, monkeypatch):
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.settings.context import SettingsContext
+    from glossarion_mobile.ui.tools.manga.screen import MangaScreen
+
+    monkeypatch.setenv("GLOSSARION_MOBILE", "1")
+    monkeypatch.setitem(sys.modules, "manga_models", FakeModels())
+    store, schema = _settings_store(tmp_path)
+    store.set("manga_inpaint_method", "local")
+    store.set("manga_local_inpaint_model", "custom-image-edit")
+    store.set(("manga_settings", "inpainting", "method"), "local")
+
+    async def scenario():
+        _conn, session = _tb()._fake_session("android")
+        page = session.page
+        settings = SettingsContext(page=page, store=store, schema=schema)
+        ctx = _ctx(page, store, settings=settings, output_root=str(iso["Output"]))
+        screen = MangaScreen(parse_route("/tools/manga?tab=settings"), ctx, session=_session(tmp_path, {}))
+        _mount(page, screen.get_body())
+        tab = screen.settings_tab
+        assert store.get("manga_inpaint_method") == "api"  # saved that way
+        assert store.get(("manga_settings", "inpainting", "method")) == "api"
+        assert store.get("manga_local_inpaint_model") == "custom-image-edit"
+        inpaint = _by_key(tab.inpaint_card)
+        assert "ms-edit-endpoint" in inpaint and "ms-edit-prompt" in inpaint
+        assert not any(k.startswith("ms-local-") for k in inpaint)
         screen.dispose()
 
     asyncio.run(scenario())
@@ -2014,6 +2174,150 @@ def test_editor_tab_edits_boxes_on_the_real_editor_session(iso, tmp_path, monkey
     asyncio.run(scenario())
 
 
+def test_editor_box_style_tab_on_the_real_editor_session(iso, tmp_path, monkeypatch):
+    """The box panel's Style tab (the desktop Format toolbar) over ``MangaEditorSession``: a change is
+    stored in the page state (``region_styles``), the rebuilt panel shows it, and a page with a
+    translation is re-rendered (Save & Update Overlay); Reset drops it."""
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.tools.manga.screen import MangaScreen
+    import unified_api_client
+
+    log_print = unified_api_client.print
+
+    monkeypatch.setenv("GLOSSARION_NO_PROCESSES", "1")
+    monkeypatch.setenv("CONFIG_FILE", str(tmp_path / "config.json"))
+    monkeypatch.chdir(tmp_path)
+    pages = [write_png(tmp_path / "in" / "1.png", 100, 200)]
+
+    async def scenario():
+        _conn, session = _tb()._fake_session("android")
+        ctx = _ctx(session.page, {}, files=FakeFiles(), output_root=str(iso["Output"]))
+        manga = _session(tmp_path, {})
+        manga.files.host.selected_files = list(pages)
+        manga.loaded = True
+        screen = MangaScreen(parse_route("/tools/manga?tab=editor"), ctx, session=manga)
+        _mount(session.page, screen.get_body())
+        tab = screen.editor_tab
+        await tab.open_page(0)
+        tab.geometry.display_w = 50.0
+        tab.set_tool("box")
+        tab.pan_start(5, 10)
+        tab.pan_update(25, 40)
+        await tab.pan_end()
+        tab.set_tool("select")
+        assert tab.long_press_at(15, 25) is not None
+        panel = tab.show_box_tab("style")
+        assert panel.tab == "style" and panel.style_body.visible and panel.reset_style_button.disabled
+        # no translation yet: stored, nothing to render
+        await tab.box_action("style", 0, {**panel.changes(), "style": {"bold": True, "font_size": 30}})
+        assert tab.boxes[0]["style"] == {"bold": True, "font_size": 30} and not tab.translated_view
+        assert tab.panel.style_toggles["bold"].selected and tab.panel.size_field.value == "30"
+        assert tab.panel.tab == "style" and not tab.panel.reset_style_button.disabled
+        tab.panel.translation_field.value = "Hello!"
+        await tab.box_action("style", 0, {**tab.panel.changes(), "style": {"align": "right", "bold": False}})
+        assert tab.boxes[0]["style"] == {"font_size": 30, "align": "right"} and tab.boxes[0]["translation"] == "Hello!"
+        assert not ctx.jobs.specs and tab.panel.align_buttons["right"].selected
+        assert tab.step_status.value == "Overlay updated" and not tab.busy
+        old_view = tab.translated_view
+        assert os.path.isfile(old_view) and tab.view == "translated"
+        state = manga.editor.image_state_manager.get_state(os.path.abspath(pages[0]))
+        assert state["region_styles"] == {"0": {"font_size": 30, "align": "right"}}
+        assert tab.boxes[0]["rendered_font_size"] == 30
+        await tab.box_action("style", 0, {"style": None})
+        assert tab.boxes[0]["style"] == {} and not ctx.jobs.specs
+        assert tab.translated_view != old_view and tab.panel.size_field.label == "Auto"
+        fitted = tab.boxes[0]["rendered_font_size"]
+        assert fitted > 0 and float(tab.panel.size_field.value) == fitted
+        await tab.panel.size_up_button.on_click(None)
+        assert tab.boxes[0]["rendered_font_size"] == fitted + 0.5
+
+        from job_runner import JOB_LOCK
+
+        with JOB_LOCK:
+            await asyncio.wait_for(tab.run_step("render"), timeout=5)
+        assert "another job is running" in tab.step_status.value and not tab.busy
+        assert not ctx.jobs.specs
+
+        import manga_editor_core
+
+        monkeypatch.setattr(manga_editor_core, "_render_with_manga_translator", lambda *a, **kw: None)
+        old_view = tab.translated_view
+        await tab.run_step("render")
+        assert tab.step_status.value.startswith("Could not render the overlay")
+        assert not tab.busy and tab.translated_view == old_view
+        screen.dispose()
+        manga.editor.close()
+
+    asyncio.run(scenario())
+    assert unified_api_client.print is log_print
+
+
+@pytest.mark.skipif(importlib.util.find_spec("flet") is None, reason="flet not installed")
+def test_box_panel_style_tab_controls():
+    """The Style tab's controls send ``style`` changes (None / False: back to the Rendering Settings)."""
+    from glossarion_mobile.ui.tools.manga.box_sheet import BOX_TABS, STYLE_COLORS, BoxPanel, box_signature
+
+    font = str(Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "manga_editor" / "DejaVuSans-Latin.ttf")
+    actions = []
+    box = {"ocr_text": "a", "translation": "Hi", "style": {"italic": True, "align": "left", "font": font}}
+    panel = BoxPanel(box, 1, on_action=lambda *a: actions.append(a), tab="style", fonts=["x/Other.ttf"])
+    assert dict(BOX_TABS)["style"] == "Style" and panel.style_body.visible and not panel.translation_body.visible
+    assert panel.style_toggles["italic"].selected and not panel.style_toggles["bold"].selected
+    assert panel.align_buttons["left"].selected and not panel.align_buttons["center"].selected
+    assert [o.key for o in panel.font_dropdown.options] == ["", "x/Other.ttf", font] and panel.font_dropdown.value == font
+    panel.style_toggles["italic"].on_click(None)
+    panel.align_buttons["center"].on_click(None)
+    assert panel.set_size("x") is None and panel.size_field.error_text
+    panel.set_size("28")
+    panel.set_size("")
+    panel.color_menu.items[3].on_click(None)
+    panel.color_menu.items[0].on_click(None)
+    panel.reset_style()
+    assert [a[2]["style"] for a in actions] == [{"italic": False}, {"align": None}, {"font_size": 28},
+                                               {"font_size": None}, {"color": STYLE_COLORS[3][1]}, {"color": None},
+                                               None]
+    assert box_signature(box, 1) != box_signature({**box, "style": {}}, 1)
+
+
+@pytest.mark.skipif(importlib.util.find_spec("flet") is None, reason="flet not installed")
+def test_box_panel_style_tab_size_steps():
+    """The Style tab's size (owner request 2026-11-06, like the desktop size box): 0.5 px values; a box
+    on Auto shows the size it was last rendered at (``rendered_font_size``) and − / + step from it;
+    Auto clears the box's own size."""
+    from glossarion_mobile.ui.tools.manga.box_sheet import BoxPanel, box_signature, box_size, size_text
+
+    actions = []
+    auto_box = {"ocr_text": "a", "translation": "Hi", "style": {}, "rendered_font_size": 12}
+    panel = BoxPanel(auto_box, 0, on_action=lambda *a: actions.append(a), tab="style")
+    assert box_size(auto_box) == (12, True) and panel.size_field.label == "Auto"
+    assert panel.size_field.value == "12" and panel.size_auto_button.disabled
+    panel.size_field.on_tap_outside(None)
+    assert actions == []  # displaying the fitted value does not create a manual override
+    assert not panel.size_up_button.disabled and not panel.size_down_button.disabled
+    panel.size_up_button.on_click(None)
+    panel.size_down_button.on_click(None)
+    panel.set_size("28.4")
+    panel.set_size("30,5")
+    panel.set_size("0")
+    assert [a[2]["style"] for a in actions] == [{"font_size": 12.5}, {"font_size": 11.5}, {"font_size": 28.5},
+                                               {"font_size": 30.5}, {"font_size": None}]
+    # a box with its own size steps from it; Auto clears it
+    actions.clear()
+    fixed_box = {"ocr_text": "a", "translation": "Hi", "style": {"font_size": 31.5}, "rendered_font_size": 31.5}
+    panel = BoxPanel(fixed_box, 0, on_action=lambda *a: actions.append(a), tab="style")
+    assert panel.size_field.value == "31.5" and panel.size_field.label == "Size"
+    assert not panel.size_auto_button.disabled
+    panel.size_up_button.on_click(None)
+    panel.size_auto_button.on_click(None)
+    assert [a[2]["style"] for a in actions] == [{"font_size": 32}, {"font_size": None}]
+    # never rendered and on Auto: nothing to step from
+    panel = BoxPanel({"ocr_text": "a", "style": {}}, 0, on_action=lambda *a: actions.append(a), tab="style")
+    assert panel.size_field.label == "Auto" and panel.size_up_button.disabled and panel.step_size(0.5) is None
+    # a new render (a new rendered size) rebuilds the panel
+    assert box_signature(auto_box, 0) != box_signature({**auto_box, "rendered_font_size": 24}, 0)
+    assert size_text(28.0) == "28" and size_text(28.5) == "28.5" and size_text(None) == ""
+
+
 # ==========================================================================
 # What a mobile run starts from: phone defaults, models, output paths, archives, editor gestures
 # ==========================================================================
@@ -2023,6 +2327,17 @@ def test_editor_tab_edits_boxes_on_the_real_editor_session(iso, tmp_path, monkey
 def mobile(iso, monkeypatch):
     """The app's environment contract marks the process as mobile (the iso fixture clears it)."""
     monkeypatch.setenv("GLOSSARION_MOBILE", "1")
+    # what the settings need is downloaded (the manga package and models): no download screen over the tabs on
+    # any host (test_manga_deps_gate_flet covers that screen)
+    try:
+        from glossarion_mobile.ui.tools.manga.screen import MangaScreen
+    except ImportError:
+        return iso
+
+    async def downloaded(self):
+        return True
+
+    monkeypatch.setattr(MangaScreen, "check_deps", downloaded)
     return iso
 
 
@@ -2320,13 +2635,16 @@ def test_editor_pan_mode_leaves_panning_and_zoom_to_the_viewer(iso, tmp_path, mo
         assert tab.tool == "pan" and viewer.pan_enabled and viewer.scale_enabled
         # no pan recognizer over the viewer in Pan mode (it would win the gesture arena and swallow
         # one-finger panning); a long-press still opens the box sheet
-        assert (surface.on_pan_start, surface.on_pan_update, surface.on_pan_end, surface.on_tap_down) == (
+        assert (surface.on_horizontal_drag_start, surface.on_vertical_drag_start, surface.on_pan_start,
+                surface.on_pan_update, surface.on_pan_end, surface.on_tap_down) == (None, None,
             None, None, None, None)
         assert surface.on_long_press_start is not None
         # pinch zoom with a boundary margin; the boxes are drawn in the same transformed stack as the page
         assert (viewer.min_scale, viewer.max_scale) == (me.MIN_ZOOM, me.MAX_ZOOM) and me.MAX_ZOOM > 1
         assert viewer.boundary_margin is not None
-        assert tab.stack.controls == [tab.page_image, tab.canvas, surface] and viewer.content.content is tab.stack
+        # (the Pan / move hit areas of the boxes on top: none here, the page has no boxes)
+        assert tab.stack.controls == [tab.page_image, tab.canvas, surface] and tab.hit_areas == []
+        assert viewer.content.content is tab.stack
         # a refresh (box picked, step done) keeps the same viewer, so its zoom stays
         tab.selected = None
         tab.refresh()
@@ -2337,12 +2655,12 @@ def test_editor_pan_mode_leaves_panning_and_zoom_to_the_viewer(iso, tmp_path, mo
         tab.set_tool("box")
         assert tab.interactive is viewer and not viewer.pan_enabled and not viewer.scale_enabled
         assert tab.gestures is not surface and tab.gestures.key != surface.key
-        assert tab.gestures.on_pan_start is not None and tab.stack.controls[-1] is tab.gestures
+        assert tab.gestures.on_horizontal_drag_start is not None and tab.stack.controls[-1] is tab.gestures
         editing = tab.gestures
         tab.refresh()
         assert tab.gestures is editing
         tab.set_tool("pan")
-        assert tab.interactive is viewer and viewer.pan_enabled and tab.gestures.on_pan_start is None
+        assert tab.interactive is viewer and viewer.pan_enabled and tab.gestures.on_vertical_drag_start is None
         await tab.step_page(1)  # another page: another viewer
         assert tab.interactive is not viewer
         # the display modes only change the image under the boxes: same viewer (and zoom)
@@ -2386,8 +2704,16 @@ def test_editor_display_mode_button_clean_and_box_tabs(iso, tmp_path, monkeypatc
         _mount(page, screen.get_body())
         tab = screen.editor_tab
         await tab.open_page(0)
-        # one button in the preview toolbar row (first; the ⋯ last), showing the current state
-        assert tab.toolbar.controls[0] is tab.view_button and tab.toolbar.controls[-1] is tab.more_menu
+        # one button in the preview toolbar row (first; Share last, one tap), showing the current state;
+        # the page's other actions are the ⋯ at the end of the page row
+        assert tab.toolbar.controls[0] is tab.view_button and tab.toolbar.controls[-1] is tab.share_button
+        assert tab.pages_row.controls[-1] is tab.more_menu and tab.more_menu not in tab.toolbar.controls
+        assert "me-share" not in [i.key for i in tab.more_menu.items]
+        assert "me-delete-page" in [i.key for i in tab.more_menu.items]
+        # the step row: Update overlay is its icon only (label as tooltip), the others carry small labels
+        render = tab.step_buttons["render"]
+        assert isinstance(render, me.ft.FilledTonalIconButton) and render.tooltip == "Update overlay"
+        assert all(b.content.size == me.STEP_TEXT_SIZE for s, b in tab.step_buttons.items() if s != "render")
         assert tab.view == "translated" and tab.view_emoji.value == "✒️"
         assert tab.view_button.tooltip == "Showing translated output (click to cycle)"
         viewer = tab.interactive
@@ -2411,7 +2737,7 @@ def test_editor_display_mode_button_clean_and_box_tabs(iso, tmp_path, monkeypatc
         monkeypatch.setattr(fake_session, "page_snapshot",
                             lambda path=None: dict(snapshot(path), translated_path=fake_session.cleaned[pages[0]]))
         await tab._apply_snapshot(await tab._snapshot())
-        assert tab.translated_view == "" and tab.share_item.disabled
+        assert tab.translated_view == "" and tab.share_button.disabled
         tab.set_view("translated")
         assert tab.page_image.src == tab.cleaned_view and tab.view_hint.value.startswith("Not translated yet")
         # the box panel: OCR / Translated tabs, each edited in place, ⋯ in the same row
@@ -2677,6 +3003,10 @@ def test_back_follows_the_tab_on_screen(iso, tmp_path):
         _mount(page, screen.get_body())
         screen.did_show()
         await _settle()
+        # the models are not downloaded here, so the download screen shows first (test_manga_deps_gate_flet
+        # covers it): open the tabs as when everything is downloaded
+        assert screen.gate_mode == "gate" and screen.handle_back() is False
+        screen._gate_ready()
         files_tab, editor = screen.files_tab, screen.editor_tab
         await files_tab.add_paths([fixture["series"]])
         assert intercepts_back(screen)
@@ -2827,6 +3157,10 @@ def _core_defs(module: str) -> dict:
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     out[""].setdefault(target.id, None)
+        elif isinstance(node, ast.ImportFrom):
+            # names a core re-exports from a shared module (manga_models -> verified_download)
+            for alias in node.names:
+                out[""].setdefault(alias.asname or alias.name, None)
     return out
 
 
@@ -2851,9 +3185,10 @@ def test_bindings_match_the_shared_core_contracts():
         "rerender_boxes": ("indexes", "image_path", "owner"), "clear_page": ("image_path", "include_cleaned"),
         "set_box_free_text": ("index", "free_text"), "set_box_excluded": ("index", "excluded"),
         "set_box_iterations": ("index", "value"), "edit_box_text": ("index", "ocr_text", "translation"),
+        "set_box_style": ("index", "style", "reset"),
         "ocr_box": ("index", "owner"), "translate_box": ("index", "owner"), "clean_box": ("index", "owner"),
         "stop": ("force",), "export_ocr": ("destination", "image_paths", "source_root"),
-        "import_ocr": ("path", "image_paths", "owner", "render"), "close": (),
+        "import_ocr": ("path", "image_paths", "owner", "render", "merge"), "close": (),
     }
     for name, args in calls.items():
         assert name in session and _takes(session[name], *args, strict=True), name
@@ -2878,10 +3213,14 @@ def test_bindings_match_the_shared_core_contracts():
             "_is_manually_skipped_processing_file", "_visible_range_skipped_keys", "_prune_skipped_processing_files",
             "_get_manga_output_path_for_file", "_manga_ocr_output_dir", "_manga_ocr_timestamped_export_filename"}
     assert used <= moved, sorted(used - moved)
-    assert {"FileListShim", "_natural_sort_key"} <= set(files_core[""])
+    assert "FileListShim" in files_core[""]
+    # _natural_sort_key: the shared image_sort_core.natural_sort_key, imported under the old name
+    # (services/manga.py reads it with core_attr)
+    assert "from image_sort_core import natural_sort_key as _natural_sort_key" in (
+        (SRC_DIR / "manga_files_core.py").read_text(encoding="utf-8-sig"))
     assert {"default_manga_ocr_prompt", "default_full_page_context_prompt", "default_manga_glossary_prompt",
             "default_custom_image_edit_system_prompt"} <= set(env[""])
-    assert _takes(env[""]["import_ocr_session"], "state", "path", "files", strict=True)
+    assert _takes(env[""]["import_ocr_session"], "state", "path", "files", "merge", strict=True)
 
     models = _core_defs("manga_models")
     assert {"get_spec", "specs", "status", "download", "cancel", "delete", "load", "unload", "loaded", "disk_usage",
@@ -2891,7 +3230,7 @@ def test_bindings_match_the_shared_core_contracts():
     assert _takes(models[""]["download"], "progress", "cancel", strict=True)
     assert _takes(models[""]["apply_mobile_run_defaults"], "config", "force", strict=True)
     assert {"path", "installed", "partial_bytes", "downloading"} <= set(models["ModelStatus"])
-    assert {"fraction", "phase"} <= set(models["DownloadProgress"])
+    assert {"fraction", "phase"} <= set(_core_defs("verified_download")["DownloadProgress"])
     assert {"key", "kind", "title", "size"} <= set(models["ModelSpec"])
 
     defaults = _core_defs("manga_settings_defaults")
@@ -3057,7 +3396,8 @@ def test_editor_keeps_the_box_selected_with_handles_a_move_tab_and_live_text(iso
         fake_session.add_box(10, 150, 40, 30)
         fake_session.boxes[pages[0]][0].update(ocr_text="原文", translation="Hi")
         await tab._apply_snapshot(await tab._snapshot())
-        # no number / check mark on the boxes, and no handles outside Select / move
+        # no number / check mark on the boxes, and no handles outside Pan / move (a drawing tool here)
+        tab.tool = "box"
         tab.selected = 0
         tab.refresh()
         assert not [s for s in tab.canvas.shapes if isinstance(s, (cv.Text, cv.Circle))]
@@ -3116,11 +3456,9 @@ def test_editor_keeps_the_box_selected_with_handles_a_move_tab_and_live_text(iso
         await _settle()
         # (the desktop's rectangle-moved auto save for the moved box: the post-move render must not lock
         # it to its last render position, which Save & Update Overlay does)
-        assert jobs.specs[-1].params["step"] == "rerender_boxes" and jobs.specs[-1].params["boxes"] == [0]
-        assert tab.busy
-        jobs.finish(manga.step_job_id, result={"manga_step": "rerender_boxes"})
-        await _settle()
-        assert tab.live == {}
+        assert jobs.specs[-1].params["step"] == "translate"
+        assert ("local_overlay", (0,), pages[0]) in fake_session.calls
+        assert not tab.busy and tab.live == {}
         # the Move tab: exact numbers, nudges by the step, saved like a drag
         tab.show_box_tab("move")
         panel = tab.panel
@@ -3136,7 +3474,7 @@ def test_editor_keeps_the_box_selected_with_handles_a_move_tab_and_live_text(iso
         tab.panel.nudge(dw=-1, dh=1)
         await _settle()
         assert fake_session.calls[-1][4:6] == (30, 90)
-        # ✕ deselects; leaving Select / move does too
+        # ✕ deselects; leaving Pan / move for a drawing tool does too
         tab.panel.close_button.on_click(None)
         assert tab.selected is None and not tab.panel_holder.visible
         assert tab.tap_at(60, 100) == 0

@@ -33,10 +33,12 @@ Rules: Python 3.10 compatible; never import PySide6, translator_gui or dpi_setup
 import concurrent.futures
 import json
 import os
+from subtitle_processor import SUBTITLE_EXTENSIONS
 import sys
 from dataclasses import dataclass
 
 from app_paths import CONFIG_FILE
+from instance_plan import key_scope, scoped_env
 from job_runner import JobHooksMixin, scoped_process_state
 from stop_control import make_glossary_stop_callback
 
@@ -385,7 +387,7 @@ class TextJobsMixin(JobHooksMixin):
                     self.append_log(f"📑 No manual glossary loaded")
                 
                 # IMPORTANT: Set IS_TEXT_FILE_TRANSLATION flag for text files
-                if file_path.lower().endswith(('.txt', '.csv', '.json', '.pdf', '.sdlxliff', '.srt', '.ass', '.lrc')):
+                if file_path.lower().endswith(('.txt', '.csv', '.json', '.pdf', '.sdlxliff', *SUBTITLE_EXTENSIONS)):
                     os.environ['IS_TEXT_FILE_TRANSLATION'] = '1'
                     self.append_log("📄 Processing as text file")
                 
@@ -424,6 +426,7 @@ class TextJobsMixin(JobHooksMixin):
                     self._apply_forced_streaming_environment()
                 if getattr(self, '_input_output_run_active', False):
                     self._apply_direct_text_runtime_environment()
+                self._apply_video_run_environment()
                 
                 # Re-export the exact live scope after the bulk environment
                 # update so every extraction/translation/multipass phase agrees.
@@ -687,8 +690,17 @@ class TextJobsMixin(JobHooksMixin):
                     # Keep going even if we can't set env for some reason
                     pass
 
+                env_updates['GLOSSARY_TARGET_LANGUAGE'] = (
+                    self._video_glossary_language(file_path) or env_updates['GLOSSARY_TARGET_LANGUAGE'])
+                config_file = CONFIG_FILE
+                if key_scope() is not None:
+                    config_file = os.environ.get('CONFIG_FILE') or config_file
+                    env_updates = {
+                        name: scoped_env(name, value, environ=env_updates)
+                        for name, value in env_updates.items()
+                    }
                 os.environ.update(env_updates)
-                
+
                 chap_range = self.chapter_range_entry.text().strip()
                 if chap_range:
                     self.append_log(f"📊 Chapter Range: {chap_range} (glossary extraction will only process these chapters)")
@@ -709,7 +721,7 @@ class TextJobsMixin(JobHooksMixin):
                     'extract_glossary_from_epub.py',
                     '--epub', file_path,
                     '--output', output_path,
-                    '--config', CONFIG_FILE
+                    '--config', config_file
                 ]
                 
                 self.append_log(f"🚀 Extracting glossary from: {os.path.basename(file_path)}")
@@ -894,25 +906,34 @@ class TextJobsMixin(JobHooksMixin):
             self.append_log("📦 Starting EPUB Converter...")
             
             self._build_epub_compile_env(folder)
+            # Interactive styles: they replace Attach CSS, and the book carries the style chosen now
+            try:
+                import interactive_css_presets as _styles
+                if _styles.exclude_attach_css(self):
+                    _style_name, _ = _styles.sync_book_stylesheet(self.config, folder)
+                    self.append_log(f"🎨 Interactive styles: {_style_name}")
+            except Exception as e:
+                self.append_log(f"⚠️ Interactive styles not updated: {e}")
 
+            from epub_image_html import RAW_HTML_DIR
+            from output_workspace import workspace_source_format
+
+            has_raw_html = os.path.isdir(os.path.join(folder, RAW_HTML_DIR))
+            epub_source = workspace_source_format(folder) == 'EPUB'
+            image_mode = (has_raw_html or epub_source) and self._get_output_mode() == 'image'
             fallback_compile_epub = self._backend_entry('fallback_compile_epub')
-            compiled_path = fallback_compile_epub(folder, log_callback=self.append_log)
+            compile_options = {'raw_epub_html': True} if image_mode else {}
+            compiled_path = fallback_compile_epub(folder, log_callback=self.append_log, **compile_options)
             
             if not self.stop_requested:
-                self.append_log("✅ EPUB Converter completed successfully!")
-                
                 if compiled_path and os.path.isfile(compiled_path):
+                    self.append_log("✅ EPUB Converter completed successfully!")
                     result.path = compiled_path
                     self._notify_compile_result('epub', path=compiled_path)
                 else:
-                    epub_files = [f for f in os.listdir(folder) if f.endswith('.epub')]
-                    if epub_files:
-                        epub_files.sort(key=lambda x: os.path.getmtime(os.path.join(folder, x)), reverse=True)
-                        out_file = os.path.join(folder, epub_files[0])
-                        result.path = out_file
-                        self._notify_compile_result('epub', path=out_file)
-                    else:
-                        self.append_log("⚠️ EPUB file was not created. Check the logs for details.")
+                    result.error = "EPUB file was not created. Check the logs for details."
+                    self.append_log(f"⚠️ {result.error}")
+                    self._notify_compile_result('epub', error=result.error)
             else:
                 result.stopped = True
 

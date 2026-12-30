@@ -30,8 +30,10 @@ __all__ = [
     "FRAME_PROBE_METHOD",
     "VIEWS_WAIT",
     "ConfirmDialog",
+    "center_answers",
     "change_views",
     "close_dialog",
+    "dialog_body",
     "dialog_column",
     "install_views_guard",
     "reports_dismissals",
@@ -87,6 +89,12 @@ def close_dialog(page: Any, dialog: Any) -> bool:
     return True
 
 
+def dialog_body(content: ft.Control) -> ft.Container:
+    """An ``AlertDialog``'s content at the dialog width (``SIZES["dialog_max"]``): every dialog and the
+    tablet / desktop form of a bottom sheet (ActionSheet, Series sheets) shares it."""
+    return ft.Container(width=tokens.SIZES["dialog_max"], content=content)
+
+
 def dialog_column(controls: Sequence[ft.Control], spacing: float = 8) -> ft.Column:
     """A dialog body that is only as tall as its content (owner #21).
 
@@ -96,6 +104,13 @@ def dialog_column(controls: Sequence[ft.Control], spacing: float = 8) -> ft.Colu
     scrolls instead (``AlertDialog(scrollable=True)``, Flutter's own scroll view): it keeps its natural
     height and scrolls only when the content does not fit. No control in it may ``expand``."""
     return ft.Column(list(controls), tight=True, spacing=spacing)
+
+
+def center_answers(dialog: ft.AlertDialog, page: Any) -> None:
+    """A question's answer buttons in the middle and equally wide (two still fit side by side on a phone)."""
+    dialog.actions_alignment = ft.MainAxisAlignment.CENTER
+    for button in dialog.actions:
+        button.width = 150 if (getattr(page, "width", None) or 0) >= 480 else 108
 
 
 class ConfirmDialog:
@@ -110,7 +125,9 @@ class ConfirmDialog:
         items: Optional[Sequence[str]] = None,
         on_confirm: Optional[Callable[[], Any]] = None,
         on_cancel: Optional[Callable[[], Any]] = None,
+        extras: Optional[Sequence[ft.Control]] = None,
     ) -> None:
+        """``extras``: controls under the body and items (an option such as a checkbox the action reads)."""
         self.title = title
         self.on_confirm = on_confirm
         self.on_cancel = on_cancel
@@ -124,6 +141,7 @@ class ConfirmDialog:
             content.append(ft.Text(body, theme_style=ft.TextThemeStyle.BODY_MEDIUM))
         for item in items or ():
             content.append(ft.Text(f"• {item}", theme_style=ft.TextThemeStyle.BODY_SMALL, selectable=True))
+        content.extend(extras or ())
         self.progress = ft.ProgressRing(width=18, height=18, stroke_width=2, visible=False)
         content.append(ft.Row([self.progress], alignment=ft.MainAxisAlignment.CENTER))
         self.cancel_button = ft.TextButton(content=cancel_label, on_click=self._on_cancel)
@@ -136,7 +154,7 @@ class ConfirmDialog:
             modal=True,
             scrollable=True,
             title=ft.Text(title),
-            content=ft.Container(width=tokens.SIZES["dialog_max"], content=self.column),
+            content=dialog_body(self.column),
             actions=[self.cancel_button, self.confirm_button],
             actions_alignment=ft.MainAxisAlignment.END,
         )
@@ -147,6 +165,17 @@ class ConfirmDialog:
             self.state = "idle"
             self._set_running(False)
         page.show_dialog(self.dialog)
+
+    async def ask(self, page: Any) -> bool:
+        """Show it as a question and wait for the answer; closing it any other way is a No."""
+        answer: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.on_confirm = lambda: answer.done() or answer.set_result(True)
+        self.on_cancel = lambda: answer.done() or answer.set_result(False)
+        # set before show (Flet wraps the handler present when the dialog opens)
+        self.dialog.on_dismiss = lambda e: answer.done() or answer.set_result(False)
+        center_answers(self.dialog, page)
+        self.show(page)
+        return bool(await answer)
 
     def _close(self) -> None:
         close_dialog(self._page, self.dialog)
@@ -515,6 +544,8 @@ def install_views_guard() -> None:
         return
 
     def show_dialog(self: Any, dialog: Any) -> None:
+        if _keyed_twin(self, dialog):
+            return
         guard = _guard(self) if reports_dismissals(self) else None
         if guard is not None and _route_dialog(dialog):
             if guard.pending or guard.queued:
@@ -532,3 +563,37 @@ def install_views_guard() -> None:
 
     setattr(show_dialog, _HOOK, True)
     BasePage.show_dialog = show_dialog
+
+    restore = BasePage._restore_dialog_on_dismiss
+
+    def restore_dialog_on_dismiss(self: Any, dialog: Any) -> None:
+        # a dialog Flet diffed as frozen (a keyed twin) must still be able to leave page._dialogs; Flet's own
+        # use_dialog strips the marker the same way before it sets open=False
+        _unmark(dialog, "_frozen")
+        restore(self, dialog)
+
+    BasePage._restore_dialog_on_dismiss = restore_dialog_on_dismiss
+
+
+def _keyed_twin(page: Any, dialog: Any) -> bool:
+    """True when ``dialog`` must not be shown: another dialog with the same explicit key is already in
+    ``page._dialogs`` (v9.15.7 hotfix 3). Two quick taps opened the DeepSeek sign-in sheet twice; Flet diffs a
+    keyed pair of different objects as frozen, the second sheet's dismiss then raised "Frozen controls cannot
+    be updated" and both sheets stayed stuck. An open twin wins (the second tap does nothing); a closed one
+    still waiting for its dismiss leaves first, so the new dialog opens as a fresh control."""
+    key = getattr(dialog, "key", None)
+    dialogs = getattr(page, "_dialogs", None)
+    if key is None or dialogs is None:
+        return False
+    for other in list(dialogs.controls):
+        if other is dialog or getattr(other, "key", None) != key:
+            continue
+        if getattr(other, "open", False):
+            log.info("not showing a second %r dialog (one with the same key is open)", key)
+            return True
+        try:
+            page._restore_dialog_on_dismiss(other)
+        except Exception:
+            log.debug("restoring the closed twin's on_dismiss failed", exc_info=True)
+        dialogs.controls.remove(other)
+    return False

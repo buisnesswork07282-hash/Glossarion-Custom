@@ -246,8 +246,9 @@ def test_config_backup_no_longer_imports_translator_gui():
 def test_app_paths_is_the_verbatim_translator_gui_block():
     old = legacy_tree("src/translator_gui.py")
     new = current_tree("app_paths")
-    for name in ("_atomic_json_write", "_get_app_dir"):
-        assert dump(top_function(new, name)) == dump(top_function(old, name)), name
+    # _atomic_json_write was rewritten on 2026-10-29 (its direct-write fallback truncated config.json;
+    # tests/test_config_corruption_recovery.py covers it), so only _get_app_dir is still verbatim
+    assert dump(top_function(new, "_get_app_dir")) == dump(top_function(old, "_get_app_dir"))
 
     def app_dir_block(tree):
         body = tree.body
@@ -266,12 +267,34 @@ def test_app_paths_is_the_verbatim_translator_gui_block():
     assert imports == ["from app_paths import CONFIG_FILE, _APP_DIR, _atomic_json_write, _get_app_dir"]
 
 
+def _legacy_key_pool_source():
+    """The legacy source with the in-memory setup of the Transcription pool (2026-12-22, approved_changes)."""
+    from parity.approved_changes import _transcription_pool
+
+    text = legacy_source("src/translator_gui.py")
+    _env, (old, new) = _transcription_pool(12, "self.config")
+    assert text.count(old) == 1
+    return text.replace(old, new)
+
+
 def _legacy_key_pool_tries():
-    method = class_method(legacy_tree("src/translator_gui.py"), "TranslatorGUI", "_get_environment_variables")
+    method = class_method(ast.parse(_legacy_key_pool_source()), "TranslatorGUI", "_get_environment_variables")
     tries = [s for s in method.body if isinstance(s, ast.Try)]
     env_try = next(t for t in tries if "os.environ['USE_MULTI_KEYS'] = '1'" in ast.unparse(t))
     mem_try = next(t for t in tries if "set_in_memory_tts_keys" in ast.unparse(t))
     return env_try, mem_try
+
+
+#: Statements export_key_pool_env added after the move (2026-11-06): the Image gen/edit and Audio/TTS
+#: pool env, like the other dedicated pools (the in-memory setup already had both pools); 2026-12-22: Transcription.
+KEY_POOL_ENV_ADDED = (
+    "os.environ['USE_INPAINTER_KEYS'] = '1' if config.get('use_inpainter_keys', False) else '0'",
+    "os.environ['INPAINTER_API_KEYS'] = json.dumps(config.get('inpainter_keys', []))",
+    "os.environ['USE_TTS_KEYS'] = '1' if config.get('use_tts_keys', False) else '0'",
+    "os.environ['TTS_API_KEYS'] = json.dumps(config.get('tts_keys', []))",
+    "os.environ['USE_TRANSCRIPTION_KEYS'] = '1' if config.get('use_transcription_keys', False) else '0'",
+    "os.environ['TRANSCRIPTION_API_KEYS'] = json.dumps(config.get('transcription_keys', []))",
+)
 
 
 def test_key_pools_is_the_verbatim_get_environment_variables_section():
@@ -284,7 +307,12 @@ def test_key_pools_is_the_verbatim_get_environment_variables_section():
     new_env_try = [s for s in export_fn.body if isinstance(s, ast.Try)]
     new_mem_try = [s for s in apply_fn.body if isinstance(s, ast.Try)]
     assert len(new_env_try) == len(new_mem_try) == 1
-    assert dump(new_env_try[0]) == dump(renamed(env_try))
+    # the moved try, then the documented additions as its last statements
+    moved_env_try = copy.deepcopy(new_env_try[0])
+    added = moved_env_try.body[-len(KEY_POOL_ENV_ADDED):]
+    assert [ast.unparse(s) for s in added] == list(KEY_POOL_ENV_ADDED)
+    del moved_env_try.body[-len(KEY_POOL_ENV_ADDED):]
+    assert dump(moved_env_try) == dump(renamed(env_try))
     assert dump(new_mem_try[0]) == dump(renamed(mem_try))
     # the desktop builder now delegates (and no longer contains the section); U2 moved the
     # builder itself to run_env.RunEnvMixin, which TranslatorGUI inherits
@@ -329,7 +357,10 @@ def test_output_naming_functions_are_verbatim_and_reexported(name):
         assert home_library in ast.unparse(legacy)
         assert ast.unparse(current) == ast.unparse(legacy).replace(home_library, "_library_dir()")
     else:
-        assert dump(current) == dump(legacy)
+        # 2026-11-02: an OPF href is a URL, decoded when read; nothing else changed.
+        old_href = "href = item.get('href', '')"
+        assert old_href in ast.unparse(legacy)
+        assert ast.unparse(current) == ast.unparse(legacy).replace(old_href, "href = unquote(item.get('href', ''))")
     reexports = [n for n in current_tree("other_settings").body
                  if isinstance(n, ast.ImportFrom) and n.module == "output_naming"]
     assert len(reexports) == 1 and name in {a.name for a in reexports[0].names}
@@ -339,8 +370,13 @@ def test_metadata_defaults_is_the_verbatim_initialize_default_prompts_body():
     old = class_method(legacy_tree("src/metadata_batch_translator.py"),
                        "MetadataBatchTranslatorUI", "_initialize_default_prompts")
     new = top_function(current_tree("metadata_defaults"), "ensure_metadata_prompt_defaults")
-    old_body = [dump(renamed(s)) for s in old.body[1:]]  # skip docstring
-    new_body = [dump(s) for s in new.body[2:-1]]  # skip docstring + count_before ... return
+    # 2026-12-21 (approved_changes): the batch header prompt default lost its chapter number format line
+    from parity.approved_changes import _NEW_BATCH_HEADER_PROMPT, _OLD_BATCH_HEADER_PROMPT
+    old_body = [dump(renamed(s)).replace(repr(_OLD_BATCH_HEADER_PROMPT), repr(_NEW_BATCH_HEADER_PROMPT))
+                for s in old.body[1:]]  # skip docstring
+    # skip docstring + the old-default upgrade + count_before ... return
+    assert ast.unparse(new.body[1]) == "upgrade_old_batch_header_prompt(config)"
+    new_body = [dump(s) for s in new.body[3:-1]]
     assert new_body == old_body
     caller = class_method(current_tree("metadata_batch_translator"),
                           "MetadataBatchTranslatorUI", "_initialize_default_prompts")
@@ -391,12 +427,12 @@ _POOL_FLAGS = (
     "use_multi_api_keys", "use_fallback_keys", "fallback_key_shuffle", "use_glossary_keys",
     "use_glossary_refinement_keys", "use_metadata_keys", "use_qa_scan_keys",
     "use_ai_truncation_detection_keys", "use_rolling_summary_keys", "use_truncation_retry_keys",
-    "use_inpainter_keys", "use_tts_keys", "force_key_rotation",
+    "use_inpainter_keys", "use_tts_keys", "use_transcription_keys", "force_key_rotation",
 )
 _POOL_LISTS = (
     "multi_api_keys", "glossary_keys", "glossary_refinement_keys", "metadata_keys", "qa_scan_keys",
     "ai_truncation_detection_keys", "rolling_summary_keys", "truncation_retry_keys", "inpainter_keys",
-    "tts_keys",
+    "tts_keys", "transcription_keys",
 )
 _POOL_ENV = (
     "USE_MULTI_KEYS", "USE_FALLBACK_KEYS", "FALLBACK_KEY_SHUFFLE", "USE_GLOSSARY_KEYS",
@@ -441,7 +477,7 @@ def _recording_client_module(calls: list) -> types.ModuleType:
         return classmethod(method)
 
     for pool in ("multi", "glossary", "glossary_refinement", "vision", "rolling_summary",
-                 "truncation_retry", "inpainter", "tts"):
+                 "truncation_retry", "inpainter", "tts", "transcription"):
         setattr(UnifiedClient, f"set_in_memory_{pool}_keys", _make(f"set_in_memory_{pool}_keys"))
         setattr(UnifiedClient, f"clear_in_memory_{pool}_keys", _make(f"clear_in_memory_{pool}_keys"))
     module.UnifiedClient = UnifiedClient
@@ -466,7 +502,7 @@ def test_key_pools_match_legacy_on_seeded_states(monkeypatch):
     import key_pools
 
     env_try, mem_try = _legacy_key_pool_tries()
-    text = legacy_source("src/translator_gui.py")
+    text = _legacy_key_pool_source()
     lines = text.split("\n")
     body = textwrap.dedent("\n".join(lines[env_try.lineno - 1:env_try.end_lineno]
                                      + lines[mem_try.lineno - 1:mem_try.end_lineno]))
@@ -509,6 +545,7 @@ _METADATA_KEYS = ("book_title_system_prompt", "book_title_prompt", "batch_header
 
 def test_metadata_defaults_match_legacy():
     import metadata_defaults
+    from parity.approved_changes import apply_to_golden
 
     old = class_method(legacy_tree("src/metadata_batch_translator.py"),
                        "MetadataBatchTranslatorUI", "_initialize_default_prompts")
@@ -520,6 +557,7 @@ def test_metadata_defaults_match_legacy():
             cfg["unrelated"] = 1
         old_cfg = copy.deepcopy(cfg)
         legacy(types.SimpleNamespace(gui=types.SimpleNamespace(config=old_cfg)))
+        old_cfg = apply_to_golden(old_cfg)  # owner-approved default changes since (approved_changes.py)
         new_cfg = copy.deepcopy(cfg)
         added = metadata_defaults.ensure_metadata_prompt_defaults(new_cfg)
         assert new_cfg == old_cfg and list(new_cfg) == list(old_cfg)
@@ -831,9 +869,10 @@ def test_save_config_file_backup_and_default_path(config_path):
     assert json.loads(config_path.read_text(encoding="utf-8")) == {"model": "second"}
 
 
-def test_backup_retention_latest_and_restore(config_path, capsys):
+def test_backup_retention_latest_and_restore(config_path, capsys, monkeypatch):
     import config_store
 
+    monkeypatch.setattr(config_store, "BACKUP_KEEP_VERSIONS", 2)
     assert config_store.backup_config_file() is None  # no config yet
     assert config_store.latest_backup() is None and config_store.list_config_backups() == []
     assert config_store.restore_latest_backup() is None
@@ -850,15 +889,17 @@ def test_backup_retention_latest_and_restore(config_path, capsys):
     os.utime(newer, (time.time() - 3600, time.time() - 3600))
     created = config_store.backup_config_file()
     assert created and Path(created).read_text(encoding="utf-8") == '{"v": 1}'
-    assert not old.exists() and newer.exists()  # 72 h retention
+    assert not old.exists() and newer.exists()  # 72 h retention, past the newest versions kept
     names = [b["name"] for b in config_store.list_config_backups()]
     assert names[0] == Path(created).name and names[-1] == newer.name
     assert config_store.latest_backup() == created
     config_path.write_text('{"v": 2}', encoding="utf-8")
     assert config_store.restore_latest_backup() == created
     assert config_path.read_text(encoding="utf-8") == '{"v": 1}'
+    # a failed cleanup keeps the new backup
+    assert config_store.backup_config_file(str(config_path), retention_hours="x")
     # failures are printed, never raised
-    assert config_store.backup_config_file(str(config_path), retention_hours="x") is None
+    assert config_store.backup_config_file(str(config_path.parent)) is None
     assert "Could not create config backup" in capsys.readouterr().out
 
 
@@ -992,7 +1033,8 @@ def parity(tmp_path_factory):
         new_bundle = freeze_legacy.load_legacy(WORKTREE_SHA)
 
     imports = new_bundle.manifest["imports"]
-    for name, module in (("load_config", "config_store"), ("save_config_file", "config_store"),
+    # load_config_or_restore_backup: load_config + backup recovery of an unreadable config (2026-10-29)
+    for name, module in (("load_config_or_restore_backup", "config_store"), ("save_config_file", "config_store"),
                          ("apply_key_pools_to_runtime", "key_pools"), ("_get_app_dir", "app_paths"),
                          ("sanitize_prompt_profiles", "prompt_defaults")):
         if name in imports:
@@ -1032,13 +1074,15 @@ def _scenario_names():
 @pytest.mark.parametrize("name", _scenario_names())
 def test_moved_code_reproduces_desktop_goldens(parity, name):
     from parity import scenarios
+    from parity.approved_changes import apply_epub_compiler_log_change
 
     cg = parity["cg"]
     result = cg.capture(parity["new_factory"], scenarios.get(name))
     try:
         expected = cg.load_golden(BASE_SHA, name)
     except (FileNotFoundError, OSError):
-        expected = cg.roundtrip(cg.capture(parity["legacy_factory"], scenarios.get(name)))
+        expected = apply_epub_compiler_log_change(
+            cg.roundtrip(cg.capture(parity["legacy_factory"], scenarios.get(name))))
     problems = cg.diff(expected, cg.roundtrip(result))
     assert not problems, "\n".join(problems)
 

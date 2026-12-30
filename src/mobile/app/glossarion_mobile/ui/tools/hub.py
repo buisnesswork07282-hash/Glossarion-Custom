@@ -14,6 +14,7 @@ from typing import Any, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_heading
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.router import ROUTES_BY_NAME, RouteMatch
 from glossarion_mobile.ui.screens.base import SHIPPED_MILESTONES, Screen
@@ -43,8 +44,10 @@ HUB_GROUPS = (
     )),
     ("Check", (
         ToolTile("tools.qa", "QA Scanner", "FACT_CHECK", "tools.qa"),
+        ToolTile("tools.glossary-names", "Check Glossary Names", "FIND_IN_PAGE", "tools.glossary-names"),
         ToolTile("tools.progress", "Progress manager", "LIST_ALT", "tools.progress"),
         ToolTile("tools.progress.glossary", "Glossary progress", "SPELLCHECK", "tools.progress.glossary"),
+        ToolTile("tools.glossary-history", "Glossary diff history", "HISTORY", "tools.glossary-history"),
         ToolTile("tools.sdlxliff", "SDLXLIFF reviewer", "TRANSLATE", "tools.sdlxliff"),
     )),
     ("Build", (
@@ -53,6 +56,8 @@ HUB_GROUPS = (
     )),
     ("Images", (
         ToolTile("tools.manga", "Manga translator", "AUTO_STORIES", "tools.manga"),
+        # illustrations + interactive styles for translated books (a step after translation)
+        ToolTile("tools.interactive-images", "Interactive Images", "IMAGE", "tools.interactive-images"),
     )),
     ("Files", (
         ToolTile("tools.files", "File browser", "FOLDER_OPEN", "tools.files", params={"root": "output"}),
@@ -86,10 +91,7 @@ class ToolsHubScreen(Screen):
     def build_body(self) -> ft.Control:
         controls: list[ft.Control] = []
         for group, tiles in HUB_GROUPS:
-            controls.append(ft.Container(
-                content=ft.Text(group, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                                weight=ft.FontWeight.W_600),
-                padding=ft.Padding.only(left=4, top=8), key=f"hub-group-{group}"))
+            controls.append(section_heading(group, padding=ft.Padding.only(left=4, top=8), key=f"hub-group-{group}"))
             controls.append(ft.ResponsiveRow([self._tile(t) for t in tiles], spacing=8, run_spacing=8))
         return ft.ListView(controls=controls, expand=True, spacing=tokens.SPACING["sm"],
                            padding=ft.Padding.symmetric(horizontal=12, vertical=8), key="tools-hub")
@@ -119,7 +121,8 @@ class ToolsHubScreen(Screen):
             opacity=0.55 if reason else 1.0,
             on_click=None if reason else (lambda e, t=tile: self.open(t)),
             ink=reason is None,
-            col={"xs": 12, "sm": 6, "md": 4, "lg": 3},
+            # the hub fills the main area on desktop (no content max): six to a row from 1200 dp of room
+            col={"xs": 12, "sm": 6, "md": 4, "lg": 3, "xl": 2},
             key=f"tile-{tile.key}",
         )
         self.tiles[tile.key] = container

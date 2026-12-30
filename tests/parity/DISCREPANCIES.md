@@ -936,11 +936,14 @@ mutants of key_pool_service) is caught by those tests.
 
 ### Desktop defaults / bugs found (not fixed)
 
-- **The export forgets the Glossary pool.** `_export_pool_order` is main, fallback, then the
-  dedicated pools; `glossary_keys` / `use_glossary_keys` are never exported, and a file that
-  contains a `glossary` pool is reported on import as "ignored unknown pool(s): glossary". Desktop
-  export / import is unchanged; `key_pool_service.export_pools` / `import_pools` (mobile) include
-  it.
+- **The export forgot the Glossary pool** (fixed 2026-12-19 after a user report). `_export_pool_order`
+  was main, fallback, then the dedicated pools, so `glossary_keys` / `use_glossary_keys` were never
+  exported and a file with a `glossary` pool was reported as "ignored unknown pool(s): glossary".
+  The desktop order now has Glossary after Fallback (as the mobile export), `pool_title` /
+  `pool_toggle_key` know it, and the import also reads Glossarion Rust files (`multi` = `main`,
+  `entries` = `keys`; a pool without a key list is kept, not emptied). The import/export parity
+  tests run the live dialog with the old pool behaviour (`KPS_BEFORE_GLOSSARY_FIX`); the fix has its
+  own tests.
 - **TTS and Image gen / edit keys are tested with the chat probe.** The dedicated-pool test sends
   "Say 'API test successful'" to every pool, which speech-only and image-only models reject, so
   those keys show Failed. The desktop is unchanged (`build_test_request` still returns the chat
@@ -1805,8 +1808,9 @@ scan (desktop environment against mobile environment).
   That is true on Glossarion Mobile and whenever GLOSSARION_NO_PROCESSES is set. In that case
   `prepare_qa_scan_settings` sets `use_thread_executor = True`, and
   `apply_qa_scan_env_from_settings` adds two variables through `mobile_qa_env_overrides()`:
-  `QA_USE_THREAD_EXECUTOR=1` and `AI_HUNTER_MAX_WORKERS`. The worker value is
-  `MOBILE_QA_MAX_WORKERS` (2), or a smaller positive value already in the environment.
+  `QA_USE_THREAD_EXECUTOR=1` and `AI_HUNTER_MAX_WORKERS`. The worker value is the one already in
+  the environment up to the device's cores; none, or the desktop's 0, means half the cores
+  (owner 2026-11-01, `mobile_qa_max_workers`). `job_kinds.qa` sets it from the job's config.
   `restore_env` restores both with the other QA_* variables.
 - Every caller of `run_qa_scan_path` gets the forcing: the QA tool job, the post-translation scan
   and the Multipass "Failed" scan.
@@ -2522,7 +2526,10 @@ Parent commit (oracles re-frozen there: `legacy/`, `legacy_trace/`, `golden/`): 
    `self.image_progress_manager` only `if not hasattr(self, 'image_progress_manager')` and nothing
    resets it, so every later image run of the same desktop session writes its
    `translation_progress.json` entries into the FIRST image's output folder (and checks resume
-   state there).
+   state there). **Fixed 2026-11-06** (owner-approved, tests/parity/approved_changes.py
+   `_IMAGE_PROGRESS_FOLLOWS_RUN`): when a run's output folder differs from the tracker's, the
+   tracker moves there with its own `set_output_dir` (tests/test_image_job.py
+   `test_image_progress_follows_each_runs_output_folder`).
 2. **Generated video/audio from a prompt are saved as text.** `_run_generative_prompt_mode` only
    recognises `[GENERATED_IMAGE:...]`; the client returns `[GENERATED_VIDEO:...]` /
    `[GENERATED_AUDIO:...]` for video and speech, so those runs save
@@ -4388,6 +4395,9 @@ behaviour.
   manager and Welcome page); "Add GPU-friendly presets (Q4_0)" is only the fallback while one is missing.
   `presets.add_gpu_presets` adds only what fits under `MAX_PRESETS` (50), so its count is true. Switching it off keeps
   every preset and file. iOS (Metal) and builds without a GPU backend add nothing.
+- Superseded: since 2026-10-31 the Custom rows replace these presets and nothing adds them; since 2026-11-19 the
+  switch itself is gone: the engine card's "Run on" dropdown (mobile Prefs `local_llm_run_mode`) chooses where the
+  model runs, and no choice adds or removes a preset.
 - Tests: tests_host/test_hotfix3_gpu_quants.py.
 
 ### Sheets and dialogs close reliably (issue 1; mobile UI only)
@@ -4495,3 +4505,108 @@ the self-test suite `background` (`ci/android_smoke.sh` presses HOME while it wa
   - R4 (mobile only): Android back on the chat while a job runs or waits calls the extension's new
     `move_task_to_back` (`Activity.moveTaskToBack(true)`) instead of finishing the Activity (`AppShell`: the root
     View's `can_pop` follows the Jobs badge; the drawer the menu button opened closes first). Not shared code.
+
+## Image Progress Manager lists the image runner's outputs (2026-11-06, owner: "the progress manager for images seems to not display images"; desktop + mobile, shared `progress_core`)
+
+- **Root cause.** `image_job._process_image_file` records `output_file` as `os.path.join(output_dir, name)` with
+  the output folder as the run opened it: relative to the working directory (`<stem>\response_001_<stem>.png`)
+  unless an absolute output directory is set. `progress_core.scan_image_folder` (the refresh the dialog runs
+  0 ms after opening, U7 desktop bug 2 above) joined that path to the output folder again
+  (`<app>/<stem>/<stem>/response_001_<stem>.png`), found nothing and dropped the entry, and its directory
+  fallback only took HTML files, so a generated image (`response_001_<stem>.png`, the AuthChatGPT / image-edit
+  output) was never listed: an empty "Progress Manager - Images". HTML outputs were listed by the directory
+  fallback but without their progress hash key, so Delete Selected left the entry behind.
+- **Change.** `scan_image_folder(output_dir, progress_file, source_path=None)` resolves `output_file` relative to
+  the output folder (older files), the working directory and the output folder's parent (those two only inside
+  the output folder); the directory fallback also takes generated images (`response_NNN_*`, `*_generated.*`,
+  not the source copy kept next to an HTML translation). With `source_path` (the dialog's folder / image, the
+  mobile `build_image_folder_progress` folder) every source image without a translation and not in `images/`
+  is a `pending` row (`🖼️ b.png | ⬜ Not Translated`, `🔄 In Progress` / `❌ Failed` from its progress entry),
+  like the text view's untranslated chapters; rows carry `status`. The dialog's list at open is now that scan
+  (it was replaced by it 0 ms later anyway). Delete Selected on a pending row only drops its progress entry
+  (never the source); Mark as Skipped copies the source named by the row / its progress entry (`path`), and
+  finds a generated image's `<stem>.<ext>` like an HTML's. Row text of `response_001_<stem>.png`:
+  `🖼️ Image 001 | <stem> | ✅ Completed`.
+- **Parity.** `test_image_folder_view_matches_frozen_desktop` / `test_image_folder_actions_match_frozen_desktop`
+  compare with the frozen dialog after removing the new "Not Translated" rows and assert those rows exactly;
+  trees and messages are unchanged. The v2.1 `chapters` shape is still not read (U5 desktop bug 3).
+- **Mobile.** `ImageItemVM.status` comes from the row (`pending` rows use the palette's not_translated /
+  in_progress / failed); a pending tile's thumbnail is its source image.
+
+## Progress Manager: one window with Translation / Glossary / Interactive Images tabs (2026-11-27, desktop only; mobile already is one Book page with tabs)
+
+- **Change.** Single-file and multi-file Progress Managers are one window (`RetranslationMixin._build_progress_manager_window`):
+  a compact header (stylesheet font sizes, so the GUI Font Scale applies) with one file dropdown
+  (`qt_widget_helpers.NavComboRow` + `style_combo`: Halgakos arrow, wheel off) shared by the tabs, then the tabs
+  Translation / Glossary / Interactive Images. The old "1 file: no tabs, up to 3: one tab per file, more: dropdown"
+  choice is gone (always the dropdown, also for one file). The separate Glossary Progress dialog is now the
+  Glossary tab (built on first open; each file's panel is built the first time it is selected there); the
+  Glossary Progress button switches to it. The Interactive Images tab is a placeholder until that feature lands.
+  The standalone `_force_retranslation_epub_or_text` (no parent dialog; the parity harness) shows the same Glossary
+  page in a one-tab window.
+- **Behaviour fix ("last tab wins").** In a multi-file window every book's glossary panel was built by the
+  last-built tab's closure, so footnotes, summaries and the refinement lookups used that book's output folder,
+  `prog` and locator. Each file now registers its own panel builder (`window._gp_panel_builders`), so every
+  panel uses its own (`tests/test_progress_manager_window.py::test_each_book_uses_its_own_output_folder`).
+- **Kept as before.** The Glossary page's rows, legend, context menus, footnote / summary / refinement actions,
+  the per-panel file watcher, the explicit Refresh (0.8 s animation), the 2 s fallback timer (now running only
+  while the window is visible and the Glossary tab is current; it used to stop in the dialog's hideEvent), the
+  Glossary Manager Minimal-pass hook (the window forwards `_gp_refresh_visible` to the Glossary tab when it is
+  current), and the input-change rebuild reopening on the Glossary tab. With several files only EPUBs have a
+  glossary panel (a text file shows "No glossary progress for text files"); one file shows its panel whatever its
+  type, as the old dialog did. The old dialog's Close button is gone (the window's own close hides it). The
+  refinement preview (WindowModal) now blocks the whole Progress Manager window instead of the Glossary Progress
+  dialog only.
+- **Parity.** `test_glossary_progress_dialog_matches_frozen_desktop` / `..._actions_match_frozen_desktop` compare
+  the frozen dialog with the Glossary page (`dialog._glossary_progress_dialog` is the page): rows, colours, labels
+  and progress writes are unchanged.
+
+## Progress Manager writes refused while a job runs (2026-12-13, desktop and mobile)
+
+- **Why.** A running translation keeps `translation_progress.json` in memory (`TransateKRtoEN.ProgressManager.prog`)
+  and saves it whole every few seconds without re-reading the file, so a Progress Manager write made during the run
+  was overwritten (owner: "when "retranslate selected" is used during translation. the progress file undos my
+  change"). Owner decision: "tie it to the entire PySide6 stop logic, and the FletUI job process".
+- **Change.** `progress_core.progress_write_refusal(owner)` refuses with `("info", "Process Running",
+  PROCESS_RUNNING_MESSAGE)` while `owner._is_any_process_running()` is true: on desktop the main window's own method
+  (the Stop buttons' state: translation, glossary extraction, QA scan, EPUB / PDF, multi-instance runs, Interactive
+  Images); on mobile the Book page's `ProgressOwner`, whose `job_running` is the job service's `any_busy` (a job of
+  any instance). Refused: Retranslate Selected / Reset TTS (`plan_retranslation`), Restore In Progress, Remove
+  Pending Mark, Remove QA Failed Mark, Remove refinement status, Delete Audio File, Resolve QA issue (LLM-token,
+  image and Partial.b: `prepare_single_qa_resolution`), Insert Missing Image, the image-folder Mark as Skipped /
+  Delete Selected, Image Order, and the Glossary Progress Mark as Completed / Remove from progress. Not refused: the
+  view's automatic cleanup merges (`_commit_view_progress`), Do not skip (a config write) and every read-only action.
+- **Parity.** The frozen preflight refused only while `translation_thread` / `glossary_thread` was alive, with "Wait
+  for the current translation or glossary process to finish first."; `test_qa_resolution_desktop_matches_frozen`
+  ("busy") now gives the host the window's `_is_any_process_running` and expects the new message text, everything
+  else unchanged. Harness hosts without `_is_any_process_running` are idle, so the other frozen comparisons are
+  unaffected.
+
+## RPG Maker games in the Progress Manager (2026-12-22, desktop, mobile and Rust)
+
+- **Why.** Owner: "the rpg maker translation doesn't display its progress in the progress manager for all the .json
+  files and respective chunks". A GTool run wrote only its string map (`GTool_Translation/progress.json`), never the
+  `translation_progress.json` the Progress Manager reads, and for a `Game.exe` input the window looked in
+  `<output folder>/Game`.
+- **Change.** `rpgmaker_job.GameProgress` records every data file with text (`chapters`, keyed `data/Map001.json`,
+  marked `rpgmaker_file`) and, for a file split over several requests, its chunks (`chapter_chunks`, the books'
+  schema) in `<game>/GTool_Translation/translation_progress.json`, with a readable `response_<file>.html` (original /
+  translation table). `_process_rpgmaker_game` calls it before, during and after its requests; the prompts, the split,
+  `progress.json`, `translation_map.json` and the game files are as before (`tests/test_rpgmaker_job.py` EDITS lists
+  the added lines and leaves the new files out of the comparison).
+- **Rows.** `progress_core` resolves a game input (`Game.exe` or its folder) to `GTool_Translation`, lists the data
+  files in translation order in the shape of a spine, shows their file name instead of "Ch.NNN", keeps the output mode
+  at text and does not apply the special-file rules to them. Files without text are not listed: nothing of them is
+  sent. A game translated before this change is listed from its saved strings. A file sent in one piece has no chunk
+  rows, like a book's chapter. Non-game inputs take none of these branches (`tests/test_progress_core.py`,
+  `tests/test_retranslate_plan_apply.py`: documented edits against the frozen methods).
+- **Retranslate Selected** on a file or a chunk marks it Pending; the next run drops exactly those strings from
+  `progress.json` and sends them again. A file takes every chunk with it, also a failed one whose reply brought part
+  of its strings; a chunk whose request failed has no block in `response_<file>.html`, which counts as removed. A
+  failure line names the row ("Section 3" as before, or the game's file). `tests/test_retranslate_plan_apply.py` lists
+  these edits of the frozen apply body and result message; books take none of the game branches.
+- **New split in Rust.** A changed Output Token Limit or compression factor splits an unfinished file anew; the saved
+  translations move to the new chunks by string id (PySide6 and Flet keep them in `progress.json` anyway).
+- **Mobile.** Tools > RPG Maker has a Progress Manager button that opens the Book page on the game; Run translation
+  there queues the `rpgmaker` job. The Book page's "Translation in progress - d/t chapters" strip is not shown for a
+  game (it counts output pages); the At a glance chips count its files.

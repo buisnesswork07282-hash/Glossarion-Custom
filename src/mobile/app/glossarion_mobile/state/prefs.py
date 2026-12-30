@@ -8,6 +8,8 @@ shared ``config.json``:
   ``pages`` and ``last`` when the Reader knows them: the chapter index, its page count
   and "on the last page", for the proportional page hint);
 * ``reader_bookmarks``: ``{bid: [{href, fraction, label, created}]}``;
+* ``reader_highlights``: ``{bid: [{id, href, chapter, mode, text, prefix, suffix, offset, length,
+  fraction, colour, note, created, updated}]}`` (the anchor fields: ``ui/reader/annotations.py``);
 * ``reader_book_settings``: ``{bid: {font_size, line_spacing, theme, ...}}``, the Aa
   sheet's "This book" overrides of the ``epub_reader_*`` config keys ("All books"
   writes config.json); ``reader_prefs`` holds the mobile-only reader switches;
@@ -44,6 +46,7 @@ from glossarion_mobile.state.config_store import DEFAULT_DEBOUNCE, DebouncedSave
 
 __all__ = [
     "MAX_BOOKMARKS_PER_BOOK",
+    "MAX_HIGHLIGHTS_PER_BOOK",
     "MAX_FILE_REFS",
     "PREFS_FILE_NAME",
     "PREFS_VERSION",
@@ -59,6 +62,9 @@ PREFS_FILE_NAME = "mobile_state.json"
 PREFS_VERSION = 1
 MAX_FILE_REFS = 2000
 MAX_BOOKMARKS_PER_BOOK = 500
+MAX_HIGHLIGHTS_PER_BOOK = 2000
+_HIGHLIGHT_FIELDS = ("href", "chapter", "mode", "text", "prefix", "suffix", "offset", "length", "fraction",
+                     "colour", "note")
 _MAX_ID_CHARS = 64
 
 PathLike = Union[str, "os.PathLike[str]"]
@@ -74,7 +80,15 @@ def atomic_write_json(path: PathLike, data: Any) -> None:
             json.dump(data, handle, ensure_ascii=False, indent=1)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, target)
+        for attempt in range(6):
+            try:
+                os.replace(tmp, target)
+                break
+            except PermissionError as exc:
+                # A Windows reader can briefly deny replacement while polling this file.
+                if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
     except BaseException:
         try:
             tmp.unlink()
@@ -105,6 +119,7 @@ def _empty() -> dict:
         "last_routes": {},
         "reader_positions": {},
         "reader_bookmarks": {},
+        "reader_highlights": {},
         "reader_book_settings": {},
         "file_refs": OrderedDict(),
     }
@@ -171,7 +186,8 @@ class Prefs:
             if not isinstance(loaded, dict):
                 raise ValueError("mobile_state.json does not contain a JSON object")
             data.update(loaded)
-            for name in ("last_routes", "reader_positions", "reader_bookmarks", "reader_book_settings"):
+            for name in ("last_routes", "reader_positions", "reader_bookmarks", "reader_highlights",
+                         "reader_book_settings"):
                 if not isinstance(data.get(name), dict):
                     data[name] = {}
             refs = data.get("file_refs")
@@ -384,6 +400,68 @@ class Prefs:
         self._schedule()
         return True
 
+    def highlights(self, bid: str) -> list[dict]:
+        """The book's highlights, oldest first."""
+        with self._lock:
+            items = self._data["reader_highlights"].get(str(bid))
+            return copy.deepcopy([i for i in items if isinstance(i, dict)]) if isinstance(items, list) else []
+
+    def add_highlight(self, bid: str, entry: dict) -> dict:
+        """Store a highlight (``entry`` carries its ``id`` and anchor; unknown fields are dropped)."""
+        bid = _clean_id(bid, "book id")
+        hid = _clean_id((entry or {}).get("id"), "highlight id")
+        now = self._clock()
+        mark = {"id": hid, **{k: copy.deepcopy(entry[k]) for k in _HIGHLIGHT_FIELDS if k in entry},
+                "created": now, "updated": now}
+        mark["note"] = str(mark.get("note") or "")
+        with self._lock:
+            items = self._data["reader_highlights"].setdefault(bid, [])
+            if not isinstance(items, list):
+                items = self._data["reader_highlights"][bid] = []
+            items[:] = [i for i in items if not (isinstance(i, dict) and i.get("id") == hid)]
+            items.append(mark)
+            del items[:-MAX_HIGHLIGHTS_PER_BOOK]
+            self._changed()
+        self._schedule()
+        return dict(mark)
+
+    def update_highlight(self, bid: str, hid: str, **fields: Any) -> Optional[dict]:
+        """Change a highlight's ``colour`` / ``note`` (other anchor fields too); None when it is gone."""
+        with self._lock:
+            items = self._data["reader_highlights"].get(str(bid))
+            for item in items if isinstance(items, list) else ():
+                if isinstance(item, dict) and item.get("id") == hid:
+                    changes = {k: v for k, v in fields.items() if k in _HIGHLIGHT_FIELDS}
+                    if "note" in changes:
+                        changes["note"] = str(changes["note"] or "")
+                    if all(item.get(k) == v for k, v in changes.items()):
+                        return dict(item)
+                    item.update(changes)
+                    item["updated"] = self._clock()
+                    self._changed()
+                    result = dict(item)
+                    break
+            else:
+                return None
+        self._schedule()
+        return result
+
+    def remove_highlight(self, bid: str, hid: str) -> bool:
+        with self._lock:
+            items = self._data["reader_highlights"].get(str(bid))
+            if not isinstance(items, list):
+                return False
+            kept = [i for i in items if not (isinstance(i, dict) and i.get("id") == hid)]
+            if len(kept) == len(items):
+                return False
+            if kept:
+                items[:] = kept
+            else:
+                del self._data["reader_highlights"][str(bid)]
+            self._changed()
+        self._schedule()
+        return True
+
     # ---- file refs (opaque ids for routes) -------------------------------------------------
 
     def file_ref(self, path: PathLike, *, kind: Optional[str] = None) -> str:
@@ -441,4 +519,15 @@ class Prefs:
 def prefs_path_for(data_dir: PathLike) -> Path:
     """``<data>/mobile_state.json``."""
     return Path(data_dir) / PREFS_FILE_NAME
+
+
+def pref_on_disk(data_dir: PathLike, key: str) -> Any:
+    """One top-level pref read straight from ``mobile_state.json`` before ``Prefs`` is loaded (the app's
+    first frame decides on it); None when the file is missing or unreadable."""
+    try:
+        with open(prefs_path_for(data_dir), encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data.get(key) if isinstance(data, dict) else None
+    except Exception:
+        return None
 

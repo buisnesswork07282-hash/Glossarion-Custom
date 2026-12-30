@@ -1,16 +1,15 @@
-# authgem_auth.py - Gemini subscription OAuth authentication
-# Uses the same OAuth2 credentials as Gemini CLI (google-gemini/gemini-cli).
+# authgem_auth.py - Gemini routes: the Gemini app (session cookies), AI Studio key, Vertex OAuth
 #
 # Routing prefixes:
-#   authgem/         → Google AI Studio via OAuth (no GCP project needed)
+#   authgem/         → the Gemini app (gemini.google.com) with the Google Login's session cookies
 #   authgem-key/     → Google AI Studio via GEMINI_API_KEY (no OAuth needed)
 #   authgem-vertex/  → Vertex AI via OAuth (requires GCP project w/ billing)
 """
-OAuth 2.0 flow for Gemini API authentication via Google Account, persistent
-token storage with automatic refresh, and Gemini API adapters.
+Gemini adapters, plus the Google OAuth flow and token store authgem-vertex/ uses (the same
+OAuth2 client as Gemini CLI).
 
 Three endpoint modes:
-  - OAuth (authgem/): cloudcode-pa.googleapis.com Code Assist proxy (same as Gemini CLI)
+  - Gemini app (authgem/): gemini.google.com's own requests, signed in with google.com cookies
   - AI Studio + API key: generativelanguage.googleapis.com with ?key= param
   - Vertex AI + OAuth: {region}-aiplatform.googleapis.com with Bearer token
 
@@ -27,6 +26,7 @@ split it for callers that open the browser themselves (Glossarion Mobile)
 and add a paste-the-redirect-URL fallback.
 """
 import os
+import re
 import json
 import time
 import hashlib
@@ -35,6 +35,7 @@ import secrets
 import uuid
 import logging
 import threading
+from contextlib import contextmanager
 import webbrowser
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlencode, urlparse, parse_qs
@@ -53,6 +54,7 @@ _cancel_event = threading.Event()
 def cancel_stream():
     """Signal any active AuthGem stream to abort immediately."""
     _cancel_event.set()
+    _close_web_streams()
 
 
 def reset_cancel():
@@ -145,6 +147,20 @@ def _candidate_finish_reason(candidate: Dict[str, Any]) -> Any:
         if value not in (None, ""):
             return value
     return None
+
+
+def _gemini_part_image(part: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return {"mime", "data"} for a non-thought inline image part, else None."""
+    if not isinstance(part, dict) or part.get("thought"):
+        return None
+    inline = part.get("inlineData") or part.get("inline_data")
+    if not isinstance(inline, dict) or not inline.get("data"):
+        return None
+    try:
+        data = base64.b64decode(inline["data"])
+    except Exception:
+        return None
+    return {"mime": inline.get("mimeType") or inline.get("mime_type") or "image/png", "data": data}
 
 
 def _normalize_gemini_finish_reason(finish_reason: Any) -> str:
@@ -826,8 +842,8 @@ def run_oauth_flow(timeout: int = 300) -> Dict:
         print(f"   If the browser doesn't open, visit:\n   {auth_url}")
         webbrowser.open(auth_url)
 
-        # Serve until callback is received or timeout
-        session.wait(timeout)
+        # Serve until callback is received, timeout, or the waiting run is stopped
+        oauth_session.wait_for_browser(session, timeout)
     finally:
         # Cleanup
         session.close()
@@ -856,6 +872,7 @@ class AuthGemTokenStore(oauth_session.PendingOAuthMixin):
         )
         self._account_id = account_id
         self._lock = threading.RLock()
+        self._sign_in = oauth_session.SharedSignIn("AuthGem", account_id=account_id)
         self._tokens: Optional[Dict] = None
         self._on_change_callbacks: List = []  # called after save/clear
         # Eagerly load cached tokens from disk (if any)
@@ -960,8 +977,6 @@ class AuthGemTokenStore(oauth_session.PendingOAuthMixin):
                 logger.warning("Failed to remove token file: %s", exc)
         # Clear cached GCP project so re-login detects the new account's project
         reset_cached_project(self._account_id)
-        # Reset Code Assist setup state as well
-        _reset_code_assist_setup(self._account_id)
         self._fire_change_callbacks()
 
     # ------------------------------------------------------------------
@@ -1008,70 +1023,90 @@ class AuthGemTokenStore(oauth_session.PendingOAuthMixin):
         RuntimeError
             If a valid token cannot be obtained.
         """
-        with self._lock:
-            tokens = self.load_tokens()
+        # Never while holding the store's lock: a request that waits here must see Stop, and the
+        # other requests of the run wait for the same refresh / sign-in (oauth_session.SharedSignIn).
+        token = self._usable_access_token()
+        if token:
+            return token
+        tokens = self.load_tokens()
+        if tokens and tokens.get("refresh_token"):
+            token = self._sign_in.refresh(self._refresh_access_token)
+            if token:
+                return token
 
-            # Happy path – have a valid token
-            if tokens and tokens.get("access_token") and not self._is_token_expired(tokens):
-                return tokens["access_token"]
-
-            # Try refresh
-            if tokens and tokens.get("refresh_token"):
-                refreshed = self._try_refresh(tokens)
-                if refreshed and refreshed.get("access_token"):
-                    return refreshed["access_token"]
-
-            # No usable tokens – need interactive login
-            if not auto_login:
-                raise RuntimeError(
-                    "AuthGem: No valid tokens and auto_login is disabled. "
-                    "Run the OAuth login flow first."
-                )
-
-            # Detect headless environments
-            is_headless = (
-                os.environ.get("SPACE_ID") is not None
-                or os.environ.get("HF_SPACES") == "true"
-                or os.environ.get("DOCKER_CONTAINER") == "true"
-                or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
+        # No usable tokens – need interactive login
+        if not auto_login:
+            raise RuntimeError(
+                "AuthGem: No valid tokens and auto_login is disabled. "
+                "Run the OAuth login flow first."
             )
-            if is_headless:
-                env_access = os.environ.get("AUTHGEM_ACCESS_TOKEN", "").strip()
-                env_refresh = os.environ.get("AUTHGEM_REFRESH_TOKEN", "").strip()
-                if env_access:
-                    manual_tokens = {
-                        "access_token": env_access,
-                        "expires_at": time.time() + 3600,
-                    }
-                    if env_refresh:
-                        manual_tokens["refresh_token"] = env_refresh
-                    self.save_tokens(manual_tokens)
-                    logger.info("AuthGem: Using access token from AUTHGEM_ACCESS_TOKEN env var")
-                    return env_access
-                if env_refresh:
-                    try:
-                        refreshed = refresh_access_token(env_refresh)
-                        self.save_tokens(refreshed)
-                        logger.info("AuthGem: Obtained access token via AUTHGEM_REFRESH_TOKEN env var")
-                        return refreshed["access_token"]
-                    except Exception as ref_exc:
-                        raise RuntimeError(
-                            f"AuthGem: AUTHGEM_REFRESH_TOKEN was set but refresh failed: {ref_exc}\n"
-                            "The refresh token may be expired. Please obtain a new one."
-                        )
-                raise RuntimeError(
-                    "AuthGem: Browser-based OAuth login is not available in headless environments.\n"
-                    "To use AuthGem models, set one of these as environment secrets:\n"
-                    "  • AUTHGEM_ACCESS_TOKEN — a valid Google OAuth access token\n"
-                    "  • AUTHGEM_REFRESH_TOKEN — a Google OAuth refresh token (will auto-refresh)\n"
-                    "You can obtain these by running the OAuth flow locally first, then copying\n"
-                    "the tokens from ~/.glossarion/authgem_tokens.json"
-                )
 
-            print("🔄 AuthGem: No valid token found – starting browser login…")
-            new_tokens = run_oauth_flow()
-            self.save_tokens(new_tokens)
-            return new_tokens["access_token"]
+        # Detect headless environments
+        is_headless = (
+            os.environ.get("SPACE_ID") is not None
+            or os.environ.get("HF_SPACES") == "true"
+            or os.environ.get("DOCKER_CONTAINER") == "true"
+            or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
+        )
+        if is_headless:
+            env_access = os.environ.get("AUTHGEM_ACCESS_TOKEN", "").strip()
+            env_refresh = os.environ.get("AUTHGEM_REFRESH_TOKEN", "").strip()
+            if env_access:
+                manual_tokens = {
+                    "access_token": env_access,
+                    "expires_at": time.time() + 3600,
+                }
+                if env_refresh:
+                    manual_tokens["refresh_token"] = env_refresh
+                self.save_tokens(manual_tokens)
+                logger.info("AuthGem: Using access token from AUTHGEM_ACCESS_TOKEN env var")
+                return env_access
+            if env_refresh:
+                try:
+                    refreshed = refresh_access_token(env_refresh)
+                    self.save_tokens(refreshed)
+                    logger.info("AuthGem: Obtained access token via AUTHGEM_REFRESH_TOKEN env var")
+                    return refreshed["access_token"]
+                except Exception as ref_exc:
+                    raise RuntimeError(
+                        f"AuthGem: AUTHGEM_REFRESH_TOKEN was set but refresh failed: {ref_exc}\n"
+                        "The refresh token may be expired. Please obtain a new one."
+                    )
+            raise RuntimeError(
+                "AuthGem: Browser-based OAuth login is not available in headless environments.\n"
+                "To use AuthGem models, set one of these as environment secrets:\n"
+                "  • AUTHGEM_ACCESS_TOKEN — a valid Google OAuth access token\n"
+                "  • AUTHGEM_REFRESH_TOKEN — a Google OAuth refresh token (will auto-refresh)\n"
+                "You can obtain these by running the OAuth flow locally first, then copying\n"
+                "the tokens from ~/.glossarion/authgem_tokens.json"
+            )
+
+        return self._sign_in.sign_in(
+            self._sign_in_in_browser,
+            "your saved Google session has expired and could not be renewed" if tokens
+            else "no Google account is signed in",
+            signed_in=self._usable_access_token,
+        )
+
+    def _usable_access_token(self) -> Optional[str]:
+        """The saved access token while it is valid, else None."""
+        tokens = self.load_tokens()
+        if tokens and tokens.get("access_token") and not self._is_token_expired(tokens):
+            return tokens["access_token"]
+        return None
+
+    def _refresh_access_token(self) -> Optional[str]:
+        """A new access token from the saved refresh token, or None (runs once for all requests)."""
+        return self._usable_access_token() or (self._try_refresh(self.load_tokens() or {}) or {}).get("access_token")
+
+    def _sign_in_in_browser(self) -> str:
+        """The access token of a browser sign-in (runs once for all requests)."""
+        token = self._usable_access_token()
+        if token:
+            return token
+        new_tokens = run_oauth_flow()
+        self.save_tokens(new_tokens)
+        return new_tokens["access_token"]
 
     @property
     def has_tokens(self) -> bool:
@@ -1219,6 +1254,7 @@ def _build_gemini_request_body(
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     model: str = "",
+    image_output: Optional[Dict] = None,
 ) -> Dict:
     """Convert OpenAI-style messages to Gemini API generateContent format.
 
@@ -1226,6 +1262,10 @@ def _build_gemini_request_body(
       - system → systemInstruction
       - user → user parts (text and/or images)
       - assistant → model parts
+
+    ``image_output`` ({"size": "1K", "aspect_ratio": "auto"}) asks for an image
+    reply (responseModalities TEXT+IMAGE plus imageConfig), as the native Gemini
+    route does for image models; thinking is not configured for those requests.
 
     Reads thinking settings from environment variables:
       - ENABLE_GEMINI_THINKING: "1" (default) or "0"
@@ -1285,63 +1325,49 @@ def _build_gemini_request_body(
         gen_config["maxOutputTokens"] = max_tokens
 
     # ── Thinking / reasoning configuration ──
-    enable_thinking = os.getenv("ENABLE_GEMINI_THINKING", "1") == "1"
-    thinking_budget = int(os.getenv("THINKING_BUDGET", "-1"))
-    thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "high").lower()
+    # Image models do not take thinking settings (the native route logs them as
+    # "thinking not supported"), so an image request skips the thinking block.
     stream_thinking = os.getenv("STREAM_THINKING_LOGS", "1") not in ("0", "false")
 
     model_lower = model.lower() if model else ""
-    from gemini_policy import uses_gemini_thinking_level, omit_gemini_legacy_parameters
+    from gemini_policy import (uses_gemini_thinking_level, omit_gemini_legacy_parameters,
+                               gemini_request_thinking, gemini_thinking_is_off)
     is_gemini_3 = uses_gemini_thinking_level(model_lower)
 
     if is_gemini_3:
         omit_gemini_legacy_parameters(gen_config, model_lower)
 
-    if thinking_level not in ("minimal", "low", "medium", "high"):
-        thinking_level = "high"
-
-    if enable_thinking:
+    if not image_output:
         thinking_config: Dict = {}
 
+        # The settings as the native route sends them, thinking off included
+        thinking_level, thinking_budget = gemini_request_thinking(model_lower)
         if is_gemini_3:
             # Gemini 3: level-based thinking
-            if thinking_budget == 0:
-                if "flash" in model_lower:
-                    thinking_level = "minimal"
-                else:
-                    thinking_level = "low"
             thinking_config["thinkingLevel"] = thinking_level.upper()
-            # Gemini 3 Pro doesn't support minimal
-            if "pro" in model_lower and "flash" not in model_lower:
-                if thinking_level == "minimal":
-                    thinking_config["thinkingLevel"] = "LOW"
-        else:
+        elif thinking_budget >= 0:
             # Gemini 2.5 and earlier: budget-based thinking
-            if thinking_budget == 0:
-                thinking_config["thinkingBudget"] = 0
-            elif thinking_budget > 0:
-                thinking_config["thinkingBudget"] = thinking_budget
             # -1 = dynamic (don't set budget, let model decide)
+            thinking_config["thinkingBudget"] = thinking_budget
 
         # Include thoughts in stream so we can log them in real-time.
-        # SKIP for minimal thinking (or budget=0) — at that level the API
+        # SKIP for minimal thinking (or thinking off) — at that level the API
         # tags the actual output text as thought=True parts, which causes
         # translated content to display under "🧠 Thinking..." instead of
         # as normal text output.
-        _is_minimal = (thinking_level == "minimal") or (thinking_budget == 0)
+        _is_minimal = thinking_level == "minimal" or gemini_thinking_is_off(model_lower)
         if stream_thinking and not _is_minimal:
             thinking_config["includeThoughts"] = True
 
         if thinking_config:
             gen_config["thinkingConfig"] = thinking_config
     else:
-        # Thinking explicitly disabled
-        if is_gemini_3:
-            # Gemini 3 can't fully disable thinking; use lowest level
-            lowest = "MINIMAL" if "flash" in model_lower else "LOW"
-            gen_config["thinkingConfig"] = {"thinkingLevel": lowest}
-        else:
-            gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+        gen_config["responseModalities"] = ["TEXT", "IMAGE"]
+        image_config = {"imageSize": str(image_output.get("size") or "1K")}
+        aspect_ratio = str(image_output.get("aspect_ratio") or "auto")
+        if aspect_ratio != "auto":
+            image_config["aspectRatio"] = aspect_ratio
+        gen_config["imageConfig"] = image_config
 
     if gen_config:
         body["generationConfig"] = gen_config
@@ -1360,64 +1386,1059 @@ def _build_gemini_request_body(
 
 
 # ===========================================================================
-# Code Assist proxy (cloudcode-pa.googleapis.com) — OAuth Bearer token
-# No GCP project required.  Used by the  authgem/  prefix.
-# This is the same endpoint the Gemini CLI uses with "Sign in with Google".
-# Accepts the cloud-platform scope; no generative-language.retriever needed.
+# authgem/  —  the Gemini app (gemini.google.com) on the Google sign-in's own browser session
+#
+# Google retired the Gemini CLI's Code Assist sign-in for personal accounts (Nov 2026:
+# loadCodeAssist answers UNSUPPORTED_CLIENT for every CLI version and points to Antigravity),
+# so authgem/ sends the requests gemini.google.com itself sends. It runs on the Gemini app's
+# own usage limits (separate from Antigravity and the API) and offers the app's model picker
+# (Auto, 4 Hydrogen, 4 Neon, and 4 Carbon on plans that include it).
+#
+# The requests run INSIDE a signed-in gemini.google.com page (fetch() in the page), never with
+# cookies copied out of it: Google binds the session to the browser and revoked one whose
+# cookies were used from Python. Desktop: a headless tab of the Google Login's Chrome profile
+# (gemini_free.signed_in_tab, the profile search/gemini signs in with). Glossarion Mobile: a
+# hidden page of the registered browser driver, which shares the WebView cookie jar its
+# in-app Google sign-in filled. Each request's chat is deleted from the account's history after
+# the reply, so translations do not fill the user's Gemini history.
 # ===========================================================================
 
-_CODE_ASSIST_ENDPOINT = "https://cloudcode-pa.googleapis.com"
-_CODE_ASSIST_API_VERSION = "v1internal"
+GEMINI_WEB_HOST = "gemini.google.com"
+GEMINI_WEB_ORIGIN = f"https://{GEMINI_WEB_HOST}"
+GEMINI_WEB_APP_URL = f"{GEMINI_WEB_ORIGIN}/app?hl=en"
+_GEMINI_WEB_STREAM_PATH = "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
+_GEMINI_WEB_BATCH_PATH = "/_/BardChatUi/data/batchexecute"
+_GEMINI_WEB_UPLOAD_URL = "https://content-push.googleapis.com/upload"
+_GEMINI_WEB_MODEL_HEADER = "x-goog-ext-525001261-jspb"
+_GEMINI_WEB_FORM_HEADERS = {
+    "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+    "X-Same-Domain": "1",
+}
+#: batchexecute RPC ids the Gemini app uses: its model picker, and "delete this chat".
+_RPC_LIST_MODELS = "otAQ7b"
+_RPC_DELETE_CHAT = "GzXR5e"
+#: The model picker list is read again after this many seconds.
+_GEMINI_WEB_MODELS_TTL = 600.0
+#: Seconds between two reads of a request running in the page.
+_GEMINI_WEB_POLL = 0.25
+#: Seconds the page may take to load the Gemini app and its tokens.
+_GEMINI_WEB_LOAD_TIMEOUT = 45.0
+#: The browser driver owner name of authgem/'s pages (Glossarion Mobile).
+WEB_BROWSER_OWNER = "authgem"
+DEFAULT_WEB_MODEL = "auto"
+#: The picker's models as seen on 2026-11-23: name -> (model id, label). The live picker list
+#: (``_RPC_LIST_MODELS``) replaces it whenever the Gemini app answers.
+GEMINI_WEB_KNOWN_MODELS: Dict[str, Tuple[str, str]] = {
+    "auto": ("8c46e95b1a07cecc", "Auto"),
+    "gemini-4-hydrogen": ("56fdd199312815e2", "4 Hydrogen"),
+    "gemini-4-neon": ("e6fa609c3fa255c0", "4 Neon"),
+    "gemini-4-carbon": ("95a4c0abcba24364", "4 Carbon"),
+}
+#: Gemini app error codes inside an answer frame that mean "this model's usage limit is used up".
+_GEMINI_WEB_LIMIT_CODES = {1037}
+#: The Gemini app's thinking levels (its picker's "Thinking level": Low / Medium / High), sent at this
+#: position of the request (protobuf field 81 of the app's own request). The app has no "off" or
+#: "minimal": those send Low, its lightest level.
+_GEMINI_WEB_THINKING_SLOT = 80
+_GEMINI_WEB_THINKING_CODES = {"low": 1, "medium": 4, "high": 2}
+_HEX16 = re.compile(r"^[0-9a-f]{16}$")
+#: Source markers the Gemini app writes into answers about attached files (``[cite: 1]``).
+_CITE_MARKER_RE = re.compile(r"\[cite(?:_start|_end)?(?::\s*[\d,\s]*)?\]")
+#: Placeholder links the Gemini app writes into the answer where it renders an attachment (a web
+#: picture: ``http://googleusercontent.com/lmdx_content/<id>``, image_collection/..., card_content/0).
+#: Only the bare host: real image links use subdomains (lh3.googleusercontent.com).
+_PLACEHOLDER_LINK = r"https?://googleusercontent\.com/[\w\-/]+"
+_PLACEHOLDER_LINE_RE = re.compile(rf"\n*^[ \t]*{_PLACEHOLDER_LINK}[ \t]*$", re.MULTILINE)
+_PLACEHOLDER_LINK_RE = re.compile(_PLACEHOLDER_LINK)
+_CARD_CONTENT_RE = re.compile(r"\s*https?://googleusercontent\.com/card_content/\d+\s*")
+#: A picture the Gemini app drew: the answer text holds this placeholder, the candidate's slot 12 the
+#: placeholder with the picture's own address (``_web_drawn_pictures``).
+_DRAWN_PLACEHOLDER_RE = re.compile(r"https?://googleusercontent\.com/image_generation_content/[\w\-]+")
+_PICTURE_HOST = "googleusercontent.com"
+_PICTURE_URL_RE = re.compile(r"https://[\w\-]+\.googleusercontent\.com/\S+")
+#: The size the picture address asks for (``=s1024-rj``); ``=s0`` is the full size.
+_PICTURE_SIZE_RE = re.compile(r"=[swh]\d+[\w\-]*$")
+#: Seconds a drawn picture may take to load, tries, and characters read from the page at a time.
+_PICTURE_TIMEOUT = 60.0
+_PICTURE_TRIES = 3
+_PICTURE_CHUNK = 1_000_000
 
-# Cached Code Assist project ID (set once per session by _code_assist_setup)
-# Per-account dicts keyed by account_id (0 = default)
-_code_assist_project_id: Dict[int, Optional[str]] = {}
-_code_assist_setup_done: Dict[int, bool] = {}
-_code_assist_has_credits: Dict[int, bool] = {}  # Whether user has GOOGLE_ONE_AI credits
-# Session ID for Code Assist — generated once per process, like Gemini CLI
-_code_assist_session_id: str = str(uuid.uuid4())
-# Tracks whether verification has been opened — prevents spam
-_verification_pending = False
 
-def _code_assist_base_url() -> str:
-    return f"{_CODE_ASSIST_ENDPOINT}/{_CODE_ASSIST_API_VERSION}"
+def _strip_placeholder_links(text: str) -> str:
+    """The answer without the app's attachment placeholders: a placeholder line goes with the blank
+    lines before it, an inline one on its own."""
+    if "googleusercontent.com/" not in text:
+        return text
+    stripped = _PLACEHOLDER_LINK_RE.sub("", _PLACEHOLDER_LINE_RE.sub("", text))
+    return stripped.lstrip("\n") if not text.startswith("\n") else stripped
 
 
-def _reset_code_assist_setup(account_id: int = 0):
-    """Reset Code Assist setup state so the next authgem/ call re-runs setup.
+#: An opening <html> / <body> tag. The Gemini app sometimes starts an answer over part way and streams
+#: the new answer straight after the broken one, so the text holds a cut-off copy and then a whole one.
+_DOCUMENT_OPEN_RE = re.compile(r"<(?:html|body)\b[^>]*>", re.IGNORECASE)
+_TAG_RE = re.compile(r"<[^>]*>?")
 
-    Call this when a 403 suggests the setup is stale or verification is needed.
-    Does NOT clear the Vertex AI cached project when it was explicitly set
-    by the GUI dropdown — that selection should persist across retries.
+
+def _drop_restarted_answer(text: str) -> Tuple[str, bool]:
+    """The answer from its last restart on (``(text, True)``), or ``(text, False)`` when it never started
+    over. A restart is an opening <html> / <body> tag with answer text between it and the opening tag
+    before it (the <html><body> that open one copy have only markup between them)."""
+    opens = list(_DOCUMENT_OPEN_RE.finditer(text))
+    restart = None
+    for previous, match in zip(opens, opens[1:]):
+        between = _TAG_RE.sub("", text[previous.end():match.start()]).replace("​", "")
+        if between.strip():
+            restart = match.start()
+    if restart is None:
+        return text, False
+    return text[restart:], True
+_SERVED_MODEL_RE = re.compile(r'"([0-9a-f]{16})",null,null,"([^"]{1,40})",(?:true|false)')
+
+
+class GeminiWebError(RuntimeError):
+    """An authgem/ request failed. ``kind``: auth_error (no / ended Google session),
+    config_error (bad request), model_unavailable (no such model), browser_error
+    (the Google Login browser is held by another Glossarion), api_error."""
+
+    def __init__(self, message: str, kind: str = "api_error") -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+SIGN_IN_NEEDED = (
+    "authgem/ needs a Google sign-in. Click Google Login next to the model and sign in to the "
+    "Google account whose Gemini plan you want to use."
+)
+SESSION_ENDED = (
+    "The saved Google session ended. Click Google Login next to the model to sign in again."
+)
+BROWSER_IN_USE = (
+    "authgem/ could not open its Google Login browser: another Glossarion window or process kept using "
+    "it for 2 minutes. Chrome lets one browser use the profile at a time; let the other Glossarion finish "
+    "(or close its Google Login window) and try again."
+)
+
+_web_session_probe = None
+_web_models_cache: Dict[str, Any] = {"models": None, "at": 0.0}
+_web_models_lock = threading.Lock()
+
+
+def set_web_session_probe(has_session) -> None:
+    """Glossarion Mobile: ``has_session()`` answers :func:`has_web_session` (its in-app Google sign-in)."""
+    global _web_session_probe
+    _web_session_probe = has_session
+    reset_web_session()
+
+
+def _on_browser_driver() -> bool:
+    """authgem/ pages come from the registered browser driver (Glossarion Mobile) instead of Chrome."""
+    try:
+        import browser_driver
+        return browser_driver.use_driver("AUTHGEM_WEB_MODE")
+    except Exception:
+        return False
+
+
+def has_web_session() -> bool:
+    """Whether a Google sign-in for authgem/ was saved (a hint: every request checks the page itself)."""
+    if _web_session_probe is not None:
+        try:
+            return bool(_web_session_probe())
+        except Exception:
+            return False
+    try:
+        import gemini_free
+        return gemini_free.has_session()
+    except Exception:
+        return False
+
+
+def reset_web_session() -> None:
+    """Forget what was learned from the old session (call after a Google login or logout)."""
+    with _web_models_lock:
+        _web_models_cache["models"] = None
+        _web_models_cache["at"] = 0.0
+
+
+def web_model_name(label: Any) -> str:
+    """The authgem/ name of a picker label: ``4 Neon`` -> ``gemini-4-neon``, ``Auto`` -> ``auto``."""
+    text = re.sub(r"[^a-z0-9.]+", "-", str(label or "").strip().lower()).strip("-")
+    if not text or text == "auto":
+        return text
+    return text if text.startswith("gemini-") else f"gemini-{text}"
+
+
+def _web_frames(text: str):
+    """The JSON arrays of a Gemini app response (``)]}'`` prefix, length lines, frames)."""
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("["):
+            continue
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(frame, list):
+            yield frame
+
+
+def _web_error_codes(value: Any, out: Optional[List[int]] = None) -> List[int]:
+    """Integer codes nested in a frame's error part (``[..., [[..., [1037]]]]``)."""
+    out = [] if out is None else out
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, int) and not isinstance(item, bool) and 1000 <= item < 10000:
+                out.append(item)
+            else:
+                _web_error_codes(item, out)
+    return out
+
+
+# ---- the page ------------------------------------------------------------------------------
+
+# Requests run as jobs in the page: ``fetch`` with the page's own cookies, the body read as it
+# arrives into ``window.__agw.jobs[id].chunks``; Python takes the new chunks every
+# ``_GEMINI_WEB_POLL`` seconds (so the live log follows the answer) and can abort a job (Stop).
+_JS_START = r"""(() => {
+  const A = window.__agw || (window.__agw = {seq: 0, jobs: {}});
+  const id = String(++A.seq);
+  const job = A.jobs[id] = {chunks: [], done: false, status: 0, error: ""};
+  const ctl = new AbortController();
+  job.ctl = ctl;
+  const spec = __SPEC__;
+  let body = spec.body;
+  if (spec.file) {
+    const bin = atob(spec.file.b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    body = new FormData();
+    body.append("file", new Blob([bytes], {type: spec.file.mime}), spec.file.name);
+  }
+  fetch(spec.url, {method: "POST", credentials: "include", headers: spec.headers, body, signal: ctl.signal})
+    .then(async (r) => {
+      job.status = r.status;
+      const reader = r.body.getReader();
+      const decoder = new TextDecoder();
+      for (;;) {
+        const step = await reader.read();
+        if (step.done) break;
+        job.chunks.push(decoder.decode(step.value, {stream: true}));
+      }
+      job.done = true;
+    })
+    .catch((e) => { job.error = String((e && e.message) || e); job.done = true; });
+  return id;
+})()"""
+
+_JS_TAKE = r"""(() => {
+  const A = window.__agw, job = A && A.jobs[__ID__];
+  if (!job) return JSON.stringify({gone: true});
+  const out = {c: job.chunks.splice(0).join(""), done: job.done, status: job.status, error: job.error};
+  if (job.done) delete A.jobs[__ID__];
+  return JSON.stringify(out);
+})()"""
+
+_JS_ABORT = r"""(() => { const A = window.__agw, job = A && A.jobs[__ID__];
+  if (job && job.ctl) job.ctl.abort(); return true; })()"""
+
+_JS_TOKENS = r"""(() => { const w = window.WIZ_global_data || {};
+  return JSON.stringify({at: w.SNlM0e || "", bl: w.cfb2h || "", sid: w.FdrFJe || "", push: w.qKIAYe || "",
+                         host: location.hostname, ready: document.readyState}); })()"""
+
+
+# A picture is read from its own address (the Gemini page may not read another host's): the page opens it,
+# fetches it again there with its cookies, and Python takes it as base64 in pieces.
+_JS_PICTURE_START = r"""(() => { window.__agwPicture = {data: "", error: "", done: false};
+  const P = window.__agwPicture;
+  fetch(location.href, {credentials: "include"})
+    .then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.blob(); })
+    .then((b) => { const f = new FileReader();
+      f.onload = () => { P.data = String(f.result); P.done = true; };
+      f.onerror = () => { P.error = "unreadable"; P.done = true; };
+      f.readAsDataURL(b); })
+    .catch((e) => { P.error = String((e && e.message) || e); P.done = true; });
+  return true; })()"""
+
+_JS_PICTURE_STATE = r"""(() => { const P = window.__agwPicture;
+  return JSON.stringify({host: location.hostname, ready: document.readyState, started: !!P,
+                         done: !!(P && P.done), error: P ? P.error : "", size: P ? P.data.length : 0}); })()"""
+
+_JS_PICTURE_TAKE = r"""(() => JSON.stringify({d: window.__agwPicture.data.slice(__FROM__, __TO__)}))()"""
+
+
+class _WebPage:
+    """A signed-in gemini.google.com page: ``run_js(expression)`` returns the expression's value,
+    ``wait(ms)`` lets it run (cancellable), ``open_url(url)`` opens another address in it."""
+
+    def __init__(self, run_js, wait, open_url=None) -> None:
+        self._run_js = run_js
+        self.wait = wait
+        self.open_url = open_url
+        self.at = self.bl = self.sid = self.push_id = ""
+        self._reqid = secrets.randbelow(90000) + 10000
+
+    def js(self, expression: str) -> Any:
+        value = self._run_js(expression)
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except ValueError:
+                return value
+        return value
+
+    def load_tokens(self) -> None:
+        """The page tokens the app's requests carry; auth_error when the page is signed out."""
+        deadline = time.monotonic() + _GEMINI_WEB_LOAD_TIMEOUT
+        info: Dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            if is_cancelled():
+                raise RuntimeError("AuthGem: stream cancelled by user")
+            try:
+                found = self.js(_JS_TOKENS)
+            except Exception:
+                found = None  # a navigation replaced the page's script context
+            info = found if isinstance(found, dict) else {}
+            # Google's sign-in pages (accounts.google.com) carry a token of their own: only the app's counts
+            on_app = info.get("host") == GEMINI_WEB_HOST
+            if on_app and info.get("at"):
+                break
+            if info.get("ready") == "complete" and info.get("host") and not on_app:
+                break  # sent to accounts.google.com: signed out
+            if info.get("ready") == "complete" and info.get("bl"):
+                break  # the app loaded without a session token: signed out
+            self.wait(250)
+        if info.get("host") != GEMINI_WEB_HOST or not info.get("at"):
+            raise GeminiWebError(SESSION_ENDED, "auth_error")
+        self.at, self.bl, self.sid = info["at"], info.get("bl", ""), info.get("sid", "")
+        self.push_id = info.get("push", "")
+
+    def query(self, **extra) -> str:
+        self._reqid += 100000
+        params = {"bl": self.bl, "f.sid": self.sid, "hl": "en", "_reqid": str(self._reqid), "rt": "c"}
+        params.update(extra)
+        return urlencode(params)
+
+    def post(self, url: str, *, body: Optional[str] = None, headers: Optional[Dict[str, str]] = None,
+             file: Optional[Dict[str, Any]] = None, on_text=None, timeout: float = 300.0) -> str:
+        """POST from the page; the whole response text (``on_text(chunk)`` sees it as it arrives)."""
+        spec = {"url": url, "body": body, "headers": headers or {}, "file": file}
+        job = self.js(_JS_START.replace("__SPEC__", json.dumps(spec)))
+        job_id = json.dumps(str(job))
+        take = _JS_TAKE.replace("__ID__", job_id)
+        parts: List[str] = []
+        deadline = time.monotonic() + max(30.0, float(timeout or 300))
+        status = 0
+        try:
+            while True:
+                if is_cancelled():
+                    raise RuntimeError("AuthGem: stream cancelled by user")
+                state = self.js(take)
+                if not isinstance(state, dict) or state.get("gone"):
+                    raise RuntimeError("The Gemini app page lost the request")
+                chunk = state.get("c") or ""
+                if chunk:
+                    parts.append(chunk)
+                    if on_text is not None:
+                        on_text(chunk)
+                status = int(state.get("status") or 0)
+                if state.get("done"):
+                    if state.get("error") and not status:
+                        raise RuntimeError(f"The Gemini app request failed: {state['error']}")
+                    break
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"Gemini app timeout: no complete answer after {timeout:.0f}s")
+                self.wait(int(_GEMINI_WEB_POLL * 1000))
+        except BaseException:
+            try:
+                self.js(_JS_ABORT.replace("__ID__", job_id))
+            except Exception:
+                pass
+            raise
+        text = "".join(parts)
+        _raise_for_web_status(status, text[:300])
+        return text
+
+
+@contextmanager
+def _open_web_page(cancel_check=None):
+    """A signed-in gemini.google.com page with its tokens loaded (see the section comment)."""
+    if _on_browser_driver():
+        import browser_driver
+        driver = browser_driver.require_driver("authgem/")
+        page = driver.open_page(owner=WEB_BROWSER_OWNER, cancel_check=cancel_check)
+        try:
+            page.load(GEMINI_WEB_APP_URL)
+            browser_driver.wait_until_loaded(page, _GEMINI_WEB_LOAD_TIMEOUT)
+            web = _WebPage(page.run_js, page.wait, page.load)
+            web.load_tokens()
+            yield web
+        finally:
+            page.close()
+        return
+    import gemini_free
+
+    def wait(ms: int) -> None:
+        end = time.monotonic() + max(1, int(ms)) / 1000.0
+        while time.monotonic() < end:
+            if is_cancelled():
+                raise RuntimeError("AuthGem: stream cancelled by user")
+            time.sleep(min(0.05, max(0.0, end - time.monotonic())))
+
+    try:
+        with gemini_free.signed_in_tab(GEMINI_WEB_APP_URL, cancel_check=cancel_check) as tab:
+            web = _WebPage(tab.evaluate, wait, lambda url: tab.call("Page.navigate", {"url": url}))
+            try:
+                web.load_tokens()
+            except GeminiWebError as exc:
+                if exc.kind == "auth_error":
+                    gemini_free.mark_session_ended()
+                raise
+            yield web
+    except gemini_free.AIModeError as exc:
+        if exc.kind == gemini_free.KIND_CANCELLED:
+            raise RuntimeError("AuthGem: stream cancelled by user") from exc
+        if exc.kind == gemini_free.KIND_BROWSER:
+            if getattr(exc, "profile_in_use", False):
+                # Chrome hands a second start on the Google Login profile to the browser already on it
+                # (another Glossarion window or process); the launch waited for it to close
+                # (gemini_free.GOOGLE_PROFILE_HANDOFF_WAIT) and it is still open.
+                raise GeminiWebError(BROWSER_IN_USE, "browser_error") from exc
+            # a dropped DevTools connection, a script error or a slow app load during the request:
+            # the next attempt opens a new tab
+            raise GeminiWebError(str(exc), "api_error") from exc
+        kind = "auth_error" if exc.kind == gemini_free.KIND_SIGN_IN else exc.kind
+        raise GeminiWebError(str(exc), kind) from exc
+
+
+def _raise_for_web_status(status: int, body: str = "") -> None:
+    if status in (401, 403):
+        raise GeminiWebError(SESSION_ENDED, "auth_error")
+    if status == 429:
+        raise RuntimeError("429 Gemini app rate limit: too many requests")
+    if status >= 400:
+        raise RuntimeError(f"{status} Gemini app error: {body.strip()[:200]}")
+
+
+def _web_rpc(page: _WebPage, rpcid: str, payload: Any, timeout: float = 30.0) -> Any:
+    """One batchexecute call from the page; its decoded payload (None when the app sent none)."""
+    body = urlencode({"at": page.at, "f.req": json.dumps([[[rpcid, json.dumps(payload), None, "generic"]]])})
+    url = f"{GEMINI_WEB_ORIGIN}{_GEMINI_WEB_BATCH_PATH}?{page.query(rpcids=rpcid, **{'source-path': '/app'})}"
+    text = page.post(url, body=body, headers=_GEMINI_WEB_FORM_HEADERS, timeout=timeout)
+    for frame in _web_frames(text):
+        for item in frame:
+            if isinstance(item, list) and len(item) > 2 and item[0] == "wrb.fr" and item[1] == rpcid:
+                return json.loads(item[2]) if item[2] else None
+    return None
+
+
+def _web_model_entries(payload: Any) -> List[Tuple[str, list]]:
+    """(name, entry) for each model of the model picker RPC (entries ``[id, ..., label]``)."""
+    found: List[Tuple[str, list]] = []
+
+    def walk(value: Any) -> None:
+        if not isinstance(value, list):
+            return
+        entries = [item for item in value if isinstance(item, list) and len(item) > 3
+                   and isinstance(item[0], str) and _HEX16.match(item[0])]
+        if len(entries) >= 2:
+            for entry in entries:
+                label = entry[-1] if isinstance(entry[-1], str) and entry[-1].strip() else entry[2]
+                name = web_model_name(label)
+                if name and all(name != seen for seen, _entry in found):
+                    found.append((name, entry))
+            return
+        for item in value:
+            walk(item)
+
+    walk(payload)
+    return found
+
+
+def _parse_web_models(payload: Any) -> Dict[str, Tuple[str, str]]:
+    """name -> (model id, label) from the model picker RPC."""
+    found: Dict[str, Tuple[str, str]] = {}
+    for name, entry in _web_model_entries(payload):
+        label = entry[-1] if isinstance(entry[-1], str) and entry[-1].strip() else entry[2]
+        found[name] = (entry[0], str(label).strip())
+    return found
+
+
+def _cache_web_models(payload: Any) -> Dict[str, Tuple[str, str]]:
+    models = _parse_web_models(payload)
+    if models:
+        with _web_models_lock:
+            _web_models_cache["models"] = models
+            _web_models_cache["at"] = time.monotonic()
+    return models
+
+
+def _web_models(page: _WebPage) -> Dict[str, Tuple[str, str]]:
+    """The picker list, cached for ``_GEMINI_WEB_MODELS_TTL``; the known list when it cannot be read."""
+    with _web_models_lock:
+        cached = _web_models_cache["models"]
+        if cached and time.monotonic() - _web_models_cache["at"] < _GEMINI_WEB_MODELS_TTL:
+            return cached
+    try:
+        models = _cache_web_models(_web_rpc(page, _RPC_LIST_MODELS, []))
+    except GeminiWebError:
+        raise
+    except Exception as exc:
+        logger.debug("AuthGem: model list unavailable: %s", exc)
+        models = {}
+    return models or dict(GEMINI_WEB_KNOWN_MODELS)
+
+
+def fetch_web_models(timeout: float = 30.0, cancel_check=None) -> List[str]:
+    """authgem/ model names the signed-in account's Gemini picker offers: every model row it can select,
+    modes such as 4 Neon included (the poll marks what the account has). A locked row (4 Carbon on a plan
+    without it) is not in the picker list at all; the picker's Thinking level submenu has no model id."""
+    with _open_web_page(cancel_check) as page:
+        models = _cache_web_models(_web_rpc(page, _RPC_LIST_MODELS, [], timeout=timeout))
+    if not models:
+        raise GeminiWebError("The Gemini app sent no model list.", "api_error")
+    return list(models)
+
+
+def _resolve_web_model(models: Dict[str, Tuple[str, str]], model: str) -> Tuple[str, str, str]:
+    """(name, model id, label) for an authgem/ model name (empty = ``auto``)."""
+    name = web_model_name(model) or DEFAULT_WEB_MODEL
+    if name in models:
+        return (name,) + tuple(models[name])
+    if name in GEMINI_WEB_KNOWN_MODELS:
+        return (name,) + GEMINI_WEB_KNOWN_MODELS[name]
+    available = ", ".join(f"authgem/{key}" for key in models)
+    raise GeminiWebError(f"The Gemini app has no model '{model}'. Available: {available}.", "config_error")
+
+
+def served_web_model(models: Dict[str, Tuple[str, str]], served_id: str, served_label: str) -> str:
+    """The ``authgem/<name>`` model that answered (its id and label from the answer frame): the
+    picker's (or the known list's) name for that id, else the label as a name (``3.5 Flash-Lite`` ->
+    ``authgem/gemini-3.5-flash-lite``); "" when neither is known."""
+    served_id = str(served_id or "").strip()
+    if served_id:
+        for table in (models or {}, GEMINI_WEB_KNOWN_MODELS):
+            for name, entry in table.items():
+                if entry and entry[0] == served_id:
+                    return f"authgem/{name}"
+    name = web_model_name(served_label)
+    return f"authgem/{name}" if name else ""
+
+
+def _upload_web_image(page: _WebPage, image: Dict[str, Any], timeout: float) -> list:
+    """Uploads one prompt image from the page; the file part of the Gemini app's request."""
+    file_id = page.post(_GEMINI_WEB_UPLOAD_URL, timeout=timeout,
+                        headers={"Push-ID": page.push_id or "feeds/mcudyrk2a4khkz", "X-Tenant-Id": "bard-storage"},
+                        file={"b64": image["b64"], "mime": image["mime"], "name": image["name"]}).strip()
+    if not file_id:
+        raise RuntimeError("Gemini app image upload returned no file id")
+    return [[file_id, 1], image["name"]]
+
+
+def _web_drawn_pictures(inner: Any) -> Dict[str, str]:
+    """placeholder link -> picture address for each picture the Gemini app drew in an answer frame.
+
+    The entry sits somewhere in the candidate's slot 12 (its place moves when the answer also has a card):
+    ``[[_, _, _, [_, _, name, address, ...]], [placeholder, ...], ...]``. Web pictures and the prompt's own
+    pictures have no image_generation_content placeholder and are left out."""
+    found: Dict[str, str] = {}
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            value = list(value.values())
+        if not isinstance(value, list):
+            return
+        try:
+            link, address = value[1][0], value[0][3][3]
+        except (IndexError, TypeError, KeyError):
+            link = address = None
+        if (isinstance(link, str) and isinstance(address, str) and _DRAWN_PLACEHOLDER_RE.fullmatch(link.strip())
+                and _PICTURE_URL_RE.fullmatch(address)):
+            found[link.strip()] = address
+        for item in value:
+            walk(item)
+
+    try:
+        walk(inner[4][0][12])
+    except (IndexError, TypeError, KeyError):
+        pass
+    return found
+
+
+def _read_web_picture(page: _WebPage, address: str) -> Dict[str, Any]:
+    """``{"mime", "data"}`` of a drawn picture in full size. The page leaves the Gemini app for it
+    (``_return_to_app`` brings it back)."""
+    page.open_url(_PICTURE_SIZE_RE.sub("", address) + "=s0")
+    deadline = time.monotonic() + _PICTURE_TIMEOUT
+    size = 0
+    while True:
+        if is_cancelled():
+            raise RuntimeError("AuthGem: stream cancelled by user")
+        try:
+            state = page.js(_JS_PICTURE_STATE)
+        except RuntimeError as exc:
+            if is_cancelled():
+                raise
+            logger.debug("AuthGem: picture page not ready: %s", exc)
+            state = None  # the navigation replaced the page's script context
+        state = state if isinstance(state, dict) else {}
+        host = str(state.get("host") or "")
+        if state.get("done"):
+            if state.get("error"):
+                raise RuntimeError(f"the picture could not be read ({state['error']})")
+            size = int(state.get("size") or 0)
+            break
+        if (not state.get("started") and state.get("ready") == "complete"
+                and (host == _PICTURE_HOST or host.endswith("." + _PICTURE_HOST))):
+            page.js(_JS_PICTURE_START)
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"the picture did not load within {_PICTURE_TIMEOUT:.0f}s")
+        page.wait(int(_GEMINI_WEB_POLL * 1000))
+    parts = []
+    for start in range(0, size, _PICTURE_CHUNK):
+        script = _JS_PICTURE_TAKE.replace("__FROM__", str(start)).replace("__TO__", str(start + _PICTURE_CHUNK))
+        piece = page.js(script)
+        if not isinstance(piece, dict):
+            raise RuntimeError("the page lost the picture")
+        parts.append(str(piece.get("d") or ""))
+    head, _, body = "".join(parts).partition(",")
+    mime = re.match(r"data:(image/[\w.+\-]+)", head)
+    if not mime or not body:
+        raise RuntimeError("the page sent no picture")
+    return {"mime": mime.group(1), "data": base64.b64decode(body)}
+
+
+def _fetch_web_picture(page: _WebPage, address: str, _log) -> Dict[str, Any]:
+    """The drawn picture, tried ``_PICTURE_TRIES`` times, so a slow download does not draw it again."""
+    for attempt in range(1, _PICTURE_TRIES + 1):
+        try:
+            return _read_web_picture(page, address)
+        except Exception as exc:
+            if is_cancelled():
+                raise RuntimeError("AuthGem: stream cancelled by user") from exc
+            if attempt == _PICTURE_TRIES:
+                raise RuntimeError(f"The Gemini app drew a picture, but {exc}.") from exc
+            _log(f"⚠️ AuthGem: {exc}; trying the download again ({attempt}/{_PICTURE_TRIES})")
+    raise RuntimeError("The Gemini app drew a picture, but it could not be downloaded.")
+
+
+def _return_to_app(page: _WebPage) -> bool:
+    """Opens the Gemini app in the page again after a picture; False when it did not load."""
+    try:
+        page.open_url(GEMINI_WEB_APP_URL)
+        page.load_tokens()
+        return True
+    except Exception as exc:
+        logger.debug("AuthGem: the Gemini app did not load again: %s", exc)
+        return False
+
+
+class _WebStreamLog:
+    """Live log of an authgem/ answer in the old authgem/ format: the thinking phase, then the answer line by
+    line as it arrives.
+
+    The Gemini app streams no thinking text: while a model thinks it sends a keep-alive frame about once a
+    minute (``{"37": [n]}``) and a short topic line (``{"7": [..., ["Translating Korean to English"]]}``).
+    Its thought summary (the web app's "Show thinking") comes whole in the first answer frame, before any
+    answer text. Those become the ``🧠 [authgem] Thinking...`` lines.
+    ``log_stream`` / ``stream_thinking``: the streaming log toggles (LOG_STREAM_CHUNKS, the batch
+    ALLOW_AUTHGPT_BATCH_STREAM_LOGS, STREAM_THINKING_LOGS)."""
+
+    _BREAK_AFTER = ('</h1>', '</h2>', '</h3>', '</h4>', '</h5>', '</h6>', '</p>')
+
+    def __init__(self, log, *, log_stream: bool, stream_thinking: bool) -> None:
+        self.log = log
+        self.log_stream = log_stream
+        self.stream_thinking = stream_thinking
+        self.started = time.time()
+        self.thinking = False
+        self.thinking_done = False
+        self.beats = 0
+        self.seen = ""
+        self.pending = ""
+        self.headlines: List[str] = []
+        self.summarized = False
+
+    def _show_thinking(self) -> bool:
+        return self.log_stream and self.stream_thinking
+
+    def _begin_thinking(self) -> None:
+        if not self.thinking:
+            self.thinking = True
+            if self._show_thinking():
+                self.log("🧠 [authgem] Thinking...")
+
+    def waiting(self) -> None:
+        """The request is sent: the Gemini app sends nothing while it thinks but a keep-alive about once a
+        minute, so the thinking phase is shown from here, not from the first keep-alive."""
+        self._begin_thinking()
+
+    def heartbeat(self) -> None:
+        if self.thinking_done:
+            return
+        self.beats += 1
+        self._begin_thinking()
+        if self._show_thinking():
+            self.log(f"    … still thinking ({time.time() - self.started:.0f}s)")
+
+    def headline(self, text: str) -> None:
+        text = str(text or "").strip()
+        if not text or text in self.headlines or self.thinking_done:
+            return
+        self.headlines.append(text)
+        self._begin_thinking()
+        if self._show_thinking():
+            self.log(f"    **{text}**")
+
+    def summary(self, text: str) -> None:
+        """The thought summary, logged once, line by line, before the answer."""
+        text = str(text or "").strip()
+        if not text or self.summarized or self.thinking_done:
+            return
+        self.summarized = True
+        self._begin_thinking()
+        if self._show_thinking():
+            for line in text.split("\n"):
+                if line.strip():
+                    self.log(f"    {line.rstrip()}")
+
+    def text(self, full: str) -> None:
+        if not full.startswith(self.seen):
+            self.seen = full  # the app rewrote earlier text: log only what follows from here
+            return
+        delta = full[len(self.seen):]
+        self.seen = full
+        if not delta:
+            return
+        if self.thinking and not self.thinking_done and self._show_thinking():
+            self.log(f"🧠 [authgem] Thinking complete ({time.time() - self.started:.1f}s)")
+            self.log("─" * 50)
+            self.log("📡 Text streaming...")
+        self.thinking_done = True
+        if not self.log_stream:
+            return
+        combined = self.pending + delta
+        for tag in self._BREAK_AFTER:
+            combined = combined.replace(tag, tag + "\n")
+        *lines, self.pending = combined.split("\n")
+        for line in lines:
+            line = _PLACEHOLDER_LINK_RE.sub("", line)
+            if line.strip():
+                self.log(line.replace('\x1f', '\\x1F'))
+
+    def finish(self) -> None:
+        if self.log_stream and self.pending.strip():
+            self.log(self.pending.strip().replace('\x1f', '\\x1F'))
+        self.pending = ""
+
+
+def _web_stream_log(log) -> _WebStreamLog:
+    """The streaming log toggles, as the API routes of this module read them (authgem/ always streams)."""
+    log_stream = os.getenv("LOG_STREAM_CHUNKS", "1").lower() not in ("0", "false")
+    if os.getenv("BATCH_TRANSLATION", "0") == "1":
+        log_stream = os.getenv("ALLOW_AUTHGPT_BATCH_STREAM_LOGS", "0").lower() not in ("0", "false")
+    stream_thinking = os.getenv("STREAM_THINKING_LOGS", "1") not in ("0", "false")
+    return _WebStreamLog(log, log_stream=log_stream, stream_thinking=stream_thinking)
+
+
+def _web_thoughts(inner: Any) -> str:
+    """The thought summary of an answer frame (slot 37 of the candidate: [[step, ...], ...]), or ""."""
+    try:
+        steps = inner[4][0][37][0]
+    except (IndexError, TypeError, KeyError):
+        return ""
+    if not isinstance(steps, list):
+        return ""
+    return "\n\n".join(s.strip() for s in steps if isinstance(s, str) and s.strip())
+
+
+#: The answer frame slot the app sets (true) on an answer that failed; never set on a finished answer.
+_ANSWER_FAILED_SLOT = 31
+#: Failed answers up to this long are the canned error reply, quoted in the error.
+_CANNED_REPLY_MAX = 300
+
+
+class _WebAnswer:
+    """Reads the answer frames of a StreamGenerate response as they arrive (``stream_log``: the live log).
+    ``feed`` takes any piece of the response; whole lines are parsed."""
+
+    def __init__(self, stream_log: Optional[_WebStreamLog] = None, expect: str = "", log=None,
+                 on_served=None) -> None:
+        self.text = ""
+        self.chat_id = ""
+        self.served = ""
+        self.served_id = ""
+        #: ``on_served(model id, label)``: called once, on the first frame that names the model answering.
+        self.on_served = on_served
+        self.served_reported = False
+        self.codes: List[int] = []
+        self.stream_log = stream_log
+        #: The model label asked for ("" = any, for Auto): another one answering is logged on its first frame.
+        self.expect = expect
+        self.swap_logged = False
+        self.log = log or (lambda *a, **kw: None)
+        self._pending = ""
+        #: The app marked the answer as failed (slot 31 of the answer frame): its canned error reply ("I seem
+        #: to be encountering an error...", in the prompt's language) or an answer it stopped part way.
+        self.failed = False
+        #: Pictures the app drew: placeholder link -> address (``_web_drawn_pictures``).
+        self.pictures: Dict[str, str] = {}
+
+    def feed(self, chunk: str) -> None:
+        *lines, self._pending = (self._pending + chunk).split("\n")
+        for line in lines:
+            self._line(line)
+
+    def close(self) -> None:
+        if self._pending:
+            self._line(self._pending)
+            self._pending = ""
+        if self.stream_log is not None:
+            self.stream_log.finish()
+
+    def _status(self, part: Any) -> None:
+        """Frames without an answer: the thinking keep-alive (key 37) and the thinking headline (key 7)."""
+        log = self.stream_log
+        if log is None or not isinstance(part, dict):
+            return
+        if "37" in part:
+            log.heartbeat()
+        headline = part.get("7")
+        if isinstance(headline, list) and headline and isinstance(headline[-1], list) and headline[-1]:
+            log.headline(headline[-1][0])
+
+    def _line(self, line: str) -> None:
+        for frame in _web_frames(line):
+            for item in frame:
+                if not (isinstance(item, list) and len(item) > 2 and item[0] == "wrb.fr"):
+                    continue
+                if not item[2]:
+                    self.codes.extend(_web_error_codes(item[5:] if len(item) > 5 else []))
+                    continue
+                for match in _SERVED_MODEL_RE.finditer(item[2]):
+                    self.served_id = match.group(1)
+                    self.served = match.group(2)
+                if (self.expect and self.served and not self.swap_logged
+                        and self.served.casefold() != self.expect.casefold()):
+                    self.swap_logged = True
+                    self.log(f"⚠️ AuthGem: the Gemini app swapped {self.expect} for {self.served} "
+                             f"(this Google account cannot use {self.expect} right now); "
+                             f"the answer comes from {self.served}")
+                if self.served and not self.served_reported and self.on_served is not None:
+                    self.served_reported = True
+                    try:
+                        self.on_served(self.served_id, self.served)
+                    except Exception as exc:
+                        logger.debug("AuthGem: served model callback failed: %s", exc)
+                try:
+                    inner = json.loads(item[2])
+                except ValueError:
+                    continue
+                if isinstance(inner, list) and inner and isinstance(inner[0], dict):
+                    self._status(inner[0])
+                    continue
+                try:
+                    if inner[1] and inner[1][0]:
+                        self.chat_id = str(inner[1][0])
+                except (IndexError, TypeError):
+                    pass
+                if isinstance(inner, list) and len(inner) > _ANSWER_FAILED_SLOT and inner[_ANSWER_FAILED_SLOT] is True:
+                    self.failed = True
+                if isinstance(inner, list) and len(inner) > 2:
+                    self._status(inner[2])
+                if self.stream_log is not None:
+                    self.stream_log.summary(_web_thoughts(inner))
+                self.pictures.update(_web_drawn_pictures(inner))
+                try:
+                    text = inner[4][0][1][0]
+                except (IndexError, TypeError):
+                    continue
+                if isinstance(text, str) and _CARD_CONTENT_RE.fullmatch(text):
+                    # A card answer: the text slot holds only the card's link, the text is in slot 22.
+                    try:
+                        card = inner[4][0][22][0]
+                    except (IndexError, TypeError):
+                        card = None
+                    if isinstance(card, str) and card:
+                        text = card
+                if isinstance(text, str) and len(text) >= len(self.text):
+                    self.text = text
+                    if self.stream_log is not None:
+                        self.stream_log.text(text)
+
+
+def _delete_web_chat(page: _WebPage, chat_id: str) -> None:
+    if not chat_id:
+        return
+    try:
+        _web_rpc(page, _RPC_DELETE_CHAT, [chat_id], timeout=20)
+    except Exception as exc:
+        logger.debug("AuthGem: could not delete chat %s: %s", chat_id, exc)
+
+
+def web_thinking_level() -> str:
+    """The Gemini app thinking level for the Gemini thinking settings (the other Gemini routes' settings):
+    GEMINI_THINKING_LEVEL minimal / low -> low, medium -> medium, high -> high; thinking off
+    (ENABLE_GEMINI_THINKING 0) -> low, the app's lightest level. The app's models use levels, so THINKING_BUDGET
+    (Gemini 2.5 and earlier) is not read."""
+    if os.getenv("ENABLE_GEMINI_THINKING", "1") != "1":
+        return "low"
+    level = os.getenv("GEMINI_THINKING_LEVEL", "high").strip().lower()
+    if level == "minimal":
+        return "low"
+    return level if level in _GEMINI_WEB_THINKING_CODES else "high"
+
+
+def _thinking_level_note(sent) -> str:
+    """``, lowered from xhigh`` when the level *sent* is not the one that is set, else ``''`` (for the log)."""
+    from gemini_policy import configured_gemini_thinking_level
+    from reasoning_compatibility import effort_change_note
+    return effort_change_note(configured_gemini_thinking_level(), sent)
+
+
+def _web_generate(page: _WebPage, prompt, images, model_id, timeout, _log, thinking: str = "high",
+                  expect: str = "", on_served=None) -> _WebAnswer:
+    """One StreamGenerate request. ``expect``, ``on_served``: see ``_WebAnswer``."""
+    files = [_upload_web_image(page, image, 120) for image in images]
+    inner = [[prompt, 0, None, files or None, None, None, 0], ["en"],
+             ["", "", "", None, None, None, None, None, None, ""]]
+    inner += [None] * (_GEMINI_WEB_THINKING_SLOT + 1 - len(inner))
+    inner[_GEMINI_WEB_THINKING_SLOT] = _GEMINI_WEB_THINKING_CODES.get(thinking, _GEMINI_WEB_THINKING_CODES["high"])
+    headers = dict(_GEMINI_WEB_FORM_HEADERS)
+    headers[_GEMINI_WEB_MODEL_HEADER] = json.dumps([1, None, None, None, model_id, None, None, 0, [4]])
+    stream_log = _web_stream_log(_log)
+    answer = _WebAnswer(stream_log, expect=expect, log=_log, on_served=on_served)
+    body = urlencode({"at": page.at, "f.req": json.dumps([None, json.dumps(inner)])})
+    stream_log.waiting()
+    page.post(f"{GEMINI_WEB_ORIGIN}{_GEMINI_WEB_STREAM_PATH}?{page.query()}", body=body, headers=headers,
+              on_text=answer.feed, timeout=timeout)
+    answer.close()
+    return answer
+
+
+def send_chat_completion_web(
+    messages: List[Dict],
+    model: str = DEFAULT_WEB_MODEL,
+    timeout: int = 300,
+    log_fn=None,
+    connect_timeout: Optional[float] = None,
+    on_served_model=None,
+    image_output: bool = False,
+) -> Dict:
+    """One authgem/ request on gemini.google.com; ``{content, finish_reason, usage, model, served_model}``.
+
+    ``image_output``: the caller wants a picture. The Gemini app decides from the prompt whether it draws and
+    picks its own image model (Nano Banana), size and shape; the pictures it drew come back as ``images``
+    (``[{"mime", "data"}]``, as on the other AuthGem routes). An answer without a picture stays text.
+
+    The chat messages become one prompt (``authds_auth.build_prompt``: a ``[role]`` header per
+    message when there are several); prompt images are uploaded the way the Gemini app uploads
+    them. The answer streams into the log; when the app answers with another model than the one asked
+    for (it does that silently when the account cannot use one) the log says so on the first frame.
+    The chat is deleted afterwards.
+
+    ``served_model``: the ``authgem/<name>`` model that answered ("" when the answer did not say).
+    ``on_served_model(served_model)`` is called once, as soon as the first frame names it, when it is
+    not the model asked for (for ``auto``: the model Auto picked).
     """
-    global _code_assist_project_id, _code_assist_setup_done, _code_assist_has_credits
-    _code_assist_project_id.pop(account_id, None)
-    _code_assist_setup_done.pop(account_id, None)
-    _code_assist_has_credits.pop(account_id, None)
-    # Only clear the cached Vertex AI project if it was auto-detected.
-    # If the user explicitly picked a project in the GUI, preserve it.
-    if not _project_set_by_gui.get(account_id, False):
-        reset_cached_project(account_id)
+    import authds_auth
+    del connect_timeout  # the page's own connection
+    if is_cancelled():
+        raise RuntimeError("AuthGem: stream cancelled by user")
+    _log = log_fn or (lambda *a, **kw: None)
+    images: List[Dict[str, Any]] = []
+    prompt = authds_auth.build_prompt(messages, error=GeminiWebError, label="AuthGem", images=images)
+    started = time.time()
+    served_model = {"model": ""}
+    with _open_web_page(cancel_check=is_cancelled) as page:
+        models = _web_models(page)
+        if image_output:
+            _log("🎨 AuthGem: picture requested; the Gemini app picks its image model, size and shape")
+        wanted = web_model_name(model)
+        if (image_output and wanted not in models and wanted not in GEMINI_WEB_KNOWN_MODELS
+                and ("image" in wanted or "nano-banana" in wanted)):
+            _log(f"🎨 AuthGem: '{model}' is not in the Gemini app's model list; sent as Auto")
+            model = DEFAULT_WEB_MODEL
+        name, model_id, label = _resolve_web_model(models, model)
+        thinking = web_thinking_level()
+        level_text = f"{thinking.capitalize()}{_thinking_level_note(thinking)}"
+        if name == DEFAULT_WEB_MODEL:
+            _log(f"🧠 AuthGem: {label} · thinking level {level_text} (when Auto picks a thinking model)")
+        else:
+            _log(f"🧠 AuthGem: {label} · thinking level {level_text}")
+
+        def _served(served_id: str, served_label: str) -> None:
+            served_model["model"] = served_web_model(models, served_id, served_label)
+            if (on_served_model is not None and served_model["model"]
+                    and served_model["model"] != f"authgem/{name}"):
+                on_served_model(served_model["model"])
+
+        answer = _web_generate(page, prompt, images, model_id, timeout, _log, thinking,
+                               expect="" if name == DEFAULT_WEB_MODEL else label, on_served=_served)
+        pictures: List[Dict[str, Any]] = []
+        on_app = True
+        try:
+            if image_output and answer.pictures and not answer.failed:
+                on_app = False
+                # one request, one picture (the callers keep the first, as on the other routes)
+                pictures = [_fetch_web_picture(page, next(iter(answer.pictures.values())), _log)]
+        finally:
+            if on_app or (not is_cancelled() and _return_to_app(page)):
+                _delete_web_chat(page, answer.chat_id)
+    elapsed = time.time() - started
+    if not answer.text:
+        if set(answer.codes) & _GEMINI_WEB_LIMIT_CODES:
+            raise RuntimeError(f"429 The Gemini app's usage limit for {label} is used up for now.")
+        detail = f" (error code {answer.codes[0]})" if answer.codes else ""
+        raise RuntimeError(f"The Gemini app sent no answer{detail}.")
+    if answer.failed:
+        # not a translation: an error, so the chapter is retried or fails instead of being saved with it
+        # (no counts in the text: the retry loop reads 400 / 429 in a message as HTTP codes)
+        reply = " ".join(answer.text.split())
+        if len(reply) <= _CANNED_REPLY_MAX:
+            raise RuntimeError(f"The Gemini app answered {label} with its error reply instead of a translation: "
+                               f"\"{reply}\"")
+        raise RuntimeError(f"The Gemini app stopped {label}'s answer part way with an error; the partial "
+                           f"translation was not kept.")
+    served = answer.served
+    content = _strip_placeholder_links(_CITE_MARKER_RE.sub("", answer.text))
+    content, restarted = _drop_restarted_answer(content)
+    if restarted:
+        _log(f"✂️ AuthGem: {served or label} started its answer over part way; kept only the last, "
+             f"complete answer")
+    result = {"content": content, "finish_reason": "stop", "usage": None, "model": served or label,
+              "served_model": served_model["model"]}
+    if pictures:
+        result["images"] = pictures
+        _log(f"🖼️ AuthGem: picture received ({pictures[0]['mime']}, {len(pictures[0]['data']) // 1024} KB) "
+             f"in {elapsed:.1f}s")
+        return result
+    if image_output:
+        _log("⚠️ AuthGem: this request asked for a picture, but the Gemini app answered in text")
+    _log(f"📡 AuthGem: {served or label} answered in {elapsed:.1f}s ({len(content)} chars)")
+    return result
+
+
+def _close_web_streams() -> None:
+    """Stop: the requests running in pages see the cancel flag on their next read and abort."""
+    return None
+
+
+# The 403 verification helper below serves the OAuth routes (authgem-vertex/, authgem-key/).
+_verification_pending = False
 
 
 def _handle_403_verification(error_body: str, _log, account_id: int = 0) -> None:
     """Check a 403 error response for account verification URLs and open them.
-
-    The Code Assist proxy may return 403 with a verification URL when the
-    user's account needs additional verification (phone, ID, etc.).  This
-    mirrors the Gemini CLI's ``validateLoadCodeAssistResponse()`` logic.
 
     Only opens the browser ONCE per session — subsequent 403s log a reminder
     without spamming new tabs.
     """
     global _verification_pending
 
-    # Reset setup so the next attempt re-runs loadCodeAssist (which also
-    # checks for verification requirements).
-    # But DON'T reset if verification is already pending — that would cause
-    # setup to re-run and spam the browser again.
-    if not _verification_pending:
-        _reset_code_assist_setup(account_id)
+    # An auto-detected Vertex project is looked up again on the next attempt; a project the
+    # user picked in the GUI stays.
+    if not _verification_pending and not _project_set_by_gui.get(account_id, False):
+        reset_cached_project(account_id)
 
     # If we already opened verification, raise immediately — don't let
     # the caller fall through to generic error handling that would retry.
@@ -1477,494 +2498,6 @@ def _handle_403_verification(error_body: str, _log, account_id: int = 0) -> None
     else:
         _log(f"⚠️ AuthGem: 403 Forbidden — account may need verification or permissions are insufficient")
         logger.warning("AuthGem 403 with no verification URL detected. Body: %s", error_body[:500])
-
-def _code_assist_setup(access_token: str, _log=None, account_id: int = 0) -> Optional[str]:
-    """Onboard user with Code Assist (mirrors Gemini CLI's setupUser).
-
-    Calls ``loadCodeAssist`` to register the user and obtain a managed
-    GCP project ID.  For free-tier users the server creates a project
-    automatically — no user configuration needed.
-
-    Returns the project ID (may be None for some tiers).
-    """
-    global _code_assist_project_id, _code_assist_setup_done, _code_assist_has_credits, _verification_pending
-    if _code_assist_setup_done.get(account_id, False):
-        return _code_assist_project_id.get(account_id)
-
-    _log = _log or (lambda *a, **kw: None)
-    url = f"{_code_assist_base_url()}:loadCodeAssist"
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json",
-    }
-    # Match Gemini CLI's setup.ts loadCodeAssist payload exactly
-    # NOTE: CLI does NOT use mode:"HEALTH_CHECK" — that returns reduced data
-    payload = {
-        "metadata": {
-            "ideType": "IDE_UNSPECIFIED",
-            "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI",
-        },
-    }
-
-    try:
-        import httpx as _httpx
-        resp = _httpx.post(url, json=payload, headers=headers, timeout=30)
-        resp_data = resp.json()
-    except ImportError:
-        resp = requests.post(url, json=payload, headers=headers, timeout=30)
-        resp_data = resp.json()
-    except Exception as exc:
-        logger.warning("Code Assist setup failed: %s", exc)
-        # Do NOT set _code_assist_setup_done = True here — allow retry
-        # on the next call so transient failures don't permanently block setup.
-        return None
-
-    project = resp_data.get("cloudaicompanionProject")
-
-    # Log raw response for debugging verification issues
-    logger.info("Code Assist loadCodeAssist raw keys: %s", list(resp_data.keys()))
-    if resp_data.get("ineligibleTiers"):
-        logger.info("Code Assist ineligibleTiers raw: %s", json.dumps(resp_data["ineligibleTiers"])[:2000])
-
-    # Handle account verification — matching Gemini CLI's validateLoadCodeAssistResponse()
-    # The CLI checks ineligibleTiers for entries with:
-    #   reasonCode === "VALIDATION_REQUIRED" AND validationUrl present
-    for inelig in resp_data.get("ineligibleTiers", []):
-        v_url = inelig.get("validationUrl", "")
-        v_msg = inelig.get("reasonMessage", "Account verification required")
-        reason_code = inelig.get("reasonCode", "")
-
-        if v_url and reason_code == "VALIDATION_REQUIRED":
-            _log(f"⚠️ {v_msg}")
-            # Only open browser ONCE — use shared _verification_pending flag
-            if not _verification_pending:
-                _verification_pending = True
-                _log(f"🔗 Opening verification in browser…")
-                logger.warning("Code Assist VALIDATION_REQUIRED: %s", v_url)
-                try:
-                    import webbrowser
-                    webbrowser.open(v_url)
-                except Exception:
-                    _log(f"🔗 Could not open browser. Visit: {v_url}")
-            else:
-                _log(f"⚠️ Verification still pending — complete it in your browser, then retry.")
-        elif v_msg:
-            _log(f"⚠️ {v_msg}")
-
-    # Gemini CLI prioritizes paidTier over currentTier (setup.ts)
-    paid_tier = resp_data.get("paidTier") or {}
-    current_tier = resp_data.get("currentTier") or {}
-    # Use paidTier if available, fall back to currentTier
-    tier = paid_tier if paid_tier else current_tier
-    tier_name = paid_tier.get("name") or current_tier.get("name", "unknown")
-    tier_id = paid_tier.get("id") or current_tier.get("id", "unknown")
-    allowed_tiers = resp_data.get("allowedTiers", [])
-    allowed_names = [t.get("name", t.get("id", "?")) for t in allowed_tiers] if allowed_tiers else []
-
-    # Check for GOOGLE_ONE_AI credits (billing.ts: getG1CreditBalance)
-    available_credits = tier.get("availableCredits", [])
-    g1_credits = [c for c in available_credits if c.get("creditType") == "GOOGLE_ONE_AI"]
-    g1_balance = sum(int(c.get("creditAmount", 0)) for c in g1_credits) if g1_credits else 0
-    # Enable credits if: paid tier detected OR explicit credit balance found
-    has_paid_tier = bool(paid_tier)
-    has_g1_credits = has_paid_tier or g1_balance >= 50
-
-    # Determine subscription level for user-friendly display
-    tier_lower = tier_name.lower() if tier_name else ""
-    if "ultra" in tier_lower:
-        sub_label = "Google AI Ultra ✨"
-    elif "pro" in tier_lower:
-        sub_label = "Google AI Pro ⭐"
-    elif "enterprise" in tier_lower:
-        sub_label = "Enterprise 🏢"
-    elif "standard" in tier_lower:
-        sub_label = "Standard"
-    elif tier_name and tier_name != "unknown":
-        sub_label = tier_name
-    else:
-        sub_label = "Free tier"
-
-    # Credit status
-    if g1_balance > 0:
-        credit_label = f"GOOGLE_ONE_AI ({g1_balance} credits)"
-    elif has_paid_tier:
-        credit_label = "enabled (paid tier)"
-    else:
-        credit_label = "free tier (no credits)"
-
-    # Log raw paidTier for debugging
-    logger.info("Code Assist setup: tier=%s (id=%s)  project=%s  paid_tier_raw=%s  g1_balance=%s  allowed=%s",
-                tier_name, tier_id, project, json.dumps(paid_tier)[:500], g1_balance, allowed_names)
-    _log(f"🔧 Code Assist: tier={tier_name}")
-    _log(f"🔑 Subscription: {sub_label} | Credits: {credit_label}")
-    if allowed_names:
-        logger.info("Code Assist allowed tiers: %s", allowed_names)
-
-    # Cache credit eligibility for request building
-    global _code_assist_has_credits
-    _code_assist_has_credits[account_id] = has_g1_credits
-
-    # If user needs onboarding (no currentTier), trigger it
-    if not tier and resp_data.get("allowedTiers"):
-        allowed = resp_data["allowedTiers"]
-        default_tier = next((t for t in allowed if t.get("isDefault")), allowed[0] if allowed else {})
-        tier_id = default_tier.get("id", "STANDARD")
-        onboard_url = f"{_code_assist_base_url()}:onboardUser"
-        onboard_payload = {
-            "tierId": tier_id,
-            "metadata": {
-                "ideType": "IDE_UNSPECIFIED",
-                "platform": "PLATFORM_UNSPECIFIED",
-                "pluginType": "GEMINI",
-            },
-        }
-        try:
-            import httpx as _httpx
-            ob_resp = _httpx.post(onboard_url, json=onboard_payload, headers=headers, timeout=60)
-            ob_data = ob_resp.json()
-        except ImportError:
-            ob_resp = requests.post(onboard_url, json=onboard_payload, headers=headers, timeout=60)
-            ob_data = ob_resp.json()
-
-        # Poll LRO if needed
-        if not ob_data.get("done") and ob_data.get("name"):
-            op_name = ob_data["name"]
-            for _ in range(12):  # up to 60s
-                time.sleep(5)
-                try:
-                    import httpx as _httpx
-                    poll = _httpx.get(
-                        f"{_code_assist_base_url()}/{op_name}",
-                        headers=headers, timeout=30,
-                    )
-                    ob_data = poll.json()
-                except ImportError:
-                    poll = requests.get(
-                        f"{_code_assist_base_url()}/{op_name}",
-                        headers=headers, timeout=30,
-                    )
-                    ob_data = poll.json()
-                if ob_data.get("done"):
-                    break
-
-        project = (ob_data.get("response", {})
-                   .get("cloudaicompanionProject", {})
-                   .get("id", project))
-        _log(f"🔧 Code Assist: onboarded (project={project})")
-
-    _code_assist_project_id[account_id] = project
-    # Only cache as "done" if we actually got a project.
-    # If verification was needed (project=None), let setup re-run next time
-    # so it picks up the project after the user completes verification.
-    if project:
-        _code_assist_setup_done[account_id] = True
-
-    # Query server-side quota (Gemini CLI: retrieveUserQuota)
-    try:
-        quota_url = f"{_code_assist_base_url()}:retrieveUserQuota"
-        quota_payload = {"project": project} if project else {}
-        try:
-            import httpx as _httpx
-            q_resp = _httpx.post(quota_url, json=quota_payload, headers=headers, timeout=15)
-            q_data = q_resp.json()
-        except ImportError:
-            q_resp = requests.post(quota_url, json=quota_payload, headers=headers, timeout=15)
-            q_data = q_resp.json()
-
-        buckets = q_data.get("buckets", [])
-        if buckets:
-            quota_lines = []
-            any_remaining = False
-            for b in buckets:
-                fraction = b.get("remainingFraction", 0) or 0
-                reset_time = b.get("resetTime", "")
-                model_id = b.get("modelId", "all")
-                pct_used = (1.0 - fraction) * 100
-
-                # Format reset time like CLI: "6:06 PM (20h 18m)"
-                reset_str = ""
-                if reset_time:
-                    try:
-                        from datetime import datetime, timezone
-                        rt = datetime.fromisoformat(reset_time.replace("Z", "+00:00"))
-                        local_rt = rt.astimezone()
-                        delta = rt - datetime.now(timezone.utc)
-                        hrs, rem = divmod(max(int(delta.total_seconds()), 0), 3600)
-                        mins = rem // 60
-                        reset_str = f"{local_rt.strftime('%I:%M %p').lstrip('0')} ({hrs}h {mins}m)"
-                    except Exception:
-                        reset_str = reset_time[:16]
-                else:
-                    reset_str = "midnight PT"
-
-                if fraction > 0.01:
-                    any_remaining = True
-                quota_lines.append(f"  {model_id}: {pct_used:.1f}% used  resets {reset_str}")
-
-            # Show summary line + details
-            if any_remaining:
-                _log("📊 Daily Quota:")
-            else:
-                _log("⚠️ Daily Quota: LOW/EXHAUSTED (paid credits used if available)")
-            for ql in quota_lines:
-                _log(ql)
-            logger.info("Code Assist quota buckets: %s", json.dumps(buckets)[:1000])
-        else:
-            logger.info("Code Assist retrieveUserQuota: no buckets returned. Raw: %s", json.dumps(q_data)[:500])
-    except Exception as exc:
-        logger.debug("retrieveUserQuota failed (non-fatal): %s", exc)
-
-    return project
-
-
-# ===========================================================================
-# Public status check — called by GUI "Check Status" button
-# ===========================================================================
-
-def check_account_status(access_token: str, account_id: int = 0) -> Dict:
-    """Check quota and verification status without side effects.
-
-    Calls ``loadCodeAssist`` and ``retrieveUserQuota`` and returns a dict:
-
-    - ``verified`` (bool): True if account is verified and has a project.
-    - ``verification_url`` (str|None): URL the user must visit if unverified.
-    - ``verification_message`` (str|None): Human message from the server.
-    - ``tier_name`` (str): Subscription tier name (e.g. "Standard", "Pro").
-    - ``sub_label`` (str): User-friendly subscription label.
-    - ``credit_label`` (str): Credit status string.
-    - ``g1_balance`` (int): Google One AI credit balance.
-    - ``project`` (str|None): Companion project ID.
-    - ``quota_buckets`` (list[dict]): Raw quota buckets from retrieveUserQuota.
-    - ``quota_lines`` (list[str]): Pre-formatted quota lines for display.
-    - ``quota_exhausted`` (bool): True if all buckets are ≈ empty.
-    - ``error`` (str|None): Error message if something went wrong.
-    """
-    result: Dict[str, Any] = {
-        "verified": True,
-        "verification_url": None,
-        "verification_message": None,
-        "tier_name": "unknown",
-        "sub_label": "Free tier",
-        "credit_label": "free tier (no credits)",
-        "g1_balance": 0,
-        "project": None,
-        "quota_buckets": [],
-        "quota_lines": [],
-        "quota_exhausted": False,
-        "error": None,
-    }
-
-    base = _code_assist_base_url()
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "metadata": {
-            "ideType": "IDE_UNSPECIFIED",
-            "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI",
-        },
-    }
-
-    # --- 1. loadCodeAssist (tier + verification) ---
-    try:
-        try:
-            import httpx as _httpx
-            resp = _httpx.post(f"{base}:loadCodeAssist", json=payload, headers=headers, timeout=30)
-            resp_data = resp.json()
-        except ImportError:
-            resp = requests.post(f"{base}:loadCodeAssist", json=payload, headers=headers, timeout=30)
-            resp_data = resp.json()
-    except Exception as exc:
-        result["error"] = f"loadCodeAssist failed: {exc}"
-        return result
-
-    project = resp_data.get("cloudaicompanionProject")
-    result["project"] = project
-
-    # Check verification
-    for inelig in resp_data.get("ineligibleTiers", []):
-        v_url = inelig.get("validationUrl", "")
-        v_msg = inelig.get("reasonMessage", "Account verification required")
-        reason_code = inelig.get("reasonCode", "")
-        if v_url and reason_code == "VALIDATION_REQUIRED":
-            result["verified"] = False
-            result["verification_url"] = v_url
-            result["verification_message"] = v_msg
-            break
-
-    # Parse tier info
-    paid_tier = resp_data.get("paidTier") or {}
-    current_tier = resp_data.get("currentTier") or {}
-    tier = paid_tier if paid_tier else current_tier
-    tier_name = paid_tier.get("name") or current_tier.get("name", "unknown")
-    result["tier_name"] = tier_name
-
-    # Credits
-    available_credits = tier.get("availableCredits", [])
-    g1_credits = [c for c in available_credits if c.get("creditType") == "GOOGLE_ONE_AI"]
-    g1_balance = sum(int(c.get("creditAmount", 0)) for c in g1_credits) if g1_credits else 0
-    has_paid_tier = bool(paid_tier)
-    result["g1_balance"] = g1_balance
-
-    # Sub label
-    tier_lower = tier_name.lower() if tier_name else ""
-    if "ultra" in tier_lower:
-        result["sub_label"] = "Google AI Ultra ✨"
-    elif "pro" in tier_lower:
-        result["sub_label"] = "Google AI Pro ⭐"
-    elif "enterprise" in tier_lower:
-        result["sub_label"] = "Enterprise 🏢"
-    elif "standard" in tier_lower:
-        result["sub_label"] = "Standard"
-    elif tier_name and tier_name != "unknown":
-        result["sub_label"] = tier_name
-    else:
-        result["sub_label"] = "Free tier"
-
-    # Credit label
-    if g1_balance > 0:
-        result["credit_label"] = f"GOOGLE_ONE_AI ({g1_balance} credits)"
-    elif has_paid_tier:
-        result["credit_label"] = "enabled (paid tier)"
-    else:
-        result["credit_label"] = "free tier (no credits)"
-
-    # --- 2. retrieveUserQuota ---
-    try:
-        quota_url = f"{base}:retrieveUserQuota"
-        quota_payload = {"project": project} if project else {}
-        try:
-            import httpx as _httpx
-            q_resp = _httpx.post(quota_url, json=quota_payload, headers=headers, timeout=15)
-            q_data = q_resp.json()
-        except ImportError:
-            q_resp = requests.post(quota_url, json=quota_payload, headers=headers, timeout=15)
-            q_data = q_resp.json()
-
-        buckets = q_data.get("buckets", [])
-        result["quota_buckets"] = buckets
-        if buckets:
-            any_remaining = False
-            for b in buckets:
-                fraction = b.get("remainingFraction", 0) or 0
-                reset_time = b.get("resetTime", "")
-                model_id = b.get("modelId", "all")
-                pct_used = (1.0 - fraction) * 100
-
-                reset_str = ""
-                if reset_time:
-                    try:
-                        from datetime import datetime, timezone
-                        rt = datetime.fromisoformat(reset_time.replace("Z", "+00:00"))
-                        local_rt = rt.astimezone()
-                        delta = rt - datetime.now(timezone.utc)
-                        hrs, rem = divmod(max(int(delta.total_seconds()), 0), 3600)
-                        mins = rem // 60
-                        reset_str = f"{local_rt.strftime('%I:%M %p').lstrip('0')} ({hrs}h {mins}m)"
-                    except Exception:
-                        reset_str = reset_time[:16]
-                else:
-                    reset_str = "midnight PT"
-
-                if fraction > 0.01:
-                    any_remaining = True
-                result["quota_lines"].append(f"  {model_id}: {pct_used:.1f}% used — resets {reset_str}")
-
-            result["quota_exhausted"] = not any_remaining
-    except Exception as exc:
-        logger.debug("check_account_status: retrieveUserQuota failed: %s", exc)
-
-    return result
-
-
-def fetch_available_models(
-    access_token: str,
-    timeout: int = 15,
-    account_id: int = 0,
-) -> List[str]:
-    """Return Code Assist models exposed by account-specific quota buckets."""
-    del timeout  # ``check_account_status`` owns bounded per-request timeouts.
-    status = check_account_status(access_token, account_id=account_id)
-    error = str(status.get("error") or "").strip()
-    if error:
-        raise RuntimeError(error)
-    models: List[str] = []
-    seen = set()
-    for bucket in status.get("quota_buckets", []) or []:
-        if not isinstance(bucket, dict):
-            continue
-        model = str(
-            bucket.get("modelId")
-            or bucket.get("model_id")
-            or bucket.get("model")
-            or ""
-        ).strip()
-        key = model.casefold()
-        if model and key not in seen:
-            seen.add(key)
-            models.append(model)
-    return models
-
-
-def send_chat_completion_aistudio(
-    access_token: str,
-    messages: List[Dict],
-    model: str = "gemini-2.5-flash",
-    temperature: Optional[float] = None,
-    max_tokens: Optional[int] = None,
-    timeout: int = 300,
-    log_fn=None,
-    connect_timeout: Optional[float] = None,
-    account_id: int = 0,
-) -> Dict:
-    """Send a chat completion via Google Code Assist proxy using OAuth.
-
-    Routes through ``cloudcode-pa.googleapis.com`` (same as Gemini CLI).
-    No GCP project required — works with any Google account.
-    """
-    if is_cancelled():
-        raise RuntimeError("AuthGem: stream cancelled by user")
-
-    _log = log_fn or (lambda *a, **kw: None)
-
-    # Ensure user is set up with Code Assist (runs once per session per account)
-    project_id = _code_assist_setup(access_token, _log, account_id=account_id)
-
-    if not project_id:
-        # Don't block — the Code Assist proxy works without a pre-existing
-        # project.  It auto-provisions one for the user's Google account.
-        # The Gemini CLI sends an empty project string in this case.
-        logger.info("AuthGem: No project from loadCodeAssist — proceeding with empty project (proxy auto-provisions)")
-        _log("⚠️ No project assigned yet — proxy will auto-provision")
-
-    inner_body = _build_gemini_request_body(messages, temperature, max_tokens, model=model)
-
-    # Wrap in Code Assist envelope matching Gemini CLI's converter.ts format:
-    # {model, project, user_prompt_id, enabled_credit_types?, request: {contents, ..., session_id}}
-    inner_body["session_id"] = _code_assist_session_id
-    body: Dict = {
-        "model": model,
-        "project": project_id or "",
-        "user_prompt_id": str(uuid.uuid4()),
-        "request": inner_body,
-    }
-    # Only enable credits when user has GOOGLE_ONE_AI balance (Gemini CLI: shouldEnableCredits)
-    if _code_assist_has_credits.get(account_id, False):
-        body["enabled_credit_types"] = ["GOOGLE_ONE_AI"]
-
-    url = f"{_code_assist_base_url()}:streamGenerateContent?alt=sse"
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json",
-        "Accept-Encoding": "identity",
-    }
-
-    logger.info("AuthGem-CodeAssist: POST %s  model=%s  credits=GOOGLE_ONE_AI", url.split("?")[0], model)
-
-    return _stream_gemini_common(url, body, headers, timeout, _log, connect_timeout, account_id=account_id)
 
 
 # ===========================================================================
@@ -2051,6 +2584,7 @@ def send_chat_completion_aistudio_key(
     timeout: int = 300,
     log_fn=None,
     connect_timeout: Optional[float] = None,
+    image_output: Optional[Dict] = None,
 ) -> Dict:
     """Send a chat completion via Google AI Studio using an API key.
 
@@ -2062,7 +2596,8 @@ def send_chat_completion_aistudio_key(
         raise RuntimeError("AuthGem: stream cancelled by user")
 
     _log = log_fn or (lambda *a, **kw: None)
-    body = _build_gemini_request_body(messages, temperature, max_tokens, model=model)
+    body = _build_gemini_request_body(messages, temperature, max_tokens, model=model,
+                                      image_output=image_output)
 
     # API key is sent via x-goog-api-key header (not ?key= query param)
     # to match the @google/genai SDK's default behaviour.
@@ -2082,6 +2617,60 @@ def send_chat_completion_aistudio_key(
 # Used by the  authgem-vertex/  prefix (and legacy  send_chat_completion ).
 # ===========================================================================
 
+def _vertex_hostname(location: str) -> str:
+    """Global and multi-region endpoints use dedicated hostnames; normal regions
+    keep the usual {region}-aiplatform.googleapis.com shape."""
+    location = (location or "global").strip().lower()
+    if location == "global":
+        return "aiplatform.googleapis.com"
+    if location in {"us", "eu"}:
+        return f"aiplatform.{location}.rep.googleapis.com"
+    return f"{location}-aiplatform.googleapis.com"
+
+
+def fetch_vertex_models(
+    access_token: str,
+    timeout: int = 15,
+    account_id: int = 0,
+) -> List[str]:
+    """Return the Gemini publisher models Vertex lists for ``VERTEX_LOCATION``.
+
+    ``publishers.models.list`` is not project-scoped, so this works before a
+    billing project is picked.  Embedding and Live (bidi-only) models are left
+    out because the route only calls ``streamGenerateContent``.
+    """
+    del account_id  # the list is the same for every Google account
+    url = f"https://{_vertex_hostname(VERTEX_LOCATION)}/v1beta1/publishers/google/models"
+    headers = {"Authorization": f"Bearer {access_token}"}
+    models: List[str] = []
+    seen = set()
+    page_token = ""
+    for _page in range(20):
+        params = {"pageSize": 200}
+        if page_token:
+            params["pageToken"] = page_token
+        resp = requests.get(url, headers=headers, params=params, timeout=timeout)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Vertex model list HTTP {resp.status_code}: {resp.text[:240]}")
+        data = resp.json()
+        for entry in data.get("publisherModels", []) or []:
+            model = str(entry.get("name", "") if isinstance(entry, dict) else "").rsplit("/", 1)[-1].strip()
+            key = model.casefold()
+            if (
+                not key.startswith("gemini-")
+                or "embedding" in key
+                or "-live" in key or key.startswith("gemini-live")
+                or key in seen
+            ):
+                continue
+            seen.add(key)
+            models.append(model)
+        page_token = str(data.get("nextPageToken") or "")
+        if not page_token:
+            break
+    return models
+
+
 def send_chat_completion_vertex(
     access_token: str,
     messages: List[Dict],
@@ -2092,6 +2681,7 @@ def send_chat_completion_vertex(
     log_fn=None,
     connect_timeout: Optional[float] = None,
     account_id: int = 0,
+    image_output: Optional[Dict] = None,
 ) -> Dict:
     """Send a chat completion via Vertex AI using an OAuth Bearer token.
 
@@ -2102,7 +2692,8 @@ def send_chat_completion_vertex(
         raise RuntimeError("AuthGem: stream cancelled by user")
 
     _log = log_fn or (lambda *a, **kw: None)
-    body = _build_gemini_request_body(messages, temperature, max_tokens, model=model)
+    body = _build_gemini_request_body(messages, temperature, max_tokens, model=model,
+                                      image_output=image_output)
 
 
     # Resolve project — auto-detect from the OAuth token (per-account cache)
@@ -2123,14 +2714,7 @@ def send_chat_completion_vertex(
     if "preview" in model.lower() and "GOOGLE_CLOUD_LOCATION" not in os.environ:
         effective_location = "global"
 
-    # Global and multi-region endpoints use dedicated hostnames; normal regions
-    # keep the usual {region}-aiplatform.googleapis.com shape.
-    if effective_location == "global":
-        hostname = "aiplatform.googleapis.com"
-    elif effective_location in {"us", "eu"}:
-        hostname = f"aiplatform.{effective_location}.rep.googleapis.com"
-    else:
-        hostname = f"{effective_location}-aiplatform.googleapis.com"
+    hostname = _vertex_hostname(effective_location)
 
     if effective_location == "global":
         url = (
@@ -2172,18 +2756,9 @@ def _stream_gemini_common(
     connect_timeout: Optional[float] = None,
     account_id: int = 0,
 ) -> Dict:
-    """Shared streaming logic for all Gemini endpoints (AI Studio & Vertex)."""
-    # Check if this is the Code Assist proxy (authgem/) — it ONLY supports
-    # streamGenerateContent; generateContent returns HTTP 200 but empty content.
-    # The Gemini CLI exclusively uses streaming, so we must do the same.
-    _is_code_assist = "cloudcode-pa.googleapis.com" in url
-
-    # Respect the "Enable streaming responses" toggle from other_settings.py,
-    # but FORCE streaming for the Code Assist proxy (authgem/).
-    if _is_code_assist:
-        _enable_streaming = True
-    else:
-        _enable_streaming = os.getenv("ENABLE_STREAMING", "1").lower() not in ("0", "false")
+    """Shared streaming logic for the API Gemini endpoints (AI Studio key & Vertex)."""
+    # Respect the "Enable streaming responses" toggle from other_settings.py.
+    _enable_streaming = os.getenv("ENABLE_STREAMING", "1").lower() not in ("0", "false")
     log_stream = _enable_streaming and os.getenv("LOG_STREAM_CHUNKS", "1").lower() not in ("0", "false")
     if os.getenv("BATCH_TRANSLATION", "0") == "1":
         # AuthGem always streams (like AuthGPT/Antigravity), so use the
@@ -2224,7 +2799,7 @@ def _stream_gemini_common(
     _think_suffix = ""
     try:
         if "thinkingLevel" in _tc:
-            _think_suffix = f" (thinking level: {_tc['thinkingLevel']})"
+            _think_suffix = f" (thinking level: {_tc['thinkingLevel']}{_thinking_level_note(_tc['thinkingLevel'])})"
         elif "thinkingBudget" in _tc:
             _b = _tc["thinkingBudget"]
             if _b == 0:
@@ -2346,12 +2921,17 @@ def _stream_gemini_common(
         # Extract text from candidates
         text_parts = []
         thought_parts = []
+        images = []
         finish_reason = "STOP"
         for candidate in data.get("candidates", []):
             fr = _candidate_finish_reason(candidate)
             if fr:
                 finish_reason = fr
             for part in candidate.get("content", {}).get("parts", []):
+                image = _gemini_part_image(part)
+                if image:
+                    images.append(image)
+                    continue
                 text = part.get("text", "")
                 if not text:
                     continue
@@ -2376,7 +2956,9 @@ def _stream_gemini_common(
         # Log when text is empty but thoughts exist — do NOT promote
         # thought content to output, as it's typically internal reasoning
         # (not structured data).  Let downstream handle the empty response.
-        if not final_content and thought_text:
+        if images:
+            _log(f"🖼️ AuthGem: Received {len(images)} image(s) ({images[0]['mime']})")
+        elif not final_content and thought_text:
             _log("⚠️ AuthGem: Text empty — response contained only thinking/reasoning, no output text.")
         elif not final_content:
             _log("⚠️ AuthGem: Empty response — no text received.")
@@ -2384,14 +2966,17 @@ def _stream_gemini_common(
         # Map Gemini finish reasons to OpenAI-style (same mapping as streaming path)
         mapped_finish_reason = _normalize_gemini_finish_reason(finish_reason)
 
-        return {
+        result = {
             "content": final_content,
             "finish_reason": mapped_finish_reason,
             "thought_content": thought_text,
             "usage": usage,
-            "_silent_block": (not final_content and mapped_finish_reason == "stop"
+            "_silent_block": (not final_content and not images and mapped_finish_reason == "stop"
                               and usage.get("candidatesTokenCount", 0) == 0),
         }
+        if images:
+            result["images"] = images
+        return result
 
     # ── Streaming path: use streamGenerateContent (SSE) ──
     # Prefer httpx for true real-time SSE (same stack as openai SDK)
@@ -2419,6 +3004,7 @@ def _new_gemini_stream_state() -> Dict:
     return {
         "text_parts": [],        # Non-thought text chunks
         "thought_parts": [],     # Thought/reasoning chunks (filtered from output)
+        "images": [],            # Inline image parts ({"mime", "data"}) of an image reply
         "got_first_data": False,
         "streamed_chars": 0,
         "log_buf": [],
@@ -2480,6 +3066,10 @@ def _process_gemini_sse_line(
 
         content_parts = candidate.get("content", {}).get("parts", [])
         for part in content_parts:
+            image = _gemini_part_image(part)
+            if image:
+                state["images"].append(image)
+                continue
             text = part.get("text", "")
             if not text:
                 continue
@@ -2623,11 +3213,14 @@ def _finalize_gemini_stream(state: Dict, _log, log_stream: bool, t_start: float,
 
     content = "".join(state["text_parts"])
     thought_content = "".join(state["thought_parts"]) if state["thought_parts"] else None
+    images = state.get("images") or []
 
     # Log when text is empty — do NOT promote thought content to output,
     # as it's typically internal reasoning (not structured data).
     # Let downstream handle the empty response (retry / error).
-    if not content and thought_content:
+    if images:
+        _log(f"🖼️ AuthGem: Received {len(images)} image(s) ({images[0]['mime']})")
+    elif not content and thought_content:
         _log("⚠️ AuthGem: Text empty — response contained only thinking/reasoning, no output text.")
     elif not content:
         _log("⚠️ AuthGem: Empty response — no text received.")
@@ -2653,19 +3246,22 @@ def _finalize_gemini_stream(state: Dict, _log, log_stream: bool, t_start: float,
     # content is empty with 0 completion tokens — this is a disguised
     # prohibition, not a legitimate empty response.
     _silent_block = False
-    if not content and mapped_reason == "stop":
+    if not content and not images and mapped_reason == "stop":
         _completion_tokens = (usage or {}).get("completion_tokens", 0)
         if _completion_tokens == 0:
             _silent_block = True
             mapped_reason = "content_filter"
             _log("   🚫 Silent content block detected (empty content + 0 completion tokens + stop) — overriding finish_reason to content_filter")
 
-    return {
+    result = {
         "content": content,
         "finish_reason": mapped_reason,
         "usage": usage,
         "_silent_block": _silent_block,
     }
+    if images:
+        result["images"] = images
+    return result
 
 
 # ---------------------------------------------------------------------------

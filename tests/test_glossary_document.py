@@ -150,6 +150,9 @@ MOVED_BLOCKS = {
          "default_extra_columns.extend(custom_glossary_fields)"),
         ("custom_types = getattr(self, 'custom_entry_types', {}) or {",
          "custom_types = custom_entry_types or {"),
+        # 2026-12-24 a raw name may have a colon: the shared splitter (glossary_usage)
+        ("re", r"(?s) +def _split_head_desc\(text\):\n.*?return text, \"\"\n\n", ""),
+        ("head, desc = _split_head_desc(body)", "head, desc = split_head_desc(body)"),
     ]),
     "parse_glossary_file": (1369, 1555, 4, 0, [
         ("def _parse_glossary_file_for_editor_async(self, path):",
@@ -179,7 +182,13 @@ MOVED_BLOCKS = {
         ("getattr(self, 'current_gender_tracker_data', None),", "tracker_data,"),
     ]),
     "entry_gender_status": (7839, 7849, 8, 0, [
-        ("def _gender_status(entry):", "def entry_gender_status(entry, tracker_data, settings):"),
+        # 2026-12-30 the tracker has no say on a type without a gender (LEGACY_GM_APPROVED)
+        ("def _gender_status(entry):\n",
+         "def entry_gender_status(entry, tracker_data, settings, entry_types=None):\n"
+         "    \"\"\"The row's gender tracker status, or None: the name is not tracked, or the row's entry type\n"
+         "    has no gender (a name moved from character to ability keeps its tracker entry, not its gender).\"\"\"\n"),
+        ("if not tracker_entry:\n",
+         "if not tracker_entry or not entry_type_has_gender(entry.get('type'), entry_types or None):\n"),
         ("tracker_entry = _gender_tracker_entry(entry)", "tracker_entry = tracker_entry_for_entry(entry, tracker_data)"),
         ("threshold, bias = _gender_settings()", "threshold, bias = settings()"),
     ]),
@@ -257,7 +266,9 @@ MOVED_BLOCKS = {
         ("self.current_glossary_data = skip_duplicate_entries(", "return skip_duplicate_entries("),
         ("    self.current_glossary_data,\n", "    data,\n"),
         ("glossary_path=self.editor_file_entry.text(),", "glossary_path=glossary_path,"),
-        ("gender_tracker=getattr(self, 'current_gender_tracker_data', None),", "gender_tracker=gender_tracker,"),
+        # 2026-12-20 the Description tracker reads the editor's config (the Flet app has no tool env)
+        ("gender_tracker=getattr(self, 'current_gender_tracker_data', None),",
+         "gender_tracker=gender_tracker,\n        description_settings=settings,"),
     ]),
     "remove_duplicate_entries_fallback": (9296, 9306, 20, 4, [("self.current_glossary_data", "data")]),
     "duplicate_detection_info_text": (9322, 9326, 16, 4, []),
@@ -415,11 +426,18 @@ MOVED_BLOCKS = {
         ("source_index = int(item.data(0, Qt.UserRole))", "source_index = int(ref)"),
         ("self.current_glossary_data", "data"),
     ]),
-    "can_resolve_gender": (11177, 11177, 12, 4, []),
+    # 2026-12-14 "Exclude Gender Column" (owner: "update this to include 'Exclude Gender Column' to the
+    # options"): an excluded name keeps Resolve Gender… so the decision can be changed back
+    "can_resolve_gender": (11177, 11177, 12, 4, [
+        ("bool(status.get('conflict'))", "bool(status.get('conflict') or status.get('excluded'))"),
+    ]),
     "format_tracker_location": (11179, 11189, 8, 0, [
         ("def _format_tracker_location(occurrence):", "def format_tracker_location(occurrence):"),
     ]),
-    "current_gender_decision": (11208, 11210, 12, 4, []),
+    # 2026-12-14 the stored decision can be "exclude" (Exclude Gender Column) too
+    "current_gender_decision": (11208, 11210, 12, 4, [
+        ("{'auto', *BINARY_GENDERS}", "VALID_DECISIONS"),
+    ]),
     "gender_settings_labels": (11235, 11238, 12, 4, []),
     "gender_history_line": (11251, 11258, 16, 4, [
         ("history_layout.addWidget(QLabel(\n", "return (\n"),
@@ -527,6 +545,18 @@ MOVED_BLOCKS = {
         ("row_idx = int(item.data(0, Qt.UserRole))", "row_idx = int(ref)"),
         ("key = item.data(0, Qt.UserRole)", "key = ref"),
         ("item.setData(0, Qt.UserRole, new_key)", "new_ref, ref_changed = new_key, True"),
+        # Owner 2026-12-13: "i just went to my glossary editor and changed the gender from Male to Female,
+        # but it got forcibly auto updated back [...] our editor has to be updated accordingly to update all
+        # entries." A tracked name's Male / Female edit is its tracker decision on every row of that name
+        # (tests/test_glossary_editor_gender_edit.py).
+        ("                data_entry.pop(col_key, None)\n",
+         "                data_entry.pop(col_key, None)\n"
+         "            if col_key == 'gender':\n"
+         "                apply_gender_edit(self, data_entry, previous_value)\n"),
+        # ... and confirming an unchanged gender records no decision (automatic tracking keeps running)
+        ("            if new_value:\n",
+         "            previous_value = data_entry.get(col_key, '')\n"
+         "            if new_value:\n"),
         SELF_TO_DOC,
     ]),
     "default_convert_path": (12804, 12808, 8, 4, [
@@ -612,35 +642,139 @@ MOVED_BLOCKS = {
 #: GlossaryManager_GUI.py differs from the frozen file only in these spans:
 #: (first frozen line, last frozen line, number of lines that replaced them).
 REWIRE_SPANS = (
-    (47, 47, 10), (91, 178, 4), (276, 277, 27), (457, 475, 3), (477, 478, 2), (480, 507, 3),
-    (509, 511, 2), (513, 515, 2), (517, 523, 2), (525, 528, 2), (530, 534, 2), (563, 568, 1),
+    # multi-instance: the user's selection (instance_runs.user_selection) - its import ...
+    (8, 7, 2),
+    (47, 47, 11),
+    # 2026-12-19 the tooltip wrapper moved to qt_widget_helpers (the Interactive Images windows wrap theirs too)
+    (53, 61, 2),
+    (64, 63, 11),  # Relations Tracker
+    # 2026-12-14 "Exclude Gender Column": an excluded row's Gender cell is empty, its tooltip says why
+    (69, 69, 9),
+    (91, 178, 4), (276, 277, 27), (457, 475, 3), (477, 478, 2), (480, 507, 3),
+    (509, 511, 2), (513, 515, 2), (517, 523, 2), (525, 528, 2), (530, 534, 2),
+    (558, 557, 2),  # Relations Tracker
+    (563, 568, 1),
     # the built-in On-device glossary prompt profile cannot be deleted (LEGACY_GM_APPROVED)
     (735, 735, 4),
+    # Placeholder Text editor (right-click an "Available placeholders" line); the profile combo style is shared
+    # its Save flashes "Saved!"; its context menu has readable text; Reset asks and confirms; Reset All;
+    # its buttons come from qt_widget_helpers.dialog_button (shared with the Refinement Prompt dialog);
+    # AI prompt placeholders shown like links with their current value on hover (qt_widget_helpers; the values
+    # from the GUI-free cores shared with mobile)
+    # (2026-12-13: the placeholder dialog's tooltip shows the Refinement placeholder {surname_tracking_instruction};
+    # each placeholder's conditions are editable there, with whether it is active right now)
+    # (2026-12-17: the refinement placeholder values get the live settings, for {relations_linking_instruction})
+    (758, 757, 739), (782, 794, 1),
     (991, 996, 1), (1031, 1045, 2), (1047, 1089, 8), (1121, 1185, 13), (1187, 1367, 7), (1369, 1555, 5),
+    (1800, 1799, 404),  # Relations Tracker
     (1800, 1810, 3),
     # U9 gap closures: Entry Type Configuration / Custom Fields call the glossary_document rules
-    (2845, 2850, 1), (2891, 2893, 1), (2963, 2965, 4), (2967, 2977, 1), (2993, 2994, 3), (3155, 3158, 4),
+    # Glossary Settings: a tab that fails to build shows its error and the other tabs are still built;
+    # a window whose build stopped part-way is built again instead of reused
+    (1913, 1912, 29), (1915, 1914, 11),
+    (1934, 1933, 2),  # Relations Tracker + Minimal Include Relations Column
+    (1941, 1940, 6),  # Relations Tracker
+    # 2026-12-20 the Glossary Settings sheet has no spin box rule (Max previous descriptions stays native)
+    (2171, 2183, 1),
+    (2371, 2371, 1), (2380, 2380, 1),  # ... the tab loop builds each tab through that helper
+    (2454, 2453, 1),  # Minimal Include Relations Column
+    (2461, 2460, 1),  # Relations Tracker
+    (2524, 2523, 3),  # Minimal Include Relations Column
+    (2538, 2537, 3),  # Relations Tracker
+    (2599, 2607, 1),  # the refinement type-list read is _checked_glossary_refinement_types (placeholder links)
+    (2626, 2625, 11),  # 2026-12-20 Description tracker: Save All Settings writes its three keys + its maximum
+    (2805, 2805, 3),  # ... and marks the window complete once it is built to the end
+    (2845, 2850, 1), (2891, 2893, 1), (2963, 2965, 4), (2967, 2977, 1), (2993, 2994, 3), (3093, 3093, 6),
+    (3106, 3106, 0),  # the stray second "Additional fields to extract" label (it floated over the box) is gone
+    (3137, 3139, 4),  # Relations Tracker
+    (3151, 3150, 5),  # Relations Tracker
+    (3153, 3153, 1),  # Relations Tracker
+    (3155, 3154, 1),  # Relations Tracker
+    (3155, 3158, 4),
+    (3166, 3165, 11),  # Relations Tracker
     (3168, 3171, 4),
     # U9 gap closures (round 3): the Balanced/Full Compression Factor + Auto closure calls the
     # settings_rules glossary compression rule (tests/parity/test_u9_gap_round3.py)
+    (3186, 3185, 8),  # Relations Tracker
+    (3648, 3648, 1),  # Relations Tracker
+    (3654, 3653, 2),  # Placeholder Text editor; placeholder links
+    (3711, 3710, 1),  # Relations Tracker
+    (3725, 3724, 1),  # placeholder links (Balanced/Full prompt)
+    (3770, 3770, 1),  # Relations Tracker
     (3979, 3992, 7), (3998, 3998, 1), (4000, 4008, 2),
-    (4144, 4149, 2), (4151, 4156, 2), (5802, 5809, 1), (5854, 5859, 1),
+    (4144, 4149, 2), (4151, 4156, 2),
+    (4598, 4598, 25),  # Minimal Include Relations Column
+    (5113, 5113, 1),  # Relations Tracker
+    (5117, 5116, 2),  # Placeholder Text editor; placeholder links
+    (5171, 5170, 1),  # Relations Tracker
+    (5182, 5181, 1),  # placeholder links (Minimal prompt)
+    (5189, 5189, 3),  # Relations Tracker
+    (5208, 5208, 1),  # Relations Tracker
+    (5802, 5809, 1), (5854, 5859, 1),
+    # the Anti-Duplicate sliders can be set to OFF (not sent: the server's own setting applies)
+    (6036, 6036, 1), (6090, 6090, 1), (6107, 6107, 1), (6146, 6146, 1), (6150, 6150, 1), (6162, 6162, 1),
     # the editor's "Glossary File:" ◀ combo ▶ row is qt_widget_helpers.NavComboRow (shared with the QA
     # scanner's glossary name review); its ◀/▶ and arrow-visibility helpers are the row's
+    (7072, 7071, 119),  # Relations Tracker
+    # placeholder links: Single Pass Header Prompt and its hint, glossary refinement line and prompts
+    (7200, 7199, 1), (7249, 7248, 1),
+    (7326, 7325, 55),  # 2026-12-20 Description tracker toggle + its entry-types row + Max previous descriptions
+    # owner 2026-12-13 (surnames off for new users): {surname_tracking_instruction} on the refinement line + tooltip
+    # (2026-12-17: + {relations_linking_instruction}, while the Relations Tracker is on)
+    (7470, 7470, 1), (7483, 7482, 4),
+    # (2026-12-14: the refinement line gets the "Edit placeholder text…" menu, like the other prompt lines)
+    (7485, 7484, 3), (7495, 7494, 1), (7503, 7502, 1),
     (7601, 7632, 9),
-    (7818, 7849, 12), (7867, 7879, 7),
+    (7818, 7849, 13), (7867, 7879, 7),
     (7889, 7919, 8),
-    (7944, 7952, 6), (8024, 8030, 4), (8312, 8317, 3), (8420, 8428, 4), (8462, 8480, 1), (8566, 8966, 9),
+    (7944, 7952, 6), (8024, 8030, 4), (8312, 8317, 3), (8420, 8428, 4), (8462, 8480, 1),
+    (8530, 8530, 1),  # the undo / redo / restore write says whether the file was written (Restore Backup)
+    (8566, 8966, 9),
+    (9015, 9028, 1),  # Relations Tracker
     (9035, 9167, 9), (9175, 9185, 4), (9196, 9203, 2), (9208, 9212, 2), (9234, 9256, 3), (9270, 9280, 8),
-    (9296, 9306, 3), (9321, 9326, 2), (9422, 9422, 1), (9457, 9463, 3), (9537, 9537, 3), (9582, 9585, 1),
+    (9296, 9306, 3), (9321, 9326, 2),
+    # Backup Settings (2026-11-20): made without a Qt parent on the Glossary Manager's background with the
+    # plain spin box (relations_diagram_dialog), an automatic and a manual limit, the backups of each kind
+    # counted, "💾 Save" confirmed on the button and "Close"
+    (9330, 9333, 23), (9345, 9345, 1), (9362, 9362, 7), (9364, 9364, 1), (9366, 9365, 2), (9368, 9370, 4),
+    (9372, 9374, 1), (9378, 9379, 14), (9411, 9410, 10), (9412, 9412, 0), (9414, 9414, 0), (9420, 9425, 5),
+    (9451, 9450, 1),
+    # the backup settings save goes through config_store.save_config_file (atomic, encrypted keys)
+    (9454, 9455, 2),
+    (9457, 9463, 4), (9465, 9466, 3), (9475, 9474, 1), (9477, 9477, 1), (9489, 9489, 1), (9503, 9502, 1),
+    (9504, 9503, 120),  # Restore Backup: the editor's backups in the backup browser (qt_widget_helpers)
+    (9537, 9537, 3), (9582, 9585, 1),
     (9616, 9625, 1), (9701, 9701, 3), (9712, 9714, 3), (9732, 9746, 1), (9885, 9937, 12), (9948, 9958, 3),
     (9984, 9988, 1), (10044, 10089, 7), (10096, 10111, 5), (10289, 10494, 17), (10499, 10503, 5), (10523, 10528, 5),
-    (10570, 10595, 3), (10607, 10619, 1), (10631, 10637, 1), (10683, 10828, 13), (10887, 10892, 0), (10895, 10906, 2), (10916, 10925, 3), (10927, 10933, 2),
-    (10941, 10963, 2), (10968, 10973, 2), (10981, 11001, 2), (11018, 11018, 1), (11096, 11128, 1), (11165, 11173, 3),
-    (11177, 11190, 2), (11208, 11210, 1), (11235, 11238, 1), (11251, 11258, 3), (11264, 11266, 1), (11301, 11306, 1),
+    (10541, 10543, 3),  # the editor's 💾 Save flashes "Saved!" (qt_widget_helpers.flash_saved) instead of a popup
+    (10570, 10595, 3), (10607, 10619, 1), (10631, 10637, 1), (10683, 10828, 13),
+    (10875, 10875, 1),  # "💾 Save"
+    (10877, 10877, 1),  # "🗑 Delete"
+    (10879, 10878, 2),  # Relations Tracker
+    # the toolbar buttons are as wide as their text ("Hide unused entries" was pushed off the row); the Save
+    # button is kept for its flash
+    (10881, 10881, 0), (10883, 10883, 3), (10885, 10884, 2),
+    (10887, 10892, 0), (10895, 10906, 2), (10916, 10925, 3), (10927, 10933, 2),
+    (10941, 10963, 2), (10968, 10973, 2), (10981, 11001, 2), (11018, 11018, 1),
+    (11076, 11075, 4),  # the toolbar's diff tracker: "Track changes" and "🕓 Diff History" (glossary_history_dialog)
+    (11096, 11128, 1), (11165, 11173, 3),
+    (11177, 11190, 2), (11208, 11210, 1), (11235, 11238, 1), (11251, 11258, 3), (11264, 11266, 1),
+    (11280, 11280, 2),  # 2026-12-14 the Resolve Tracked Gender radios: + "Exclude Gender Column"
+    (11301, 11306, 1),
+    # Owner 2026-12-13 ("changed the gender from Male to Female, but it got forcibly auto updated back"):
+    # after a Gender cell edit every row of the tracked name shows the recorded decision
+    # (2026-12-30: a row whose type has no gender now shows its own, not the tracker's)
+    (11322, 11321, 27), (11324, 11323, 2),
     (11371, 11415, 13), (11417, 11442, 3), (11444, 11483, 7), (11485, 11527, 10), (11537, 11588, 0), (11691, 11769, 1),
-    (11811, 11823, 17), (11833, 11875, 8), (11882, 11885, 3), (11927, 11928, 2), (12072, 12129, 3), (12269, 12269, 0),
-    (12275, 12290, 4), (12296, 12307, 6), (12467, 12528, 8), (12677, 12679, 1), (12685, 12713, 5), (12803, 12808, 2),
+    (11811, 11823, 17), (11833, 11875, 8), (11882, 11885, 3), (11927, 11928, 2), (12072, 12129, 3),
+    (12139, 12139, 1),  # ... and the glossary editor's selected EPUBs read it
+    (12269, 12269, 0),
+    (12275, 12290, 4), (12296, 12307, 6),
+    (12330, 12329, 19),  # the file row's "Open Folder" button (shows the glossary in the file manager)
+    (12357, 12356, 1),  # the "Restore Backup" button, above "About Format"
+    (12467, 12528, 8), (12677, 12679, 1), (12685, 12713, 5),
+    (12714, 12713, 7),  # Owner 2026-12-13: the Gender edit refreshes every row of the tracked name
+    (12803, 12808, 2),
     (12822, 12984, 5),
 )
 
@@ -796,6 +930,46 @@ LEGACY_GM_APPROVED = [
      "        if name == \"On-device\":\n"
      "            QMessageBox.warning(self, \"Built-in Profile\", f\"The built-in '{name}' glossary prompt profile cannot be deleted.\")\n"
      "            return\n"),
+    # 2026-11-20 the editor's backup settings window is "Backup Settings" (it holds the automatic and the
+    # manual limit; the automatic and manual backups are pruned apart, tests/test_glossary_backups.py)
+    ("            backup_dialog.setWindowTitle(\"Automatic Backup Settings\")\n",
+     "            backup_dialog.setWindowTitle(\"Backup Settings\")\n"),
+    # 2026-12-24 a raw name may have a colon: the shared splitter (glossary_usage)
+    ("re", r"(?s)( +)def _split_head_desc\(text\):\n.*?return text, \"\"\n",
+     r"\1def _split_head_desc(text):\n\1    from glossary_usage import split_head_desc\n"
+     r"\1    return split_head_desc(text)\n"),
+    # 2026-12-30 (user report: an entry moved from character to ability kept its gender) the gender tracker
+    # has no say on a type without a gender (tests/test_glossary_gender_category.py)
+    ("            tracker_entry = _gender_tracker_entry(entry)\n"
+     "            if not tracker_entry:\n",
+     "            tracker_entry = _gender_tracker_entry(entry)\n"
+     "            from glossary_document import entry_type_has_gender\n"
+     "            if not tracker_entry or not entry_type_has_gender(\n"
+     "                    entry.get('type'), self.config.get('custom_entry_types') or None):\n"),
+    ("        self._open_gender_resolution_for_item = _open_gender_resolution\n",
+     '        def _refresh_type_row(edited_item):\n'
+     '            """After a Type cell edit: a row moved to a type without a gender shows its own gender, if any,\n'
+     '            not the tracker\'s, and one moved back shows the tracker\'s again."""\n'
+     '            entry = _editor_entry_for_item(edited_item)\n'
+     '            if (_gender_status(entry) is None) == (edited_item.data(0, gender_status_role) is None):\n'
+     '                return\n'
+     "            if 'gender' in self.glossary_column_fields:\n"
+     "                gender_column = self.glossary_column_fields.index('gender') + 1\n"
+     "                edited_item.setText(gender_column, str(entry.get('gender') or ''))\n"
+     "                edited_item.setToolTip(gender_column, '')\n"
+     '            _decorate_gender_item(edited_item, entry, self.glossary_column_fields)\n'
+     '            mark_row_updated(edited_item, True)\n'
+     '\n'
+     "        self._open_gender_resolution_for_item = _open_gender_resolution\n"
+     "        self._refresh_editor_type_row = _refresh_type_row\n"),
+    ("                   elif col_key == 'translated':\n"
+     "                       entries[key] = new_value\n"
+     "           # Local highlight update",
+     "                   elif col_key == 'translated':\n"
+     "                       entries[key] = new_value\n"
+     "           if col_key == 'type':\n"
+     "               self._refresh_editor_type_row(item)\n"
+     "           # Local highlight update"),
 ]
 
 
@@ -1247,7 +1421,9 @@ def test_moved_blocks_are_verbatim():
 
 
 def test_glossary_manager_changed_only_in_rewired_spans():
-    legacy = _git_text("src/GlossaryManager_GUI.py").split("\n")
+    from parity.approved_changes import apply_to_source  # owner-approved changes since the freeze
+
+    legacy = apply_to_source("src/GlossaryManager_GUI.py", _git_text("src/GlossaryManager_GUI.py")).split("\n")
     current = _current_text("GlossaryManager_GUI.py").split("\n")
     li = ci = 0
     for start, end, n_new in REWIRE_SPANS:
@@ -1283,7 +1459,8 @@ def _owner(base, **attrs):
 
 @needs_qt
 def test_token_parsers_match_frozen(legacy_gm, new_gm, real_lines):
-    legacy_text = _git_text("src/GlossaryManager_GUI.py")
+    legacy_text = _apply_edits(_git_text("src/GlossaryManager_GUI.py"), LEGACY_GM_APPROVED,
+                               "frozen GlossaryManager_GUI.py")
     for state in range(STATES):
         rng = random.Random(SEED + state)
         lines = _rand_token_lines(rng, real_lines)
@@ -2139,10 +2316,18 @@ def _qt():
     return QtCore, QtWidgets
 
 
+#: the frozen editor's save confirmation (``_SCRIPT.log`` entry head); the editor now flashes its Save button
+_SAVED_POPUP = ("box", "Success", "Glossary saved successfully")
+#: buttons renamed since the frozen editor: the frozen label -> the label now
+_RENAMED_BUTTONS = {"Save": ("💾 Save", "💾 Saved!"),  # "Saved!" while its flash shows
+                    "Delete Selected": ("🗑 Delete",)}
+
+
 def _button(widget, text):
     _QtCore, QtWidgets = _qt()
+    labels = (text, *_RENAMED_BUTTONS.get(text, ()))
     for button in widget.findChildren(QtWidgets.QPushButton):
-        if button.text() == text:
+        if button.text() in labels:
             return button
     raise AssertionError(f"no button {text!r}")
 
@@ -2185,9 +2370,11 @@ def _handle_dialog(dialog):
         for name in d["buttons"]:
             _button(dialog, name).click()
         dialog.accept()
-    elif title == "Automatic Backup Settings":
+    elif title == "Backup Settings":
         _button(dialog, "Backup Now").click()
-        _button(dialog, "Cancel").click()
+        # "Close" since 2026-11-20 (Save confirms on its button and the window stays open); frozen: "Cancel"
+        closing = [b for b in dialog.findChildren(QtWidgets.QPushButton) if b.text() in ("Close", "Cancel")]
+        closing[0].click()
     elif title.startswith("Filter "):
         value_list = dialog.findChild(QtWidgets.QListWidget)
         for index in d.get("uncheck", ()):
@@ -2491,7 +2678,8 @@ class EditorSide:
                        getattr(owner, "_glossary_editor_manual_source", None)],
             "env": dict(self.env),
             "logs": self.logs,
-            "script": _SCRIPT.log,
+            # approved: the editor's 💾 Save confirms with the button's "Saved!" flash, not this popup
+            "script": [entry for entry in _SCRIPT.log if entry[:3] != _SAVED_POPUP],
             "saved_configs": self.saved_configs,
         }, self.root)
 
@@ -2853,7 +3041,9 @@ def isolated_gm(qapp, tmp_path_factory):
     so the editor's shared ``Glossary`` folder next to the module is not the user's src/Glossary."""
     app_dir = tmp_path_factory.mktemp("gm_app")
     fake_file = app_dir / "GlossaryManager_GUI.py"
-    legacy = _load_gm_module(_git_text("src/GlossaryManager_GUI.py"), "_glossary_manager_u6_frozen_iso", fake_file)
+    legacy_text = _apply_edits(_git_text("src/GlossaryManager_GUI.py"), LEGACY_GM_APPROVED,
+                               "frozen GlossaryManager_GUI.py")
+    legacy = _load_gm_module(legacy_text, "_glossary_manager_u6_frozen_iso", fake_file)
     new = _load_gm_module(_current_text("GlossaryManager_GUI.py"), "_glossary_manager_u6_new_iso", fake_file)
     return legacy, new
 
@@ -2940,7 +3130,12 @@ def test_editor_owner_matches_headless_owner(tmp_path, monkeypatch):
     pytest.importorskip("PySide6")
     from _headless_env import headless_owner
 
-    configs = [{}, {"custom_glossary_fields": ["fun fact"], "glossary_gender_noise_threshold": 25},
+    # {} with no config.json is a fresh config (owner_state seeds the Relations Tracker toggles); the
+    # editor owner gets a loaded config, where a fresh one carries the mark
+    configs = [{"glossary_relations_fresh_defaults": ["glossary_enable_relations_tracker",
+                                                      "glossary_minimal_include_relations"]},
+               {"model": "m"},
+               {"custom_glossary_fields": ["fun fact"], "glossary_gender_noise_threshold": 25},
                {"custom_entry_types": {"skills": {"enabled": True, "has_gender": False}},
                 "custom_field_description_removed": True, "enable_parallel_extraction": False,
                 "extraction_workers": 6, "glossary_gender_tracking_bias": "male"}]
@@ -2976,6 +3171,17 @@ def test_glossary_manager_editor_tab_smoke(tmp_path, monkeypatch, isolated_gm):
     side.apply("save", {"answers": ["yes", "yes"]})
     reloaded = gd.GlossaryDocument.open(str(side.glossary), owner.config)
     assert any(" Smoke" in str(e.get("translated_name", "")) for e in reloaded.current_glossary_data)
+    # "Open Folder" in the file row shows the browsed glossary in the file manager.
+    import epub_library
+    opened = []
+    monkeypatch.setattr(epub_library, "_open_folder_in_explorer", opened.append)
+    button = owner.editor_open_folder_btn
+    assert button.text().endswith("Open Folder") and not button.isHidden()
+    button.click()
+    assert opened == [os.path.abspath(str(side.glossary))]
+    owner.editor_file_entry.setText(str(tmp_path / "gone.csv"))
+    button.click()
+    assert len(opened) == 1  # a file that is not there opens nothing (a "No File" box instead)
 
 
 # =============================================================================================

@@ -191,7 +191,8 @@ def test_smoke_navigation_and_selftest_flows(app_env, first_run):
 
 @needs_flet
 @pytest.mark.skipif(not (_has("ebooklib") and _has("openai") and _has("tiktoken")), reason="backend packages missing")
-def test_chat_epub_migrate_library_flow(app_env, tmp_path, monkeypatch):
+@pytest.mark.parametrize("status_offscreen", [False, True], ids=["status-visible", "status-outside-lazy-viewport"])
+def test_chat_epub_migrate_library_flow(app_env, tmp_path, monkeypatch, status_offscreen):
     import shutil
 
     import flows
@@ -212,6 +213,33 @@ def test_chat_epub_migrate_library_flow(app_env, tmp_path, monkeypatch):
         app, tester, driver = await _host_driver(tf, {flows.CONFIG_NAME: config, flows.EPUB_NAME: epub},
                                                  width=DEVICE_WIDTH, tester_cls=_scanning_tester())
         try:
+            if status_offscreen:
+                # Flutter omits the status row above the viewport after the
+                # expanded result card scrolls to its bottom on a small phone.
+                count = driver.count
+
+                async def viewport_count(**spec):
+                    return 0 if spec == {"text": "Done"} else await count(**spec)
+
+                driver.count = viewport_count
+                find = driver.find
+                chapter_scrolled = False
+                chapter_waiting = False
+
+                async def viewport_find(**spec):
+                    nonlocal chapter_waiting
+                    if spec == {"contains": "Ch.001"} and not chapter_scrolled:
+                        chapter_waiting = True
+                        return await find(text="first chapter below the viewport")
+                    return await find(**spec)
+
+                async def scroll_chapters():
+                    nonlocal chapter_scrolled
+                    if chapter_waiting:
+                        chapter_scrolled = True
+
+                driver.find = viewport_find
+                driver._scroll = scroll_chapters
             await flows.wait_home(driver)
             await flows.import_desktop_config(driver)
             assert app.config_store.get("openai_base_url") == server.url
@@ -225,6 +253,8 @@ def test_chat_epub_migrate_library_flow(app_env, tmp_path, monkeypatch):
             assert any(Path(m[4]).name == stem for m in chats.messages(cid) if m[0] == "assistant" and len(m) > 4
                        and m[4] and "Attachments" not in Path(m[4]).parts)
             await flows.library_book_chapters(driver)
+            if status_offscreen:
+                assert chapter_scrolled, "the first chapter must be scrolled into view on a small phone"
             assert tester.unflexed == {}, f"Row texts that overflow instead of ellipsizing: {tester.unflexed}"
             if os.environ.get("GLOSSARION_UI_DUMP"):
                 for row in tester.dump(600):
@@ -816,6 +846,35 @@ def _device_conftest():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("activity,close_request", [
+    ("topResumedActivity=ActivityRecord{1 u0 com.android.settings/.fuelgauge.RequestIgnoreBatteryOptimizations}", True),
+    ("topResumedActivity=ActivityRecord{1 u0 com.glossarion.app/.MainActivity}", False),
+    ("topResumedActivity=ActivityRecord{1 u0 com.android.settings/.Settings}", False),
+])
+@pytest.mark.parametrize("emulator", [True, False])
+def test_device_permissions_unblock_native_swipes_without_closing_app(monkeypatch, activity, close_request, emulator):
+    from android_device import Adb
+
+    calls = []
+    device = Adb(adb="unused-test-adb")
+
+    def shell(command, **kwargs):
+        calls.append(command)
+        if command == "getprop ro.kernel.qemu":
+            return "1\n" if emulator else "0\n"
+        return activity if command.startswith("dumpsys activity activities") else ""
+
+    monkeypatch.setattr(device, "shell", shell)
+    device.prepare_app_permissions("com.glossarion.app")
+    assert calls[:2] == [
+        "pm grant com.glossarion.app android.permission.POST_NOTIFICATIONS",
+        "dumpsys deviceidle whitelist +com.glossarion.app",
+    ]
+    assert ("input keyevent KEYCODE_BACK" in calls) == close_request
+    stops = [command for command in calls if command.startswith("am force-stop")]
+    assert stops == (["am force-stop com.google.android.apps.nexuslauncher"] if emulator else [])
 
 
 def test_device_conftest_patches_the_driver_and_starts_fresh(tmp_path, monkeypatch):

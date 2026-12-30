@@ -6,8 +6,8 @@ emulator smoke) or the "Run self-test" button; on the host by
 
 Suites: ``smoke`` (packages, env contract, offline assets, the native in-app browser pages
 surviving screen changes on devices, the Library / Book page / Chapters tab / Reader on a
-translated workspace of the self-test EPUB, and the Glossary Manager's document + a QA quick
-scan on scratch files; seconds) and ``e2e``
+translated workspace of the self-test EPUB, the Glossary Manager's document + a QA quick
+scan on scratch files, and a scan batch in a child interpreter; seconds) and ``e2e``
 (``diagnostics.e2e``: real chat / translate / stop / resume jobs against the fake
 OpenAI server on 127.0.0.1; minutes), run on device by
 ``glossarion://app/__selftest__?suite=e2e`` or the "Run end-to-end test" button, on the
@@ -28,7 +28,12 @@ CI asserts the self-built cryptography (and its OpenSSL) and Pillow wheels from 
 ``ci/wheels/wheels.py assert-selftest`` (on Android from logcat, since release-mode APKs
 do not allow ``run-as``; on the iOS simulator from ``selftest-smoke.json``).
 
-In strict mode (default on Android/iOS) a missing package is a failure; on the
+A suite that runs the ``scan_interpreters`` check (smoke) prints its result on a line of its own,
+``GLOSSARION_INTERPRETERS {"result":"pass"|"fallback",...}`` (``diagnostics.interpreter_check``): how
+CI shows which of the two a platform got. It does not fail a device that falls back, except on Android.
+
+In strict mode (default on Android/iOS, and wherever ``GLOSSARION_SELFTEST_STRICT=1``: the Flet Mini
+desktop smoke run in CI) a missing package is a failure; on the
 host (non-strict) checks whose packages are missing are reported as skipped.
 """
 
@@ -311,7 +316,7 @@ def check_share_link_crypto(ctx: Context) -> dict[str, Any]:
 
     ctx.need("cryptography.hazmat.primitives.ciphers.aead")
     websockets_client = ctx.need("websockets.sync.client")
-    from glossarion_mobile.services.share_providers import send_e2ee
+    import share_hosting_send as send_e2ee
 
     def b64(text: str) -> bytes:
         return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
@@ -330,12 +335,15 @@ def check_share_link_crypto(ctx: Context) -> dict[str, Any]:
 
 
 _PILLOW_FEATURES = (("jpg", "codec"), ("zlib", "codec"), ("webp", "module"), ("freetype2", "module"))
+# Reported, not required here: PyPI's iOS wheel has them, the Android build does not
+# (ci/wheels/wheels.py assert-selftest requires them on iOS).
+_PILLOW_MODULES = ("avif", "littlecms2")
 
 
 def check_pillow(ctx: Context) -> dict[str, Any]:
     """Pillow's codecs and FreeType (Android: the self-built 13.0.0 wheel on flet-lib*;
-    iOS: PyPI's wheel): JPEG / PNG / WebP round trips through safe_image.open_image and
-    text drawn with the scalable default font."""
+    iOS: PyPI's official wheel, retagged in the wheelhouse): JPEG / PNG / WebP round trips
+    through safe_image.open_image and text drawn with the scalable default font."""
     import io
 
     pil = ctx.need("PIL")
@@ -369,7 +377,9 @@ def check_pillow(ctx: Context) -> dict[str, Any]:
     draw_mod.Draw(canvas).text((2, 2), "Gl", font=font, fill=255)
     if canvas.getbbox() is None:
         raise AssertionError("FreeType drew nothing")
-    return {"version": pil.__version__, "features": found, "roundtrip": roundtrip, "font": type(font).__name__}
+    modules = {name: name in features.modules and bool(features.check_module(name)) for name in _PILLOW_MODULES}
+    return {"version": pil.__version__, "features": found, "roundtrip": roundtrip, "font": type(font).__name__,
+            "modules": modules}
 
 
 _KEY_FILE_NAMES = (".glossarion_key", "glossarion_key.txt")  # api_key_encryption's desktop key files
@@ -503,6 +513,59 @@ def check_llama_engine(ctx: Context) -> dict[str, Any]:
     from glossarion_mobile.services.local_llm.selfcheck import engine_check
 
     return engine_check()
+
+
+#: what a video's sound and picture subtitles are read with
+VIDEO_DECODERS = ("aac", "ac3", "eac3", "dca", "flac", "mp3", "opus", "vorbis", "pgssub", "dvdsub", "ass", "srt",
+                  "mov_text", "webvtt")
+
+
+def check_video_engines(ctx: Context) -> dict[str, Any]:
+    """Subtitles for videos on a phone: whisper.cpp loads, and PyAV writes a file with sound and a subtitle track,
+    lists its tracks and takes both out again, through ``video_media``. Off a phone the ffmpeg program does this."""
+    import runtime_packages
+
+    if not runtime_packages.on_phone():
+        raise CheckSkipped("only phones read videos with PyAV and transcribe in the app")
+    av = ctx.need("av")
+    ctx.need("_pywhispercpp")
+    import math
+    import shutil
+    import wave
+
+    import transcription_core
+    import video_media
+    import whisper_on_device
+
+    missing = [name for name in VIDEO_DECODERS if name not in av.codecs_available]
+    if missing:
+        raise AssertionError(f"FFmpeg has no {', '.join(missing)}")
+    work = fixtures.scratch_dir(ctx.paths.temp if ctx.paths is not None else None) / f"video-{os.getpid()}"
+    try:
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        tone, subtitle, video = work / "tone.wav", work / "tone.srt", work / "tone.mka"
+        with wave.open(str(tone), "wb") as target:
+            target.setnchannels(1)
+            target.setsampwidth(2)
+            target.setframerate(16000)
+            target.writeframes(b"".join(int(8000 * math.sin(n / 6)).to_bytes(2, "little", signed=True)
+                                        for n in range(48000)))
+        subtitle.write_text(transcription_core.to_srt([transcription_core.Cue(500, 2000, "안녕하세요")]), encoding="utf-8")
+        video_media.mux(video_media.probe(str(tone)),
+                        [video_media.MuxTrack(str(subtitle), "ko", "Korean")], str(video))
+        info = video_media.probe(str(video))
+        tracks = [f"{stream.kind}:{stream.codec}:{stream.language}" for stream in info.streams]
+        taken = video_media.extract_subtitle(info, info.subtitles[0], str(work / "taken"))
+        if "안녕하세요" not in Path(taken).read_text(encoding="utf-8"):
+            raise AssertionError(f"the subtitle track of {tracks} reads differently")
+        video_media.extract_audio(info, str(work / "taken.wav"))
+        seconds = video_media.wav_seconds(str(work / "taken.wav"))
+        if abs(seconds - 3.0) > 0.05:
+            raise AssertionError(f"3 seconds of sound came back as {seconds}")
+        return {"av": av.__version__, "tracks": tracks, "whisper": whisper_on_device.describe()[:300]}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def check_llama_suite(ctx: Context) -> dict[str, Any]:
@@ -673,6 +736,31 @@ def check_glossary_qa(ctx: Context) -> dict[str, Any]:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def check_scan_interpreters(ctx: Context) -> dict[str, Any]:
+    """A QA scan batch in a child interpreter, or why this device scans on threads (``diagnostics.interpreter_check``);
+    the line CI reads is printed here, whichever it was."""
+    ctx.need("bs4")
+    import shutil
+
+    from glossarion_mobile.diagnostics import interpreter_check
+
+    paths = ctx.paths
+    platform = paths.platform if paths is not None else rb.detect_platform()
+    work = fixtures.scratch_dir(paths.temp if paths is not None else None) / f"interpreters-{os.getpid()}-{threading.get_ident()}"
+    try:
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        detail = interpreter_check.check_scan_in_child(work, platform)
+    except BaseException as exc:
+        rb.emit_marker(interpreter_check.MARKER, {"result": "fail", "platform": platform,
+                                                  "error": _short(f"{type(exc).__name__}: {exc}", 300)})
+        raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    rb.emit_marker(interpreter_check.MARKER, detail)
+    return detail
+
+
 # --------------------------------------------------------------------------
 # e2e suite (diagnostics.e2e; one session shared by the checks of one run)
 # --------------------------------------------------------------------------
@@ -730,8 +818,10 @@ SUITES: dict[str, tuple[tuple[str, Callable[[Context], dict[str, Any]]], ...]] =
         ("native_webview", check_native_webview),
         ("library_reader", check_library_reader),
         ("glossary_qa", check_glossary_qa),
+        ("scan_interpreters", check_scan_interpreters),
         ("share_link_crypto", check_share_link_crypto),
         ("llama_engine", check_llama_engine),
+        ("video_engines", check_video_engines),
     ),
     "e2e": _e2e_checks(),
     "llama": (("llama_download_generate", check_llama_suite), ("llama_vision_describe", check_llama_vision)),
@@ -776,7 +866,7 @@ def summary_line(result: dict[str, Any]) -> str:
 
 MARKER_WHEELS = "GLOSSARION_WHEELS"
 # What ci/wheels/wheels.py assert-selftest reads from each check's detail.
-_WHEELS_DETAIL = {"fernet": ("version", "openssl"), "pillow": ("version", "features", "roundtrip", "font")}
+_WHEELS_DETAIL = {"fernet": ("version", "openssl"), "pillow": ("version", "features", "roundtrip", "font", "modules")}
 
 
 def wheels_marker_payload(result: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -812,6 +902,15 @@ def wheels_marker_payload(result: dict[str, Any]) -> Optional[dict[str, Any]]:
     }
 
 
+#: ``1`` makes a self-test strict off a phone too: the Flet Mini desktop smoke run in CI
+#: (``ci/flet_mini.py smoke``), whose built app carries every package
+STRICT_ENV = "GLOSSARION_SELFTEST_STRICT"
+
+
+def strict_from_env() -> bool:
+    return os.environ.get(STRICT_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def run_selftest(
     suite: str = "smoke",
     *,
@@ -824,7 +923,7 @@ def run_selftest(
     with _RUN_LOCK:
         state = rb.get_state()
         if strict is None:
-            strict = bool(state is not None and state.paths.is_device)
+            strict = bool(state is not None and state.paths.is_device) or strict_from_env()
         ctx = Context(strict=strict)
         started = time.time()
         t0 = time.monotonic()

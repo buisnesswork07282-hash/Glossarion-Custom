@@ -1,0 +1,664 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Glossarion · Free AI Translator for Novels &amp; Manga</title>
+  <meta name="description" content="Glossarion is a free, open-source AI translation suite for light novels, web novels, manga, subtitles and games. Bring your own API key or run a local model. Windows, macOS, Linux, Android and iOS.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Glossarion · Free AI Translator for Novels & Manga">
+  <meta property="og:description" content="Translate novels, manga, subtitles and games with any AI model — or a local one. Free and open source on Windows, macOS, Linux, Android and iOS.">
+  <meta property="og:url" content="https://shirochi-stack.github.io/Glossarion/">
+  <meta property="og:image" content="https://shirochi-stack.github.io/Glossarion/assets/site/halgakos-chibi.png">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" type="image/png" href="assets/site/favicon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/site/site.css">
+  <script src="assets/site/site.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="./"><img src="assets/site/halgakos-avatar.webp" alt="" width="34" height="34">Glossarion</a>
+      <nav class="nav" aria-label="Main">
+        <a href="#features">Features</a>
+        <a href="#mobile">Mobile</a>
+        <a href="#free">Free</a>
+        <a href="#download">Download</a>
+        <a class="nav-new" href="webtoons/">Webtoons<span class="new-badge">New</span></a>
+        <a href="help/">Help</a>
+        <a href="https://github.com/Shirochi-stack/Glossarion/releases">Releases</a>
+        <a href="help/donate/">Donate</a>
+      </nav>
+      <div class="header-actions">
+        <a class="icon-btn" href="https://github.com/Shirochi-stack/Glossarion" aria-label="Glossarion on GitHub"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.4c.58.11.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg></a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle dark mode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg></button>
+        <button class="icon-btn menu-btn" type="button" data-menu-toggle aria-expanded="false" aria-label="Open menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      </div>
+    </div>
+    <nav class="mobile-nav" aria-label="Mobile">
+      <a href="#features">Features</a>
+      <a href="#mobile">Mobile</a>
+      <a href="#free">Free</a>
+      <a href="#download">Download</a>
+      <a class="nav-new" href="webtoons/">Webtoons<span class="new-badge">New</span></a>
+      <a href="help/">Help</a>
+      <a href="https://github.com/Shirochi-stack/Glossarion/releases">Releases</a>
+      <a href="help/donate/">Donate</a>
+    </nav>
+  </header>
+
+  <main>
+    <!-- ========== HERO ========== -->
+    <section class="hero">
+      <div class="wrap">
+        <div class="hero-grid">
+          <div>
+            <a class="announce" href="webtoons/"><span class="new-badge">New</span><span class="announce-text">Read <i>A Book Fell from the Sky</i>, a webtoon translated by Glossarion</span><span class="announce-arrow" aria-hidden="true">→</span></a>
+            <span class="eyebrow"><span class="dot"></span>Free &amp; open source<span data-release-shown hidden>&nbsp;· latest <b data-release-tag></b></span></span>
+            <h1>Translate novels, manga &amp; more with <span class="grad">any AI you like</span>.</h1>
+            <p class="lede">Glossarion is a complete AI translation studio for light novels, web novels, manga, subtitles and games. Bring your own API key or run a model on your own device — there is nothing to buy, no word limits and no account.</p>
+            <div class="hero-cta">
+              <a class="btn btn-primary" href="#download" data-download-primary>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 19h16"/></svg>
+                <span data-download-label>Download free</span>
+              </a>
+              <a class="btn btn-ghost" href="help/">Getting started</a>
+            </div>
+            <p class="hero-note">You only pay your AI provider, if anything. Local models cost nothing.</p>
+            <div class="platform-chips" aria-label="Download for your platform">
+              <a class="chip" href="#download-windows" data-download-os="windows"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5 10.5 4.4v7.1H3zm8.5-1.2L21 3v8.5h-9.5zM3 12.5h7.5v7.1L3 18.5zm8.5 0H21V21l-9.5-1.3z"/></svg>Windows</a>
+              <a class="chip" href="#download-macos" data-download-os="macos"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2 19h20"/></svg>macOS</a>
+              <a class="chip" href="#download-linux" data-download-os="linux"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m5 0h5"/></svg>Linux</a>
+              <a class="chip" href="#download-android" data-download-os="android"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.5 9.3 19 6.8a.4.4 0 0 0-.7-.4l-1.5 2.6A9 9 0 0 0 12 8a9 9 0 0 0-4.8 1L5.7 6.4a.4.4 0 1 0-.7.4l1.5 2.5A8 8 0 0 0 3 15.5h18a8 8 0 0 0-3.5-6.2ZM8 13a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm8 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"/></svg>Android</a>
+              <a class="chip" href="#download-ios" data-download-os="ios"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M11 18.5h2"/></svg>iOS</a>
+            </div>
+          </div>
+          <div class="hero-art">
+            <div class="halo"></div>
+            <img src="assets/site/halgakos-full.webp" alt="Halgakos, the Glossarion mascot" width="658" height="760" fetchpriority="high">
+            <div class="float-card fc1"><b>📓 Glossary</b>Names stay the same in every chapter</div>
+            <div class="float-card fc2"><b>Ch. 112 / 340</b><div class="bar" style="width:140px;margin-top:6px"><b style="width:33%"></b></div></div>
+          </div>
+        </div>
+        <div class="stats">
+          <div class="stat"><b>$0</b><span>Free forever · AGPL-3.0</span></div>
+          <div class="stat"><b>40+</b><span>AI providers, plus any OpenAI-compatible endpoint</span></div>
+          <div class="stat"><b>64</b><span>target languages, and you can add more</span></div>
+          <div class="stat"><b>5</b><span>platforms: desktop and mobile</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== WEBTOON ========== -->
+    <section class="webtoon-feature" id="webtoon">
+      <div class="wrap">
+        <div class="feature-split">
+          <div>
+            <span class="kicker">New · Webtoon</span>
+            <h2>Read a webtoon translated by Glossarion.</h2>
+            <p><i>A Book Fell from the Sky</i> is a 31-strip Korean webtoon starring Halgakos, the Glossarion mascot. The English edition was made with Glossarion's manga translator: text detection, OCR, a glossary of the cast and terms, translation with the page images, text removal and lettering.</p>
+            <p>Switch between the Korean original and the English translation at any point while you read.</p>
+            <div class="hero-cta">
+              <a class="btn btn-primary" href="webtoons/">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5zM4 21.5V5.5"/></svg>
+                Read the webtoon
+              </a>
+              <a class="btn btn-ghost" href="#manga">How manga translation works</a>
+            </div>
+          </div>
+          <figure class="compare" data-compare>
+            <div class="compare-box">
+              <img class="before" src="assets/site/webtoons/halgakos/feature-ko.webp" alt="A panel of the webtoon in the Korean original" width="800" height="1020" loading="lazy" decoding="async">
+              <img class="after" src="assets/site/webtoons/halgakos/feature-en.webp" alt="The same panel translated and lettered in English by Glossarion" width="800" height="1020" loading="lazy" decoding="async">
+              <span class="handle"><span class="knob" aria-hidden="true">⟷</span></span>
+              <span class="tag l">한국어</span><span class="tag r">English</span>
+              <input type="range" min="0" max="100" value="50" aria-label="Drag to compare the Korean and English panel">
+            </div>
+            <figcaption>Strip 3: Illya and Tsubakieh introduce themselves. Drag to compare.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== HOW IT WORKS ========== -->
+    <section class="section-alt" id="how">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker">How it works</span>
+          <h2>From raw chapters to a finished book in four steps.</h2>
+          <p>Glossarion runs on your computer or phone. Your files stay with you, and text only goes to the AI you pick.</p>
+        </div>
+        <div class="steps">
+          <div class="step"><span class="num">01</span><h3>Drop in a file</h3><p>EPUB, TXT, PDF, Markdown, subtitles, images, CBZ manga, SDLXLIFF, even RPG Maker games.</p></div>
+          <div class="step"><span class="num">02</span><h3>Pick any model</h3><p>Your API key, a ChatGPT / Grok / Claude / Gemini login, Ollama on your PC or a model on your phone.</p></div>
+          <div class="step"><span class="num">03</span><h3>Lock names &amp; terms</h3><p>An automatic glossary keeps names, genders and terms consistent from the first chapter to the last.</p></div>
+          <div class="step"><span class="num">04</span><h3>Read, check, export</h3><p>Get a rebuilt EPUB or PDF, read it in the built-in library and let the QA scanner catch mistakes.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== FEATURES ========== -->
+    <section id="features">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker">Features</span>
+          <h2>Everything paid AI translation sites offer. Free.</h2>
+          <p>Glossarion is a free, open-source alternative to subscription-based AI translation services: bring your own API key or local model, with no subscription and no markup on your usage.</p>
+        </div>
+
+        <!-- Novel -->
+        <div class="feature">
+          <div class="feature-copy">
+            <span class="feature-tag">📖 Novel translation</span>
+            <h3>Whole books, chapter after chapter, with context.</h3>
+            <p>Load an EPUB, TXT or PDF and translate it end to end. Glossarion carries recent chapters (or a rolling summary) into every request, so tone and story stay coherent, and splits long chapters into chunks automatically.</p>
+            <ul class="ticks">
+              <li>Parallel chapters, automatic retries and key failover</li>
+              <li>Stop any time and resume exactly where you left off</li>
+              <li>Prompt profiles for Korean, Japanese and Chinese — edit them or write your own</li>
+              <li>Rebuilt EPUB keeps images, cover and structure; titles and metadata are translated too</li>
+            </ul>
+            <p class="platform-line">Windows · macOS · Linux · Android · iOS</p>
+          </div>
+          <div class="with-phone"><figure class="shot"><a href="assets/site/shots/main-window.webp" target="_blank" rel="noopener"><img src="assets/site/shots/main-window.webp" alt="Glossarion main window translating a Korean EPUB with a NanoGPT model" width="1600" height="1119" loading="lazy" decoding="async"></a><figcaption>The main window during a real run: Korean profile, Balanced glossary, live log.</figcaption></figure><figure class="phone"><img src="assets/site/shots/m-job.webp" alt="Glossarion on Android translating a book in the background" width="540" height="960" loading="lazy" decoding="async"></figure></div>
+        </div>
+
+        <!-- Manga -->
+        <div class="feature flip" id="manga">
+          <div class="feature-copy">
+            <span class="feature-tag">🎌 Manga &amp; webtoon translation</span>
+            <h3>Clean, typeset manga and webtoon pages.</h3>
+            <p>Glossarion finds every speech bubble, reads the text, removes it from the art and letters the translation back in. The AI sees the whole page, so expressions and context shape the wording. Tall webtoon strips work the same way.</p>
+            <ul class="ticks">
+              <li>Bubble detection with RT-DETR and YOLO models</li>
+              <li>OCR from your vision model, Google, Azure, RapidOCR, manga-ocr and more</li>
+              <li>Text removal with local models (LaMa, AOT, anime) or an image-edit model such as Gemini Nano Banana</li>
+              <li>A page editor: draw a box around anything detection missed, like a sound effect, and translate it too</li>
+              <li>Fonts, colours, outlines, webtoon mode and CBZ output</li>
+            </ul>
+            <p class="platform-line">Desktop NoCuda build · Android · iOS (ONNX and cloud engines)</p>
+          </div>
+          <div>
+            <div class="compare-tabs" role="tablist" aria-label="Example">
+              <button type="button" role="tab" aria-selected="true" data-compare-tab="manga">Manga page</button>
+              <button type="button" role="tab" aria-selected="false" data-compare-tab="webtoon">Webtoon strip</button>
+              <button type="button" role="tab" aria-selected="false" data-compare-tab="webtoon2">Webtoon strip 2</button>
+            </div>
+            <figure class="compare" data-compare data-compare-panel="manga">
+              <div class="compare-box">
+                <img class="before" src="assets/site/shots/manga-before.webp" alt="Original Japanese manga page with speech bubbles and a sound effect" width="900" height="1276" loading="lazy" decoding="async">
+                <img class="after" src="assets/site/shots/manga-after.webp" alt="The same page translated and lettered in English by Glossarion" width="900" height="1276" loading="lazy" decoding="async">
+                <span class="handle"><span class="knob" aria-hidden="true">⟷</span></span>
+                <span class="tag l">Original</span><span class="tag r">Translated</span>
+                <input type="range" min="0" max="100" value="50" aria-label="Drag to compare the original and translated manga page">
+              </div>
+              <div class="compare-steps" style="grid-template-columns:1fr 1fr" role="group" aria-label="Compare the translated page with">
+                <button type="button" data-left="assets/site/shots/manga-before.webp" data-label="Original" aria-pressed="true">Original ⟷ Translated</button>
+                <button type="button" data-left="assets/site/shots/manga-cleaned.webp" data-label="Text removed">Text removed ⟷ Translated</button>
+              </div>
+              <figcaption>Japanese → English. The “ドキッ” sound effect was missed by detection, so it was boxed by hand in the editor and translated with the rest.</figcaption>
+            </figure>
+            <figure class="compare compare-tall" data-compare data-compare-panel="webtoon" hidden>
+              <div class="compare-scroll">
+                <div class="compare-box">
+                <img class="before" src="assets/site/shots/webtoon-before.webp" alt="Original Korean webtoon strip with five panels" width="600" height="3615" loading="lazy" decoding="async">
+                <img class="after" src="assets/site/shots/webtoon-after.webp" alt="The same webtoon strip translated and lettered in English by Glossarion" width="600" height="3615" loading="lazy" decoding="async">
+                <span class="handle"><span class="knob" aria-hidden="true">⟷</span></span>
+                <span class="tag l">Original</span><span class="tag r">Translated</span>
+                <input type="range" min="0" max="100" value="50" aria-label="Drag to compare the original and translated webtoon">
+              </div>
+              </div>
+              <div class="compare-steps" style="grid-template-columns:1fr 1fr" role="group" aria-label="Compare the translated strip with">
+                <button type="button" data-left="assets/site/shots/webtoon-before.webp" data-label="Original" aria-pressed="true">Original ⟷ Translated</button>
+                <button type="button" data-left="assets/site/shots/webtoon-cleaned.webp" data-label="Text removed">Text removed ⟷ Translated</button>
+              </div>
+              <figcaption>Korean → English, narration boxes included; scroll inside the strip. The “두근!” sound effect was boxed by hand in the editor, and the first narration box uses a 26 px maximum font size.</figcaption>
+            </figure>
+            <figure class="compare compare-tall" data-compare data-compare-panel="webtoon2" hidden>
+              <div class="compare-scroll">
+                <div class="compare-box">
+                <img class="before" src="assets/site/shots/webtoon2-before.webp" alt="Original Chinese webtoon strip with six panels of Halgakos" width="600" height="4515" loading="lazy" decoding="async">
+                <img class="after" src="assets/site/shots/webtoon2-after.webp" alt="The same webtoon strip translated and lettered in English by Glossarion" width="600" height="4515" loading="lazy" decoding="async">
+                <span class="handle"><span class="knob" aria-hidden="true">⟷</span></span>
+                <span class="tag l">Original</span><span class="tag r">Translated</span>
+                <input type="range" min="0" max="100" value="50" aria-label="Drag to compare the original and translated second webtoon">
+              </div>
+              </div>
+              <div class="compare-steps" style="grid-template-columns:1fr 1fr" role="group" aria-label="Compare the translated strip with">
+                <button type="button" data-left="assets/site/shots/webtoon2-before.webp" data-label="Original" aria-pressed="true">Original ⟷ Translated</button>
+                <button type="button" data-left="assets/site/shots/webtoon2-cleaned.webp" data-label="Text removed">Text removed ⟷ Translated</button>
+              </div>
+              <figcaption>Chinese → English; scroll inside the strip. No font sizes were set by hand: the automatic sizing keeps every line inside its bubble or narration box, and the “哼！” sound effect over the speed lines is lettered as free text.</figcaption>
+            </figure>
+            <p class="phone-note" style="text-align:left;margin-top:10px">Real runs of the Manga Translator on test pages. The original text was removed by Gemini Nano Banana 2.1 (an image-edit model), with the mask limited to each text box, so the artwork around the text is left untouched.</p>
+          </div>
+        </div>
+        <div class="gallery gallery-2" style="margin:8px 0 24px">
+          <figure class="shot"><a href="assets/site/shots/manga-manual-box.webp" target="_blank" rel="noopener"><img src="assets/site/shots/manga-manual-box.webp" alt="Manga editor with detected bubbles and a hand-drawn box over a sound effect" width="1600" height="842" loading="lazy" decoding="async"></a><figcaption>1 · Detect, then box anything missed (here the sound effect)</figcaption></figure>
+          <figure class="shot"><a href="assets/site/shots/manga-context-menu.webp" target="_blank" rel="noopener"><img src="assets/site/shots/manga-context-menu.webp" alt="Region menu with Mark as Free Text, OCR This Text and Clean This Rectangle" width="1100" height="690" loading="lazy" decoding="async"></a><figcaption>2 · Mark it as free text and OCR just that box</figcaption></figure>
+          <figure class="shot"><a href="assets/site/shots/image-keys.webp" target="_blank" rel="noopener"><img src="assets/site/shots/image-keys.webp" alt="Image Gen and Edit key pool with an image-edit model" width="1300" height="820" loading="lazy" decoding="async"></a><figcaption>3 · Pick the image-edit model that erases the text inside the masked areas</figcaption></figure>
+          <figure class="shot"><a href="assets/site/shots/manga-window.webp" target="_blank" rel="noopener"><img src="assets/site/shots/manga-window.webp" alt="Manga Translator showing the translated page with the sound effect lettered" width="1600" height="842" loading="lazy" decoding="async"></a><figcaption>4 · Translate: cleaned, translated and lettered</figcaption></figure>
+        </div>
+
+        <!-- Glossary -->
+        <div class="feature">
+          <div class="feature-copy">
+            <span class="feature-tag">📓 Glossary generation</span>
+            <h3>Names, genders and terms that never drift.</h3>
+            <p>Glossarion builds a glossary from your book before or during translation and sends only the terms each chapter needs. Characters keep one spelling and the right pronouns, and techniques and places keep one name.</p>
+            <ul class="ticks">
+              <li>Automatic extraction with eight modes, from minimal to full</li>
+              <li>Glossary Manager: filter, find &amp; replace, undo, de-duplicate, resolve gender conflicts</li>
+              <li>A unified glossary per language pair, auto-matched to each of your books</li>
+              <li>Optional <strong>NER</strong> name check flags and fixes misspelled names in the output</li>
+              <li>Build a glossary from a raw book and an existing translation of it</li>
+            </ul>
+            <p class="platform-line">Windows · macOS · Linux · Android · iOS · NER in the NoCuda build and on mobile</p>
+          </div>
+          <div class="shot-stack"><figure class="shot"><a href="assets/site/shots/glossary-editor.webp" target="_blank" rel="noopener"><img src="assets/site/shots/glossary-editor.webp" alt="Glossary Editor listing characters, terms and locations with gender" width="1600" height="576" loading="lazy" decoding="async"></a><figcaption>The Glossary Editor with the glossary Glossarion extracted from a Korean demo novel.</figcaption></figure><figure class="shot"><a href="assets/site/shots/glossary-modes.webp" target="_blank" rel="noopener"><img src="assets/site/shots/glossary-modes.webp" alt="Glossary mode picker: Off, Fuzzy, Manual, No glossary, Minimal, Balanced, Full, Single pass" width="1200" height="1044" loading="lazy" decoding="async"></a><figcaption>Eight glossary modes, from no glossary to full per-chapter extraction.</figcaption></figure></div>
+        </div>
+
+        <!-- Reader -->
+        <div class="feature flip">
+          <div class="feature-copy">
+            <span class="feature-tag">📚 Library reader</span>
+            <h3>A library and a reader built in.</h3>
+            <p>Your translated books land on a cover shelf with In Progress and Completed tabs. Open one to read it with your own theme and font, flip between the raw and translated text, or translate the next chapter right inside the reader and watch it stream in.</p>
+            <ul class="ticks">
+              <li>Six reading themes, font, size, spacing and four page layouts</li>
+              <li>Search the whole book, jump through the table of contents</li>
+              <li>Mobile adds a bilingual view, bookmarks, saved position and "Add to glossary" on any selection</li>
+            </ul>
+            <p class="platform-line">Windows · macOS · Linux (standard build) · Android · iOS</p>
+          </div>
+          <div class="shot-stack"><figure class="shot"><a href="assets/site/shots/library.webp" target="_blank" rel="noopener"><img src="assets/site/shots/library.webp" alt="Glossarion Library with three translated books" width="1400" height="900" loading="lazy" decoding="async"></a><figcaption>The Library's Completed tab.</figcaption></figure><div class="with-phone"><figure class="shot"><a href="assets/site/shots/reader.webp" target="_blank" rel="noopener"><img src="assets/site/shots/reader.webp" alt="Built-in reader showing a translated chapter" width="1400" height="693" loading="lazy" decoding="async"></a><figcaption>The reader, with TOC, raw/translated switch, themes and layouts.</figcaption></figure><figure class="phone"><img src="assets/site/shots/m-reader.webp" alt="Reader on Android" width="540" height="960" loading="lazy" decoding="async"></figure></div></div>
+        </div>
+
+        <!-- Keys / instances -->
+        <div class="feature">
+          <div class="feature-copy">
+            <span class="feature-tag">🔑 Multiple API keys &amp; instances</span>
+            <h3>Many keys, many books, all at once.</h3>
+            <p>Add as many keys as you like and Glossarion rotates through them, cools down any key that hits a rate limit and fails over on errors. Give keys an instance number and several books translate side by side, each with its own keys, log and progress.</p>
+            <ul class="ticks">
+              <li>Separate pools for translation, fallback, glossary, QA, image editing and more</li>
+              <li>A per-key endpoint, model, parameters and schedule</li>
+              <li>A fallback pool retries refused content on another model</li>
+              <li>Keys are encrypted on your device</li>
+            </ul>
+            <p class="platform-line">Windows · macOS · Linux · Android · iOS</p>
+          </div>
+          <figure class="shot"><a href="assets/site/shots/key-manager.webp" target="_blank" rel="noopener"><img src="assets/site/shots/key-manager.webp" alt="Multi API Key Manager with keys assigned to instances 1, 2 and 3" width="1300" height="1115" loading="lazy" decoding="async"></a><figcaption>Multi API Key Manager: rotation, pools, and an Instance column for parallel books (demo keys).</figcaption></figure>
+        </div>
+
+        <!-- Local LLMs -->
+        <div class="feature flip">
+          <div class="feature-copy">
+            <span class="feature-tag">🦙 Local LLMs</span>
+            <h3>Run it all offline, on your own hardware.</h3>
+            <p>Type <code>ollamapull/qwen3.5:9b</code> and Glossarion installs Ollama, downloads the model and starts translating — no setup and no bill. Already running Ollama or LM Studio? Use <code>ollama/</code> or <code>lmstudio/</code>, or point any prefix at your own OpenAI-compatible server.</p>
+            <ul class="ticks">
+              <li>On Android and iOS, GGUF models run <strong>on the phone itself</strong> through llama.cpp</li>
+              <li>Ready-made Qwen3.5 presets from 0.8B to 9B, plus Llama, Gemma and LFM2</li>
+              <li>The phone app can also use Ollama or LM Studio running on your PC</li>
+              <li>Nothing leaves your device</li>
+            </ul>
+            <p class="platform-line">Desktop: Ollama, LM Studio, any local server · Mobile: on-device llama.cpp</p>
+          </div>
+          <div class="with-phone"><figure class="shot"><a href="assets/site/shots/ollama.webp" target="_blank" rel="noopener"><img src="assets/site/shots/ollama.webp" alt="Ollama settings for the qwen3.5:9b local model" width="1100" height="1042" loading="lazy" decoding="async"></a><figcaption>Managed Ollama: Glossarion installs, starts and updates it.</figcaption></figure><figure class="phone"><img src="assets/site/shots/m-ondevice.webp" alt="On-device model presets on Android" width="540" height="960" loading="lazy" decoding="async"></figure></div>
+        </div>
+
+        <!-- Vision -->
+        <div class="feature">
+          <div class="feature-copy">
+            <span class="feature-tag">👁️ Vision &amp; image editing</span>
+            <h3>Send images, get text — or get new images back.</h3>
+            <p>Every job has an output mode. <strong>Vision</strong> reads text out of images, scans and image-only EPUBs, then translates it. <strong>Image</strong> mode sends your pictures to an image-editing or image-generation model; video and audio modes are there too.</p>
+            <ul class="ticks">
+              <li>Translate the illustrations inside a web novel EPUB</li>
+              <li>Image editing through models like <code>nan/gpt-image-2</code> or any OpenAI-compatible edit endpoint</li>
+              <li>Text-to-speech of a finished translation</li>
+              <li>Results show inline in the chat on desktop and mobile</li>
+            </ul>
+            <p class="platform-line">Windows · macOS · Linux · Android · iOS</p>
+          </div>
+          <figure class="shot"><a href="assets/site/shots/chat.webp" target="_blank" rel="noopener"><img src="assets/site/shots/chat.webp" alt="Direct Text chat translating a Japanese line and reading a manga page with a vision model" width="1100" height="1138" loading="lazy" decoding="async"></a><figcaption>Direct Text: a plain text translation, then Vision mode reading the manga page.</figcaption></figure>
+        </div>
+
+        <!-- Review -->
+        <div class="feature flip">
+          <div class="feature-copy">
+            <span class="feature-tag">⭐ Review generator</span>
+            <h3>Know if a book is worth it before you translate 500 chapters.</h3>
+            <p>Point the review generator at an EPUB and get a review in your language: summary, characters, themes, writing style, strengths and weaknesses, an originality score per category and an overall rating.</p>
+            <ul class="ticks">
+              <li>Spoiler-free by default, or spoiler mode that reads the ending</li>
+              <li>Full-review mode covers very long books chunk by chunk</li>
+              <li>Reviewed books get a 📝 badge in your library</li>
+            </ul>
+            <p class="platform-line">Windows · macOS · Linux · Android · iOS</p>
+          </div>
+          <figure class="shot"><a href="assets/site/shots/review.webp" target="_blank" rel="noopener"><img src="assets/site/shots/review.webp" alt="Review generator output with an originality score table and overall assessment" width="1400" height="945" loading="lazy" decoding="async"></a><figcaption>A generated review of the Korean demo novel, honest scores included.</figcaption></figure>
+        </div>
+
+        <!-- QA -->
+        <div class="feature">
+          <div class="feature-copy">
+            <span class="feature-tag">🛡️ QA scanner</span>
+            <h3>Catch the mistakes before your readers do.</h3>
+            <p>After a run, the QA scanner reads every translated chapter and flags what went wrong, then lets you fix chapters one by one or send them back for retranslation.</p>
+            <ul class="ticks">
+              <li>Duplicate or skipped chapters, including AI Hunter similarity checks</li>
+              <li>Untranslated foreign text, AI "thinking" leftovers and truncated replies</li>
+              <li>Broken HTML, missing images, word-count ratio and glossary drift</li>
+              <li>Runs automatically after translation if you want</li>
+            </ul>
+            <p class="platform-line">Windows · macOS · Linux · Android · iOS</p>
+          </div>
+          <div class="shot-stack"><figure class="shot"><a href="assets/site/shots/qa-report.webp" target="_blank" rel="noopener"><img src="assets/site/shots/qa-report.webp" alt="QA scan report listing a duplicate chapter, leftover Korean text and an AI preamble" width="1500" height="862" loading="lazy" decoding="async"></a><figcaption>QA report for a test folder with three planted mistakes: all three were caught.</figcaption></figure><figure class="shot"><a href="assets/site/shots/qa-modes.webp" target="_blank" rel="noopener"><img src="assets/site/shots/qa-modes.webp" alt="QA scanner detection modes: AI Hunter, Aggressive, Quick Scan, Custom" width="1400" height="696" loading="lazy" decoding="async"></a><figcaption>Pick how hard the scanner looks for duplicates.</figcaption></figure></div>
+        </div>
+
+        <!-- SDLXLIFF -->
+        <div class="feature flip">
+          <div class="feature-copy">
+            <span class="feature-tag">🗂️ SDLXLIFF editor</span>
+            <h3>Professional CAT files, translated and reviewed.</h3>
+            <p>Translate <code>.sdlxliff</code> files from Trados-style workflows and review them segment by segment: source and target side by side, a notepad view, machine-translation previews and flags for inaccurate segments. Glossarion can also write SDLXLIFF copies of any translated book.</p>
+            <ul class="ticks">
+              <li>Aligned source/target rows with inline editing</li>
+              <li>Compare with Google, DeepL, Bing, Yandex or Argos and insert a suggestion</li>
+              <li>Score segments and flag the ones below your threshold</li>
+            </ul>
+            <p class="platform-line">Windows · macOS · Linux (standard build) · Android · iOS</p>
+          </div>
+          <figure class="shot"><a href="assets/site/shots/sdlxliff.webp" target="_blank" rel="noopener"><img src="assets/site/shots/sdlxliff.webp" alt="SDLXLIFF source to output reviewer with machine translation previews" width="1600" height="940" loading="lazy" decoding="async"></a><figcaption>The SDLXLIFF reviewer: source, MT preview and the translation, row by row.</figcaption></figure>
+        </div>
+
+        <!-- more desktop screens -->
+        <div class="section-head" style="margin-top:56px">
+          <h2 style="font-size:clamp(1.5rem,3.4vw,2rem)">More of the desktop app.</h2>
+          <p>Every screenshot on this page is the real app, run on demo books written for this site. Click any image to see it full size.</p>
+        </div>
+        <div class="gallery">
+          <figure class="shot"><a href="assets/site/shots/webtoon-window.webp" target="_blank" rel="noopener"><img src="assets/site/shots/webtoon-window.webp" alt="Manga Translator with a webtoon strip and six translated regions" width="1600" height="657" loading="lazy" decoding="async"></a><figcaption>Webtoon mode in the Manga Translator</figcaption></figure>
+          <figure class="shot"><a href="assets/site/shots/providers.webp" target="_blank" rel="noopener"><img src="assets/site/shots/providers.webp" alt="Model provider prefixes from the welcome guide" width="1200" height="1213" loading="lazy" decoding="async"></a><figcaption>Provider prefixes in the welcome guide</figcaption></figure>
+          <figure class="shot"><a href="assets/site/shots/progress-manager.webp" target="_blank" rel="noopener"><img src="assets/site/shots/progress-manager.webp" alt="Progress Manager listing chapters and their status" width="1400" height="730" loading="lazy" decoding="async"></a><figcaption>Progress Manager: retranslate only what you pick</figcaption></figure>
+          <figure class="shot"><a href="assets/site/shots/reader-raw.webp" target="_blank" rel="noopener"><img src="assets/site/shots/reader-raw.webp" alt="Reader showing the raw Korean chapter with a Translate button" width="1400" height="693" loading="lazy" decoding="async"></a><figcaption>Raw view with in-reader Translate</figcaption></figure>
+          <figure class="shot"><a href="assets/site/shots/book-page.webp" target="_blank" rel="noopener"><img src="assets/site/shots/book-page.webp" alt="Book page with cover, metadata and chapter list" width="1500" height="629" loading="lazy" decoding="async"></a><figcaption>Book page with chapters and metadata</figcaption></figure>
+          <figure class="shot"><a href="assets/site/shots/review-full.webp" target="_blank" rel="noopener"><img src="assets/site/shots/review-full.webp" alt="Review generator with prompt profile and summary" width="1200" height="1192" loading="lazy" decoding="async"></a><figcaption>Review generator with editable prompt</figcaption></figure>
+        </div>
+
+        <!-- compact grid -->
+        <div class="section-head" style="margin-top:56px">
+          <h2 style="font-size:clamp(1.5rem,3.4vw,2rem)">And a lot more.</h2>
+        </div>
+        <div class="grid-cards">
+          <div class="card"><h3><span class="ico">💬</span>Chat translator</h3><p>A chat-style translator with saved chats, per-chat settings and glossary. Attach a file and the full pipeline runs behind it.</p></div>
+          <div class="card"><h3><span class="ico">🎬</span>Subtitles, videos &amp; lyrics</h3><p>SRT, ASS, SSA, VTT, SBV and LRC with their timing and styling. A video is transcribed if it has none, and gets the translation as a new track.</p></div>
+          <div class="card"><h3><span class="ico">🎮</span>RPG Maker games</h3><p>Pulls dialogue and choices out of RPG Maker MV/MZ games, translates them and writes them back, with backups.</p></div>
+          <div class="card"><h3><span class="ico">✨</span>Refinement &amp; retranslation</h3><p>A second polishing pass over finished chapters, and a progress manager to redo only the chapters you choose.</p></div>
+          <div class="card"><h3><span class="ico">📦</span>EPUB &amp; PDF output</h3><p>Rebuild a clean EPUB with translated titles, table of contents and metadata, or export PDF, Markdown and TXT.</p></div>
+          <div class="card"><h3><span class="ico">💸</span>Batch API at half price</h3><p>Send whole books through the OpenAI, Anthropic, Gemini, Mistral or Groq batch APIs for about 50% off.</p></div>
+          <div class="card"><h3><span class="ico">🧠</span>AI Hunter &amp; script ban</h3><p>Detects chapters that come back as copies of earlier ones, and keeps stray foreign scripts out of your output.</p></div>
+          <div class="card"><h3><span class="ico">🌐</span>64 target languages</h3><p>Translate into English, Spanish, Vietnamese, Indonesian and many more — the list is yours to extend.</p></div>
+          <div class="card"><h3><span class="ico">🔐</span>Subscription logins</h3><p>Already pay for ChatGPT, Claude, Gemini or Grok? Sign in and translate with your plan instead of an API key.</p></div>
+          <div class="card"><h3><span class="ico">📱</span>Background jobs on Android</h3><p>Long translations keep running with the screen off, with a notification to stop a job or accept a new glossary. (iOS pauses jobs shortly after you leave the app.)</p></div>
+          <div class="card"><h3><span class="ico">💾</span>Safe by default</h3><p>Encrypted keys, automatic config backups and an update checker that verifies every download.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== MOBILE ========== -->
+    <section class="section-alt" id="mobile">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker">Android &amp; iOS</span>
+          <h2>The same Glossarion, in your pocket.</h2>
+          <p>The phone app is chat-first: paste text or attach a book, check the plan, and let it run. It shares the desktop app's translation engine, so glossaries, QA, the reader, manga and the review generator come along — and it can run small models on the phone itself.</p>
+        </div>
+        <div class="phones">
+          <figure>
+            <div class="phone"><img src="assets/site/shots/m-welcome.webp" alt="Mobile welcome screen with sign-in options and on-phone models" width="540" height="960" loading="lazy" decoding="async"></div>
+            <figcaption><b>Get started your way</b>Sign in, use a key, or run on the phone</figcaption>
+          </figure>
+          <figure>
+            <div class="phone"><img src="assets/site/shots/m-chat.webp" alt="Mobile chat home" width="540" height="960" loading="lazy" decoding="async"></div>
+            <figcaption><b>Chat-first</b>Paste text or attach a book</figcaption>
+          </figure>
+          <figure>
+            <div class="phone"><img src="assets/site/shots/m-plan.webp" alt="Plan card before translating a book" width="540" height="960" loading="lazy" decoding="async"></div>
+            <figcaption><b>Plan, then start</b>Chapters, model, glossary, output</figcaption>
+          </figure>
+          <figure>
+            <div class="phone"><img src="assets/site/shots/m-job.webp" alt="A translation job running in the chat" width="540" height="960" loading="lazy" decoding="async"></div>
+            <figcaption><b>Jobs keep going</b>With a progress notification on Android</figcaption>
+          </figure>
+          <figure>
+            <div class="phone"><img src="assets/site/shots/m-library.webp" alt="Mobile library with three translated books" width="540" height="960" loading="lazy" decoding="async"></div>
+            <figcaption><b>Library</b>Your books, synced folders, imports</figcaption>
+          </figure>
+          <figure>
+            <div class="phone"><img src="assets/site/shots/m-reader.webp" alt="Mobile reader showing a translated chapter" width="540" height="960" loading="lazy" decoding="async"></div>
+            <figcaption><b>Reader</b>Bilingual view, bookmarks, translate in place</figcaption>
+          </figure>
+          <figure>
+            <div class="phone"><img src="assets/site/shots/m-glossary.webp" alt="Mobile glossary editor" width="540" height="960" loading="lazy" decoding="async"></div>
+            <figcaption><b>Glossary editor</b>The same glossaries as desktop</figcaption>
+          </figure>
+          <figure>
+            <div class="phone"><img src="assets/site/shots/m-ondevice.webp" alt="On-device model presets that fit the phone" width="540" height="960" loading="lazy" decoding="async"></div>
+            <figcaption><b>On-device models</b>Qwen3.5, Llama, Gemma, LFM2</figcaption>
+          </figure>
+          <figure>
+            <div class="phone"><img src="assets/site/shots/m-tools.webp" alt="Mobile tools list" width="540" height="960" loading="lazy" decoding="async"></div>
+            <figcaption><b>Tools</b>QA, review, RPG Maker, SDLXLIFF, manga…</figcaption>
+          </figure>
+        </div>
+        <p class="phone-note">Screens from the Android app. iOS builds are the same app; iOS pauses translations about 30 seconds after you leave it, so keep it open for long books.</p>
+      </div>
+    </section>
+
+    <!-- ========== FREE ========== -->
+    <section class="section-alt" id="free">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker">Pricing</span>
+          <h2>There is no pricing. Glossarion is free.</h2>
+          <p>No plans, no credits, no word caps, no paywall on features. Glossarion never stands between you and the AI — you choose the model and, if it costs anything, you pay the provider directly at their price.</p>
+        </div>
+        <div class="free-grid">
+          <div class="free-card highlight">
+            <span class="kicker">Local</span>
+            <div class="price">$0 <small>forever</small></div>
+            <p>Run a model on your own PC or phone. <code>ollamapull/qwen3.5:9b</code> on desktop, an on-device Qwen3.5 preset on mobile. Fully private, works offline.</p>
+          </div>
+          <div class="free-card">
+            <span class="kicker">Free tiers</span>
+            <div class="price">$0 <small>within limits</small></div>
+            <p>Free Google AI Studio key with Gemini Flash Lite (about 500 requests a day), OpenRouter <code>:free</code> models, the free Grok tier, Google Translate and more.</p>
+          </div>
+          <div class="free-card">
+            <span class="kicker">Your own key</span>
+            <div class="price">Provider <small>price</small></div>
+            <p>Use GPT, Claude, Gemini, DeepSeek, Grok, Qwen, Kimi, GLM and 40+ providers at cost — or a subscription you already pay for. No subscription to use your own key and no markup, so every token you pay for goes into your translation.</p>
+          </div>
+        </div>
+        <p class="release-line">Want to help keep it free? <a href="help/donate/">Support the project on Ko-fi</a>.</p>
+      </div>
+    </section>
+
+    <!-- ========== PROVIDERS ========== -->
+    <section id="providers">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker">Models</span>
+          <h2>Works with the AI you already use.</h2>
+          <p>Type a model name with its prefix and Glossarion routes it. Online model lists are polled for you.</p>
+        </div>
+        <div class="providers">
+          <span class="hl">OpenAI</span><span class="hl">Google Gemini</span><span class="hl">Anthropic Claude</span><span class="hl">DeepSeek</span><span class="hl">xAI Grok</span><span>Mistral</span><span>Cohere</span><span>OpenRouter</span><span>Vertex AI</span><span>Groq</span><span>NVIDIA</span><span>Chutes</span><span>NanoGPT</span><span>ElectronHub</span><span>OpenCode</span><span>Poe</span><span>SambaNova</span><span>Fireworks</span><span>Together AI</span><span>Perplexity</span><span>Zhipu GLM</span><span>Moonshot Kimi</span><span>Qwen</span><span>Yi</span><span>AI21</span><span>DeepL</span><span>Google Translate</span><span class="hl">Ollama</span><span class="hl">LM Studio</span><span class="hl">llama.cpp on-device</span><span>Any OpenAI-compatible endpoint</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== DOWNLOAD ========== -->
+    <section class="section-alt" id="download">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker">Download</span>
+          <h2>One app, every device.</h2>
+          <p>All builds are published on GitHub — no store, no sign-up. Not sure which file? Read <a href="help/#which-download">Which download do I need?</a></p>
+        </div>
+        <div class="platforms">
+          <div class="platform" id="download-windows">
+            <div class="os"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5 10.5 4.4v7.1H3zm8.5-1.2L21 3v8.5h-9.5zM3 12.5h7.5v7.1L3 18.5zm8.5 0H21V21l-9.5-1.3z"/></svg>Windows</div>
+            <p>Windows 10 and 11. A single .exe, nothing to install.</p>
+            <div class="files">
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="^(L_)?Glossarion\.v[\d.]+\.exe$">Standard ⭐<span>.exe</span></a>
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="^N_Glossarion_NoCuda\.v[\d.]+\.exe$">With manga<span>.exe</span></a>
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="_Lite\.v[\d.]+\.exe$">Lite<span>.exe</span></a>
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="TurboLite\.v[\d.]+\.exe$">TurboLite<span>.exe</span></a>
+            </div>
+          </div>
+          <div class="platform" id="download-macos">
+            <div class="os"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2 19h20"/></svg>macOS</div>
+            <p>Apple Silicon and Intel Macs, as a .dmg.</p>
+            <div class="files">
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="_Lite_v[\d.]+_MAC\.dmg$">Apple Silicon<span>.dmg</span></a>
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="NoCuda_v[\d.]+_MAC\.dmg$">Apple Silicon + manga<span>.dmg</span></a>
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="_Lite_v[\d.]+_MAC_Intel\.dmg$">Intel<span>.dmg</span></a>
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="NoCuda_v[\d.]+_MAC_Intel\.dmg$">Intel + manga<span>.dmg</span></a>
+            </div>
+          </div>
+          <div class="platform" id="download-linux">
+            <div class="os"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m5 0h5"/></svg>Linux</div>
+            <p>x86-64 desktop Linux. Unzip, <code>chmod +x</code>, run.</p>
+            <div class="files">
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="^Z_Glossarion_v[\d.]+_Linux\.zip$">Standard ⭐<span>.zip</span></a>
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="NoCuda_v[\d.]+_Linux\.zip$">With manga<span>.zip</span></a>
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="TurboLite_v[\d.]+_Linux\.zip$">TurboLite<span>.zip</span></a>
+            </div>
+          </div>
+          <div class="platform" id="download-android">
+            <div class="os"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.5 9.3 19 6.8a.4.4 0 0 0-.7-.4l-1.5 2.6A9 9 0 0 0 12 8a9 9 0 0 0-4.8 1L5.7 6.4a.4.4 0 1 0-.7.4l1.5 2.5A8 8 0 0 0 3 15.5h18a8 8 0 0 0-3.5-6.2ZM8 13a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm8 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"/></svg>Android</div>
+            <p>Phones and tablets. Install the APK directly.</p>
+            <div class="files">
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="_Android_arm64-v8a\.apk$">Phones (arm64) ⭐<span>.apk</span></a>
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="_Android_x86_64\.apk$">Emulators (x86_64)<span>.apk</span></a>
+            </div>
+          </div>
+          <div class="platform" id="download-ios">
+            <div class="os"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M11 18.5h2"/></svg>iOS &amp; iPadOS</div>
+            <p>Sideload with SideStore, AltStore or similar. <a href="help/#ios">How?</a></p>
+            <div class="files">
+              <a href="https://github.com/Shirochi-stack/Glossarion/releases/latest" data-asset="_iOS_unsigned\.ipa$">iPhone &amp; iPad<span>.ipa</span></a>
+            </div>
+          </div>
+        </div>
+        <p class="release-line"><span data-release-shown hidden>Latest release: <b data-release-tag></b> · <span data-release-date></span> · </span><a href="https://github.com/Shirochi-stack/Glossarion/releases">All releases &amp; notes</a> · <a href="help/#from-source">Run from source</a></p>
+      </div>
+    </section>
+
+    <!-- ========== FAQ ========== -->
+    <section id="faq">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="kicker">FAQ</span>
+          <h2>Questions people ask.</h2>
+        </div>
+        <div class="faq">
+          <details>
+            <summary>Is Glossarion really free?</summary>
+            <div><p>Yes. Glossarion is open source under the AGPL-3.0 license and every feature is in every free download. The only possible cost is the AI itself: if you use a paid API, you pay that provider directly. With a local model or a free tier, translating costs nothing.</p></div>
+          </details>
+          <details>
+            <summary>Do I need an API key?</summary>
+            <div><p>No. You can run a local model (<code>ollamapull/qwen3.5:9b</code> sets everything up for you), run a model on your phone, sign in with a ChatGPT, Claude, Gemini or Grok account, or use free tiers such as a Google AI Studio key or OpenRouter's free models. See <a href="help/#pick-a-model">Pick a model</a>.</p></div>
+          </details>
+          <details>
+            <summary>Which model gives the best translations?</summary>
+            <div><p>Large frontier models (Gemini Pro, Claude, GPT, DeepSeek, Kimi, GLM) give the most natural prose. For free, Gemini Flash Lite on a free key is a strong start, and Qwen3.5 9B is a good local model if your PC has the memory. You can switch models at any time.</p></div>
+          </details>
+          <details>
+            <summary>How does it keep names consistent?</summary>
+            <div><p>A glossary. Glossarion extracts characters, places and terms from the book (with gender, so pronouns stay right) and sends the relevant entries with each chapter. The optional NER name check then scans the output for misspelled names and fixes them.</p></div>
+          </details>
+          <details>
+            <summary>Is my data private?</summary>
+            <div><p>Glossarion runs on your own device and has no server of its own. Your text goes only to the AI provider you choose — or nowhere at all with a local model. API keys are encrypted at rest.</p></div>
+          </details>
+          <details>
+            <summary>What about mature content?</summary>
+            <div><p>Glossarion doesn't add its own filters or word limits; what a model will translate is up to its provider. If a model refuses a passage, a fallback key pool can retry it on a different model automatically. Local models have no provider policy at all.</p></div>
+          </details>
+          <details>
+            <summary>Why isn't it on the App Store or Google Play?</summary>
+            <div><p>Glossarion is a free community project, and every build is published on GitHub. On Android you install the APK directly; on iPhone and iPad you sideload the IPA with a tool like SideStore or AltStore. See the <a href="help/#android">install guide</a>.</p></div>
+          </details>
+        </div>
+        <p class="release-line"><a href="help/faq/">More questions →</a></p>
+      </div>
+    </section>
+
+    <!-- ========== CTA ========== -->
+    <section style="padding-top:0">
+      <div class="wrap">
+        <div class="cta">
+          <img src="assets/site/halgakos-chibi.webp" alt="" width="271" height="360" loading="lazy">
+          <h2>Start your first translation today.</h2>
+          <p>Download Glossarion, pick a model, and read the book you've been waiting for — in your language.</p>
+          <div class="row">
+            <a class="btn btn-primary" href="#download">Download free</a>
+            <a class="btn btn-ghost" href="https://discord.gg/n7WXRXn533">Join the Discord</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div>
+          <a class="brand" href="./"><img src="assets/site/halgakos-avatar.webp" alt="" width="34" height="34">Glossarion</a>
+          <p style="margin-top:10px;max-width:30em">A free, open-source AI translation suite for novels, manga, subtitles and games. Made for the translation community.</p>
+        </div>
+        <div>
+          <h4>Product</h4>
+          <ul>
+            <li><a href="#features">Features</a></li>
+            <li><a href="#download">Download</a></li>
+            <li><a href="https://github.com/Shirochi-stack/Glossarion/releases">Release notes</a></li>
+          </ul>
+        </div>
+        <div>
+          <h4>Help</h4>
+          <ul>
+            <li><a href="help/">Getting started</a></li>
+            <li><a href="help/guides/">Guides &amp; docs</a></li>
+            <li><a href="help/faq/">FAQ</a></li>
+            <li><a href="https://discord.gg/n7WXRXn533">Discord</a></li>
+          </ul>
+        </div>
+        <div>
+          <h4>Project</h4>
+          <ul>
+            <li><a href="https://github.com/Shirochi-stack/Glossarion">GitHub</a></li>
+            <li><a href="https://github.com/Shirochi-stack/Glossarion/issues">Report a bug</a></li>
+            <li><a href="help/donate/">Contribute &amp; donate</a></li>
+            <li><a href="help/privacy/">Privacy policy</a></li>
+            <li><a href="https://github.com/Shirochi-stack/Glossarion/blob/main/LICENSE">AGPL-3.0 license</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>© 2025–2026 Shirochi-stack · Glossarion is free software under the AGPL-3.0.</span>
+        <span>Made with 🌸 for the translation community</span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

@@ -226,6 +226,178 @@ EDITS = (
     # a page OpenCV may not decode is not decoded by Pillow either (tests/test_cv2_decode_gate.py)
     ("_render_with_manga_translator",
      "            pil_image = open_image(image_path)\n", "            pil_image = open_page_image(image_path)\n"),
+    # Owner-approved per-box text formatting (2026-11-06, the Format toolbar): the regions get their
+    # box's style from the page state before the render (_attach_region_styles; no styles: no-op),
+    # and the size each box was drawn with goes into the page state after it (owner request
+    # 2026-11-06: the size box shows the real auto size; _record_region_font_sizes)
+    ("_render_with_manga_translator",
+     "        rendered_bgr = translator_inst.render_translated_text(image_bgr, filtered_regions)\n",
+     "        _attach_region_styles(self, original_image_path or image_path, regions)\n"
+     # 2026-11-07 (owner report after PR 170): each region gets its box's detector class, so an
+     # editor re-render under a translate image edit prompt leaves the free text to the model's
+     # redraw as the batch run does (_attach_region_detector_metadata)
+     "        _attach_region_detector_metadata(self, original_image_path or image_path, regions)\n"
+     "        rendered_bgr = translator_inst.render_translated_text(image_bgr, filtered_regions)\n"),
+    # Overlay success and fitted sizes describe the new image only after it was written.
+    ("_render_with_manga_translator",
+     "        rendered_pil.save(output_path)\n",
+     "        rendered_pil.save(output_path)\n"
+     "        _record_region_font_sizes(self, original_image_path or image_path, regions, filtered_regions)\n"),
+    ("_update_single_text_overlay",
+     "                _render_with_manga_translator(self, base_image, regions, output_path=output_path, original_image_path=current_image, switch_tab=False)\n"
+     "                return True  # Success!\n",
+     "                return bool(_render_with_manga_translator(self, base_image, regions, output_path=output_path,\n"
+     "                                                         original_image_path=current_image, switch_tab=False))\n"),
+    ("save_positions_and_rerender",
+     "        _render_with_manga_translator(self, base_image, regions, output_path=output_path, original_image_path=current_image, switch_tab=False)\n",
+     "        return _render_with_manga_translator(self, base_image, regions, output_path=output_path,\n"
+     "                                            original_image_path=current_image, switch_tab=False)\n"),
+    # 2026-11-07 (owner: moving a text box re-rendered on an older cleaned page): the newest cleaned
+    # page of the page wins over a stale state / cached path (_newest_cleaned_image_candidate)
+    ("_resolve_cleaned_image_for_render",
+     "    try:\n"
+     "        current_base = os.path.splitext(os.path.basename(current_image))[0].replace('_cleaned', '')\n",
+     "    try:\n"
+     "        newest = _newest_cleaned_image_candidate(self, current_image)\n"
+     "        if newest:\n"
+     "            return newest\n"
+     "        current_base = os.path.splitext(os.path.basename(current_image))[0].replace('_cleaned', '')\n"),
+    # Owner-approved fix (2026-11-06, PR 129): Translate's fallback load of the endpoint-backed
+    # custom image edit runs in-process, as MangaTranslator's shared getter loads it; a worker
+    # process never received the Image Gen/Edit key model (tests/test_manga_image_edit_pool_load.py).
+    ("_load_inpainter_into_pool",
+     "    new_inpainter = LocalInpainter()\n",
+     "    # The endpoint-backed image edit runs in-process, as MangaTranslator's shared getter loads it:\n"
+     "    # a worker process never receives the Image Gen/Edit key model copied into config below.\n"
+     "    new_inpainter = LocalInpainter(enable_worker_process=not is_custom_image_edit)\n"),
+    # Owner request (2026-11-06, a first Translate after switching custom-image-edit -> lama_onnx
+    # rendered on the original page while LaMa ONNX downloaded): Translate's render waits for its
+    # concurrent inpainting with every local model, not 30 s (only a force stop ends the wait), and
+    # _run_inpainting_sync returns its pool checkout on the error / force-stop exits too, so a failed
+    # request no longer keeps Skip Inpainter locked (tests/test_manga_inpaint_wait.py).
+    ("_run_translate_background",
+     "        if inpaint_thread is not None:\n"
+     "            inpaint_wait_timeout = 30\n"
+     "            try:\n"
+     "                cfg = getattr(getattr(self, 'main_gui', None), 'config', {}) or {}\n"
+     "                if (\n"
+     "                    str(cfg.get('manga_inpaint_method', 'local') or '').lower() == 'local'\n"
+     "                    and str(cfg.get('manga_local_inpaint_model', '') or '').lower() == 'custom-image-edit'\n"
+     "                ):\n"
+     "                    inpaint_wait_timeout = None\n"
+     "            except Exception:\n"
+     "                pass\n"
+     "            if inpaint_wait_timeout is None:\n"
+     "                print(\"[TRANSLATE_CONCURRENT] Waiting for custom-image-edit inpainting before rendering\")\n"
+     "                inpaint_thread.join()\n"
+     "            else:\n"
+     "                inpaint_thread.join(timeout=inpaint_wait_timeout)\n"
+     "\n"
+     "        with inpaint_lock:\n"
+     "            cleaned_image_path = inpaint_result.get('cleaned_path')\n"
+     "            if not inpaint_result['completed']:\n"
+     "                print(f\"[TRANSLATE_CONCURRENT] Inpainting still running after translation, will use original image\")\n"
+     "                self._log(f\"⏱️ Inpainting still running, rendering on original image\", \"info\")\n",
+     "        # Every local model waits, not only the custom image edit: a first run downloads and\n"
+     "        # loads the model inside the inpainting thread, and a fixed 30 s wait rendered the page\n"
+     "        # on the original image. Only a force stop ends the wait early.\n"
+     "        if inpaint_thread is not None:\n"
+     "            _wait_for_concurrent_inpainting(\n"
+     "                self, inpaint_thread,\n"
+     "                lambda: _is_translation_cancelled(self) and os.environ.get('GRACEFUL_STOP') != '1')\n"
+     "\n"
+     "        with inpaint_lock:\n"
+     "            cleaned_image_path = inpaint_result.get('cleaned_path')\n"
+     "            if not inpaint_result['completed']:\n"
+     "                print(f\"[TRANSLATE_CONCURRENT] Stopped before inpainting finished, will use original image\")\n"
+     "                self._log(f\"⏹ Stopped before inpainting finished, rendering on original image\", \"warning\")\n"),
+    ("_run_inpainting_sync",
+     "    temp_translator = None  # Track temporary translator for pool cleanup\n",
+     "    temp_translator = None  # Track temporary translator for pool cleanup\n"
+     "    inpainter = None  # Checked out of the shared pool below; every exit returns it\n"),
+    ("_run_inpainting_sync",
+     "                print(f\"[INPAINT_SYNC] Force-cancelled before inpainting\")\n"
+     "                return None\n",
+     "                print(f\"[INPAINT_SYNC] Force-cancelled before inpainting\")\n"
+     "                _release_sync_inpainter(self, inpainter)\n"
+     "                return None\n"),
+    ("_run_inpainting_sync",
+     "        # Return inpainter to pool on error\n",
+     "        # Return inpainter to pool on error\n"
+     "        _release_sync_inpainter(self, inpainter)\n"),
+    ("_run_inpainting_sync",
+     "                logging.warning(f\"⚠️ Failed to return inpainter to pool: {e}\")\n"
+     "            \n"
+     "        else:\n",
+     "                logging.warning(f\"⚠️ Failed to return inpainter to pool: {e}\")\n"
+     "            inpainter = None  # Returned: a later error must not take back another thread's checkout of it\n"
+     "            \n"
+     "        else:\n"),
+    # Owner request (2026-11-07, image edit prompt profiles): a box the user drew (user_drawn) is cleaned /
+    # image-edited even when OCR reads no text in it, so a sound effect or sign the detector missed can be
+    # boxed for the Translate SFX prompts (tests/test_image_edit_prompt_profiles.py).
+    ("_regions_with_ocr_text",
+     "            isinstance(region, dict) and tuple(region.get('bbox') or ()) in valid_boxes\n"
+     "        ):\n",
+     "            isinstance(region, dict) and tuple(region.get('bbox') or ()) in valid_boxes\n"
+     "        ) and not _is_user_drawn_region(region):\n"),
+    ("_run_translate_background",
+     "                    regions.append(region_dict)\n"
+     "\n"
+     "                cleaned_image_path = _run_inpainting_sync(self, image_path, regions)\n",
+     "                    regions.append(region_dict)\n"
+     "                # The boxes the user drew are cleaned even when OCR read no text in them.\n"
+     "                regions.extend(_blank_user_drawn_regions(self, recognized_texts))\n"
+     "\n"
+     "                cleaned_image_path = _run_inpainting_sync(self, image_path, regions)\n"),
+    ("_run_inpainting_sync",
+     "            if isinstance(region, dict) and 'text' in region and not str(_manga_output_text(region['text'])).strip():\n",
+     "            if (isinstance(region, dict) and 'text' in region and not str(_manga_output_text(region['text'])).strip()\n"
+     "                    and not _is_user_drawn_region(region)):\n"),
+    # Live test (2026-11-07, S21 wanted poster): the leftover-text check read the art inside the user's blank
+    # box as text the image edit left and put the source back; those boxes go to the inpainter as
+    # _image_edit_unchecked_mask (LocalInpainter._without_unchecked_regions).
+    ("_run_inpainting_sync",
+     "            regions_to_inpaint.append((region_index, region))\n"
+     "        \n"
+     "        print(f\"[INPAINT_SYNC] Creating mask from {len(regions_to_inpaint)} regions",
+     "            regions_to_inpaint.append((region_index, region))\n"
+     "        \n"
+     "        # Boxes the user drew that OCR read no text in: cleaned, but not judged by the image edit's\n"
+     "        # leftover-text check (LocalInpainter._without_unchecked_regions).\n"
+     "        unchecked_mask = np.zeros_like(mask)\n"
+     "        print(f\"[INPAINT_SYNC] Creating mask from {len(regions_to_inpaint)} regions"),
+    ("_run_inpainting_sync",
+     "                cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)\n"
+     "\n"
+     "        if not np.any(mask):\n",
+     "                cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)\n"
+     "            if _is_user_drawn_region(region) and not (\n"
+     "                    isinstance(region, dict) and str(_manga_output_text(region.get('text'))).strip()):\n"
+     "                cv2.rectangle(unchecked_mask, (x1, y1), (x2, y2), 255, -1)\n"
+     "\n"
+     "        if not np.any(mask):\n"),
+    ("_run_inpainting_sync",
+     "                cleaned_image = inpainter.inpaint(\n",
+     "                inpainter._image_edit_unchecked_mask = unchecked_mask if np.any(unchecked_mask) else None\n"
+     "                cleaned_image = inpainter.inpaint(\n"),
+    ("_run_inpainting_sync",
+     "            finally:\n"
+     "                if is_custom_image_edit:\n"
+     "                    inpainter.set_log_callback(previous_inpainter_log_callback)\n",
+     "            finally:\n"
+     "                inpainter._image_edit_unchecked_mask = None\n"
+     "                if is_custom_image_edit:\n"
+     "                    inpainter.set_log_callback(previous_inpainter_log_callback)\n"),
+    # PR 170 round 2: a translate image edit prompt (Translate SFX) redraws the free text itself; it is left
+    # out of the mask as the batch run's create_text_mask does (_image_edit_redraws_free_text).
+    ("_run_inpainting_sync",
+     "        preserve_free_text = _preserve_free_text_inpaint_enabled(self)\n",
+     "        preserve_free_text = _preserve_free_text_inpaint_enabled(self)\n"
+     "        redraw_free_text = _image_edit_redraws_free_text(self)\n"),
+    ("_run_inpainting_sync",
+     "            if preserve_free_text and _is_free_text_region_metadata(region):\n",
+     "            if (preserve_free_text or redraw_free_text) and _is_free_text_region_metadata(region):\n"),
 )
 
 #: ImageRenderer functions that stayed on the desktop but carry a listed edit: (function, frozen
@@ -1438,6 +1610,7 @@ def test_rerender_image_matches_the_frozen_desktop(case, tmp_path):
     assert FONT_PATH.exists(), ("the fixed test font is missing: whitelist tests/fixtures/manga_editor/ "
                                 "in .gitignore so CI checks it out")
     results = {}
+    sizes = {}
     for side in SIDES:
         root = tmp_path / side
         host, page = _render_host(root)
@@ -1445,16 +1618,25 @@ def test_rerender_image_matches_the_frozen_desktop(case, tmp_path):
         assert output and os.path.isfile(output), (side, output, host.logs[-3:])
         rendered = cv2.imread(output)
         source = cv2.imread(page)
+        state = dict(host.image_state_manager.get_state(page))
+        # Owner request 2026-11-06: every render records the size each box was drawn with (the
+        # Format toolbar shows it while the box is on Auto); the frozen desktop has no such key
+        sizes[side] = state.pop('region_font_sizes', None)
         results[side] = (
             _normalize(output, [str(root)]),
             hashlib.sha256(rendered.tobytes()).hexdigest(),
-            _normalize(host.image_state_manager.get_state(page), [str(root)]),
+            _normalize(state, [str(root)]),
             [entry for entry in host.logs if entry[0] != 'debug'],
         )
         assert rendered.shape == source.shape
         assert int(np.count_nonzero(np.any(rendered != source, axis=2))) > 200, "nothing was rendered"
     assert results["desktop"] == results["legacy"]
     assert results["mobile"] == results["legacy"]
+    assert sizes["legacy"] is None
+    assert sizes["desktop"] == sizes["mobile"] and sizes["desktop"]
+    assert all(isinstance(size, (int, float)) and size > 0 for size in sizes["desktop"].values())
+    if case == 'direct':  # box 2 is excluded from the render: no size for it
+        assert set(sizes["desktop"]) == {'0'}
 
 
 # ===========================================================================
@@ -1771,6 +1953,8 @@ def test_session_per_box_actions(tmp_path, fakes):
 
     box = session.add_box(10, 200, 60, 40, shape='polygon', polygon=[[10, 200], [70, 210], [40, 240]])
     assert box.region_index == 2 and state()['viewer_rectangles'][2]['polygon']
+    # a box the session adds is the user's own (cleaned / image-edited even without OCR text)
+    assert box.user_drawn is True and state()['viewer_rectangles'][2]['user_drawn'] is True
     assert session.ocr_box(2) == ''  # nothing to read there (crop width not in the fixture map)
     revision = session.output_revision
     assert session.update_box(1, 230, 175, 140, 85) is not None
@@ -1941,6 +2125,42 @@ def test_session_renders_with_the_real_renderer(tmp_path, fakes):
     cleaned = cv2.imread(session.image_state_manager.get_state(page)['cleaned_image_path'])
     assert rendered.shape == cleaned.shape
     assert int(np.count_nonzero(np.any(rendered != cleaned, axis=2))) > 200
+
+
+def test_session_box_styles_persist_and_render(tmp_path, fakes):
+    """Per-box text style (the Format toolbar, 2026-11-06): stored in the page state, shown by the
+    snapshot, kept across a page switch and a reopen, moved up with the boxes after a deleted one,
+    dropped by Clear boxes, and drawn by the real renderer for that box only."""
+    pages = [make_page(tmp_path / "pages" / "001.png"), make_page(tmp_path / "pages" / "002.png")]
+    session = _session(tmp_path, pages)
+    session.open_page(pages[0])
+    session.detect()
+    session.recognize()
+    session.translate()
+    session._manga_translator = _real_manga_translator()
+    plain = cv2.imread(session.save_and_update_overlay())
+    style = {'font_size': 30, 'bold': True, 'underline': True, 'align': 'left', 'color': [200, 0, 0]}
+    assert session.set_box_style(1, {**style, 'italic': False}) == style
+    assert [box['style'] for box in session.page_snapshot()['boxes']] == [{}, style]
+    styled = cv2.imread(session.save_and_update_overlay())
+    x, y, w, h = BOXES[0]
+    assert np.array_equal(plain[y - 10:y + h + 10, x - 10:x + w + 10], styled[y - 10:y + h + 10, x - 10:x + w + 10])
+    x, y, w, h = BOXES[1]
+    assert not np.array_equal(plain[y:y + h, x:x + w], styled[y:y + h, x:x + w])
+    assert int(np.count_nonzero(np.all(styled == (0, 0, 200), axis=2))) > 50  # red text (BGR)
+
+    session.open_page(pages[1])
+    session.close()
+    reopened = _session(tmp_path, pages)
+    snapshot = reopened.open_page(pages[0])
+    assert [box['style'] for box in snapshot['boxes']] == [{}, style]
+    assert reopened.set_box_style(0, {'italic': True}) == {'italic': True}
+    reopened.delete_box(0)
+    assert [box['style'] for box in reopened.page_snapshot()['boxes']] == [style]
+    assert reopened.set_box_style(0, reset=True) == {}
+    reopened.set_box_style(0, {'bold': True})
+    reopened.clear_page()
+    assert 'region_styles' not in reopened.image_state_manager.get_state(os.path.abspath(pages[0]))
 
 
 # ===========================================================================

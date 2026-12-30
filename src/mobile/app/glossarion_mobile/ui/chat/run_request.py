@@ -128,7 +128,7 @@ class DirectTextRun:
     started_at: float = 0.0
     output_mode: str = "text"
     attachment_prompt: str = ""
-    attachment_prompt_role: str = "user"
+    attachment_prompt_role: str = "system"
     display_name: str = ""
     created_at: str = ""
     extra: dict = field(default_factory=dict)
@@ -147,7 +147,7 @@ def prepare_direct_text_run(
     text: str,
     attachment: Optional[Mapping[str, Any]],
     output_mode: str = "text",
-    attachment_prompt_role: str = "user",
+    attachment_prompt_role: str = "system",
     manual_glossary: Optional[ManualGlossarySource] = None,
     temp_dir: Optional[str] = None,
 ) -> DirectTextRun:
@@ -158,7 +158,7 @@ def prepare_direct_text_run(
     as-is, markup/subtitle/log files adapted to ``<stem>.txt``, the per-run manual
     glossary materialised in the temp root). Mobile passes ``temp_dir`` (an app folder
     that survives a restart, so Resume continues from ``translation_progress.json``) and
-    the extra attachment types the chat accepts (ZIP, SDLXLIFF, MP4).
+    the extra attachment types the chat accepts (ZIP, SDLXLIFF, video and audio).
 
     Blocking file I/O: call it off the UI loop. Raises ``FileNotFoundError`` when the
     attachment or the selected manual glossary is gone (desktop messages).

@@ -25,6 +25,8 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from glossarion_mobile.services.media_types import MEDIA_EXTENSIONS
+
 __all__ = [
     "COPY_FORMATS",
     "JumpEntry",
@@ -38,6 +40,7 @@ __all__ = [
     "turn_workspace",
     "workspace_outputs",
     "export_outputs",
+    "card_outputs",
     "COMPILED_EXPORT_KINDS",
     "jump_entries",
     "safe_file_stem",
@@ -68,6 +71,7 @@ OUTPUT_KINDS = {
     "pdf": ("PDF", "PICTURE_AS_PDF"),
     "html": ("HTML", "LANGUAGE"),
     "txt": ("TXT", "DESCRIPTION"),
+    "video": ("Video", "MOVIE"),
     "subtitle": ("Subtitles", "SUBTITLES"),
     "sdlxliff": ("SDLXLIFF", "TRANSLATE"),
     "glossary": ("Glossary", "SPELLCHECK"),
@@ -105,6 +109,8 @@ def moved_workspace(messages: Sequence[Any], indices: Iterable[Any], roots: Sequ
     moved without following still name the gone ``Attachments/<stem>`` (it compared the Android
     ``/data/user/0`` and ``/data/data`` spellings of one folder as text): ``<root>/<stem>`` with its
     ``translation_progress.json`` is that book."""
+    from glossarion_mobile.services.workspace_sync import has_progress
+
     indices = [index for index in indices if index is not None and 0 <= int(index) < len(messages)]
     stems: list = []
     for index in indices:
@@ -117,7 +123,7 @@ def moved_workspace(messages: Sequence[Any], indices: Iterable[Any], roots: Sequ
         for _level in range(3):
             if not folder or not os.path.isdir(folder):
                 break
-            if os.path.isfile(os.path.join(folder, "translation_progress.json")):
+            if has_progress(folder):
                 return folder
             parent = os.path.dirname(folder)
             if parent == folder:
@@ -126,8 +132,26 @@ def moved_workspace(messages: Sequence[Any], indices: Iterable[Any], roots: Sequ
     for root in roots or ():
         for stem in stems:
             candidate = os.path.join(str(root), stem)
-            if root and os.path.isfile(os.path.join(candidate, "translation_progress.json")):
+            if root and has_progress(candidate):
                 return candidate
+            candidate = _spelled_folder(str(root), stem) if root else ""
+            if candidate:
+                return candidate
+    return ""
+
+
+def _spelled_folder(root: str, stem: str) -> str:
+    """The folder of ``root`` that a chat spells ``stem`` (``<root>/X.`` for ``Attachments/X``), with its
+    ``translation_progress.json``; '' when there is none."""
+    from glossarion_mobile.services.workspace_sync import chat_spelling, has_progress
+
+    try:
+        names = [entry.name for entry in os.scandir(root) if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return ""
+    for name in names:
+        if chat_spelling(name) == stem and has_progress(os.path.join(root, name)):
+            return os.path.join(root, name)
     return ""
 
 
@@ -149,14 +173,26 @@ def workspace_outputs(folder: str) -> list:
     (``library_core.list_compiled_outputs``: EPUB / PDF / TXT / HTML, its priority order; the
     desktop attachment rule ``ChatStoreMixin._preferred_attachment_compiled_documents`` without the
     core), then the top-level ``*_translated.txt``, subtitle (SRT / ASS / VTT / LRC …) and SDLXLIFF
-    files and ``glossary.csv`` / ``glossary.json``."""
+    files and ``glossary.csv`` / ``glossary.json``. A run's raw stream copy (``STREAM_OUTPUT_NAME``) is never
+    listed, old chats' included: the list is read from the folder at every render."""
     if not folder or not os.path.isdir(folder):
         return []
+    from glossarion_mobile.job_kinds import STREAM_OUTPUT_NAME
+    from glossarion_mobile.services.workspace_sync import is_video_folder
+
+    if is_video_folder(folder):  # a video or audio file: the copy with the subtitles, then each language's file
+        from video_subtitle_job import result_files
+
+        return [(path, "subtitle" if path.lower().endswith(_SUBTITLE_EXTENSIONS) else "video")
+                for path in result_files(folder)]
+
     out: list = []
     seen: set = set()
 
     def add(path: str, kind: str) -> None:
         key = os.path.normcase(os.path.abspath(path))
+        if os.path.basename(path).lower() == STREAM_OUTPUT_NAME:
+            return
         if key not in seen and os.path.isfile(path) and len(out) < _OUTPUT_LIMIT:
             seen.add(key)
             out.append((path, kind))
@@ -204,6 +240,8 @@ def workspace_outputs(folder: str) -> list:
 
 #: what Share / Export offers of a book's workspace: its compiled outputs only
 COMPILED_EXPORT_KINDS = ("epub", "pdf", "txt", "html")
+#: inputs whose translated files are SDLXLIFF, so the run's outputs rather than a book's sidecars
+_SDLXLIFF_SOURCES = (".sdlxliff", ".xliff", ".xlf")
 
 
 def export_outputs(folder: str, source: str = "") -> list:
@@ -217,13 +255,25 @@ def export_outputs(folder: str, source: str = "") -> list:
     if compiled:
         return compiled
     extension = os.path.splitext(str(source or ""))[1].lower()
-    if extension in (".sdlxliff", ".xliff", ".xlf"):
+    if extension in MEDIA_EXTENSIONS:
+        return outputs
+    if extension in _SDLXLIFF_SOURCES:
         wanted = "sdlxliff"
     elif extension and extension.endswith(_SUBTITLE_EXTENSIONS):
         wanted = "subtitle"
     else:
         return []
     return [(path, kind) for path, kind in outputs if kind == wanted]
+
+
+def card_outputs(folder: str, source: str = "") -> list:
+    """Blocking: ``[(path, kind)]`` a job card's Result shows for a workspace. SDLXLIFF files only for an SDLXLIFF /
+    XLIFF ``source``: a book's per-chapter sidecars stay in Tools › SDLXLIFF reviewer, compiled yet or not (owner
+    2026-10-30: "bloat"; again 2026-11-03: "The user can manually find it in tools")."""
+    outputs = workspace_outputs(folder)
+    if os.path.splitext(str(source or ""))[1].lower() in _SDLXLIFF_SOURCES:
+        return outputs
+    return [(path, kind) for path, kind in outputs if kind != "sdlxliff"]
 
 
 # ---------------------------------------------------------------------------
@@ -535,6 +585,12 @@ def workspace_summary(folder: str) -> str:
     desktop Migrate would keep (``ChatStoreMixin._preferred_attachment_compiled_documents``).
     """
     parts = []
+    from glossarion_mobile.services.workspace_sync import is_video_folder
+
+    if is_video_folder(folder):
+        from glossarion_mobile.ui.library.progress_model import load_video_view
+
+        return load_video_view(folder).total_text
     progress = os.path.join(folder, "translation_progress.json")
     try:
         with open(progress, "r", encoding="utf-8") as handle:

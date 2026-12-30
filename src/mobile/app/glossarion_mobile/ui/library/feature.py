@@ -44,6 +44,7 @@ SCREEN_ROUTES = (
     "library.book.metadata",
     "tools.progress",
     "tools.progress.glossary",
+    "tools.progress.images",  # Interactive Images progress (the Book page's Images tab)
 )
 #: Routes this feature ships (for the Tools hub / drawer "implemented" sets; Integrate merges them).
 IMPLEMENTED_ROUTES = frozenset(SCREEN_ROUTES)
@@ -248,6 +249,17 @@ class LibraryFeature:
         platform = getattr(getattr(self.page, "platform", None), "value", None)
         return str(platform or "desktop")
 
+    def _picked_model(self) -> str:
+        """``ChatStoreAdapter.last_picked_model`` (the Translate sheet's model); "" without the chat feature."""
+        env = getattr(getattr(self.app, "chat_view", None), "env", None)
+        picker = getattr(getattr(env, "chats", None), "last_picked_model", None)
+        return str(picker() or "") if callable(picker) else ""
+
+    def _choose_setting(self, tab: str, on_picked: Any) -> Any:
+        """The chat's ModelSheet on its ``tab`` (model / profile / language), for the global value; None without it."""
+        opener = getattr(getattr(self.app, "chat_view", None), "open_model_sheet", None)
+        return opener(tab, global_scope=True, on_picked=on_picked) if callable(opener) else None
+
     def _dark(self) -> bool:
         try:
             from glossarion_mobile.ui.theme import is_dark
@@ -298,6 +310,8 @@ class LibraryFeature:
             copy_text=getattr(app, "_copy_text", None),
             reader=lambda: getattr(app, "reader", None),
             glossary=lambda: getattr(app, "glossary_feature", None),
+            picked_model=self._picked_model,
+            choose_setting=self._choose_setting,
             push_overlay=self._push_overlay,
             pop_overlay=self._pop_overlay,
             foreground=self.foreground,
@@ -319,6 +333,7 @@ class LibraryFeature:
         ctx.extras.update({
             "cloud_sync": lambda: getattr(app, "cloud_sync", None),
             "share_links": lambda: getattr(app, "share_links", None),
+            "drive_sync": lambda: getattr(app, "drive_sync", None),  # Google Drive sync (Library settings › Cloud)
             "open_url": getattr(opener, "launch", None) if opener is not None else None,
             "read_clipboard": getattr(clipboard, "get", None) if clipboard is not None else None,
         })
@@ -346,7 +361,7 @@ class LibraryFeature:
             from glossarion_mobile.ui.library.metadata_editor import MetadataEditorScreen
 
             return MetadataEditorScreen(match, ctx)
-        if name in ("tools.progress", "tools.progress.glossary"):
+        if name in ("tools.progress", "tools.progress.glossary", "tools.progress.images"):
             return self.progress_tool_screen(match, ctx)
         return None
 
@@ -357,13 +372,14 @@ class LibraryFeature:
         from glossarion_mobile.ui.router import parse_route
 
         out = match.get("out")
-        tab = "glossary" if match.name == "tools.progress.glossary" else "chapters"
+        tab = {"tools.progress.glossary": "glossary", "tools.progress.images": "images"}.get(match.name, "chapters")
+        titles = {"glossary": "Glossary progress", "images": "Interactive Images"}
         if out:
             book_match = parse_route(f"/library/book/{out}?tab={tab}")
             if book_match is not None:
                 screen = BookPageScreen(book_match, ctx)
                 screen.match = match
-                screen.title = "Glossary progress" if tab == "glossary" else "Progress manager"
+                screen.title = titles.get(tab, "Progress manager")
                 return screen
         from glossarion_mobile.ui.components.empty_state import EmptyState
         from glossarion_mobile.ui.screens.base import Screen
@@ -375,7 +391,7 @@ class LibraryFeature:
             """No ``?out=``: the SourcePicker (Recent outputs · Library · Chat workspaces · Browse; UI_SPEC
             §4.2 / §4.3), then the chosen output folder's Book page (Chapters / Glossary)."""
 
-            title = "Glossary progress" if tab == "glossary" else "Progress manager"
+            title = titles.get(tab, "Progress manager")
             picker: Any = None
             _opened = False
 

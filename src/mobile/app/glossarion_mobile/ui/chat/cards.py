@@ -14,8 +14,8 @@ rendered-card limit) and "↑ Show … earlier requests" pages back. Result grou
 persisted request cards, the desktop "Extraction report", the output chips of the turn's
 own workspace (compiled EPUB / PDF,
 ``*_translated.txt``, subtitles, SDLXLIFF, glossary; ``set_outputs``) and the "Attachment
-actions" (Read · Share/Export · Compile ▾ EPUB / PDF · QA scan · Open output · Retry failed ·
-Open in Library: a finished book's workspace moves into the Library by itself, so the card links
+actions" (Read · Open in Library · Share/Export · Compile ▾ EPUB / PDF · QA scan · Progress · Retry failed:
+a finished book's workspace moves into the Library by itself, so the card links
 to its Library book); an action that cannot run is shown disabled with a ReasonChip, nothing
 hidden (``set_action_reason`` sets a reason the chat works out on the io pool).
 
@@ -45,8 +45,9 @@ from glossarion_mobile.ui.chat.direct_text_rules import (
     format_attachment_size,
 )
 from glossarion_mobile.ui.chat.job_binding import CardPhase
-from glossarion_mobile.ui.chat.stream_bridge import segment_processing_label
+from glossarion_mobile.ui.chat.stream_bridge import request_label_text, segment_processing_label
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
+from glossarion_mobile.ui.components.tap_away import closes_on_tap_away
 from glossarion_mobile.ui.screens.cloud_sync import NO_SERVICE_REASON, SHARE_LABEL, reason_detail, status_row
 from glossarion_mobile.ui.theme import HIT_TARGET, icon_data, semantic
 
@@ -68,6 +69,7 @@ __all__ = [
     "glossary_question",
     "material_surface",
     "save_text_keep_bom",
+    "tile_opened",
 ]
 
 NO_GLOSSARY_FILE_TEXT = "No editable glossary file was found. You can continue or stop this run."
@@ -86,13 +88,14 @@ _MUTED = ft.Colors.with_opacity(0.6, ft.Colors.ON_SURFACE)
 #: (id, label, icon, milestone when it ships or None)
 ATTACHMENT_ACTIONS = (
     ("read", "Read", "AUTO_STORIES", None),
+    # beside Read: both open the finished book. (No "Open output": the Library book has the files, and the
+    # output chips above open each one.)
+    ("library", "Open in Library", "LOCAL_LIBRARY", None),
     ("export", "Share / Export", "IOS_SHARE", None),
     ("compile", "Compile ▾", "MENU_BOOK", None),
     ("qa", "QA scan", "FACT_CHECK", None),
-    ("open_output", "Open output", "FOLDER_OPEN", None),
     ("progress", "Progress", "TIMELINE", None),
     ("retry", "Retry failed", "REPLAY", None),
-    ("library", "Open in Library", "LOCAL_LIBRARY", None),
     ("cloud", "Send to cloud", "CLOUD_UPLOAD", None),
     ("share_link", SHARE_LABEL, "LINK", None),
 )
@@ -604,7 +607,7 @@ class RequestSheet:
         content = display_markdown(str(segment.get("content", "") or "")) or "*No translated output was emitted for this request.*"
         thinking = str(segment.get("thinking", "") or "")
         controls: list[ft.Control] = [
-            ft.Text(str(segment.get("label", "") or "Request"), theme_style=ft.TextThemeStyle.TITLE_MEDIUM),
+            ft.Text(request_label_text(segment.get("label")) or "Request", theme_style=ft.TextThemeStyle.TITLE_MEDIUM),
             ft.Text(segment_processing_label(segment), theme_style=ft.TextThemeStyle.LABEL_SMALL, color=_MUTED),
         ]
         if thinking.strip():
@@ -647,8 +650,10 @@ def _row_signature(segment: dict) -> tuple:
             segment.get("index"), str(segment.get("status_label") or ""))
 
 
-#: U12 item 3: one request row (label line + one preview line) and the Requests box it scrolls in
+#: U12 item 3: one request row (label line + one preview line; a row with nothing streamed yet has only the
+#: label line) and the Requests box it scrolls in
 REQUEST_ROW_HEIGHT = 50
+REQUEST_ROW_SHORT_HEIGHT = 32
 REQUESTS_BOX_HEIGHT = 260
 
 #: owner #16: a Result lists at most OUTPUT_GROUP_LIMIT files of one kind; a longer group (per-chapter
@@ -668,7 +673,7 @@ def request_summary(segments: Sequence[dict]) -> str:
         parts.append(f"{len(active)} in flight")
         latest = active[-1]
         phase = {"thinking": "Thinking", "text": "Generating"}.get(str(latest.get("phase") or ""), "Processing")
-        parts.append(f"{latest.get('label') or 'Request'} · {phase}")
+        parts.append(f"{request_label_text(latest.get('label')) or 'Request'} · {phase}")
     return " · ".join(parts)
 
 
@@ -684,7 +689,7 @@ def _request_row(segment: dict, on_open: Optional[Callable[[dict], Any]]) -> ft.
             [
                 ft.Row(
                     [
-                        ft.Text(str(segment.get("label") or "Request"), theme_style=ft.TextThemeStyle.LABEL_MEDIUM,
+                        ft.Text(request_label_text(segment.get("label")) or "Request", theme_style=ft.TextThemeStyle.LABEL_MEDIUM,
                                 expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                         ft.Container(content=ft.Text(phase_label, theme_style=ft.TextThemeStyle.LABEL_SMALL),
                                      bgcolor=ft.Colors.SECONDARY_CONTAINER, border_radius=6,
@@ -712,6 +717,14 @@ def offers_resume(phase: Any, status: str = "") -> bool:
     if phase.live or name in ("plan", "queued"):
         return False
     return name != "done" or "failed" in (status or "")
+
+
+def tile_opened(e: Any) -> Optional[bool]:
+    """What an ``ExpansionTile``'s ``on_change`` says: opened, closed, or None when it says neither."""
+    value = getattr(e, "data", None)
+    if isinstance(value, str):
+        value = value.strip().lower() == "true"
+    return value if isinstance(value, bool) else None
 
 
 def material_surface(content: ft.Control, *, bgcolor: Any, radius: float, padding: Any) -> ft.Card:
@@ -775,6 +788,10 @@ class JobCard(ft.Container):
         self.state_text = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_MEDIUM)
         self.ring = ft.ProgressRing(width=20, height=20, stroke_width=2, visible=False)
         self.progress = ft.ProgressBar(value=None, visible=False)
+        self.progress_link = ft.Container(
+            content=self.progress, visible=False, padding=ft.Padding.symmetric(vertical=10),
+            tooltip="Open progress manager", key="response-progress-link",
+            on_click=lambda e: self.on_action("progress") if self.on_action else None)
         self.line_text = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_SMALL, color=_MUTED, visible=False)
         self.current_text = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, visible=False, max_lines=1,
                                     overflow=ft.TextOverflow.ELLIPSIS)
@@ -791,8 +808,10 @@ class JobCard(ft.Container):
         # REQUEST_ROW_HEIGHT estimate were clipped in a tiny nested scroller), and the long list stops
         # following the newest row while the user scrolls up through it (every live repaint pulled it back
         # to the end, so it could not be scrolled while the job ran). ``requests_column`` is the shown one.
-        self.requests_list = ft.ListView([], spacing=2, auto_scroll=True, key="job-requests-list",
-                                         on_scroll=self._on_requests_scroll, scroll_interval=200)
+        # Flet's client suspends the auto_scroll pin itself while the user is scrolled up and resumes it at
+        # the end; auto_scroll stays on (v9.15.7 hotfix 1: turning it off on a scroll up rebuilt the scroll
+        # view at the first row, throwing the user to the top of the requests).
+        self.requests_list = ft.ListView([], spacing=2, auto_scroll=True, key="job-requests-list")
         self.requests_short = ft.Column([], spacing=2, tight=True, key="job-requests-short")
         self.requests_column: Any = self.requests_short
         self.requests_box = ft.Container(content=self.requests_column, height=None)
@@ -810,6 +829,7 @@ class JobCard(ft.Container):
         self.ocr_tile = ft.ExpansionTile(title="OCR (0)", controls=[ft.Container(content=self.ocr_column, padding=8)],
                                          visible=False, dense=True, key="job-ocr")
         self.plan_box = ft.Column([], spacing=8, tight=True, visible=False)
+        self.setup_actions = ft.Row([], wrap=True, spacing=4, visible=False)
         # UI_SPEC §2.12.4 Result: the turn's output files (tap: open / share)
         self.outputs_row = ft.Row([], wrap=True, spacing=6, run_spacing=4, visible=False, key="job-outputs")
         # U10: the cloud status line and the saved share links (``set_u10``)
@@ -829,6 +849,10 @@ class JobCard(ft.Container):
         ext = str(self.attachment.get("extension") or "")
         if meta is None:
             meta = f"{attachment_kind_label(ext)} · {format_attachment_size(self.attachment.get('size'))}" if self.attachment else ""
+        self.result_details = ft.Column([
+            self.failed_chip, closes_on_tap_away(self.requests_tile), closes_on_tap_away(self.ocr_tile),
+            closes_on_tap_away(self.report_tile), self.outputs_row, self.u10_box,
+        ], spacing=6, tight=True)
         self.body = ft.Column(
             [
                 ft.Row(
@@ -838,19 +862,15 @@ class JobCard(ft.Container):
                 ),
                 ft.Text(meta, theme_style=ft.TextThemeStyle.LABEL_SMALL, color=_MUTED, visible=bool(meta)),
                 self.state_text,
-                self.progress,
+                self.progress_link,
                 self.line_text,
                 self.current_text,
                 self.issue_chip,
-                self.failed_chip,
                 self.plan_box,
-                self.requests_tile,
-                self.ocr_tile,
-                self.report_tile,
-                self.outputs_row,
-                self.u10_box,
+                self.result_details,
                 self.resume_chips,
                 self.options_box,
+                self.setup_actions,
                 self.buttons,
             ],
             spacing=6,
@@ -969,7 +989,10 @@ class JobCard(ft.Container):
         live = phase.live
         self.ring.visible = live
         self.progress.visible = name in ("running", "stopping", "force_stopping")
-        self.plan_box.visible = name == "plan"
+        self.progress_link.visible = self.progress.visible
+        self.plan_box.visible = name == "plan" or (self.offers_resume and bool(self.plan_box.controls))
+        self.result_details.visible = name != "plan" and not self.offers_resume
+        self.setup_actions.visible = self.offers_resume
         if hasattr(self, "outputs_row"):
             self.outputs_row.visible = bool(self.outputs) and not live and name not in ("plan", "queued")
         if hasattr(self, "u10_box"):
@@ -991,6 +1014,11 @@ class JobCard(ft.Container):
                 self._button("progress", "Progress", "text"),
                 self._button("log", "Log", "text"),
             ]
+        elif self.offers_resume:
+            self.state_text.value = "Continue Translation?"
+            action = "resume" if name in ("stopped", "interrupted") else "retry"
+            buttons = [self._button(action, "Translate", "filled"),
+                       self._button("dismiss_resume", "Cancel", "text")]
         else:
             self.state_text.value = status or {"done": "Done", "stopped": "Stopped", "failed": "Failed",
                                                "interrupted": "Interrupted"}.get(name, "Done")
@@ -1007,6 +1035,10 @@ class JobCard(ft.Container):
             if name in ("stopped", "interrupted"):
                 buttons.insert(0, self._button("resume", "Resume", "filled"))
         self.buttons.controls = buttons
+        if self.offers_resume:
+            for button in self.setup_actions.controls:
+                if button.key == "result-progress":
+                    self.action_buttons["progress"] = button
         if hasattr(self, "options_box"):
             self.options_box.visible = bool(self.options_box.controls) and self.offers_resume
             self.resume_chips.visible = bool(self.resume_chips.controls) and self.offers_resume
@@ -1025,7 +1057,7 @@ class JobCard(ft.Container):
     def set_run_options(self, control: Optional[ft.Control]) -> None:
         """Owner #5: the Run options panel (``plan_card.RunOptionsPanel.control``) shown above the buttons of a
         Result that offers Resume / Retry failed; None removes it."""
-        self.options_box.controls = [control] if control is not None else []
+        self.options_box.controls = [closes_on_tap_away(control)] if control is not None else []
         self.options_box.visible = control is not None and self.offers_resume
 
     def set_issue(self, label: str) -> None:
@@ -1050,6 +1082,8 @@ class JobCard(ft.Container):
         """Every request of the turn; the newest ``shown_rows`` are rows ("Requests (N)" counts them all,
         "↑ Show … earlier requests" pages back). A row whose segment did not change stays the same
         control, so a live repaint re-sends only the requests that moved."""
+        if not force and not getattr(self, "_rows_stale", False) and segments == self.request_segments:
+            return
         self.request_segments = list(segments)
         total = len(self.request_segments)
         self.requests_tile.title = f"Requests ({total})"
@@ -1067,7 +1101,9 @@ class JobCard(ft.Container):
             cache.setdefault(signature, row)
             rows.append(row)
         self._row_cache = cache
-        long_list = len(rows) * REQUEST_ROW_HEIGHT > REQUESTS_BOX_HEIGHT
+        # the box only once its rows fill it (owner 2026-10-31: no empty area under the rows)
+        long_list = sum(REQUEST_ROW_HEIGHT if str(segment.get("content", "") or "").strip() else REQUEST_ROW_SHORT_HEIGHT
+                        for segment in shown) > REQUESTS_BOX_HEIGHT
         self.requests_column = self.requests_list if long_list else self.requests_short
         (self.requests_short if long_list else self.requests_list).controls = []
         self.requests_column.controls = rows
@@ -1101,24 +1137,9 @@ class JobCard(ft.Container):
                 return True
         return False
 
-    def _on_requests_scroll(self, e: Any) -> None:
-        """Follow the newest row only while the long list is scrolled to its end (owner #28)."""
-        try:
-            at_end = float(e.pixels) >= float(e.max_scroll_extent) - REQUEST_ROW_HEIGHT / 2
-        except (AttributeError, TypeError, ValueError):
-            return
-        if self.requests_list.auto_scroll != at_end:
-            self.requests_list.auto_scroll = at_end
-            try:
-                self.requests_list.update()
-            except Exception:
-                pass
-
     def _on_requests_toggle(self, e: Any) -> None:
-        value = getattr(e, "data", None)
-        if isinstance(value, str):
-            value = value.strip().lower() == "true"
-        if isinstance(value, bool):
+        value = tile_opened(e)
+        if value is not None:
             self.requests_tile.expanded = value  # the next reveal / repaint starts from what the user sees
             if value and getattr(self, "_rows_stale", False):
                 self.set_requests(self.request_segments)

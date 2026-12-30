@@ -28,15 +28,18 @@ import flet as ft
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.components.dialogs import close_dialog
-from glossarion_mobile.ui.theme import HIT_TARGET, mono_family, number_keyboard
+from glossarion_mobile.ui.theme import HIT_TARGET, mono_family, number_keyboard, semantic, toggle
 
 log = logging.getLogger("glossarion.ui")
 
-__all__ = ["EntryTypePickerEditor", "EntryTypesEditor", "FullScreenEditor", "JsonEditor", "ListEditor",
-           "MultiplierEditor", "PathEditor", "PromptEditor", "SecretEditor",
+__all__ = ["ChecklistEditor", "EntryTypePickerEditor", "EntryTypesEditor", "FullScreenEditor", "JsonEditor", "ListEditor",
+           "MultiplierEditor", "PathEditor", "PromptEditor", "PromptPairEditor", "SECRET_STORAGE_NOTE", "SecretEditor",
            "count_label"]
 
 SaveHandler = Callable[[Any], Optional[str]]
+
+#: Where a secret setting is kept (the SecretEditor and the settings SecretTile show it under the field).
+SECRET_STORAGE_NOTE = "Stored encrypted in config.json with the key kept in the device's secure storage."
 
 
 def count_label(text: str) -> str:
@@ -181,26 +184,47 @@ class FullScreenEditor:
 
 
 class PromptEditor(FullScreenEditor):
+    """Mono prompt text, char / token count, Reset to default. With ``links`` (a
+    ``services.prompt_placeholders.PlaceholderLinks``: the placeholders this prompt's request replaces) the
+    header has the marked-view toggle (``ui.components.placeholder_links``): the prompt read-only with those
+    placeholders blue and underlined, each opening what it says right now. Display only."""
+
     def __init__(self, ctx: Any, *, title: str, value: str, default: Optional[str] = None,
-                 on_save: Optional[SaveHandler] = None, subtitle: Optional[str] = None) -> None:
+                 on_save: Optional[SaveHandler] = None, subtitle: Optional[str] = None, links: Any = None) -> None:
         self.initial = "" if value is None else str(value)
         self.default = default
+        self.links = links
+        self.linker: Any = None
+        self.marked: Any = None
         super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save)
+        if self.marked is not None:  # in the header, before Save: the title gives way (the footer is full at 360 dp)
+            self.header.controls.insert(len(self.header.controls) - 1, self.marked.toggle)
 
     def build_body(self) -> ft.Control:
+        mono = mono_family(self.ctx.page)
         self.field = ft.TextField(
             color=ft.Colors.ON_SURFACE,
             value=self.initial,
             multiline=True,
             min_lines=12,
             expand=True,
-            text_style=ft.TextStyle(font_family=mono_family(self.ctx.page), size=13),
+            text_style=ft.TextStyle(font_family=mono, size=13),
             border_radius=tokens.RADII["field"],
             on_change=self._on_change,
         )
         self.counter = ft.Text(count_label(self.initial), theme_style=ft.TextThemeStyle.LABEL_SMALL,
                                color=ft.Colors.ON_SURFACE_VARIANT)
-        return ft.Container(content=self.field, expand=True)
+        holder = ft.Container(content=self.field, expand=True)
+        if self.links is None:
+            return holder
+        from glossarion_mobile.ui.components.placeholder_links import PlaceholderLinker
+
+        self.linker = PlaceholderLinker(
+            self.links, text=lambda: self.field.value or "", page=lambda: getattr(self.ctx, "page", None),
+            run_io=getattr(self.ctx, "run_io", None), copy=getattr(self.ctx, "copy_text", None), mono=mono,
+            dark=getattr(self.ctx, "dark", None), key="prompt-ph")
+        self.marked = self.linker.marked_view(self.field, holder, size=13, key="prompt-marked")
+        return self.marked.body
 
     def build_footer(self) -> Optional[ft.Control]:
         self.reset_button = ft.TextButton(
@@ -224,9 +248,58 @@ class PromptEditor(FullScreenEditor):
         self.field.value = str(self.default)
         self._on_change()
         self.ctx.push(self.field)
+        if self.marked is not None and self.marked.marked:  # the marked view shows the reset text too
+            self.marked.shown_text = self.field.value
+            self.marked.render_spans()
 
     def collect(self) -> Any:
         return self.field.value or ""
+
+
+class PromptPairEditor(PromptEditor):
+    """A system prompt and its user prompt in one editor; ``on_save`` gets both. ``second``: ``(label, text, default)``
+    of the user prompt."""
+
+    def __init__(self, ctx: Any, *, label: str, second: tuple, about: str = "", **options: Any) -> None:
+        self.label, self.about = label, about
+        self.second_label, self.second_initial, self.second_default = second
+        super().__init__(ctx, **options)
+
+    def build_body(self) -> ft.Control:
+        def heading(text: str) -> ft.Text:
+            return ft.Text(text, theme_style=ft.TextThemeStyle.LABEL_LARGE)
+
+        self.second = ft.TextField(
+            color=ft.Colors.ON_SURFACE, value=self.second_initial, multiline=True, min_lines=4, max_lines=8,
+            text_style=ft.TextStyle(font_family=mono_family(self.ctx.page), size=13),
+            border_radius=tokens.RADII["field"], on_change=self._on_change)
+        first = super().build_body()
+        first.expand = self.field.expand = None
+        self.field.max_lines = self.field.min_lines   # so the user prompt is on the screen too; a longer text scrolls
+        body = ft.Column([heading(self.label), first, heading(self.second_label), self.second],
+                         spacing=tokens.SPACING["sm"], scroll=ft.ScrollMode.AUTO, expand=True,
+                         horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        if self.about:
+            body.controls.insert(0, ft.Text(self.about, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                            color=ft.Colors.ON_SURFACE_VARIANT))
+        self.counter.value = count_label(self.initial + self.second_initial)
+        return body
+
+    @property
+    def dirty(self) -> bool:
+        return self.collect() != (self.initial, self.second_initial)
+
+    def _on_change(self, e: Any = None) -> None:
+        self.counter.value = count_label("".join(self.collect()))
+        self.ctx.push(self.counter)
+
+    def _on_reset(self, e: Any = None) -> None:
+        self.second.value = self.second_default
+        self.ctx.push(self.second)
+        super()._on_reset(e)
+
+    def collect(self) -> tuple:
+        return self.field.value or "", self.second.value or ""
 
 
 class SecretEditor(FullScreenEditor):
@@ -248,7 +321,7 @@ class SecretEditor(FullScreenEditor):
         )
         self.clear_button = ft.TextButton(content="Clear", icon=ft.Icons.BACKSPACE_OUTLINED, on_click=self._on_clear)
         note = ft.Text(
-            "Stored encrypted in config.json with the key kept in the device's secure storage.",
+            SECRET_STORAGE_NOTE,
             theme_style=ft.TextThemeStyle.BODY_SMALL,
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
@@ -331,11 +404,25 @@ class PathEditor(FullScreenEditor):
 
 
 class ListEditor(FullScreenEditor):
-    """Rows of strings with add / remove / reorder (up / down buttons)."""
+    """Rows of strings with add / remove / reorder (up / down buttons).
+
+    ``locked``: the name of one row that cannot be removed (the Relations Tracker's column in Custom
+    Fields): it is tinted amber, has no Remove button, can still be renamed and moved, and a blank or
+    duplicate (case ignored) name for it is refused on Save. ``locked_check(name, other_rows)`` may refuse
+    more names: it returns the reason, or '' to accept. ``locked_value`` holds its name after
+    :meth:`collect` (None when the list has no such row)."""
 
     def __init__(self, ctx: Any, *, title: str, value: Sequence[Any], on_save: Optional[SaveHandler] = None,
-                 subtitle: Optional[str] = None) -> None:
+                 subtitle: Optional[str] = None, locked: Optional[str] = None,
+                 locked_tooltip: Optional[str] = None,
+                 locked_check: Optional[Callable[[str, list], str]] = None) -> None:
         self.items: list[str] = [str(v) for v in (value or [])]
+        folded = str(locked or "").strip().casefold()
+        self.locked_index: Optional[int] = next(
+            (i for i, item in enumerate(self.items) if folded and item.strip().casefold() == folded), None)
+        self.locked_tooltip = locked_tooltip
+        self.locked_check = locked_check
+        self.locked_value: Optional[str] = None
         super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save)
 
     def build_body(self) -> ft.Control:
@@ -353,26 +440,30 @@ class ListEditor(FullScreenEditor):
         self._fields: list[ft.TextField] = []
         controls: list[ft.Control] = []
         for index, item in enumerate(self.items):
+            locked = index == self.locked_index
             field = ft.TextField(color=ft.Colors.ON_SURFACE, value=item, dense=True, expand=True,
-                                 border_radius=tokens.RADII["field"])
+                                 border_radius=tokens.RADII["field"], tooltip=self.locked_tooltip if locked else None)
             self._fields.append(field)
-            controls.append(
-                ft.Row(
-                    [
-                        field,
-                        ft.IconButton(icon=ft.Icons.ARROW_UPWARD, tooltip="Move up", disabled=index == 0,
-                                      on_click=lambda e, i=index: self.move(i, -1), size_constraints=HIT_TARGET),
-                        ft.IconButton(icon=ft.Icons.ARROW_DOWNWARD, tooltip="Move down",
-                                      disabled=index == len(self.items) - 1,
-                                      on_click=lambda e, i=index: self.move(i, 1), size_constraints=HIT_TARGET),
-                        ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, tooltip="Remove",
-                                      on_click=lambda e, i=index: self.remove(i), size_constraints=HIT_TARGET),
-                    ],
-                    spacing=0,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    key=f"row-{index}",
-                )
-            )
+            buttons: list[ft.Control] = [
+                ft.IconButton(icon=ft.Icons.ARROW_UPWARD, tooltip="Move up", disabled=index == 0,
+                              on_click=lambda e, i=index: self.move(i, -1), size_constraints=HIT_TARGET),
+                ft.IconButton(icon=ft.Icons.ARROW_DOWNWARD, tooltip="Move down",
+                              disabled=index == len(self.items) - 1,
+                              on_click=lambda e, i=index: self.move(i, 1), size_constraints=HIT_TARGET),
+            ]
+            if locked:  # the Remove button's room, so the rows stay aligned
+                buttons.append(ft.Container(width=tokens.SIZES["hit_target"], key="row-locked-spacer"))
+            else:
+                buttons.append(ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, tooltip="Remove",
+                                             on_click=lambda e, i=index: self.remove(i), size_constraints=HIT_TARGET))
+            row: ft.Control = ft.Row([field, *buttons], spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                     key=f"row-{index}")
+            if locked:
+                amber = semantic("warning", bool(getattr(self.ctx, "dark", False)))
+                row = ft.Container(content=row, bgcolor=ft.Colors.with_opacity(0.18, amber),
+                                   border=ft.Border.all(1, amber), border_radius=tokens.RADII["field"],
+                                   padding=ft.Padding.only(left=4), key="row-locked")
+            controls.append(row)
         if not controls:
             controls.append(ft.Text("No items", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT))
         self.rows.controls = controls
@@ -388,8 +479,12 @@ class ListEditor(FullScreenEditor):
 
     def remove(self, index: int) -> None:
         self._sync_from_fields()
+        if index == self.locked_index:
+            return
         if 0 <= index < len(self.items):
             del self.items[index]
+            if self.locked_index is not None and index < self.locked_index:
+                self.locked_index -= 1
             self._rerender()
 
     def move(self, index: int, delta: int) -> None:
@@ -397,6 +492,10 @@ class ListEditor(FullScreenEditor):
         target = index + delta
         if 0 <= index < len(self.items) and 0 <= target < len(self.items):
             self.items[index], self.items[target] = self.items[target], self.items[index]
+            if self.locked_index == index:
+                self.locked_index = target
+            elif self.locked_index == target:
+                self.locked_index = index
             self._rerender()
 
     def _on_add(self, e: Any = None) -> None:
@@ -404,6 +503,19 @@ class ListEditor(FullScreenEditor):
 
     def collect(self) -> Any:
         self._sync_from_fields()
+        self.locked_value = None
+        if self.locked_index is not None and 0 <= self.locked_index < len(self.items):
+            name = self.items[self.locked_index].strip()
+            if not name:
+                raise ValueError("The relations field needs a name.")
+            others = [s.strip().casefold() for i, s in enumerate(self.items) if i != self.locked_index]
+            if name.casefold() in others:
+                raise ValueError(f"There is already a field named \"{name}\".")
+            if self.locked_check is not None:
+                problem = self.locked_check(name, [s for i, s in enumerate(self.items) if i != self.locked_index])
+                if problem:
+                    raise ValueError(problem)
+            self.locked_value = name
         return [item for item in (s.strip() for s in self.items) if item]
 
 
@@ -542,7 +654,7 @@ class EntryTypesEditor(FullScreenEditor):
         self.rows = ft.ListView(expand=True, spacing=2, key="entry-types-rows")
         self.new_name = ft.TextField(label="Type field", dense=True, expand=True, border_radius=tokens.RADII["field"],
                                      color=ft.Colors.ON_SURFACE, key="entry-types-new", on_submit=lambda e: self.add())
-        self.new_gender = ft.Switch(label="Include gender field", value=False, key="entry-types-gender")
+        self.new_gender = toggle(label="Include gender field", value=False, key="entry-types-gender")
         self._render()
         return ft.Column([
             ft.Text("Active Entry Types", theme_style=ft.TextThemeStyle.TITLE_SMALL),
@@ -564,7 +676,7 @@ class EntryTypesEditor(FullScreenEditor):
         controls: list = []
         builtin = getattr(self.gd, "BUILTIN_ENTRY_TYPES", ("character", "terms"))
         for name, config in self._ordered():
-            switch = ft.Switch(value=bool(config.get("enabled", True)), key=f"entry-type-{name}")
+            switch = toggle(value=bool(config.get("enabled", True)), key=f"entry-type-{name}")
             self.switches[name] = switch
             row: list = [switch, ft.Text(name, expand=True, theme_style=ft.TextThemeStyle.BODY_MEDIUM)]
             if config.get("has_gender", False):
@@ -631,7 +743,236 @@ class EntryTypesEditor(FullScreenEditor):
         return {name: dict(config) for name, config in self.types.items()}
 
 
-class EntryTypePickerEditor(FullScreenEditor):
+class ChecklistEditor(FullScreenEditor):
+    """A checkbox per option, saved as the list of ticked options (in ``options`` order): the entry-type picker
+    below and Interactive Images' Pick characters. ``label(option)`` is a box's text; ``select_buttons`` adds
+    Select all / Select none under the prompt; ``empty_text`` is shown when there is nothing to tick; ``note`` is a
+    hint under the list. Each box's key is ``f"{key_prefix}-{option}"``. ``search``: a search box with that hint
+    (it matches a box's text); ``kinds``: ``{option: kind}``, adds a type dropdown ("All types", then each kind with
+    its count). Both stay above the list (desktop ``build_checklist_dialog``); only the matching boxes are shown, and
+    Select all / Select none change only those. ``groups``: ``{option: group}`` ('' = none), each box's text gets
+    " (group)" and one more dropdown follows the type one: ``group_texts[0]``, each group with its count (the most
+    used first), then ``group_texts[1]`` for the options without one (Pick characters: genders). The search still
+    matches the box's own text alone. ``sorts``: the names of the list's orders, a last dropdown (Pick characters:
+    Most frequent / Glossary order) with a grey note after it (``sort_note``, hidden until given a text);
+    :meth:`set_order` gives the order of a sort (until then ``options`` order) and :meth:`set_badges` puts " · text"
+    after a box's label (desktop ``build_checklist_dialog``). A new order moves the boxes and keeps their ticks."""
+
+    #: the group dropdown's keys for "every option" and "the options without a group"
+    GROUP_ALL = ""
+    GROUP_NONE = "::none"
+
+    def __init__(self, ctx: Any, *, title: str, options: Sequence[str], checked: Sequence[str] = (),
+                 on_save: Optional[SaveHandler] = None, subtitle: Optional[str] = None, prompt: str = "",
+                 label: Optional[Callable[[str], str]] = None, empty_text: str = "", note: str = "",
+                 select_buttons: bool = False, key_prefix: str = "check",
+                 on_saved: Optional[Callable[[Any], Any]] = None, search: str = "",
+                 kinds: Optional[dict] = None, groups: Optional[dict] = None,
+                 group_texts: Sequence[str] = ("All", "None"), sorts: Sequence[str] = (),
+                 sort_tooltip: str = "") -> None:
+        self.options = [str(o) for o in options]
+        ticked = set(checked or ())
+        self.checked = {name: name in ticked for name in self.options}
+        self.prompt = prompt
+        self.label = label or (lambda option: option)
+        self.empty_text = empty_text
+        self.note = note
+        self.select_buttons = select_buttons
+        self.key_prefix = key_prefix
+        self.search_hint = search
+        self.kinds = {str(k): str(v) for k, v in (kinds or {}).items()}
+        self.groups = {str(k): str(v or "") for k, v in (groups or {}).items()}
+        self.group_texts = tuple(group_texts)
+        self.sorts = tuple(str(s) for s in sorts or ())
+        self.sort_tooltip = sort_tooltip
+        self.search_field: Optional[ft.TextField] = None
+        self.kind_dropdown: Optional[ft.Dropdown] = None
+        self.group_dropdown: Optional[ft.Dropdown] = None
+        self.sort_dropdown: Optional[ft.Dropdown] = None
+        self.sort_note: Optional[ft.Text] = None
+        self.no_match: Optional[ft.Text] = None
+        self.list_view: Optional[ft.ListView] = None
+        self.orders: dict = {}
+        self.badges: dict = {}
+        self.boxes: dict = {}
+        super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save, on_saved=on_saved)
+
+    def build_body(self) -> ft.Control:
+        header: list = []
+        controls: list = []
+        if self.prompt:
+            header.append(ft.Text(self.prompt, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                  color=ft.Colors.ON_SURFACE_VARIANT))
+        filters: list = []
+        if self.search_hint and self.options:
+            self.search_field = ft.TextField(hint_text=self.search_hint, prefix_icon=ft.Icons.SEARCH, dense=True,
+                                             expand=True, on_change=lambda e: self.apply_filter(),
+                                             key=f"{self.key_prefix}-search")
+            filters.append(self.search_field)
+        if self.kinds and self.options:
+            counts: dict = {}
+            for kind in self.kinds.values():
+                counts[kind] = counts.get(kind, 0) + 1
+            self.kind_dropdown = ft.Dropdown(
+                value="", dense=True, width=170, key=f"{self.key_prefix}-kind",
+                options=[ft.DropdownOption(key="", text=f"All types ({len(self.kinds)})")]
+                + [ft.DropdownOption(key=kind, text=f"{kind.capitalize()} ({count})") for kind, count in counts.items()],
+                on_select=lambda e: self.apply_filter())
+            filters.append(self.kind_dropdown)
+        if self.groups and self.options:
+            counts, missing = {}, 0
+            for name in self.options:
+                group = self.groups.get(name, "")
+                if group:
+                    counts[group] = counts.get(group, 0) + 1
+                else:
+                    missing += 1
+            self.group_dropdown = ft.Dropdown(
+                value=self.GROUP_ALL, dense=True, width=170, key=f"{self.key_prefix}-group",
+                options=[ft.DropdownOption(key=self.GROUP_ALL, text=f"{self.group_texts[0]} ({len(self.options)})")]
+                + [ft.DropdownOption(key=group, text=f"{group} ({count})")
+                   for group, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0].casefold()))]
+                + ([ft.DropdownOption(key=self.GROUP_NONE, text=f"{self.group_texts[1]} ({missing})")]
+                   if missing else []),
+                on_select=lambda e: self.apply_filter())
+        sort_controls: list = []
+        if self.sorts and self.options:
+            self.sort_dropdown = ft.Dropdown(
+                value="0", dense=True, width=170, key=f"{self.key_prefix}-sort", tooltip=self.sort_tooltip or None,
+                options=[ft.DropdownOption(key=str(i), text=text) for i, text in enumerate(self.sorts)],
+                on_select=lambda e: self.apply_order())
+            self.sort_note = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
+                                     visible=False, key=f"{self.key_prefix}-sort-note")
+            sort_controls = [self.sort_dropdown, self.sort_note]
+        if self.group_dropdown is not None and self.search_field is not None:
+            # the search on its own line, the dropdowns under it (a phone has no room for all of them); in a row of its
+            # own, where expand fills the width (straight in the column it took half the sheet's height as empty
+            # space above the dropdowns)
+            header.append(ft.Row([self.search_field]))
+            filters = [self.kind_dropdown, self.group_dropdown] if self.kind_dropdown is not None \
+                else [self.group_dropdown]
+            header.append(ft.Row(filters + sort_controls, spacing=8, wrap=True,
+                                 vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        else:
+            if self.group_dropdown is not None:
+                filters.append(self.group_dropdown)
+            filters += sort_controls
+            if filters:
+                header.append(ft.Row(filters, spacing=8, wrap=bool(sort_controls),
+                                     vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        if self.select_buttons and self.options:
+            header.append(ft.Row([
+                ft.TextButton(content="Select all", on_click=lambda e: self.set_all(True),
+                              key=f"{self.key_prefix}-all"),
+                ft.TextButton(content="Select none", on_click=lambda e: self.set_all(False),
+                              key=f"{self.key_prefix}-none"),
+            ], spacing=4, wrap=True))
+        if filters:
+            self.no_match = ft.Text("No matches", theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                    color=ft.Colors.ON_SURFACE_VARIANT, visible=False, key=f"{self.key_prefix}-none-found")
+            controls.append(self.no_match)
+        for name in self.options:
+            box = ft.Checkbox(label=self.box_text(name), value=self.checked.get(name, False),
+                              key=f"{self.key_prefix}-{name}")
+            self.boxes[name] = box
+            controls.append(box)
+        if not self.options and self.empty_text:
+            controls.append(ft.Text(self.empty_text, theme_style=ft.TextThemeStyle.BODY_SMALL))
+        if self.note:
+            controls.append(ft.Text(self.note, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                    color=ft.Colors.ON_SURFACE_VARIANT))
+        if not filters:
+            self.list_view = ft.ListView(controls=header + controls, expand=True, spacing=2)
+            return self.list_view
+        # the search and type dropdown stay put while the list scrolls
+        self.list_view = ft.ListView(controls=controls, expand=True, spacing=2)
+        return ft.Column([*header, self.list_view], expand=True, spacing=4)
+
+    def box_text(self, name: str) -> str:
+        """A box's text: its label, " (group)" when it has one, " · badge" when it has one."""
+        text = self.label(name)
+        group = self.groups.get(name, "")
+        text = f"{text} ({group})" if group else text
+        badge = self.badges.get(name)
+        return f"{text} · {badge}" if badge not in (None, "") else text
+
+    def current_order(self) -> list:
+        """The options in the order the sort dropdown chooses (one it has no order for: ``options`` order)."""
+        index = int(self.sort_dropdown.value or 0) if self.sort_dropdown is not None else 0
+        order = [name for name in self.orders.get(index) or () if name in self.boxes]
+        listed = set(order)
+        return order + [name for name in self.options if name not in listed]
+
+    def apply_order(self) -> None:
+        """Move the boxes into the chosen sort's order (their ticks are the boxes' own: kept)."""
+        if self.list_view is None or not self.boxes:
+            return
+        controls = list(self.list_view.controls)
+        box_ids = {id(box) for box in self.boxes.values()}
+        places = [i for i, control in enumerate(controls) if id(control) in box_ids]
+        wanted = [self.boxes[name] for name in self.current_order()]
+        if [controls[i] for i in places] == wanted:
+            return
+        for place, box in zip(places, wanted):
+            controls[place] = box
+        self.list_view.controls = controls
+        self.ctx.push(self.list_view)
+
+    def set_order(self, index: int, names: Sequence[str]) -> None:
+        """The order of sort ``index``; the list moves at once when that sort is chosen."""
+        self.orders[int(index)] = list(names or ())
+        if self.sort_dropdown is not None and int(self.sort_dropdown.value or 0) == int(index):
+            self.apply_order()
+
+    def set_badges(self, badges: dict) -> None:
+        """" · text" after each box's label (``{option: text}``; an option without one shows none)."""
+        self.badges = dict(badges or {})
+        for name, box in self.boxes.items():
+            box.label = self.box_text(name)
+        if self.boxes:
+            self.ctx.push(*self.boxes.values())
+
+    def set_sort_note(self, text: str) -> None:
+        """The grey note after the sort dropdown ('' hides it)."""
+        if self.sort_note is None:
+            return
+        self.sort_note.value = text or ""
+        self.sort_note.visible = bool(text)
+        self.ctx.push(self.sort_note)
+
+    def apply_filter(self) -> None:
+        """Show only the boxes that match the search text (a box's own text or tooltip, not its group), the chosen
+        type and the chosen group."""
+        query = (self.search_field.value or "").strip().casefold() if self.search_field is not None else ""
+        kind = (self.kind_dropdown.value or "") if self.kind_dropdown is not None else ""
+        group = (self.group_dropdown.value or self.GROUP_ALL) if self.group_dropdown is not None else self.GROUP_ALL
+        if group == self.GROUP_NONE:
+            group = None   # the options without a group
+        shown = 0
+        for name, box in self.boxes.items():
+            box.visible = ((not kind or self.kinds.get(name) == kind)
+                           and (group == self.GROUP_ALL or (self.groups.get(name) or None) == group)
+                           and (not query or query in self.label(name).casefold()
+                                or query in str(box.tooltip or "").casefold()))
+            shown += bool(box.visible)
+        changed = list(self.boxes.values())
+        if self.no_match is not None:
+            self.no_match.visible = bool(self.boxes) and not shown
+            changed.append(self.no_match)
+        self.ctx.push(*changed)
+
+    def set_all(self, value: bool) -> None:
+        """Select all / Select none (with a search or type chosen, only the boxes shown)."""
+        shown = [box for box in self.boxes.values() if box.visible is not False]
+        for box in shown:
+            box.value = value
+        self.ctx.push(*shown)
+
+    def collect(self) -> Any:
+        return [name for name in self.options if self.boxes.get(name) is not None and self.boxes[name].value]
+
+
+class EntryTypePickerEditor(ChecklistEditor):
     """A checkbox per entry type (desktop "Configure…" / Refinement "Selected Entry Types"): the
     configured ``custom_entry_types``; a saved value outside them stays listed (ticked) so it can be
     cleared. A saved "terms" also ticks "term" and the other way round (desktop picker rule)."""
@@ -648,25 +989,7 @@ class EntryTypePickerEditor(FullScreenEditor):
             if item.lower() not in {n.lower() for n in names} and not any(
                     item.lower() in (n.lower(), n.lower() + "s", n.lower()[:-1]) for n in names):
                 names.append(item)
-        self.options = names
-        self.checked = {name: name.lower() in lowered for name in names}
-        self.prompt = prompt
-        self.boxes: dict = {}
-        super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save)
-
-    def build_body(self) -> ft.Control:
-        controls: list = []
-        if self.prompt:
-            controls.append(ft.Text(self.prompt, theme_style=ft.TextThemeStyle.BODY_SMALL,
-                                    color=ft.Colors.ON_SURFACE_VARIANT))
-        for name in self.options:
-            box = ft.Checkbox(label=name.capitalize(), value=self.checked.get(name, False), key=f"entry-pick-{name}")
-            self.boxes[name] = box
-            controls.append(box)
-        if not self.options:
-            controls.append(ft.Text("No entry types configured (Glossary › Balanced/Full › Entry Type Configuration).",
-                                    theme_style=ft.TextThemeStyle.BODY_SMALL))
-        return ft.ListView(controls=controls, expand=True, spacing=2)
-
-    def collect(self) -> Any:
-        return [name for name in self.options if self.boxes.get(name) is not None and self.boxes[name].value]
+        super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save, prompt=prompt, options=names,
+                         checked=[name for name in names if name.lower() in lowered],
+                         label=lambda name: name.capitalize(), key_prefix="entry-pick",
+                         empty_text="No entry types configured (Glossary › Balanced/Full › Entry Type Configuration).")

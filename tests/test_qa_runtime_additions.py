@@ -94,7 +94,7 @@ MOVED_HELPERS = (
 GUI_REEXPORTS = MOVED_HELPERS + ("find_latest_qa_report", "DEFAULT_AI_TRUNCATION_PROMPT",
                                  "DEFAULT_CUSTOM_MODE_SETTINGS")
 #: new top-level names of qa_scan_runtime (besides the moved helpers)
-RUNTIME_NEW_NAMES = {"MOBILE_QA_MAX_WORKERS", "mobile_qa_forcing_active", "mobile_qa_max_workers",
+RUNTIME_NEW_NAMES = {"mobile_qa_forcing_active", "mobile_qa_max_workers",
                      "mobile_qa_env_overrides", "find_latest_qa_report", "DEFAULT_AI_TRUNCATION_PROMPT",
                      "DEFAULT_CUSTOM_MODE_SETTINGS"}
 #: U7 additions (QA_Scanner_GUI's bulk loop / loader / reset and translator_gui's QA stop flags;
@@ -104,6 +104,8 @@ U7_BASE_SHA = "41814faa95e273e956870bd3aac5a2c6fb7d66b1"
 #: ``allow_direct_text=False`` on run_qa_scan_path / run_bulk_qa_scan, passed only by Glossarion
 #: Mobile's chat QA job (tests/parity/DISCREPANCIES.md "Chat QA of Direct Text workspaces").
 DEVFIX_BASE_SHA = "cddd73a4f5d057a03810d00b5787f37c14017130"
+#: The approved standalone Cyrillic К exception and script scan changes.
+QA_SCRIPT_CHECK_SHA = "a1045386618fcb050226f4309659e746478ac1fd"
 RUNTIME_U7_NAMES = {"load_current_qa_settings", "reset_qa_cancel_flags", "next_qa_stop_phase",
                     "apply_qa_graceful_stop_flags", "apply_qa_force_stop_flags", "clear_qa_stop_flags",
                     "run_bulk_qa_scan"}
@@ -113,8 +115,13 @@ def _mask_u7_run_qa_scan(method):
     """``run_qa_scan`` with the three U7-edited spots blanked: the cancel-flag reset (try block before,
     import + call after), the ``_load_current_qa_settings`` body and the ``run_scan`` worker body."""
     import copy
+    import re
 
-    method = copy.deepcopy(method)
+    # owner 2026-12-07: every mode card shows Halgakos art (an "image" per card) instead of a stock emoji
+    text = ast.unparse(method)
+    text = re.sub(r"'image': (?:'Halgakos\.ico'|os\.path\.join\('ui_icons', '\w+\.png'\)|'ui_icons/\w+\.png'), ", "", text)
+    text = text.replace("if mi.get('image'):", "if mi['value'] == 'ai-hunter':").replace("mi['image']", "'Halgakos.ico'")
+    method = ast.parse(text).body[0]
     for node in ast.walk(method):
         if isinstance(node, ast.FunctionDef) and node.name in ("_load_current_qa_settings", "run_scan"):
             node.body = [ast.Pass()]
@@ -133,6 +140,8 @@ def _mask_u7_run_qa_scan(method):
                     if src.startswith("from"):
                         kept.append(ast.Pass())
                     continue
+                if src in ("from qt_widget_helpers import saved_beep", "saved_beep()"):
+                    continue  # owner 2026-11-14: the custom settings Save plays the Windows sound of a save
                 kept.append(stmt)
             setattr(node, field, kept)
     return ast.dump(method)
@@ -472,8 +481,15 @@ def test_desktop_callers_never_pass_the_direct_text_opt_in():
     multipass scan keep the Direct Text refusal, and no other desktop module names the keyword."""
     for name in ("QA_Scanner_GUI.py", "TransateKRtoEN.py"):
         tree = ast.parse(src_text(name))
+        call_names = {"run_bulk_qa_scan", "run_qa_scan_path"}
+        if name == "TransateKRtoEN.py":
+            tree = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                        and n.name == "_run_multipass_refinement_qa_scan")
+            assert any(isinstance(n, ast.Assign) and ast.unparse(n) == "scan_path = scan_path or run_qa_scan_path"
+                       for n in tree.body)
+            call_names.add("scan_path")
         calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
-                 and getattr(n.func, "id", getattr(n.func, "attr", "")) in ("run_bulk_qa_scan", "run_qa_scan_path")]
+                 and getattr(n.func, "id", getattr(n.func, "attr", "")) in call_names]
         assert calls, name
         for call in calls:
             assert all(kw.arg is not None and kw.arg != "allow_direct_text" for kw in call.keywords), name
@@ -534,7 +550,19 @@ def test_scanner_refusal_defaults_are_key_pool_service_list():
     assert not [n for n in new_tree.body if isinstance(n, ast.Assign)
                 and getattr(n.targets[0], "id", "") == "DEFAULT_REFUSAL_PATTERNS"]
     _drop_shared_script_ranges(legacy_tree, new_tree)
-    # the import stands where the list was; nothing else in the scanner changed (bar the hashlib fix)
+    approved_tree = ast.parse(git_text("src/scan_html_folder.py", QA_SCRIPT_CHECK_SHA))
+    for tree in (approved_tree, new_tree):
+        script_regex = next(n for n in tree.body if isinstance(n, ast.Assign)
+                            and getattr(n.targets[0], "id", "") == "_QA_SCRIPT_CHAR")
+        detector = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "detect_non_english_content")
+        if tree is approved_tree:
+            approved_script_check = ast.dump(script_regex), ast.dump(detector)
+        else:
+            assert (ast.dump(script_regex), ast.dump(detector)) == approved_script_check
+            tree.body[tree.body.index(detector)] = next(
+                n for n in legacy_tree.body if isinstance(n, ast.FunctionDef) and n.name == detector.name)
+            tree.body.remove(script_regex)
+    # The import stands where the old list was. Keep checking the rest of the scanner against the baseline.
     old_body = [ast.dump(n) for n in legacy_tree.body]
     new_body = [ast.dump(n) for n in new_tree.body]
     index = old_body.index(ast.dump(old[0]))
@@ -971,9 +999,11 @@ def test_apply_env_desktop_is_legacy_and_mobile_adds_the_forcing(legacy_runtime,
         assert new_after == {**old_after, "QA_USE_THREAD_EXECUTOR": "1", "AI_HUNTER_MAX_WORKERS": expected_workers}
 
 
-def test_mobile_worker_cap(monkeypatch):
+def test_mobile_worker_count(monkeypatch):
     monkeypatch.setenv("GLOSSARION_MOBILE", "1")
-    cases = {None: 2, "": 2, "0": 2, "1": 1, " 1 ": 1, "2": 2, "8": 2, "-3": 2, "x": 2, "1.5": 2}
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    # half the cores without a setting, the setting up to the cores (owner 2026-11-01)
+    cases = {None: 4, "": 4, "0": 4, "1": 1, " 1 ": 1, "2": 2, "8": 8, "16": 8, "-3": 4, "x": 4, "1.5": 4}
     for raw, expected in cases.items():
         if raw is None:
             monkeypatch.delenv("AI_HUNTER_MAX_WORKERS", raising=False)
@@ -1241,7 +1271,8 @@ def test_quick_scan_report_desktop_path_equals_mobile_path(e2e_workspace, tmp_pa
     assert desktop["seen"]["use_thread_executor"] in (False, None)
     assert desktop["seen"]["env"]["QA_USE_THREAD_EXECUTOR"] == "0"
     assert not any("Using ThreadPoolExecutor" in line for line in desktop["log"])
-    assert mobile["seen"] == {"env": {"QA_USE_THREAD_EXECUTOR": "1", "AI_HUNTER_MAX_WORKERS": "2"},
+    assert mobile["seen"] == {"env": {"QA_USE_THREAD_EXECUTOR": "1",
+                                      "AI_HUNTER_MAX_WORKERS": str(max(1, (os.cpu_count() or 4) // 2))},
                               "use_thread_executor": True}
     assert any("Using ThreadPoolExecutor" in line for line in mobile["log"])
     assert mobile["qt"] == []

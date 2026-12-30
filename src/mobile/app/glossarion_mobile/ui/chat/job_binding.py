@@ -37,6 +37,8 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
+from glossarion_mobile.job_kinds import INDEXING
+
 __all__ = [
     "ACTIVE_STATES",
     "CardPhase",
@@ -177,9 +179,13 @@ class EtaEstimator:
 
 
 def progress_line(snapshot: Any, *, eta: Optional[EtaEstimator] = None, now: Optional[float] = None) -> str:
-    """"Chapter 12/48 · 3 in flight · ETA 14 min · 12:41" (parts appear when known)."""
+    """"[17/182] Ch. 13 (1/2) · Chapter 12/48 · 3 in flight · ETA 14 min · 12:41" (parts appear when known; the
+    position is the job's own, ``services.jobs.request_position``, as the Jobs page and the notification show it)."""
     counts = progress_counts(snapshot)
     parts = []
+    position = str(_get(snapshot, "position", "") or "")
+    if position and _get(snapshot, "is_active", False):
+        parts.append(position)
     if counts["total"]:
         parts.append(f"Chapter {counts['completed']}/{counts['total']}")
         if eta is not None:
@@ -218,6 +224,9 @@ def running_label(snapshot: Any, *, waiting_for_glossary: bool = False, refining
         return "Waiting for your glossary decision"
     if state in ("QUEUED", "STARTING"):
         return STARTING_LABEL
+    phase = _get(snapshot, "phase", "")
+    if phase in (INDEXING, "Multipass QA scan", "Multipass refinement"):
+        return phase
     last = str(_get(snapshot, "last_line", "") or "").lower()
     if "glossary" in last and ("extract" in last or "generat" in last):
         return "Generating glossary…"
@@ -325,21 +334,28 @@ class JobsAdapter:
         except Exception:
             return None
 
+    def latest_job_for(self, path: Any, family: str) -> Any:
+        """``JobService.latest_job_for``: the job that stands for ``path``'s work now; None when none did
+        or the service cannot tell."""
+        fn = getattr(self.jobs, "latest_job_for", None) if self.jobs is not None else None
+        return fn(path, family) if callable(fn) else None
+
     def queue(self) -> list:
         sig = self._signal("queue")
         value = getattr(sig, "value", sig) if sig is not None else None
         return list(value or []) if isinstance(value, (list, tuple)) else []
 
     def pending(self) -> list:
-        """The active job's and the queued jobs' snapshots (``JobService.view``)."""
+        """Every running job's (one per instance) and the queued jobs' snapshots (``JobService.view``)."""
         view = self._signal("view")
         if callable(view):
             try:
                 jobs_view = view()
             except Exception:
                 return []
-            active = getattr(jobs_view, "active", None)
-            return ([active] if active is not None else []) + list(getattr(jobs_view, "queue", ()) or ())
+            from glossarion_mobile.services.jobs import pending_jobs
+
+            return pending_jobs(jobs_view)
         active = self.snapshot()
         return ([active] if active is not None else []) + self.queue()
 
@@ -407,9 +423,34 @@ class JobsAdapter:
             result = await result
         return result
 
-    def request_stop(self, force: bool = False) -> Any:
+    async def submit_instances(self, kind: str, groups: list, params: Mapping[str, Any],
+                               origin: Optional[Mapping[str, Any]] = None) -> list:
+        """A multi-instance Start (``groups``: ``[(instance, title, inputs), ...]``): one job per instance, queued on
+        that instance (the jobs feature's ``submit_instances``: one preflight and background preparation for the
+        run; else ``submit(spec, instance=N)`` each). Returns the job ids (None for a job that was not queued)."""
+        if self.jobs is None:
+            raise RuntimeError("The job service is not running")
+        pairs = [(number, self.build_spec(kind, title, inputs, params, origin)) for number, title, inputs in groups]
+        many = getattr(self.jobs, "submit_instances", None)
+        if callable(many):
+            result = many(pairs)
+            if asyncio.iscoroutine(result):
+                result = await result
+            return list(result or [])
+        out = []
+        for number, spec in pairs:
+            result = self.jobs.submit(spec, instance=number)
+            if asyncio.iscoroutine(result):
+                result = await result
+            out.append(result)
+        return out
+
+    def request_stop(self, force: bool = False, job_id: Any = None) -> Any:
+        """Stop the running job, or the job ``job_id`` (a book's job a Result card shows)."""
         if self.jobs is None:
             return None
+        if job_id is not None:
+            return self.jobs.request_stop(job_id, force=force)
         try:
             return self.jobs.request_stop(force=force)
         except TypeError:

@@ -155,9 +155,28 @@ async def import_desktop_config(d: Any, name: str = CONFIG_NAME) -> None:
     await d.wait(contains="Imported ", timeout=60)
 
 
-async def chat_translate_and_migrate(d: Any, epub: str = EPUB_NAME, timeout: float = 900.0) -> None:
+async def run_options_close_on_a_tap_away(d: Any) -> None:
+    """The Plan card's Run options: a tap inside keeps them open, a tap on the chat title closes them.
+    A device only: the host tester has no Flutter hit test, so no ``TapAway`` to report the tap."""
+    inside = "plan-run-options-only"
+    await d.tap(text="Run options", timeout=30)
+    await d.wait(key=inside, timeout=30)
+    for _ in range(2):  # the "Only for this run" switch, back as it was
+        await d.tap(key=inside, timeout=30)
+        await d.pump(500)
+        await d.wait(key=inside, timeout=5)
+    # Expanding the options scrolls the plan heading behind the app bar on a 320 dp
+    # phone. The fixed chat title stays visible, and its short tap has no action,
+    # unlike the plan's settings chips. Its key avoids duplicate filename matches.
+    await d.tap(key="chat-header-title", timeout=30)
+    await d.wait(key=inside, gone=True, timeout=30)
+
+
+async def chat_translate_and_migrate(d: Any, epub: str = EPUB_NAME, timeout: float = 900.0,
+                                     tap_away: bool = False) -> None:
     """A new chat, ＋ › Files with the EPUB, Send; the job card reaches Done; the book moves into the
-    Library by itself (silently: the job card's "Open in Library"; there is no Migrate step)."""
+    Library by itself (silently: the job card's "Open in Library"; there is no Migrate step).
+    ``tap_away``: on the way, ``run_options_close_on_a_tap_away``."""
     await go_home(d)
     await d.tap(tooltip="New chat")
     await d.tap(tooltip=ATTACH_TOOLTIP)
@@ -165,13 +184,20 @@ async def chat_translate_and_migrate(d: Any, epub: str = EPUB_NAME, timeout: flo
     await d.wait(contains=Path(epub).stem, timeout=60)  # the composer pill
     await d.tap(key="send-idle_ready", timeout=60)
     await d.wait(text="Ready to translate", timeout=60)  # the run plan card (model, glossary, output)
+    if tap_away:
+        await run_options_close_on_a_tap_away(d)
     await d.tap(text="Start")
     # First long job on Android: the battery-optimisation explanation (the system's own dialog
     # would follow "Continue"); "Not now" starts the job without it.
     if await d.exists(text="Keep translations running", timeout=15):
         await d.tap(text="Not now")
-    index = await d.wait_any({"text": "Done"}, {"text": "Failed"}, {"text": "Stopped"}, timeout=timeout)
-    assert index == 0, "the translation job did not finish"
+    # Chat follows the bottom of the result card. At 320 dp its terminal status
+    # is above the lazy viewport, while the auto-migrated book action is visible.
+    # Either success signal is valid; library_book_chapters still checks the
+    # Completed shelf and zero untranslated/failed chapters, not just a button.
+    index = await d.wait_any({"text": "Done"}, {"text": "Open in Library"},
+                             {"text": "Failed"}, {"text": "Stopped"}, timeout=timeout)
+    assert index < 2, "the translation job did not finish"
     await d.wait(text="Open in Library", timeout=60)  # no "Added to the Library" snackbar (owner 2026-10-20)
 
 
@@ -195,4 +221,5 @@ async def library_book_chapters(d: Any, title: str = EPUB_TITLE) -> None:
     await d.wait(key="ch-stats", timeout=60)
     await d.wait(contains="Not Translated 0", timeout=60)
     await d.wait(contains="Failed 0", timeout=30)
-    await d.wait(contains="Ch.001", timeout=30)
+    # Metadata, TOC and headers fill the small phone's chapter viewport first.
+    await d.wait(contains="Ch.001", timeout=30, scroll=True)

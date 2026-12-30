@@ -64,6 +64,14 @@ their mobile wheels:
 * ``--verify-installed SITE_PACKAGES``: offline check that every arch directory of a finished
   ``flet build`` (build/site-packages) holds the wheelhouse copy of each promised package.
 
+A promised target can also be PyPI's official wheel retagged with the manifest's build tag
+(``[wheel.retag]``: iOS Pillow); every check above treats it like a forge-built wheel.
+
+An index wheel can be held at an older build (``ci/wheels/index_holds.toml`` next to the manifest;
+``ci/wheels/index_holds.py`` puts it into the wheelhouse under the manifest's build tag, so pip
+ranks it above the index's newer build). A held wheel is not built and needs no pin; the checks
+above treat it like a promised wheel.
+
 Exit codes: 0 ok, 1 something is not installable, 2 usage/network error.
 """
 from __future__ import annotations
@@ -1028,6 +1036,7 @@ SOURCE_LABELS = {"planned": "planned (mobile-wheels)"}
 # Besides the promised wheels a wheelhouse may hold only these (pip reads every archive in a
 # find-links directory, so anything else could be installed by flet build).
 WHEELHOUSE_EXTRA_FILES = ("SHA256SUMS", "provenance.json")
+# Index wheels held at an older build, read from this file next to the manifest (load_index_holds).
 INDEX_HOLDS_NAME = "index_holds.toml"
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -1095,27 +1104,30 @@ class PromisedWheel:
     requires_by_platform: tuple = ()   # ((platform, (requirement, ...)), ...)
     # The sdist's URL for a device-only pin uv.lock does not hold (sdist_url); "" = from uv.lock.
     sdist_url: str = ""
-    # Source index wheel held at an older build and retagged into the wheelhouse.
-    retag: tuple = ()             # ((target key, URL, sha256), ...)
+    # Targets taken from PyPI's official wheel instead of a forge build ([wheel.retag]): fetched by
+    # URL, checked against the sha256, then retagged with build_tag (wheels.py retag).
+    retag: tuple = ()        # ((target key, url, sha256), ...)
+    # An index wheel held at an older build (index_holds.toml) instead of a wheel we build:
+    # ``held_build`` is the index's build tag of the file it is taken from ("" = a promised wheel)
+    # and ``py_abi`` its interpreter and ABI tags ("" = cp313-cp313). Every target is in ``retag``
+    # with an empty URL: index_holds.py finds the file on the index by name and checks the sha256.
     held_build: str = ""
     py_abi: str = ""
 
     @property
     def built_targets(self) -> tuple:
-        """Targets built from source; retagged index wheels are supplied, not compiled."""
-        return tuple(target for target in self.targets if self.retag_source(target) is None)
+        """The targets forge builds from the recipe (every target not in ``retag``)."""
+        retagged = {t for t, _u, _s in self.retag}
+        return tuple(t for t in self.targets if t not in retagged)
 
     def retag_source(self, target_key: str):
-        return next(((url, sha) for t, url, sha in self.retag if t == target_key), None)
+        """(url, sha256) of the official wheel ``target_key`` is retagged from, or None (forge build)."""
+        return next(((u, s) for t, u, s in self.retag if t == target_key), None)
 
     def official_filename(self, target_key: str) -> str:
+        """The source's file name: PyPI's official wheel (no build tag) or the held index build."""
         build = f"-{self.held_build}" if self.held_build else ""
         return f"{self.name.replace('-', '_')}-{self.version}{build}-{self.tag(target_key)}.whl"
-
-    @property
-    def py_abi_text(self) -> str:
-        cp = f"cp{TARGET_PYTHON[0]}{TARGET_PYTHON[1]}"
-        return self.py_abi or f"{cp}-{cp}"
 
     def requires_for(self, target_key: str) -> tuple:
         """The Requires-Dist (without extras) the wheel for ``target_key`` carries."""
@@ -1123,6 +1135,11 @@ class PromisedWheel:
 
     def filename(self, target_key: str, build_tag: int) -> str:
         return f"{self.name.replace('-', '_')}-{self.version}-{build_tag}-{self.tag(target_key)}.whl"
+
+    @property
+    def py_abi_text(self) -> str:
+        cp = f"cp{TARGET_PYTHON[0]}{TARGET_PYTHON[1]}"
+        return self.py_abi or f"{cp}-{cp}"
 
     def tag(self, target_key: str) -> str:
         return f"{self.py_abi_text}-{TARGETS[target_key].label}"
@@ -1134,22 +1151,25 @@ class WheelhouseManifest:
     build_tag: int
     wheels: list             # [PromisedWheel]
     data: dict               # the whole TOML document (toolchain, openssl, ...)
-    held: list = field(default_factory=list)   # [PromisedWheel] held index wheels
-
-    def known(self, name: str):
-        return next((w for w in self.wheels + self.held if w.name == canonical(name)), None)
+    held: list = field(default_factory=list)   # [PromisedWheel] index wheels held at an older build
 
     def wheel(self, name: str):
         return next((w for w in self.wheels if w.name == canonical(name)), None)
+
+    def known(self, name: str):
+        """The promised or held wheel of that name (everything a wheelhouse may contain)."""
+        return next((w for w in self.wheels + self.held if w.name == canonical(name)), None)
 
     def promised(self, platform: str = "all") -> list:
         """[(PromisedWheel, target key)] for the targets of ``platform``."""
         return [(w, t) for w in self.wheels for t in w.targets if on_platform(t, platform)]
 
     def held_targets(self, platform: str = "all") -> list:
+        """[(held wheel, target key)] for the targets of ``platform``."""
         return [(w, t) for w in self.held for t in w.targets if on_platform(t, platform)]
 
     def expected(self, platform: str = "all") -> list:
+        """Everything a wheelhouse of ``platform`` must hold: the promised and the held wheels."""
         return self.promised(platform) + self.held_targets(platform)
 
 
@@ -1201,21 +1221,45 @@ def load_wheelhouse_manifest(path) -> WheelhouseManifest:
         recipe = entry.get("recipe", "")
         if not isinstance(recipe, str):
             raise ManifestError(f"{where}: recipe must be a string")
+        tag = entry.get("tag", "")   # a C library's wheel (flet-libffmpeg) is py3-none, not cp313-cp313
+        if tag not in ("", "py3-none"):
+            raise ManifestError(f"{where}: tag must be \"py3-none\" or left out (got {tag!r})")
         sdist_url = entry.get("sdist_url", "")
         if not isinstance(sdist_url, str) or (sdist_url and not re.fullmatch(
-                r"https://files\.pythonhosted\.org/packages/[0-9a-f/]+/[A-Za-z0-9_.-]+\.tar\.gz", sdist_url)):
-            raise ManifestError(f"{where}: sdist_url must be a files.pythonhosted.org .tar.gz URL")
+                r"https://files\.pythonhosted\.org/packages/[0-9a-f/]+/[A-Za-z0-9_.-]+\.tar\.gz"
+                r"|https://ffmpeg\.org/releases/ffmpeg-" + re.escape(version) + r"\.tar\.xz", sdist_url)):
+            raise ManifestError(f"{where}: sdist_url must be a files.pythonhosted.org .tar.gz URL (or FFmpeg's "
+                                f"release of that version)")
+        retag_table = entry.get("retag", {})
+        if not isinstance(retag_table, dict):
+            raise ManifestError(f"{where}: retag must be a table of target = {{ url, sha256 }}")
+        retag = []
+        for target, source in retag_table.items():
+            if target not in targets:
+                raise ManifestError(f"{where}: retag target {target!r} is not in targets")
+            if not isinstance(source, dict) or set(source) != {"url", "sha256"}:
+                raise ManifestError(f"{where}: retag.{target} must be {{ url, sha256 }}")
+            url, sha = source["url"], source["sha256"]
+            if not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
+                raise ManifestError(f"{where}: retag.{target}.sha256 must be 64 lowercase hex digits")
+            official = PromisedWheel(canonical(name), version, "", sdist, tuple(targets), ()).official_filename(target)
+            if not isinstance(url, str) or not re.fullmatch(
+                    r"https://files\.pythonhosted\.org/packages/[0-9a-f/]+/" + re.escape(official), url):
+                raise ManifestError(f"{where}: retag.{target}.url must be the files.pythonhosted.org URL of "
+                                    f"{official}")
+            retag.append((target, url, sha))
         seen.add(canonical(name))
         wheels.append(PromisedWheel(canonical(name), version, recipe, sdist, tuple(targets), tuple(reqs),
-                                    by_platform, sdist_url))
+                                    by_platform, sdist_url, tuple(retag), py_abi=tag))
     if not wheels:
         raise ManifestError(f"{path}: no [[wheel]] entries")
-    return WheelhouseManifest(path, build_tag, wheels, data,
-                              load_index_holds(path.parent / INDEX_HOLDS_NAME, build_tag, seen))
+    return WheelhouseManifest(path, build_tag, wheels, data, load_index_holds(path.parent / INDEX_HOLDS_NAME,
+                                                                               build_tag, seen))
 
 
 def load_index_holds(path, build_tag: int, promised=()) -> list:
-    """Load checksum-pinned index wheels held at an older build."""
+    """The [[hold]] entries of index_holds.toml as PromisedWheels ([] when the file is absent).
+    Raises OSError, TOMLDecodeError or ManifestError."""
     path = Path(path)
     if not path.is_file():
         return []
@@ -1234,19 +1278,21 @@ def load_index_holds(path, build_tag: int, promised=()) -> list:
         name, version = entry.get("name"), entry.get("version")
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
             raise ManifestError(f"{where}: bad name {name!r}")
-        key = canonical(name)
-        if key in seen:
+        if canonical(name) in seen:
             raise ManifestError(f"{where}: {name} is listed twice")
-        if key in promised:
+        if canonical(name) in promised:
             raise ManifestError(f"{where}: {name} is a wheel {DEFAULT_WHEELHOUSE_MANIFEST.name} builds")
         if not isinstance(version, str) or parse_version(version) is None:
             raise ManifestError(f"{where}: bad version {version!r}")
         index_build = entry.get("index_build")
         if not isinstance(index_build, int) or isinstance(index_build, bool) or not 1 <= index_build < build_tag:
-            raise ManifestError(f"{where}: index_build must be the index's build number, below build_tag {build_tag}")
+            raise ManifestError(f"{where}: index_build must be the index's build number, below build_tag "
+                                f"{build_tag}")
         tag = entry.get("tag")
-        if not isinstance(tag, str) or tag != "py3-none":
-            raise ManifestError(f"{where}: tag must be the wheel's interpreter and ABI tags (this hold requires py3-none)")
+        if not isinstance(tag, str) or not re.fullmatch(r"[a-z0-9]+-[a-z0-9]+", tag) or \
+                not _py_abi_ok(*tag.split("-")):
+            raise ManifestError(f"{where}: tag must be the wheel's interpreter and ABI tags, such as "
+                                f"\"py3-none\" (got {tag!r})")
         reqs = entry.get("requires_dist", [])
         if not isinstance(reqs, list) or not all(isinstance(r, str) for r in reqs):
             raise ManifestError(f"{where}: requires_dist must be a list of strings")
@@ -1259,15 +1305,16 @@ def load_index_holds(path, build_tag: int, promised=()) -> list:
                 raise ManifestError(f"{where}: requires_dist lists only what installs without extras ({r!r})")
         files = entry.get("files")
         if not isinstance(files, dict) or not files or any(t not in TARGETS for t in files):
-            raise ManifestError(f"{where}: files must be a table of target = {{ sha256 }} with keys of {sorted(TARGETS)}")
+            raise ManifestError(f"{where}: files must be a table of target = {{ sha256 }} with keys of "
+                                f"{sorted(TARGETS)}")
         sources = []
         for target, source in files.items():
             if not isinstance(source, dict) or set(source) != {"sha256"} or \
                     not isinstance(source["sha256"], str) or not _SHA256_RE.fullmatch(source["sha256"]):
                 raise ManifestError(f"{where}: files.{target} must be {{ sha256 }} with 64 lowercase hex digits")
             sources.append((target, "", source["sha256"]))
-        seen.add(key)
-        held.append(PromisedWheel(key, version, "", "", tuple(files), tuple(reqs), (), "",
+        seen.add(canonical(name))
+        held.append(PromisedWheel(canonical(name), version, "", "", tuple(files), tuple(reqs), (), "",
                                   tuple(sources), str(index_build), tag))
     return held
 
@@ -1446,7 +1493,7 @@ def check_wheels_against_manifest(wheels: list, manifest: WheelhouseManifest, pl
         target = _wheel_target(ww, w)
         if target is None:
             errors.append(f"unknown wheel {ww.filename}: its Tag is not {w.name}'s promised "
-                          f"cp313-cp313-<target> ({', '.join(TARGETS[t].label for t in w.targets)})")
+                          f"{w.py_abi_text}-<target> ({', '.join(TARGETS[t].label for t in w.targets)})")
             continue
         if ww.build_text != str(manifest.build_tag):
             errors.append(f"{ww.filename}: build tag {ww.build_text or '(none)'} is not build_tag "
@@ -1765,6 +1812,9 @@ def run_check(project: Project, fetcher: Fetcher, transitive: bool = True, host:
         fetcher.prefetch(fetcher.files, [r.key for r in res.direct if r.key not in local])
         for r in res.direct:
             if r.key in local:
+                continue
+            if r.key.startswith("flet-lib"):   # a C library for phones only: no computer installs it
+                res.host[r.key] = {ht.key: ("n/a (phones only)", "") for ht in HOST_TARGETS}
                 continue
             res.host[r.key] = {}
             pypi_files = [f for f in fetcher.files(r.key) if f.source == "pypi"]

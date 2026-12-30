@@ -1,12 +1,13 @@
 """KeyField and KeyEditor (UI_SPEC §4.12, §5.7, §5.9).
 
-``KeyField`` is the shared secret input: masked ``sk-…a1B2`` text with reveal (eye), Paste,
+``KeyField`` is the shared secret input: masked ``sk-…a1B2`` text with reveal (eye), Save,
 Copy and Test → status chip (empty · masked · revealed · testing · passed · failed). It is
 used by the ModelSheet route row, Poe setup, the Endpoints page and the KeyEditor.
 
 ``KeyEditor`` is the full-screen per-key form of the Multi-Key Manager, field for field the
 desktop key (``APIKeyEntry.to_dict``): API key, model (``ModelPicker``), cooldown, per-key
-output token limit, temperature and API delay, enabled, the individual endpoint (URL + Azure API
+output token limit, temperature and API delay, enabled, the 🔢 instance (multi-instance translation,
+1..99, stored only when not 1), the individual endpoint (URL + Azure API
 version), Google credentials + region, 🧩 request parameters (``request_parameters`` parsing:
 plain text is a string, JSON for numbers / booleans / objects; reserved names are refused) and
 the request contexts the key serves (``key_contexts.POOL_CONTEXTS`` for its pool; switching one
@@ -16,18 +17,20 @@ it is stored (``KeysController.update_key``). It builds on ``settings.editors.Fu
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 import flet as ft
 
-from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui import motion, tokens
+from glossarion_mobile.ui.components.section_card import SectionCard
 from glossarion_mobile.ui.components._handlers import await_handler, call_handler
 from glossarion_mobile.ui.settings.editors import FullScreenEditor
 from glossarion_mobile.ui.settings.model import mask_secret
-from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard, semantic
+from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard, semantic, toggle
 
-__all__ = ["KeyEditor", "KeyField", "TEST_LABELS", "normalize_test_result"]
+__all__ = ["KeyEditor", "KeyField", "TEST_LABELS", "normalize_test_result", "store_saver"]
 
 log = logging.getLogger("glossarion.keys")
 
@@ -85,8 +88,28 @@ def _push(*controls: Any) -> None:
             pass
 
 
+def store_saver(put: Callable[[str], Any], store: Any) -> Callable[[str], Any]:
+    """An ``on_save`` for a key kept in a debounced store (``MobileConfigStore``, ``Prefs``): ``put(value)``
+    stores it as an edit does, then the file is written now, off the UI thread. The saver returns why the key
+    was not saved (text returned by ``put``, or the store's write error), or None."""
+
+    async def save(value: str) -> Optional[str]:
+        problem = await await_handler(put, value)
+        if isinstance(problem, str) and problem:
+            return problem
+        flush = getattr(store, "flush", None)
+        if flush is not None:
+            await asyncio.to_thread(flush)
+        return getattr(store, "save_error", None) or None
+
+    return save
+
+
 class KeyField(ft.Column):
-    """Masked secret field: eye · Paste · Copy · Test → status chip."""
+    """Masked secret field: eye · Save · Copy · Test → status chip."""
+
+    #: how long the Save button shows its tick (or error mark) before the floppy disk comes back
+    SAVE_MARK_SECONDS = 1.4
 
     def __init__(
         self,
@@ -94,8 +117,9 @@ class KeyField(ft.Column):
         value: str = "",
         label: str = "API key",
         on_change: Optional[Callable[[str], Any]] = None,
+        on_save: Optional[Callable[[str], Any]] = None,  # Save pressed: value -> None, or why it was not saved
         on_test: Optional[Callable[[str], Any]] = None,  # async value -> result
-        read_clipboard: Optional[Callable[[], Any]] = None,  # async -> str | None
+        read_clipboard: Optional[Callable[[], Any]] = None,  # not used: the row has no Paste button (callers pass it)
         copy_text: Optional[Callable[[str], Any]] = None,
         hint: Optional[str] = None,
         test_reason: Optional[str] = None,  # Test disabled with this reason
@@ -105,8 +129,8 @@ class KeyField(ft.Column):
         text = "" if value is None else str(value)
         self.encrypted = text.startswith("ENC:")
         self.on_change_value = on_change
+        self.on_save = on_save
         self.on_test = on_test
-        self.read_clipboard = read_clipboard
         self.copy_text = copy_text
         self.state = "masked" if text and not self.encrypted else "empty"
         self.result: Optional[dict] = None
@@ -123,8 +147,18 @@ class KeyField(ft.Column):
             on_change=self._on_change,
             expand=True,
         )
-        self.paste_button = ft.IconButton(icon=ft.Icons.CONTENT_PASTE, tooltip="Paste", on_click=self._on_paste,
-                                          size_constraints=HIT_TARGET, disabled=read_clipboard is None)
+        # Save, where a Paste button was: the phone's keyboard and long-press already paste, and the key is stored
+        # as it is typed, but nothing on the row said so. The button writes it now and shows "Saved". It is left
+        # out where the form around the field has its own Save (the KeyEditor passes no ``on_save``).
+        # The icon answers the tap: the floppy disk turns into a tick (a failed save: an error mark) for
+        # SAVE_MARK_SECONDS, then back (``_mark_save``; a scale, a cross-fade under reduce motion).
+        self._save_mark_seq = 0
+        self._save_mark_task: Any = None
+        self.save_mark = ft.AnimatedSwitcher(
+            content=self._save_icon("idle"), duration=motion.duration(), reverse_duration=motion.duration(),
+            transition=motion.switcher_transition(ft.AnimatedSwitcherTransition.SCALE))
+        self.save_button = ft.IconButton(icon=self.save_mark, tooltip="Save", on_click=self._on_save,
+                                         size_constraints=HIT_TARGET, visible=on_save is not None)
         self.copy_button = ft.IconButton(icon=ft.Icons.CONTENT_COPY, tooltip="Copy", on_click=self._on_copy,
                                          size_constraints=HIT_TARGET, disabled=copy_text is None)
         reason = test_reason if on_test is not None else (test_reason or "Testing needs the key service")
@@ -136,7 +170,7 @@ class KeyField(ft.Column):
         self.message = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                                visible=False, selectable=True)
         self.controls = [
-            ft.Row([self.field, self.paste_button, self.copy_button], spacing=0,
+            ft.Row([self.field, self.save_button, self.copy_button], spacing=0,
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ft.Row([self.test_button, self.ring, self.status_chip], spacing=8, wrap=True,
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
@@ -176,21 +210,65 @@ class KeyField(ft.Column):
 
     # ---- actions --------------------------------------------------------------------------------------
 
-    async def paste(self) -> Optional[str]:
-        if self.read_clipboard is None:
-            return None
-        try:
-            text = await await_handler(self.read_clipboard)
-        except Exception as exc:
-            log.info("clipboard read failed: %s", exc)
-            return None
-        text = str(text or "").strip()
-        if text:
-            self.set_value(text)
-        return text or None
+    async def save(self) -> bool:
+        """Save pressed: ``on_save`` stores the value and writes the file; the line under the field says "Saved"
+        only after that, and "Not saved: <reason>" otherwise."""
+        if self.on_save is None:
+            return False
+        if self.encrypted:
+            # The field is empty over a key this device cannot read, and nothing was typed: storing the empty
+            # field would erase that key.
+            problem = "enter the key again"
+        else:
+            try:
+                problem = await await_handler(self.on_save, self.value)
+            except Exception as exc:
+                log.info("key save failed: %s", exc)
+                problem = str(getattr(exc, "message", "") or exc) or type(exc).__name__
+        self._clear_result()
+        if problem:
+            self.message.value, self.message.color = f"Not saved: {problem}", ft.Colors.ERROR
+        else:
+            self.message.value = "Saved" if self.value else "Saved (no key)"
+            self.message.color = semantic("success")
+        self.message.visible = True
+        self._mark_save("failed" if problem else "saved")
+        _push(self)
+        return not problem
 
-    async def _on_paste(self, e: Any = None) -> None:
-        await self.paste()
+    async def _on_save(self, e: Any = None) -> None:
+        await self.save()
+
+    @staticmethod
+    def _save_icon(state: str) -> ft.Icon:
+        """The Save button's icon: "idle" (floppy disk), "saved" (tick), "failed" (error mark). The key makes
+        the switcher animate from one to the next."""
+        icon, color = {
+            "saved": (ft.Icons.CHECK_CIRCLE, semantic("success")),
+            "failed": (ft.Icons.ERROR_OUTLINE, ft.Colors.ERROR),
+        }.get(state, (ft.Icons.SAVE, None))
+        return ft.Icon(icon, color=color, key=f"key-save-{state}")
+
+    def _mark_save(self, state: str) -> None:
+        """Show the result of a Save on its button, and the floppy disk again SAVE_MARK_SECONDS later (the
+        last tap's timer wins)."""
+        self._save_mark_seq += 1
+        seq = self._save_mark_seq
+        self.save_mark.transition = motion.switcher_transition(ft.AnimatedSwitcherTransition.SCALE)
+        self.save_mark.content = self._save_icon(state)
+        if state == "idle":
+            return
+
+        async def back() -> None:
+            await asyncio.sleep(self.SAVE_MARK_SECONDS)
+            if seq == self._save_mark_seq:
+                self._mark_save("idle")
+                _push(self.save_mark)
+
+        try:
+            self._save_mark_task = asyncio.ensure_future(back())
+        except RuntimeError:  # no running loop (a plain call in a test): the mark stays
+            self._save_mark_task = None
 
     async def _on_copy(self, e: Any = None) -> None:
         if self.copy_text is not None and self.value:
@@ -225,6 +303,7 @@ class KeyField(ft.Column):
         self.status_chip.leading = ft.Icon(icon, color=color, size=16)
         self.status_chip.visible = True
         self.message.value = str(result.get("message") or "")
+        self.message.color = ft.Colors.ON_SURFACE_VARIANT      # Save's "Saved" is shown in the success colour
         self.message.visible = bool(self.message.value)
         self.ring.visible = False
         self.test_button.disabled = self.on_test is None
@@ -339,7 +418,17 @@ class KeyEditor(FullScreenEditor):
         )
         self.model_picker = ModelPicker(value=str(entry.get("model") or ""), label="Model", env=self.sheet_env,
                                         page=getattr(self.ctx, "page", None), key="key-model")
-        self.enabled_switch = ft.Switch(label="Enabled", value=bool(entry.get("enabled", True)))
+        self.enabled_switch = toggle(label="Enabled", value=bool(entry.get("enabled", True)))
+        # 🔢 the key's multi-instance number (desktop Instance column; every pool's keys carry one, default 1)
+        from glossarion_mobile.ui.screens.keys import INSTANCE_FIELD, INSTANCE_HELP, INSTANCE_MAX, key_instance_number
+
+        self.instance_field = ft.TextField(value=str(key_instance_number(entry)), label="Instance", dense=True,
+                                           keyboard_type=number_keyboard(), border_radius=tokens.RADII["field"],
+                                           helper=f"1–{INSTANCE_MAX} · 1 = default", width=200, key="key-instance")
+        self.number_fields[INSTANCE_FIELD] = (self.instance_field, "int", 1, INSTANCE_MAX, None)
+        instance_section = _section("🔢 Instance", [
+            ft.Text(INSTANCE_HELP, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
+            self.instance_field])
         numbers: list = []
         for name, label, kind, low, high, empty in _NUMBER_FIELDS:
             value = entry.get(name)
@@ -357,7 +446,7 @@ class KeyEditor(FullScreenEditor):
             )
             self.number_fields[name] = (field, kind, low, high, empty)
             numbers.append(field)
-        self.endpoint_switch = ft.Switch(label="Use individual endpoint",
+        self.endpoint_switch = toggle(label="Use individual endpoint",
                                          value=bool(entry.get("use_individual_endpoint", False)),
                                          on_change=self._on_endpoint_toggle)
         self.endpoint_field = ft.TextField(value=str(entry.get("azure_endpoint") or ""), label="Endpoint URL",
@@ -384,6 +473,7 @@ class KeyEditor(FullScreenEditor):
                                         border_radius=tokens.RADII["field"])
         self.region_field = ft.TextField(value=str(entry.get("google_region") or ""), label="Google region",
                                          hint_text="us-east5", dense=True, border_radius=tokens.RADII["field"])
+        self.tts_section = self._tts_section(entry) if self.pool_id == "tts" else None
         self.params_column = ft.Column([], spacing=6, tight=True)
         params = entry.get("request_parameters") or {}
         if isinstance(params, Mapping):
@@ -402,7 +492,9 @@ class KeyEditor(FullScreenEditor):
             self.key_field,
             self.model_picker,
             self.enabled_switch,
+            instance_section,
             _section("Limits", numbers),
+            *([self.tts_section] if self.tts_section is not None else []),
             _section("Individual endpoint", [self.endpoint_switch, self.endpoint_box]),
             _section("Google Cloud", [self.creds_field,
                                       ft.Row([ft.TextButton(content="Import credentials…", icon=ft.Icons.FILE_OPEN_OUTLINED,
@@ -425,6 +517,28 @@ class KeyEditor(FullScreenEditor):
                 self.context_presets,
                 ft.Row(context_controls, wrap=True, spacing=6, run_spacing=6)]))
         return ft.ListView(controls=sections, expand=True, spacing=12, padding=ft.Padding.only(left=4, right=4, bottom=24))
+
+    def _tts_section(self, entry: Mapping[str, Any]) -> ft.Control:
+        """The Audio / TTS entry's own provider and voice id (any voice model: Inworld, an OpenAI-compatible or local
+        server, Gemini, Google Cloud). The model and endpoint fields below are the entry's too."""
+        import key_pool_service as kps
+
+        stored = str(entry.get("tts_provider") or "")
+        choices = kps.tts_provider_labels(stored)
+        shown = next((label for label, value in choices if value == stored), choices[0][0])
+        self.tts_provider = ft.Dropdown(
+            value=shown, label="Provider", dense=True, key="key-tts-provider",
+            options=[ft.DropdownOption(key=label, text=label) for label, _value in choices])
+        self.tts_voice = ft.TextField(
+            value=str(entry.get("tts_voice") or ""), label="Voice id", dense=True, key="key-tts-voice",
+            hint_text="e.g. community-5fwhmdpiq45g (Inworld), alloy, a speaker name",
+            border_radius=tokens.RADII["field"])
+        return _section("🔊 Voice", [
+            ft.Text("Auto picks Inworld for inworld-* models, Gemini for AIza keys, else the OpenAI-compatible "
+                    "endpoint. A local speech server (Kokoro, Orpheus, XTTS wrappers, LM Studio) needs only the "
+                    "endpoint, model and voice: the key may stay empty.", theme_style=ft.TextThemeStyle.BODY_SMALL,
+                    color=ft.Colors.ON_SURFACE_VARIANT),
+            self.tts_provider, self.tts_voice])
 
     def open_credentials(self) -> Any:
         """The settings PathEditor (Import… copies the service-account JSON into app data)."""
@@ -559,9 +673,22 @@ class KeyEditor(FullScreenEditor):
             "google_credentials": creds or None,
             "google_region": (self.region_field.value or "").strip() or None,
         })
+        if self.tts_section is not None:  # only written when used, like the desktop add form
+            import key_pool_service as kps
+
+            provider = kps.tts_provider_from_label(self.tts_provider.value)
+            voice = (self.tts_voice.value or "").strip()
+            for name, value in (("tts_provider", provider), ("tts_voice", voice)):
+                if value:
+                    entry[name] = value
+                else:
+                    entry.pop(name, None)
         from settings_rules import store_key_delay
 
         store_key_delay(entry, self._number("api_call_delay") or 0.0)  # api_call_delay (+ its range max)
+        from glossarion_mobile.ui.screens.keys import INSTANCE_FIELD, set_instance_field
+
+        set_instance_field(entry, self._number(INSTANCE_FIELD))  # stored only when not 1 (APIKeyEntry.to_dict)
         # The Translation pool stores APIKeyEntry.to_dict(); the other pools keep the dict shape
         # of their "Add key" buttons, so optional fields are only written when used.
         if self.pool_id == "main" or "cooldown" in self.entry or cooldown != 60:
@@ -584,10 +711,4 @@ class KeyEditor(FullScreenEditor):
 
 
 def _section(title: str, controls: Sequence[ft.Control]) -> ft.Control:
-    return ft.Container(
-        content=ft.Column([ft.Text(title, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                                   weight=ft.FontWeight.W_600), *controls], spacing=8, tight=True),
-        padding=ft.Padding.all(12),
-        border_radius=tokens.RADII["card"],
-        bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-    )
+    return SectionCard(title=title, children=list(controls))

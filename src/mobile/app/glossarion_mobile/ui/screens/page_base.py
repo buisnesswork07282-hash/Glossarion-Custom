@@ -14,6 +14,7 @@ from typing import Any, Callable, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import card_section
 from glossarion_mobile.ui.screens.base import Screen
 
 __all__ = ["PageScreen", "human_size", "section"]
@@ -33,19 +34,8 @@ def human_size(size: Any) -> str:
     return f"{value:.1f} GB"
 
 
-def section(title: str, controls: list, *, key: Optional[str] = None, subtitle: Optional[str] = None) -> ft.Control:
-    """A tonal card with a primary-coloured title (UI_SPEC §5.7 SectionCard look)."""
-    head: list[ft.Control] = [ft.Text(title, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                                      weight=ft.FontWeight.W_600)]
-    if subtitle:
-        head.append(ft.Text(subtitle, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT))
-    return ft.Container(
-        content=ft.Column(head + list(controls), spacing=tokens.SPACING["sm"], tight=True),
-        padding=tokens.SPACING["card_padding"],
-        border_radius=tokens.RADII["card"],
-        bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-        key=key,
-    )
+#: A titled card (the SectionCard look on a Material Card): ``components.section_card.card_section``
+section = card_section
 
 
 class PageScreen(Screen):

@@ -3,6 +3,32 @@ if __name__ == '__main__':
     import multiprocessing
     import sys as _early_sys
 
+    # Compiled Windows builds: a multiprocessing child shows its output in the GUI's console
+    # (when one is open) instead of nowhere; console_window does nothing in other processes.
+    try:
+        import console_window as _console_window
+        _console_window.attach_worker()
+    except Exception:
+        pass
+    try:
+        _console_window.harden_worker_streams()
+    except Exception:
+        pass
+
+    # Runtime packages (runtime_packages: manga, PyTorch, GPU... downloaded after install) go ahead of the app's
+    # own modules before any feature probe, in the helper processes too (multiprocessing children run their work
+    # inside freeze_support() below; the metadata and translation-instance workers). Helpers leave the pending
+    # installs and removals to the app's own next start. The GPU voice worker puts its own folder first instead.
+    # Never raises.
+    if not (len(_early_sys.argv) > 1 and _early_sys.argv[1] == "--halgakos-voice-worker"):
+        try:
+            import runtime_packages as _runtime_packages
+            _runtime_packages.activate(finish_pending=not any(
+                _flag in _early_sys.argv for _flag in ("--multiprocessing-fork", "--run-metadata-translation-worker",
+                                                       "--run-translation-instance")))
+        except Exception:
+            pass
+
     try:
         multiprocessing.freeze_support()
     except OSError:
@@ -12,6 +38,15 @@ if __name__ == '__main__':
         # or antivirus interfered with the spawn).  The child has no parent
         # to talk to, so exit silently instead of showing an error dialog.
         _early_sys.exit(0)
+
+    # The CI update end-to-end test (src/mobile/ci/updater_e2e.py; update_core SELFTEST_FLAG / SELFTEST_ENV):
+    # with its loopback/local feed only, check, download, verify and install the feed's newer build without a
+    # dialog; the restarted build writes the marker file and exits. Before the GUI imports.
+    import os as _early_os
+    if "--update-selftest" in _early_sys.argv or _early_os.environ.get("GLOSSARION_UPDATE_SELFTEST") == "1":
+        from app_version import APP_VERSION as _selftest_version
+        from update_manager import run_update_selftest
+        raise SystemExit(run_update_selftest(_selftest_version))
 
     # PyInstaller-safe metadata translation worker. Keep this before the GUI
     # imports so a batch of EPUB metadata jobs does not initialize Qt in every
@@ -32,6 +67,38 @@ if __name__ == '__main__':
                 flush=True,
             )
             raise SystemExit(1)
+
+    # Multi-instance translation: instances 2..N of a run are this program started again with
+    # --run-translation-instance <job.json> (instance_runs). Handled before the GUI imports, so an
+    # instance process never initializes Qt; instance_worker.main ends the process itself.
+    if "--run-translation-instance" in _early_sys.argv:
+        _idx = _early_sys.argv.index("--run-translation-instance")
+        _job_path = (
+            _early_sys.argv[_idx + 1]
+            if len(_early_sys.argv) > _idx + 1 else ""
+        )
+        try:
+            from instance_worker import main as _instance_worker_main
+        except Exception as _instance_worker_exc:
+            print(
+                f"[ERROR] Translation instance failed to start: "
+                f"{_instance_worker_exc}",
+                flush=True,
+            )
+            raise SystemExit(1)
+        raise SystemExit(_instance_worker_main(_job_path))
+
+    # The local Halgakos voice on an NVIDIA card runs in a process of its own (halgakos_voice_worker:
+    # GPU PyTorch and transformers 5 from the downloaded GPU folder). Handled before any GUI import.
+    if len(_early_sys.argv) > 1 and _early_sys.argv[1] == "--halgakos-voice-worker":
+        from halgakos_voice_worker import main as _voice_worker_main
+        raise SystemExit(_voice_worker_main(_early_sys.argv[2:]))
+
+    # Runtime packages: the --package-* command line (CI package test, setup installer) runs and exits here.
+    import runtime_packages as _runtime_packages
+    _package_exit = _runtime_packages.handle_package_flags(_early_sys.argv[1:])
+    if _package_exit is not None:
+        raise SystemExit(_package_exit)
 
     # Use the executable's bundled PySide6 for Arena's isolated browser helper.
     # Exit here before importing or opening the full translator GUI.
@@ -89,9 +156,20 @@ if __name__ == '__main__':
             }, separators=(",", ":")), flush=True)
             raise SystemExit(1)
 
+    # Compiled Windows builds have no console: console_window opens one at runtime, from
+    # startup when Other Settings > "Show CMD" is on, otherwise only while manga runs.
+    # The helper processes dispatched above never get here.
+    try:
+        import console_window as _console_window
+        _console_window.startup()
+    except Exception:
+        pass
+
 # Add MSYS2 DLLs to PATH for WeasyPrint (when bundled with PyInstaller)
 import sys
 import os
+from subtitle_processor import SUBTITLE_EXTENSIONS, SUBTITLE_FILE_PATTERNS
+from video_subtitle_job import AUDIO_FILE_PATTERNS, MEDIA_EXTENSIONS, VIDEO_FILE_PATTERNS
 import tempfile
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
@@ -458,7 +536,8 @@ def _style_model_popup_view(view):
         palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
         view.setPalette(palette)
         view.setAutoFillBackground(True)
-        view.setStyleSheet(_MODEL_POPUP_STYLE)
+        if view.styleSheet() != _MODEL_POPUP_STYLE:  # the same sheet again re-polishes a full list for nothing
+            view.setStyleSheet(_MODEL_POPUP_STYLE)
         viewport = view.viewport()
         if viewport is not None:
             viewport.setPalette(palette)
@@ -742,7 +821,7 @@ def _update_model_field_poll_marker(combo):
         # The marker occupies a 14 px transparent canvas. An 11 px margin lets
         # the text use that transparent edge and gives the visible glyph a
         # moderate gap without placing text underneath painted pixels.
-        desired_left = 11 if has_check else 0
+        desired_left = _dpi_px(11) if has_check else 0
         if margins.left() != desired_left:
             line_edit.setTextMargins(
                 desired_left,
@@ -757,6 +836,15 @@ def _update_model_field_poll_marker(combo):
             marker.raise_()
     except RuntimeError:
         pass
+
+
+def _dpi_px(value):
+    """A design length at the current GUI scale, for overlays placed by hand (dpi_setup.px)."""
+    try:
+        import dpi_setup
+        return dpi_setup.px(value)
+    except Exception:
+        return value
 
 
 def _install_model_field_poll_marker(combo, checked_icon):
@@ -1103,6 +1191,21 @@ def _consume_manga_import_future(future=None):
         MANGA_IMPORT_LOADING = False
     return MangaTranslationTab
 
+
+_MANGA_SCRIPTS_BUNDLED = []
+
+
+def _manga_scripts_bundled():
+    """This build has the manga panel's own modules (only their packages may be missing). Cached; nothing is
+    imported."""
+    if not _MANGA_SCRIPTS_BUNDLED:
+        try:
+            import importlib.util
+            _MANGA_SCRIPTS_BUNDLED.append(importlib.util.find_spec("manga_integration") is not None)
+        except Exception:
+            _MANGA_SCRIPTS_BUNDLED.append(False)
+    return _MANGA_SCRIPTS_BUNDLED[0]
+
 # Async processing support (lazy loaded)
 ASYNC_SUPPORT = False
 try:
@@ -1124,7 +1227,7 @@ fallback_compile_epub = scan_html_folder = None
 # override and the macOS App Translocation fallback) lives in app_paths so
 # GUI-free code shares it; the names stay importable from translator_gui.
 from app_paths import CONFIG_FILE, _APP_DIR, _atomic_json_write, _get_app_dir
-from config_store import load_config, save_config_file
+from config_store import load_config_or_restore_backup, save_config_file
 from key_pools import apply_key_pools_to_runtime
 # Shared GUI-free core (U2): TranslatorGUI inherits the moved methods; the module
 # constants stay importable from translator_gui for existing callers.
@@ -1177,6 +1280,11 @@ from direct_text_stream import DirectTextStreamMixin
 # the Map Glossaries data steps, JSON repair) live in glossary_files; the methods and closures
 # below keep the widgets and call it.
 import glossary_files
+# Multi-instance translation: which file runs in which instance (instance_plan) and the main
+# window's side of such a run (instance_runs: assignment dialog, instance processes, per-instance
+# logs and watchdog filter).
+import instance_plan
+import instance_runs
 BASE_WIDTH, BASE_HEIGHT = 1920, 1080
 
 
@@ -1465,7 +1573,17 @@ def normalize_name_for_comparison(name):
     name = re.sub(r'[^\w\s\-]', ' ', name)
     name = ' '.join(name.split())
     return name.strip()
-        
+
+
+def _interactive_images_busy(owner):
+    """An Interactive Images job of the Progress Manager or the Characters page runs (its own worker thread; the
+    after-translation step runs inside the translation thread)."""
+    try:
+        module = sys.modules.get('interactive_images_gui')   # never loaded: no job can be running
+        return bool(module is not None and module.busy(owner))
+    except Exception:
+        return False
+
 # load_application_icon() removed — was a Tkinter remnant, unused in PySide6.
 
 # UIHelper class removed - not needed in PySide6
@@ -2712,8 +2830,8 @@ class _InputOutputDialog(DirectTextStreamMixin, ChatStoreMixin, QDialog):
             QComboBox::down-arrow:on {{ top: 1px; }}
         """)
         configured_attachment_role = str(
-            translator.config.get('direct_text_attachment_prompt_role', 'user')
-            or 'user'
+            translator.config.get('direct_text_attachment_prompt_role', 'system')
+            or 'system'
         ).strip().lower()
         role_index = self.attachment_prompt_role_combo.findData(
             configured_attachment_role
@@ -2724,7 +2842,7 @@ class _InputOutputDialog(DirectTextStreamMixin, ChatStoreMixin, QDialog):
         self.attachment_prompt_role_combo.currentIndexChanged.connect(
             lambda _index: self._persist_dialog_value(
                 'direct_text_attachment_prompt_role',
-                self.attachment_prompt_role_combo.currentData() or 'user',
+                self.attachment_prompt_role_combo.currentData() or 'system',
             )
         )
         self.rendered_card_limit_spinbox = QSpinBox()
@@ -3991,11 +4109,11 @@ class _InputOutputDialog(DirectTextStreamMixin, ChatStoreMixin, QDialog):
             "",
             (
                 "Supported files (*.txt *.epub *.pdf *.cbz *.md *.markdown *.html *.htm "
-                "*.xhtml *.xml *.json *.csv *.tsv *.srt *.ass *.lrc *.vtt *.log *.png *.jpg "
+                f"*.xhtml *.xml *.json *.csv *.tsv {SUBTITLE_FILE_PATTERNS} *.log *.png *.jpg "
                 "*.jpeg *.gif *.bmp *.webp *.tif *.tiff *.svg *.ico *.heic *.heif "
                 "*.avif *.jxl);;"
                 "Text files (*.txt *.md *.markdown *.html *.htm *.xhtml *.xml *.json "
-                "*.csv *.tsv *.srt *.ass *.lrc *.vtt *.log);;EPUB files (*.epub);;PDF files (*.pdf);;"
+                f"*.csv *.tsv {SUBTITLE_FILE_PATTERNS} *.log);;EPUB files (*.epub);;PDF files (*.pdf);;"
                 "Comic Book archives (*.cbz);;"
                 "Image files (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.tif *.tiff "
                 "*.svg *.ico *.heic *.heif *.avif *.jxl)"
@@ -9024,6 +9142,22 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         except Exception as e:
             print(f"[Sanitizer] Failed to save config: {e}")
 
+    def _show_config_recovery_notice(self):
+        """Tell the user config.json was unreadable at startup and what was restored."""
+        notice = getattr(self, '_config_recovery_notice', None)
+        if not notice:
+            return
+        self._config_recovery_notice = None
+        try:
+            self.append_log(f"⚠️ {notice}")
+        except Exception:
+            pass
+        try:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Configuration Recovered", notice)
+        except Exception as e:
+            print(f"⚠️ Could not show the config recovery message: {e}")
+
     def _hook_save_default_config(self):
         """ConfigStateMixin._init_config_state: write config.json once the first-run default exists."""
         try:
@@ -9095,8 +9229,23 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         except Exception:
             pass
 
+    def _install_library_cloud_hook(self):
+        """Library settings › Google Drive sync: every compile (this hook and the compile at the end
+        of a translation run) is reported to library_cloud, which uploads in the background when the
+        user turned sync on. Nothing is read or sent here."""
+        try:
+            import library_cloud
+            library_cloud.install_compile_hook(log_line=self.append_log)
+        except Exception as exc:
+            print(f"[LibraryCloud] compile hook not installed: {exc}")
+
     def _notify_compile_result(self, kind, path=None, error=None):
         """TextJobsMixin compile runners: the success / failure message boxes."""
+        try:
+            import drive_sync_core
+            drive_sync_core.compile_finished(kind, path, error)
+        except Exception:
+            pass
         if kind == 'pdf':
             if error is None:
                 QTimer.singleShot(
@@ -9131,6 +9280,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         # Connect the log signal to append_log_direct
         self.log_signal.connect(self.append_log_direct)
+        self._install_library_cloud_hook()
         self.auth_status_ready_signal.connect(self._receive_auth_status_snapshot)
         self.log_queue_ready_signal.connect(self._schedule_gui_log_drain)
         # Connect thread complete signal to update buttons
@@ -9400,15 +9550,25 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self.logo_img = None
         self.config_file_path = CONFIG_FILE
         
-        # Load config (config_store.load_config reads and decrypts API keys)
+        # Load config (reads and decrypts API keys). An unreadable config.json is moved aside
+        # and the newest valid backup restored; only without one does it start from {}.
         try:
-            self.config = load_config(CONFIG_FILE)
+            self.config, recovery_notice = load_config_or_restore_backup(CONFIG_FILE)
+            if recovery_notice:
+                self._config_recovery_notice = recovery_notice  # shown once the window is up
 
             # Auto-fix malformed prompts in config
             self._sanitize_config_prompts()
-        except: 
-            self.config = {}
-            
+        except Exception as e:
+            # A failed prompt fix keeps the loaded config (it used to reset it to {} and save that)
+            print(f"⚠️ Config load/sanitize failed: {e}")
+            if not isinstance(getattr(self, 'config', None), dict):
+                self.config = {}
+                # Nothing loaded: the defaults must not replace a file that may still be fine
+                if os.path.exists(CONFIG_FILE):
+                    from app_paths import protect_file_from_writes
+                    protect_file_from_writes(CONFIG_FILE)
+
         self._init_config_state()
              
         # Initialize update manager AFTER config is loaded
@@ -9473,6 +9633,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         inherit TOPMOST on Windows. This forces it off when deactivated.
         """
         super().changeEvent(event)
+        if event.type() == event.Type.ActivationChange and self.isActiveWindow():
+            # a wholesale config load/import/reset may have changed the Interactive Images values while another
+            # window had focus: the quick controls re-read the config
+            try:
+                from interactive_images_gui import notify_quick_controls
+                notify_quick_controls(self)
+            except Exception:
+                pass
         if event.type() == event.Type.ActivationChange and not self.isActiveWindow():
             # Win32-only: clear TOPMOST flag via SetWindowPos
             if platform.system() == 'Windows':
@@ -9507,7 +9675,19 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 pass
 
             self._request_hard_stop_for_shutdown()
-            
+            # Library Google Drive sync: cancel a running upload, drop queued ones
+            try:
+                import library_cloud
+                library_cloud.uninstall_compile_hook()
+                library_cloud.reset_instance()
+            except Exception as e:
+                print(f"[CLOSE] Could not stop the Drive sync: {e}")
+            # Multi-instance: no instance process outlives the window (instance_runs)
+            try:
+                instance_runs.shutdown(self)
+            except Exception as e:
+                print(f"[CLOSE] Could not end the instance processes: {e}")
+
             # Save all settings before shutdown so they persist across restarts
             try:
                 if getattr(self, '_config_restore_pending', False):
@@ -9525,6 +9705,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 ollamapull.shutdown_ollama()
             except Exception as exc:
                 print(f"[CLOSE] Could not shut down Ollama: {exc}")
+            _koboldpull = sys.modules.get('koboldpull')
+            if _koboldpull is not None:  # only when koboldpull/ ran this session
+                try:
+                    _koboldpull.stop_server()
+                except Exception as exc:
+                    print(f"[CLOSE] Could not stop KoboldCpp: {exc}")
 
             # Aggressively free PyInstaller temp dir to avoid warning message box
             try:
@@ -10128,6 +10314,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             target_loggers = [
                 'unified_api_client',
                 'httpx',
+                'httpx2',
                 'requests.packages.urllib3',
                 'openai'
             ]
@@ -10224,6 +10411,10 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             QMessageBox.information(self, "Manga Translator", "Manga imports are still loading.")
             return
         if not MANGA_SUPPORT:
+            # The manga packages (runtime_packages "manga": onnxruntime, OpenCV, RapidOCR) are missing: the
+            # download screen instead of the panel (the Rust app's MangaDepsGate)
+            if self._open_manga_packages_gate():
+                return
             QMessageBox.warning(self, "Not Available", "Manga translation modules not found.")
             return
 
@@ -10246,7 +10437,96 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         
         # Always open directly - model preloading will be handled inside the manga tab
         self._open_manga_translator_direct()
-    
+
+    def _open_manga_packages_gate(self):
+        """Show the manga download screen (update_manager.MangaPackagesGate) when this build has the manga panel
+        but not its packages. False when the build has no manga panel at all (the old message then)."""
+        if not _manga_scripts_bundled():
+            return False
+        gate = getattr(self, '_manga_packages_gate', None)
+        if gate is not None:
+            try:
+                gate.show()
+                gate.raise_()
+                gate.activateWindow()
+                return True
+            except RuntimeError:
+                self._manga_packages_gate = None
+        try:
+            from update_manager import MangaPackagesGate
+        except Exception as e:
+            print(f"Manga download screen unavailable: {e}")
+            return False
+        from PySide6.QtCore import Qt
+        gate = MangaPackagesGate(self, load_error=MANGA_IMPORT_ERROR or "",
+                                 open_options=self._open_manga_options_from_gate, config=self.config)
+        gate.setAttribute(Qt.WA_DeleteOnClose, True)
+        gate.setWindowFlags(gate.windowFlags() | Qt.Window)
+        try:
+            icon_path = os.path.join(self.base_dir, 'Halgakos.ico')
+            if os.path.exists(icon_path):
+                from PySide6.QtGui import QIcon
+                gate.setWindowIcon(QIcon(icon_path))
+        except Exception:
+            pass
+        gate.installed.connect(self._on_manga_packages_installed)
+        gate.destroyed.connect(lambda *_: setattr(self, '_manga_packages_gate', None))
+        self._manga_packages_gate = gate
+        gate.show()
+        return True
+
+    def _open_manga_options_from_gate(self, gate):
+        """Manga Options while the manga packages are missing (it needs none of them)."""
+        try:
+            from manga_settings_dialog import MangaSettingsDialog
+            def saved(*_args, **_kwargs):
+                self.save_config(show_message=False)
+                reload = getattr(gate, 'reload', None)
+                if reload is not None and getattr(gate, '_job', None) is None:
+                    reload()  # the list follows the new settings (a cloud OCR needs no model...)
+
+            self.manga_settings_dialog = MangaSettingsDialog(
+                parent=gate, main_gui=self, config=self.config, callback=saved)
+        except Exception as e:
+            QMessageBox.critical(gate, "Error", f"Failed to open settings dialog:\n{e}")
+
+    def _on_runtime_packages_changed(self, result):
+        """Packages were installed or removed (Update Manager > Packages, the manga download screen): the
+        feature probes run again, so what works in this run shows at once (the rest after a restart)."""
+        try:
+            import QA_Scanner_GUI
+            QA_Scanner_GUI._truncation_deps_probe_result = None
+        except Exception:
+            pass
+        live = set(getattr(result, 'live', ()) or ())
+        if 'manga' in live and not MANGA_SUPPORT and MANGA_IMPORT_FUTURE is None and _manga_scripts_bundled():
+            try:
+                _start_manga_import_background()
+            except Exception as e:
+                print(f"Manga translation modules failed to start loading: {e}")
+        self._refresh_manga_import_button_state()
+
+    def _on_manga_packages_installed(self, result):
+        """The manga download screen finished: open the panel when the packages work in this run."""
+        self._on_runtime_packages_changed(result)
+        if getattr(result, 'restart_required', False):
+            return  # the screen says "Restart Glossarion to finish."
+        self._open_manga_when_loaded()
+
+    def _open_manga_when_loaded(self, attempts=0):
+        from PySide6.QtCore import QTimer
+        if MANGA_IMPORT_FUTURE is not None:
+            _consume_manga_import_future()
+        if MANGA_IMPORT_LOADING and attempts < 600:
+            QTimer.singleShot(100, lambda: self._open_manga_when_loaded(attempts + 1))
+            return
+        self._refresh_manga_import_button_state()
+        if MANGA_SUPPORT:
+            self.open_manga_translator()
+        elif not MANGA_IMPORT_LOADING:
+            QMessageBox.warning(self, "Not Available",
+                                MANGA_IMPORT_ERROR or "Manga translation modules not found.")
+
     def _open_manga_translator_direct(self):
         """Open manga translator directly without loading screen"""
         # Import PySide6 components for the manga translator
@@ -10722,7 +11002,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         """Add a unicode arrow overlay to a combobox"""
         from PySide6.QtCore import QTimer
         
-        icon_size = 18
+        # sizes at the current GUI scale (the drop-down area in the stylesheet shrinks with it)
+        try:
+            from dpi_setup import px as _px
+        except Exception:
+            def _px(value):
+                return value
+        icon_size = _px(18)
+        arrow_width = _px(28)
         arrow_label = QLabel("▼", combobox)
         arrow_label.setStyleSheet("""
             QLabel {
@@ -10761,13 +11048,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 if arrow_label and combobox:
                     width = combobox.width()
                     height = combobox.height()
-                    arrow_width = 28
                     if has_icon:
                         x = width - arrow_width + (arrow_width - icon_size) // 2
                         y = max(0, (height - icon_size) // 2)
                         arrow_label.setGeometry(x, y, icon_size, icon_size)
                     else:
-                        arrow_label.setGeometry(width - 29, 0, arrow_width, height)
+                        arrow_label.setGeometry(width - arrow_width - 1, 0, arrow_width, height)
                     arrow_label.raise_()
             except RuntimeError:
                 pass
@@ -10907,9 +11193,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             if not urls:
                 return
             paths = []
-            supported_extensions = {'.epub', '.zip', '.cbz', '.pdf', '.txt', '.json', '.sdlxliff', '.srt', '.ass', '.lrc',
+            supported_extensions = {'.epub', '.zip', '.cbz', '.pdf', '.txt', '.json', '.sdlxliff', *SUBTITLE_EXTENSIONS,
                                     '.html', '.htm', '.xhtml', '.csv', '.md', '.png', '.jpg', '.jpeg', '.gif',
-                                    '.bmp', '.webp', '.mp4'}
+                                    '.bmp', '.webp', *MEDIA_EXTENSIONS}
             for url in urls:
                 local = url.toLocalFile()
                 if not local:
@@ -11117,6 +11403,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             for attr, default_attr in (
                 ('refinement_full_with_raw_raw_header', 'default_refinement_full_with_raw_raw_header'),
                 ('refinement_full_with_raw_raw_footer', 'default_refinement_full_with_raw_raw_footer'),
+                ('refinement_enhanced_system_prompt', 'default_refinement_enhanced_system_prompt'),
+                ('refinement_enhanced_user_prefix', 'default_refinement_enhanced_user_prefix'),
             )
         )
         raw_role = str(
@@ -11330,9 +11618,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             "In the user prompt, {html} or {content} can mark where the translated HTML should be inserted. "
             "In Full, Full + raw, Failed, Partial, Partial.b, and Partial.b2 prompts, {QA_Issues} is replaced with current character-found QA issues when available. "
             "Full + raw sends the matching raw source HTML as a separate prompt using the role selected on that tab. "
+            "Enhanced is added to the Full, Full + raw, and Failed prompts when text extraction is Enhanced (html2text). "
             "The existing Assistant Prompt button is used for optional assistant prefill."
         )
         instructions.setWordWrap(True)
+        from qt_widget_helpers import link_placeholders, link_placeholders_in_label
+        link_placeholders_in_label(instructions, self._REFINEMENT_USER_PLACEHOLDERS, self._prompt_placeholder_value)
         layout.addWidget(instructions)
 
         tabs = QTabWidget()
@@ -11396,21 +11687,23 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 value = getattr(self, default_attr, '')
             return str(value or '')
 
-        def _add_prompt_tab(mode_key, label, system_attr, user_attr, system_config_key, user_config_key, default_system_attr, default_user_attr, *, system_allow_default=True):
+        def _add_prompt_tab(mode_key, label, system_attr, user_attr, system_config_key, user_config_key, default_system_attr, default_user_attr, *, system_allow_default=True, system_label="System Prompt:", user_label="User Prompt (optional):", user_placeholders=None):
             tab = QWidget()
             tab_layout = QVBoxLayout(tab)
-            tab_layout.addWidget(QLabel("System Prompt:"))
+            tab_layout.addWidget(QLabel(system_label))
             system_editor = QTextEdit()
             system_editor.setPlainText(_prompt_value(system_attr, system_config_key, default_system_attr, allow_default=system_allow_default))
             tab_layout.addWidget(system_editor)
 
-            tab_layout.addWidget(QLabel("User Prompt (optional):"))
+            tab_layout.addWidget(QLabel(user_label))
             user_editor = QTextEdit()
             if mode_key == "all":
                 user_editor.setPlaceholderText("Optional extra instruction for this refinement request")
             else:
                 user_editor.setPlaceholderText("Optional extra instruction for this refinement mode")
             user_editor.setPlainText(_prompt_value(user_attr, user_config_key, default_user_attr, allow_default=False))
+            link_placeholders(system_editor, self._REFINEMENT_SYSTEM_PLACEHOLDERS, self._prompt_placeholder_value)
+            link_placeholders(user_editor, user_placeholders or self._REFINEMENT_USER_PLACEHOLDERS, self._prompt_placeholder_value)
             tab_layout.addWidget(user_editor)
             editors[mode_key] = (system_editor, user_editor)
             tab_index = tabs.addTab(tab, label)
@@ -11581,6 +11874,26 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         partial_b2_options_layout.addStretch()
         partial_b2_layout.insertWidget(0, partial_b2_options)
 
+        _enhanced_tab, _, enhanced_system_editor, enhanced_prefix_editor = _add_prompt_tab(
+            "enhanced", "Enhanced",
+            "refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix",
+            "refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix",
+            "default_refinement_enhanced_system_prompt", "default_refinement_enhanced_user_prefix",
+            system_allow_default=False,
+            system_label="Enhanced system prompt:",
+            user_label="Enhanced user prefix:",
+            user_placeholders=self._REFINEMENT_SYSTEM_PLACEHOLDERS,
+        )
+        enhanced_system_editor.setToolTip(
+            "Text added after the Full, Full + raw, or Failed system prompt when the chapter is refined as "
+            "Enhanced (html2text) text. Leave blank to send nothing."
+        )
+        enhanced_prefix_editor.setPlaceholderText("")
+        enhanced_prefix_editor.setToolTip(
+            "Text inserted immediately before the user message when the chapter is refined as Enhanced "
+            "(html2text) text. Whitespace and line breaks are preserved; leave blank to send nothing."
+        )
+
         key_preview_tab = QWidget()
         key_preview_index = tabs.addTab(key_preview_tab, "Refinement Keys")
         tabs.setTabToolTip(key_preview_index, "Open the Multi API Key Manager focused on the Refinement key pool.")
@@ -11622,6 +11935,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             partial_system, partial_user = editors["partial"]
             partial_b_system, partial_b_user = editors["partial.b"]
             partial_b2_system, partial_b2_user = editors["partial.b2"]
+            enhanced_system, enhanced_prefix = editors["enhanced"]
 
             self.refinement_system_prompt = all_system.toPlainText().strip() or getattr(self, 'default_refinement_system_prompt', '')
             self.refinement_user_prompt = all_user.toPlainText().strip()
@@ -11647,6 +11961,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             self.refinement_partial_b2_system_prompt = partial_b2_system.toPlainText().strip()
             self.refinement_partial_b2_user_prompt = partial_b2_user.toPlainText().strip()
             self.partial_b2_entries_per_request_var = self.partial_b2_entries_per_request_spinbox.value()
+            self.refinement_enhanced_system_prompt = enhanced_system.toPlainText().strip()
+            self.refinement_enhanced_user_prefix = enhanced_prefix.toPlainText()
 
             self.config['refinement_system_prompt'] = self.refinement_system_prompt
             self.config['refinement_user_prompt'] = self.refinement_user_prompt
@@ -11664,10 +11980,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             self.config['refinement_partial_b2_system_prompt'] = self.refinement_partial_b2_system_prompt
             self.config['refinement_partial_b2_user_prompt'] = self.refinement_partial_b2_user_prompt
             self.config['partial_b2_entries_per_request'] = self.partial_b2_entries_per_request_var
+            self.config['refinement_enhanced_system_prompt'] = self.refinement_enhanced_system_prompt
+            self.config['refinement_enhanced_user_prefix'] = self.refinement_enhanced_user_prefix
             self._update_refinement_prompt_button_style()
             self.save_config(show_message=False)
             self.append_log("✅ Refinement prompts updated")
-            dialog.accept()
+            # Confirmed on the button with the Windows sound, like the Multi API Key Manager and the Placeholder
+            # Text editor; the window stays open (no delayed close, owner 2026-11-14), Close closes it.
+            flash_saved(save_btn)
 
         def _reset_prompt_tab(mode_key):
             system_editor, user_editor = editors[mode_key]
@@ -11693,24 +12013,13 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 system_editor.setPlainText(getattr(self, 'default_refinement_partial_b2_system_prompt', ''))
                 user_editor.setPlainText(getattr(self, 'default_refinement_partial_b2_user_prompt', ''))
                 self.partial_b2_entries_per_request_spinbox.setValue(-1)
+            elif mode_key == "enhanced":
+                system_editor.setPlainText(getattr(self, 'default_refinement_enhanced_system_prompt', ''))
+                user_editor.setPlainText(getattr(self, 'default_refinement_enhanced_user_prefix', ''))
 
         def _confirm_reset(message):
-            msg = QMessageBox(dialog)
-            msg.setWindowTitle("Reset Refinement Prompts")
-            msg.setIcon(QMessageBox.Question)
-            msg.setText(message)
-            msg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-            msg.setDefaultButton(QMessageBox.No)
-            msg.setStyleSheet("""
-                QMessageBox QPushButton {
-                    min-width: 64px;
-                    padding: 5px 12px;
-                }
-                QMessageBox QDialogButtonBox {
-                    qproperty-centerButtons: true;
-                }
-            """)
-            return msg.exec() == QMessageBox.Yes
+            from review_dialog import confirm_prompt_profile_action
+            return confirm_prompt_profile_action(dialog, "Reset Refinement Prompts", message)
 
         def reset_prompt():
             mode_key = tab_mode_by_index.get(tabs.currentIndex())
@@ -11720,29 +12029,33 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             if not _confirm_reset(f"Reset the {tab_label} refinement prompt tab to its defaults?"):
                 return
             _reset_prompt_tab(mode_key)
+            flash_saved(reset_btn, text="✅ Reset!")
 
         def reset_all_prompts():
             if not _confirm_reset("Reset all refinement prompt tabs to their defaults?"):
                 return
             for mode_key in editors:
                 _reset_prompt_tab(mode_key)
+            flash_saved(reset_all_btn, text="✅ All Reset!")
 
-        save_btn = QPushButton("Save")
+        # The Placeholder Text editor's bottom-row style: blue Save, red Resets, grey Close
+        from qt_widget_helpers import dialog_button, flash_saved
+        save_btn = dialog_button("💾 Save", 'save')
         save_btn.clicked.connect(save_prompt)
         save_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         button_layout.addWidget(save_btn)
 
-        reset_btn = QPushButton("Reset to Default")
+        reset_btn = dialog_button("🔄 Reset to Default", 'reset')
         reset_btn.clicked.connect(reset_prompt)
         reset_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         button_layout.addWidget(reset_btn)
 
-        reset_all_btn = QPushButton("Reset All to Default")
+        reset_all_btn = dialog_button("🔄 Reset All to Default", 'reset')
         reset_all_btn.clicked.connect(reset_all_prompts)
         reset_all_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         button_layout.addWidget(reset_all_btn)
 
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = dialog_button("❌ Close", 'close')
         cancel_btn.clicked.connect(dialog.reject)
         cancel_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         button_layout.addWidget(cancel_btn)
@@ -11843,7 +12156,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         prompt_edit.setAcceptRichText(False)
         prompt_edit.setPlainText(current_prompt)
         layout.addWidget(prompt_edit)
-        
+        from qt_widget_helpers import link_placeholders
+        link_placeholders(prompt_edit, self._REFINEMENT_SYSTEM_PLACEHOLDERS, self._assistant_prompt_placeholder_value)
+
         token_count_label = QLabel()
         token_count_label.setStyleSheet("color: #6c757d; font-size: 9pt;")
         token_count_label.setToolTip("Prompt text tokens counted with tiktoken (cl100k_base).")
@@ -12183,6 +12498,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             if needs_authds:
                 self._update_authds_login_status()
 
+        if hasattr(self, 'search_gemini_login_btn'):
+            # search/gemini and authgem/ share this Google sign-in (settings_rules).
+            from settings_rules import google_login_needed
+            needs_search_gemini = google_login_needed(model, getattr(self, 'config', None))
+            self.search_gemini_login_btn.setVisible(needs_search_gemini)
+            if needs_search_gemini:
+                self._update_search_gemini_login_status()
+
         # Show/hide browser account login controls.
         if hasattr(self, 'authnan_login_btn'):
             needed = authnan_login_needed(model, self.config,
@@ -12234,18 +12557,16 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         # Show/hide AuthGem login button + project dropdown
         if hasattr(self, 'authgem_login_btn'):
-            # GCP project dropdown is ONLY needed for authgem-vertex/ (Vertex AI)
-            # authgem/ uses AI Studio which doesn't require a GCP project
+            # The Gemini OAuth login and its GCP project dropdown serve authgem-vertex/ only;
+            # authgem/ uses the Google Login (search_gemini_login_btn above).
             needs_authgem, needs_vertex = authgem_login_needed(
                 model,
                 vertex_model=lambda: self._authgem_vertex_control_model(),
-                in_key_pools=lambda: self._has_authgem_in_key_pools(),
+                in_key_pools=lambda: self._has_authgem_vertex_in_key_pools(),
             )
 
             if needs_authgem:
                 self.authgem_login_btn.show()
-                if hasattr(self, 'authgem_status_btn'):
-                    self.authgem_status_btn.show()
                 self._update_authgem_login_status(needs_vertex=needs_vertex)
                 # Show project dropdown ONLY for authgem-vertex/ (Vertex AI needs GCP project)
                 if hasattr(self, 'authgem_project_combo'):
@@ -12265,8 +12586,6 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                         self.authgem_project_combo.hide()
             else:
                 self.authgem_login_btn.hide()
-                if hasattr(self, 'authgem_status_btn'):
-                    self.authgem_status_btn.hide()
                 if hasattr(self, 'authgem_project_combo'):
                     self.authgem_project_combo.hide()
 
@@ -12622,6 +12941,66 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         self._authgrok_account_model_snapshot = model
 
+    def _auth_prompt_parent(self):
+        """Parent for sign-in prompts: the stay-on-top Manage Models dialog while it is open (a box
+        parented to the main window would open behind it), else the main window."""
+        dialog = getattr(self, '_model_manager_dialog', None)
+        try:
+            # Not while it is pre-built off screen (shown at opacity 0 for a moment).
+            if (dialog is not None and dialog.isVisible() and dialog.windowOpacity() > 0
+                    and getattr(dialog, '_model_manager_draft_active', False)):
+                return dialog
+        except RuntimeError:
+            pass
+        return self
+
+    def _reserve_auth_account_slot(self, provider, known_ids=()):
+        """Allocate the next free account slot of *provider* ("+ N" and Add account) and remember it
+        as pending; returns its id, or None when every NanoGPT slot is taken."""
+        pending_name = f'_{provider}_pending_account_ids'
+        pending = getattr(self, pending_name, None) or set()
+        if not hasattr(self, '_auth_account_ids'):
+            self._auth_account_ids = {}
+        if not hasattr(self, '_auth_account_idx'):
+            self._auth_account_idx = {}
+        ids = set(self._auth_account_ids.get(provider, [0])) | pending
+        taken = ids | {int(i) for i in known_ids}
+        if provider == 'authgrok':
+            from authgrok_auth import get_next_account_id
+            account_id = get_next_account_id(sorted(taken))
+        elif provider == 'authnan':
+            account_id = next((aid for aid in range(1, 10000) if aid not in taken), None)
+            if account_id is None:
+                return None
+        else:
+            account_id = max(taken, default=0) + 1
+        pending.add(account_id)
+        setattr(self, pending_name, pending)
+        self._auth_account_ids[provider] = sorted(ids | pending)
+        self._auth_account_idx[provider] = self._auth_account_ids[provider].index(account_id)
+        if provider == 'authnan':
+            from types import SimpleNamespace
+            fresh_ids = getattr(self, '_authnan_fresh_account_ids', set())
+            fresh_ids.add(account_id)
+            self._authnan_fresh_account_ids = fresh_ids
+            # This newly allocated slot has no saved file. Make + N start
+            # login immediately even before the background status poll runs.
+            if not hasattr(self, '_auth_status_cache'):
+                self._auth_status_cache = {}
+                self._auth_status_pending = set()
+            self._auth_status_cache[('authnan', account_id)] = SimpleNamespace(has_tokens=False, account_info={})
+        return account_id
+
+    def _sign_in_session_slot(self, provider, account_id):
+        """Run *provider*'s own login button handler for *account_id* (Manage Models > Signed-In
+        Sessions): it signs that slot in, or offers to log it out when it is signed in."""
+        overrides = self.__dict__.setdefault('_auth_account_override', {})
+        overrides[provider] = int(account_id or 0)
+        try:
+            getattr(self, f'_{provider}_login_clicked')()
+        finally:
+            overrides.pop(provider, None)
+
     def _on_auth_acct_combo_changed(self, provider, index):
         """Handle account-slot dropdown selection change for *provider*.
 
@@ -12632,27 +13011,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         combo = getattr(self, f'{provider}_acct_combo', None)
         selected_data = combo.itemData(index) if combo is not None else None
         if provider in ('authgpt', 'authgem', 'authnan') and selected_data == f'__{provider}_add_account__':
-            pending_name = f'_{provider}_pending_account_ids'
-            pending = getattr(self, pending_name, set())
-            ids = set(self._auth_account_ids.get(provider, [0])) | pending
-            account_id = max(ids, default=0) + 1
-            if provider == 'authnan':
-                account_id = next((aid for aid in range(1, 10000) if aid not in ids), None)
-                if account_id is None:
-                    QMessageBox.warning(self, 'NanoGPT Accounts', 'All NanoGPT account slots are in use.')
-                    return
-            pending.add(account_id)
-            setattr(self, pending_name, pending)
-            self._auth_account_ids[provider] = sorted(ids | pending)
-            self._auth_account_idx[provider] = self._auth_account_ids[provider].index(account_id)
-            if provider == 'authnan':
-                from types import SimpleNamespace
-                fresh_ids = getattr(self, '_authnan_fresh_account_ids', set())
-                fresh_ids.add(account_id)
-                self._authnan_fresh_account_ids = fresh_ids
-                # This newly allocated slot has no saved file. Make + N start
-                # login immediately even before the background status poll runs.
-                self._auth_status_cache[('authnan', account_id)] = SimpleNamespace(has_tokens=False, account_info={})
+            if self._reserve_auth_account_slot(provider) is None:
+                QMessageBox.warning(self._auth_prompt_parent(), 'NanoGPT Accounts', 'All NanoGPT account slots are in use.')
+                return
             self._refresh_auth_account_arrows()
             QTimer.singleShot(0, getattr(self, f'_{provider}_login_clicked'))
             return
@@ -12680,30 +13041,15 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
     def _add_authgrok_account_slot(self):
         """Create/select the next free numbered slot and start its login."""
         try:
-            from authgrok_auth import get_next_account_id
-
-            reserved = getattr(self, '_auth_account_ids', {}).get('authgrok', [])
-            account_id = get_next_account_id(reserved)
+            account_id = self._reserve_auth_account_slot('authgrok')
         except Exception as exc:
             QMessageBox.warning(
-                self,
+                self._auth_prompt_parent(),
                 "Grok Account Slots",
                 f"Could not allocate another Grok account slot:\n{exc}",
             )
             self._refresh_auth_account_arrows()
             return
-
-        pending = getattr(self, '_authgrok_pending_account_ids', None)
-        if pending is None:
-            pending = set()
-            self._authgrok_pending_account_ids = pending
-        pending.add(account_id)
-
-        ids_list = sorted(set(
-            getattr(self, '_auth_account_ids', {}).get('authgrok', [])
-        ) | pending)
-        self._auth_account_ids['authgrok'] = ids_list
-        self._auth_account_idx['authgrok'] = ids_list.index(account_id)
         self._refresh_auth_account_arrows()
 
         combo = getattr(self, 'authgrok_acct_combo', None)
@@ -12729,6 +13075,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         the currently-selected slot.  Otherwise falls back to parsing the
         model prefix string.
         """
+        override = getattr(self, '_auth_account_override', {}).get('authcd')
+        if override is not None:
+            return override
         # Arrow switcher override
         ids_list = getattr(self, '_auth_account_ids', {}).get('authcd', [])
         idx = getattr(self, '_auth_account_idx', {}).get('authcd', 0)
@@ -12792,7 +13141,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             store = self._get_authcd_store_for_current_model()
         except ImportError:
             QMessageBox.critical(
-                self, "AuthCD Unavailable",
+                self._auth_prompt_parent(), "AuthCD Unavailable",
                 "The authcd module is not installed. Please check your installation."
             )
             return
@@ -12802,7 +13151,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         if store.has_tokens:
             reply = QMessageBox.question(
-                self, "Claude Account",
+                self._auth_prompt_parent(), "Claude Account",
                 f"Currently logged in{acct_suffix}.\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No
             )
@@ -12920,7 +13269,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._refresh_auth_account_arrows()
         err = getattr(self, '_authcd_login_error', 'Unknown error')
         self.append_log(f"\u274c Claude login failed: {err}")
-        QMessageBox.warning(self, "Login Failed", f"Claude login failed:\n{err}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Login Failed", f"Claude login failed:\n{err}")
 
     def _autharena_control_model(self):
         from autharena_proxy import ROUTE_RE
@@ -12960,6 +13309,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._autharena_catalog_after_login()
 
     def _get_authnan_account_id(self):
+        override = getattr(self, '_auth_account_override', {}).get('authnan')
+        if override is not None:
+            return override
         import re
         model = str(getattr(self, 'model_var', '') or self.config.get('model', '')).strip()
         if not re.match(r'^authnan\d{0,4}/', model, re.I):
@@ -13001,7 +13353,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             self._update_authnan_login_status()
             return
         logout = status.has_tokens
-        if logout and QMessageBox.question(self, 'NanoGPT Account',
+        if logout and QMessageBox.question(self._auth_prompt_parent(), 'NanoGPT Account',
                 f'Log out of NanoGPT account slot #{account_id}? This removes the saved key from Glossarion. '
                 'You can revoke it separately in NanoGPT API settings.', QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
@@ -13046,7 +13398,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         account_id = self._authnan_login_account_id
         if error:
             self.append_log(f'❌ NanoGPT #{account_id}: {error}')
-            QMessageBox.warning(self, 'NanoGPT Login Failed', error)
+            QMessageBox.warning(self._auth_prompt_parent(), 'NanoGPT Login Failed', error)
         else:
             self.append_log(f'✅ NanoGPT #{account_id}: {self._authnan_login_result}')
             self._schedule_current_provider_catalog_refresh()
@@ -13058,6 +13410,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         the currently-selected slot.  Otherwise falls back to parsing the
         model prefix string (``authgpt/`` → 0, ``authgpt2/`` → 2).
         """
+        override = getattr(self, '_auth_account_override', {}).get('authgpt')
+        if override is not None:
+            return override
         # Arrow switcher override
         ids_list = getattr(self, '_auth_account_ids', {}).get('authgpt', [])
         idx = getattr(self, '_auth_account_idx', {}).get('authgpt', 0)
@@ -13182,8 +13537,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         from authds_auth import has_session
         # If already signed in, offer to log out (like ChatGPT's button)
         if has_session():
+            self._update_authds_login_status()
             reply = QMessageBox.question(
-                self, "DeepSeek Account",
+                self._auth_prompt_parent(), "DeepSeek Account",
                 "Currently signed in to DeepSeek.\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No
             )
@@ -13254,13 +13610,128 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 "font-size: 10pt; padding: 4px 12px; border-radius: 4px;"
             )
 
+    def _search_gemini_login_clicked(self):
+        """Google Login for search/gemini and authgem/: sign in to Google in Glossarion's own
+        Chrome/Edge profile (search/gemini: optional, AI Mode's larger models; authgem/: required,
+        the Gemini app runs with its cookies), or log out of it."""
+        from gemini_free import has_session, logout_warning
+        waiting = getattr(self, '_search_gemini_login_cancel', None)
+        if waiting is not None:  # the sign-in is still open: the button cancels it
+            waiting.set()
+            self.search_gemini_login_btn.setEnabled(False)
+            self.search_gemini_login_btn.setText("⏳ Cancelling…")
+            return
+        if has_session():
+            self._update_search_gemini_login_status()
+            warning = logout_warning()
+            reply = (QMessageBox.warning if warning else QMessageBox.question)(
+                self._auth_prompt_parent(), "Google Account (search/gemini, authgem/)",
+                (warning or "Currently signed in to Google for AI Mode and the Gemini app.")
+                + "\n\nDo you want to log out?",
+                QMessageBox.Yes | QMessageBox.No
+            )
+            if reply != QMessageBox.Yes:
+                return
+            self.search_gemini_login_btn.setEnabled(False)
+            self.search_gemini_login_btn.setText("⏳ Logging out…")
+
+            def logout_worker():
+                try:
+                    from gemini_free import logout, reset_cancel
+                    reset_cancel()
+                    logout()
+                    self._reset_authgem_web_session()
+                    self._search_gemini_login_result = "🔓 Gemini Free: Logged out of Google"
+                except Exception as exc:
+                    self._search_gemini_login_result = f"🔓 Gemini Free: Logged out of Google. {exc}"
+                QMetaObject.invokeMethod(self, "_search_gemini_login_finished", Qt.QueuedConnection)
+
+            threading.Thread(target=logout_worker, daemon=True).start()
+            return
+
+        cancel = self._search_gemini_login_cancel = threading.Event()
+        self.search_gemini_login_btn.setText("⏳ Cancel sign-in")
+        self.search_gemini_login_btn.setToolTip("Waiting for you to sign in on the Google window. Click to cancel.")
+        self._search_gemini_login_result = None
+
+        def worker():
+            try:
+                from gemini_free import login, reset_cancel
+                reset_cancel()
+                login(log_fn=lambda message: None, cancel_check=cancel.is_set,
+                      on_wait=lambda message: self.append_log(f"⏳ {message}"))
+                self._reset_authgem_web_session()
+                self._search_gemini_login_result = ("✅ Gemini Free: Google session saved. search/gemini runs signed in "
+                                                    "and authgem/ uses this account's Gemini app.")
+            except Exception as exc:
+                self._search_gemini_login_result = ("🔐 Gemini Free: Google sign-in cancelled." if cancel.is_set()
+                                                    else f"❌ Gemini Free: {exc}")
+            QMetaObject.invokeMethod(self, "_search_gemini_login_finished", Qt.QueuedConnection)
+
+        self.append_log("🔐 Gemini Free: Opening Google's sign-in page in a Chrome/Edge window. Sign in there; "
+                        "Glossarion does not receive your Google password.")
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def _search_gemini_login_finished(self):
+        signing_in, self._search_gemini_login_cancel = getattr(self, '_search_gemini_login_cancel', None), None
+        self.search_gemini_login_btn.setEnabled(True)
+        self._update_search_gemini_login_status()
+        self.append_log(self._search_gemini_login_result or "Gemini Free: Google login finished.")
+        from gemini_free import has_session
+        if signing_in is not None and not has_session():
+            return  # no sign-in, no new models
+        # the account decides which models there are: read the model menu again
+        try:
+            provider = 'authgem' if str(self.model_var).lower().startswith('authgem') else 'search-gemini'
+            self._start_provider_model_catalog_refresh(only_provider=provider, automatic=True)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _reset_authgem_web_session():
+        """authgem/ reads the Google cookies again on its next request (after a login or logout)."""
+        try:
+            import authgem_auth
+            authgem_auth.reset_web_session()
+        except Exception:
+            pass
+
+    def _update_search_gemini_login_status(self):
+        """Show the saved Google session of search/gemini and authgem/ on its login button."""
+        from gemini_free import has_session
+        if has_session():
+            self.search_gemini_login_btn.setText("✅ Google")
+            self.search_gemini_login_btn.setToolTip(
+                "<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>"
+                "Signed in to Google in Glossarion's own Chrome/Edge profile: search/gemini runs "
+                "google.com AI Mode with your account's models, and authgem/ uses your account's "
+                "Gemini app (its own usage limits). Click to log out.</p></qt>"
+            )
+            self.search_gemini_login_btn.setStyleSheet(
+                "background-color: #28a745; color: white; font-weight: bold; "
+                "font-size: 10pt; padding: 4px 12px; border-radius: 4px;"
+            )
+        else:
+            self.search_gemini_login_btn.setText("🔐 Google Login")
+            self.search_gemini_login_btn.setToolTip(
+                "<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>"
+                "Sign in on Google's own page in a dedicated Chrome/Edge profile. authgem/ needs it: "
+                "it runs your account's Gemini app (authgem/gemini-4-neon, ...). For search/gemini it "
+                "is optional: signed out, AI Mode has one small model. No API key needed.</p></qt>"
+            )
+            self.search_gemini_login_btn.setStyleSheet(
+                "background-color: #4385f4; color: white; font-weight: bold; "
+                "font-size: 10pt; padding: 4px 12px; border-radius: 4px;"
+            )
+
     def _authgpt_login_clicked(self):
         """Handle ChatGPT Login button click – run OAuth flow in background thread."""
         try:
             store = self._get_authgpt_store_for_current_model()
         except ImportError:
             QMessageBox.critical(
-                self, "AuthGPT Unavailable",
+                self._auth_prompt_parent(), "AuthGPT Unavailable",
                 "The authgpt module is not installed. Please check your installation."
             )
             return
@@ -13273,7 +13744,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             info = store.account_info
             email = info.get('email', 'unknown')
             reply = QMessageBox.question(
-                self, "ChatGPT Account",
+                self._auth_prompt_parent(), "ChatGPT Account",
                 f"Currently logged in as: {email}{acct_suffix}\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No
             )
@@ -13337,13 +13808,16 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._refresh_auth_account_arrows()
         err = getattr(self, '_authgpt_login_error', 'Unknown error')
         self.append_log(f"\u274c ChatGPT login failed: {err}")
-        QMessageBox.warning(self, "Login Failed", f"ChatGPT login failed:\n{err}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Login Failed", f"ChatGPT login failed:\n{err}")
 
     # ==================================================================
     # AuthGrok (xAI Login) – OAuth browser flow with Google sign-in support
     # ==================================================================
 
     def _get_authgrok_account_id(self):
+        override = getattr(self, '_auth_account_override', {}).get('authgrok')
+        if override is not None:
+            return override
         ids_list = getattr(self, '_auth_account_ids', {}).get('authgrok', [])
         idx = getattr(self, '_auth_account_idx', {}).get('authgrok', 0)
         if len(ids_list) > 1 and 0 <= idx < len(ids_list):
@@ -13403,7 +13877,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             store = self._get_authgrok_store_for_current_model()
         except ImportError:
             QMessageBox.critical(
-                self,
+                self._auth_prompt_parent(),
                 "AuthGrok Unavailable",
                 "The authgrok_auth module is not installed. Please check your installation.",
             )
@@ -13415,7 +13889,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             info = store.account_info
             account = info.get('email') or info.get('name') or 'xAI account'
             reply = QMessageBox.question(
-                self,
+                self._auth_prompt_parent(),
                 "Grok Account",
                 f"Currently logged in as: {account}{suffix}\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No,
@@ -13483,7 +13957,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._update_authgrok_login_status()
         error = getattr(self, '_authgrok_login_error', 'Unknown error')
         self.append_log(f"❌ Grok login failed: {error}")
-        QMessageBox.warning(self, "Login Failed", f"Grok login failed:\n{error}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Login Failed", f"Grok login failed:\n{error}")
 
     # ==================================================================
     # AuthGem (Gemini Login) – mirrors the AuthGPT pattern
@@ -13505,6 +13979,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         the currently-selected slot.  Otherwise falls back to parsing the
         model prefix string.
         """
+        override = getattr(self, '_auth_account_override', {}).get('authgem')
+        if override is not None:
+            return override
         import re
         vertex_model = self._authgem_vertex_control_model()
         if vertex_model and not re.match(r'^authgem-vertex0(?:/|$)', vertex_model):
@@ -13568,8 +14045,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     "background-color: #28a745; color: white; font-weight: bold; "
                     "font-size: 10pt; padding: 4px 12px; border-radius: 4px;"
                 )
-                # Populate projects ONLY for authgem-vertex/ (Vertex AI needs GCP project)
-                # authgem/ uses AI Studio which doesn't require a GCP project
+                # Populate projects for authgem-vertex/ (Vertex AI needs a GCP project)
                 if hasattr(self, 'authgem_project_combo'):
                     if needs_vertex:
                         if self.authgem_project_combo.count() == 0:
@@ -13754,7 +14230,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             store = self._get_authgem_store_for_current_model()
         except ImportError:
             QMessageBox.critical(
-                self, "AuthGem Unavailable",
+                self._auth_prompt_parent(), "AuthGem Unavailable",
                 "The authgem module is not installed. Please check your installation."
             )
             return
@@ -13767,7 +14243,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             info = store.account_info
             email = info.get('email', 'unknown')
             reply = QMessageBox.question(
-                self, f"Gemini Account{acct_suffix}",
+                self._auth_prompt_parent(), f"Gemini Account{acct_suffix}",
                 f"Account{acct_suffix} logged in as: {email}\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No
             )
@@ -13837,101 +14313,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._refresh_auth_account_arrows()
         err = getattr(self, '_authgem_login_error', 'Unknown error')
         self.append_log(f"❌ Gemini login failed: {err}")
-        QMessageBox.warning(self, "Login Failed", f"Gemini login failed:\n{err}")
-
-    # ==================================================================
-    # AuthGem Status — check quota / verification
-    # ==================================================================
-
-    def _authgem_status_clicked(self):
-        """Handle Status button click — check quota & verification in background."""
-        try:
-            store = self._get_authgem_store_for_current_model()
-        except ImportError:
-            self.append_log("❌ AuthGem module is not installed.")
-            return
-
-        if not store.has_tokens:
-            self.append_log("⚠️ Not logged in — click the 🔐 Gemini Login button first.")
-            return
-
-        # Disable while checking
-        self.authgem_status_btn.setEnabled(False)
-        self.authgem_status_btn.setText("⏳")
-        account_id = self._get_authgem_account_id()
-        acct_suffix = f" #{account_id}" if account_id else ""
-        self.append_log(f"📊 Gemini{acct_suffix}: Checking account status…")
-
-        def _worker():
-            try:
-                token = store.get_valid_access_token(auto_login=False)
-                from authgem_auth import check_account_status
-                status = check_account_status(token, account_id)
-                self._authgem_status_data = status
-                QMetaObject.invokeMethod(
-                    self, "_authgem_status_result",
-                    Qt.QueuedConnection,
-                )
-            except Exception as exc:
-                self._authgem_status_error_msg = str(exc)
-                QMetaObject.invokeMethod(
-                    self, "_authgem_status_error",
-                    Qt.QueuedConnection,
-                )
-
-        import threading
-        threading.Thread(target=_worker, daemon=True).start()
-
-    @Slot()
-    def _authgem_status_result(self):
-        """Display status check results in the log panel."""
-        self.authgem_status_btn.setEnabled(True)
-        self.authgem_status_btn.setText("📊")
-
-        status = getattr(self, '_authgem_status_data', {})
-        account_id = self._get_authgem_account_id()
-        acct_suffix = f" #{account_id}" if account_id else ""
-
-        if status.get("error"):
-            self.append_log(f"❌ Gemini{acct_suffix} status: {status['error']}")
-            return
-
-        # If verification is needed, open the URL
-        if not status.get("verified", True):
-            v_url = status.get("verification_url", "")
-            v_msg = status.get("verification_message", "Account verification required")
-            self.append_log(f"⚠️ Gemini{acct_suffix}: {v_msg}")
-            if v_url:
-                self.append_log(f"🔗 Opening verification page…")
-                import webbrowser
-                webbrowser.open(v_url)
-            self.append_log(f"💡 After completing verification, click 📊 again to confirm.")
-            return
-
-        # Log summary
-        self.append_log(f"✅ Gemini{acct_suffix}: Account verified")
-        self.append_log(f"📊 Gemini{acct_suffix}: {status.get('sub_label', '')} | Credits: {status.get('credit_label', '')}")
-        if status.get("project"):
-            self.append_log(f"   Project: {status['project']}")
-
-        quota_lines = status.get("quota_lines", [])
-        if quota_lines:
-            if status.get("quota_exhausted"):
-                self.append_log("⚠️ Daily Quota: EXHAUSTED")
-            else:
-                self.append_log("📊 Daily Quota:")
-            for ql in quota_lines:
-                self.append_log(ql)
-        else:
-            self.append_log("   No quota data available")
-
-    @Slot()
-    def _authgem_status_error(self):
-        """Display status check error in the log panel."""
-        self.authgem_status_btn.setEnabled(True)
-        self.authgem_status_btn.setText("📊")
-        err = getattr(self, '_authgem_status_error_msg', 'Unknown error')
-        self.append_log(f"❌ Gemini status check failed: {err}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Login Failed", f"Gemini login failed:\n{err}")
 
     # ==================================================================
     # OpenCode Antigravity account controls
@@ -13965,10 +14347,11 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         ):
             count = int(status.get('account_count', 0) or 0)
             self.ocagy_login_btn.setText(f"➕ OCAGY ({count})")
-            self.ocagy_login_btn.setToolTip(
+            from welcome_model_page import wrap_tip
+            self.ocagy_login_btn.setToolTip(wrap_tip(
                 "OpenCode and opencode-antigravity-auth are ready. "
                 "The plugin manages OAuth, quota handling, and account rotation."
-            )
+            ))
             self.ocagy_login_btn.setStyleSheet(
                 "background-color: #16803c; color: white; font-weight: bold; "
                 "font-size: 10pt; padding: 4px 8px; border-radius: 4px;"
@@ -13976,11 +14359,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             return
 
         self.ocagy_login_btn.setText("🔐 OCAGY Login")
-        self.ocagy_login_btn.setToolTip(
+        from welcome_model_page import wrap_tip
+        self.ocagy_login_btn.setToolTip(wrap_tip(
             "Uses the OpenCode terminal CLI with the opencode-antigravity-auth plugin. "
             "Glossarion installs both automatically when needed; OCAGY_CLI_PATH can "
             "select an existing custom OpenCode executable."
-        )
+        ))
         self.ocagy_login_btn.setStyleSheet(
             "background-color: #7c3aed; color: white; font-weight: bold; "
             "font-size: 10pt; padding: 4px 8px; border-radius: 4px;"
@@ -14098,7 +14482,45 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         if "opencode cli was not found" in err.lower():
             self._show_ocagy_install_dialog()
             return
-        QMessageBox.warning(self, "OpenCode Antigravity", err)
+        QMessageBox.warning(self._auth_prompt_parent(), "OpenCode Antigravity", err)
+
+    def _ocagy_logout_clicked(self):
+        """Log out of every OpenCode Antigravity account after asking (Connect's right-click, Signed-In
+        Sessions); the OCAGY button itself only adds accounts."""
+        count = self._ocagy_current_account_count()
+        if not count:
+            return
+        noun = "account" if count == 1 else f"all {count} accounts"
+        reply = QMessageBox.question(
+            self._auth_prompt_parent(), "OpenCode Antigravity",
+            f"Log out of {noun} of OpenCode Antigravity (ocagy/)?\n\n"
+            "This removes them from the opencode-antigravity-auth plugin; OpenCode's other providers stay signed in.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self._stop_ocagy_login_poll()
+        self.ocagy_login_btn.setEnabled(False)
+        self.ocagy_login_btn.setText("⏳ Logging out…")
+
+        def worker():
+            try:
+                from ocagy_cli import logout
+                removed = logout()
+                self._ocagy_logout_result = f"🔓 OpenCode Antigravity: logged out of {removed} account(s)"
+            except Exception as exc:
+                self._ocagy_logout_result = f"❌ OpenCode Antigravity logout failed: {exc}"
+            QMetaObject.invokeMethod(self, "_ocagy_logout_finished", Qt.QueuedConnection)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def _ocagy_logout_finished(self):
+        self._ocagy_status_data = {}
+        getattr(self, '_auth_status_cache', {}).pop(('ocagy', 0), None)
+        self.ocagy_login_btn.setEnabled(True)
+        self._update_ocagy_login_status()
+        self.append_log(getattr(self, '_ocagy_logout_result', '') or "OpenCode Antigravity logout finished.")
 
     def _show_ocagy_install_dialog(self):
         """Show copyable Windows setup commands instead of executable search paths."""
@@ -14214,8 +14636,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         group_labels = (
             ('claude', 'Claude'),
-            ('gemini-pro', 'Gemini 3 Pro'),
-            ('gemini-flash', 'Gemini 3 Flash'),
+            ('gemini-pro', 'Gemini Pro'),
+            ('gemini-flash', 'Gemini Flash'),
         )
         for account in accounts:
             email = account.get('email') or f"Account {int(account.get('index', 0) or 0) + 1}"
@@ -14232,6 +14654,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     data = antigravity.get(key)
                     if isinstance(data, dict):
                         quota_line(label, data)
+                        # Per model, so new models (e.g. Gemini 3.8 Flash) are visible.
+                        for model in data.get('models') or []:
+                            quota_line(model.get('label') or model.get('model_id', '?'), model, indent="         ")
             else:
                 self.append_log(
                     f"      ⚠️ {account.get('antigravity_error', 'No quota information returned')}"
@@ -14260,6 +14685,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
     def _selected_authza_account_id(self):
         """Return the AuthZA account selected in the main field or key pools."""
+        override = getattr(self, '_auth_account_override', {}).get('authza')
+        if override is not None:
+            return override
         from glm_proxy import account_id_from_model
 
         try:
@@ -14339,7 +14767,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         if logged_in:
             account_label = "default account" if account_id == 0 else f"account #{account_id}"
             reply = QMessageBox.question(
-                self, "Z.AI Account",
+                self._auth_prompt_parent(), "Z.AI Account",
                 f"Currently logged in to Z.AI ({account_label}).\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No,
             )
@@ -14350,7 +14778,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     logout(account_id=account_id, log_fn=self.append_log)
                     self.append_log(f"🔓 Z.AI ({account_label}): Logged out")
                 except Exception as exc:
-                    QMessageBox.warning(self, "Z.AI Logout Failed", f"Z.AI logout failed:\n{exc}")
+                    QMessageBox.warning(self._auth_prompt_parent(), "Z.AI Logout Failed", f"Z.AI logout failed:\n{exc}")
                 self._update_authza_login_status()
             return
         self.authza_login_btn.setEnabled(False)
@@ -14401,7 +14829,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._update_authza_login_status()
         err = getattr(self, '_authza_login_error', 'Unknown error')
         self.append_log(f"❌ AuthZA login failed: {err}")
-        QMessageBox.warning(self, "Z.AI Login Failed", f"Z.AI login failed:\n{err}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Z.AI Login Failed", f"Z.AI login failed:\n{err}")
 
     def _update_antigravity_login_status(self):
         """Update Antigravity button text from cached status only.
@@ -14431,7 +14859,23 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             # replaced while OAuth completes or is temporarily unreadable.
             pass
 
-        if accounts:
+        expired = [str(a.get("email") or "unknown") for a in accounts
+                   if isinstance(a, dict) and a.get("auth_expired")]
+        if expired:
+            # Google ended these sign-ins (refresh token expired or revoked).
+            count = f" ({len(accounts)})" if len(accounts) > len(expired) else ""
+            from html import escape as _html_escape
+            self.antigravity_login_btn.setText(f"⚠ Antigravity{count}: sign in again")
+            self.antigravity_login_btn.setToolTip(
+                "<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>"
+                f"Google sign-in expired or was revoked for: {_html_escape(', '.join(expired))}.<br>"
+                "Click to sign in again with the same Google account.</p></qt>"
+            )
+            self.antigravity_login_btn.setStyleSheet(
+                "background-color: #dc3545; color: white; font-weight: bold; "
+                "font-size: 10pt; padding: 4px 12px; border-radius: 4px;"
+            )
+        elif accounts:
             self.antigravity_login_btn.setText(f"➕ Antigravity ({len(accounts)})")
             self.antigravity_login_btn.setToolTip(
                 "<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>"
@@ -14459,6 +14903,11 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         accounts = summary.get("accounts") or [] if summary.get("healthy") else []
         return len(accounts)
 
+    def _antigravity_current_expired_count(self):
+        summary = getattr(self, '_antigravity_status_data', {}) or {}
+        accounts = summary.get("accounts") or [] if summary.get("healthy") else []
+        return sum(1 for a in accounts if isinstance(a, dict) and a.get("auth_expired"))
+
     def _stop_antigravity_login_poll(self):
         timer = getattr(self, '_antigravity_login_poll_timer', None)
         if timer is not None:
@@ -14476,6 +14925,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 self._antigravity_current_account_count(),
             )
             or 0
+        )
+        self._antigravity_login_poll_expired_baseline = int(
+            getattr(self, '_antigravity_login_start_expired_count', 0) or 0
         )
         self._antigravity_login_poll_attempts_remaining = 150  # 5 minutes at 2 seconds
 
@@ -14497,13 +14949,19 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             stored_summary = get_stored_account_summary()
             accounts = stored_summary.get("accounts") or []
             baseline = int(getattr(self, '_antigravity_login_poll_baseline', 0) or 0)
-            if len(accounts) > baseline:
+            expired = sum(1 for a in accounts if isinstance(a, dict) and a.get("auth_expired"))
+            expired_baseline = int(getattr(self, '_antigravity_login_poll_expired_baseline', 0) or 0)
+            if len(accounts) > baseline or expired < expired_baseline:
                 self._antigravity_status_data = stored_summary
+                getattr(self, '_auth_status_cache', {}).pop(('antigravity', 0), None)
                 self._update_antigravity_login_status()
                 self._stop_antigravity_login_poll()
-                self.append_log(
-                    f"✅ Antigravity account linked. Login button updated to {len(accounts)} account(s)."
-                )
+                if expired < expired_baseline:
+                    self.append_log("✅ Antigravity: signed in again; the expired Google sign-in is renewed.")
+                else:
+                    self.append_log(
+                        f"✅ Antigravity account linked. Login button updated to {len(accounts)} account(s)."
+                    )
                 return
         except Exception:
             pass
@@ -14519,6 +14977,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._stop_antigravity_login_poll()
         self._update_antigravity_login_status()
         self._antigravity_login_start_account_count = self._antigravity_current_account_count()
+        self._antigravity_login_start_expired_count = self._antigravity_current_expired_count()
         self.antigravity_login_btn.setText("⏳ Opening…")
         self.antigravity_login_btn.setEnabled(False)
         self.append_log("🔐 Antigravity: starting local proxy and opening Google login…")
@@ -14553,7 +15012,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._update_antigravity_login_status()
         err = getattr(self, '_antigravity_login_error', 'Unknown error')
         self.append_log(f"❌ Antigravity login failed: {err}")
-        QMessageBox.warning(self, "Antigravity Login Failed", f"Antigravity login failed:\n{err}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Antigravity Login Failed", f"Antigravity login failed:\n{err}")
 
     def _antigravity_status_clicked(self):
         """Log sanitized proxy account, quota, and ranking status."""
@@ -14599,6 +15058,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             project = account.get("project_id") or "no project"
             health = account.get("health_score")
             self.append_log(f"👤 {email} | project={project} | health={health}")
+            if account.get("auth_expired"):
+                self.append_log("   ⛔ Google sign-in expired or was revoked: sign in again.")
 
             unsupported = account.get("unsupported_models") or []
             if unsupported:
@@ -14620,12 +15081,55 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     reset_in = quota.get("reset_in") or "?"
                     self.append_log(f"   📈 {name}: {left}, reset {reset_in}")
 
+        try:
+            from antigravity_proxy import expired_accounts_notice
+            notice = expired_accounts_notice(summary)
+        except Exception:
+            notice = ""
+        if notice:
+            self.append_log(f"⚠️ {notice}")
+
     @Slot()
     def _antigravity_status_error(self):
         self.antigravity_status_btn.setEnabled(True)
         self.antigravity_status_btn.setText("📊")
         err = getattr(self, '_antigravity_status_error_msg', 'Unknown error')
         self.append_log(f"❌ Antigravity status failed: {err}")
+
+    def _antigravity_logout_clicked(self):
+        """Log out of every Google account of the local Antigravity proxy after asking (Connect's right-click,
+        Signed-In Sessions); the Antigravity button itself only adds accounts."""
+        summary = self._auth_status_snapshot('antigravity') or {}
+        count = len(summary.get("accounts") or []) or len((getattr(self, '_antigravity_status_data', {}) or {}).get("accounts") or [])
+        noun = "the Antigravity account" if count == 1 else (f"all {count} Antigravity accounts" if count else "every Antigravity account")
+        reply = QMessageBox.question(
+            self._auth_prompt_parent(), "Antigravity",
+            f"Log out of {noun} (antigravity/)?\n\nThis removes the Google accounts from the local Antigravity proxy.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self.antigravity_login_btn.setEnabled(False)
+        self.antigravity_login_btn.setText("⏳ Logging out…")
+
+        def worker():
+            try:
+                from antigravity_proxy import logout
+                removed = logout(log_fn=self.append_log)
+                self._antigravity_logout_result = f"🔓 Antigravity: logged out of {removed} account(s)"
+            except Exception as exc:
+                self._antigravity_logout_result = f"❌ Antigravity logout failed: {exc}"
+            QMetaObject.invokeMethod(self, "_antigravity_logout_finished", Qt.QueuedConnection)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def _antigravity_logout_finished(self):
+        self._antigravity_status_data = {}
+        getattr(self, '_auth_status_cache', {}).pop(('antigravity', 0), None)
+        self.antigravity_login_btn.setEnabled(True)
+        self._update_antigravity_login_status()
+        self.append_log(getattr(self, '_antigravity_logout_result', '') or "Antigravity logout finished.")
 
     def _antigravity_reset_clicked(self):
         reply = QMessageBox.question(
@@ -14691,56 +15195,31 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self.append_log(f"❌ Antigravity dashboard failed: {err}")
 
 
-    def _show_model_info_dialog(self):
-        """Show information dialog about API provider shortcuts"""
-        from model_options import provider_info_html  # the text moved to the shared module (U9)
+    def _provider_info_widget(self):
+        """Manage Models > Provider Info: the API provider shortcuts text (model_options.provider_info_html), which
+        was the Model Provider Information window, in a frameless scroll area."""
+        from model_options import provider_info_html
+        from PySide6.QtWidgets import QScrollArea, QFrame
 
-        info_text = provider_info_html()
-        
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Model Provider Information")
-        dialog.setModal(False)
-
-        # Size: moderate width, shorter height
-        from PySide6.QtWidgets import QApplication, QScrollArea
-        screen = QApplication.primaryScreen().availableGeometry()
-        dialog_width = int(screen.width() * 0.28)
-        dialog_height = int(screen.height() * 0.5)
-        dialog.resize(dialog_width, dialog_height)
-        dialog.setMinimumSize(int(screen.width() * 0.18), int(screen.height() * 0.20))
-
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(0, 0, 0, 8)
-
-        # Scrollable content
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        from PySide6.QtWidgets import QFrame
         scroll.setFrameShape(QFrame.NoFrame)
-
-        content = QLabel(info_text)
+        content = QLabel(provider_info_html())
         content.setTextFormat(Qt.RichText)
         content.setWordWrap(True)
         content.setContentsMargins(16, 8, 16, 8)
         scroll.setWidget(content)
+        return scroll
 
-        layout.addWidget(scroll)
+    def _show_model_info_dialog(self):
+        """The model row's info button: Manage Models opened on its Connect tab (the welcome screen's model page);
+        the provider shortcuts text is the Provider Info tab next to it."""
+        dialog = self._open_model_manager()
+        tabs = getattr(dialog, '_tabs', None)
+        index = getattr(dialog, '_sign_in_tab_index', None)
+        if tabs is not None and index is not None:
+            tabs.setCurrentIndex(index)
 
-        # OK button
-        ok_btn = QPushButton("OK")
-        ok_btn.setFixedWidth(80)
-        ok_btn.clicked.connect(dialog.accept)
-        btn_layout = QHBoxLayout()
-        btn_layout.addStretch()
-        btn_layout.addWidget(ok_btn)
-        btn_layout.addStretch()
-        layout.addLayout(btn_layout)
-
-        # Keep reference so it isn't garbage-collected
-        self._model_info_dialog = dialog
-        dialog.finished.connect(lambda: setattr(self, '_model_info_dialog', None))
-        dialog.show()
-    
     def _update_ollama_settings_button(self, model=None):
         """Show the shared settings entry point as soon as a local route is typed."""
         controller = getattr(self, '_ollama_route_button', None)
@@ -14763,6 +15242,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
     # PySide6 helper method for model text changes
     def _on_model_text_changed(self, text):
         """Record edits immediately and debounce the expensive UI refresh."""
+        hf_item = getattr(self, '_hf_search_item', None)
+        if hf_item is not None and hf_item.is_search_text(text):
+            return  # the dropdown's "Search Hugging Face…" entry, never a model
         self.model_var = text
         self._update_ollama_settings_button(text)
 
@@ -14776,11 +15258,21 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
     def _on_model_index_changed(self, _index=None):
         """Debounce dropdown index changes through the same model-text path."""
+        hf_item = getattr(self, '_hf_search_item', None)
+        if hf_item is not None and _index is not None and hf_item.is_search_index(_index):
+            QTimer.singleShot(0, hf_item.chosen)  # puts the previous model back, then opens the search
+            return
         try:
             text = self.model_combo.currentText()
         except (AttributeError, RuntimeError):
             text = getattr(self, 'model_var', '')
         self._on_model_text_changed(text)
+
+    def _open_hf_search(self, parent=None):
+        """The Hugging Face search (hf_search_dialog): "Use with Ollama" puts its
+        ollamapull/hf.co/... model in the model field; Close keeps the current one."""
+        from hf_search_dialog import open_hf_search
+        return open_hf_search(self, parent)
 
     def _current_model_field_text(self):
         """Return the live model field, without falling back to saved state."""
@@ -15006,6 +15498,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     combo.removeItem(row)
                 if operation in ('replace', 'insert'):
                     combo.insertItems(old_start, model_values[new_start:new_end])
+            hf_item = getattr(self, '_hf_search_item', None)
+            if hf_item is not None and popup_visible:
+                hf_item.ensure_present()
 
             proxy = getattr(self, '_model_completer_proxy', None)
             if proxy is not None and hasattr(proxy, 'set_model_values'):
@@ -15085,8 +15580,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             # The window may be closing as a daemon catalog worker reports back.
             pass
 
-    def _schedule_current_provider_catalog_refresh(self, delay_ms=1200):
-        """Debounce automatic polling until model/key typing has settled."""
+    def _schedule_current_provider_catalog_refresh(self, delay_ms=1200, source=None):
+        """Debounce automatic polling until model/key typing has settled.
+
+        *source* polls another model field instead of the main one (a Multi API Key Manager
+        model field): a callable returning that field's ``(model, api_key, poll_border)``,
+        ``poll_border(active)`` animating the field while its poll runs. The field edited last wins.
+        """
+        self._current_provider_catalog_source = source
         timer = getattr(self, '_current_provider_catalog_timer', None)
         if timer is None:
             timer = QTimer(self)
@@ -15102,6 +15603,48 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             return
         self._antigravity_post_start_poll_pending = True
         QTimer.singleShot(0, self._poll_antigravity_catalog_after_proxy_start)
+
+    def _start_antigravity_proxy_then_poll(self):
+        """Start or check the Antigravity proxy in the background, then poll its catalog once."""
+        if getattr(self, '_antigravity_auto_start_pending', False):
+            return
+        failed_at = float(getattr(self, '_antigravity_auto_start_failed_at', 0.0) or 0.0)
+        if failed_at and time.monotonic() - failed_at < 300:
+            # Model-field edits re-run this check; do not relaunch a proxy that
+            # just failed on every keystroke. A manual refresh still tries now.
+            return
+        self._antigravity_auto_start_pending = True
+
+        def _worker():
+            try:
+                from antigravity_proxy import ensure_proxy_running
+                status = ensure_proxy_running(log_fn=self.append_log, notify_started=False)
+            except Exception as exc:
+                status = {"running": False, "error": str(exc)}
+            self._antigravity_auto_start_status = dict(status or {})
+            try:
+                QMetaObject.invokeMethod(
+                    self,
+                    "_finish_antigravity_proxy_auto_start",
+                    Qt.QueuedConnection,
+                )
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot()
+    def _finish_antigravity_proxy_auto_start(self):
+        """Poll once the proxy is healthy; an offline proxy leaves the catalog due."""
+        self._antigravity_auto_start_pending = False
+        status = getattr(self, '_antigravity_auto_start_status', {}) or {}
+        if status.get("running"):
+            self._antigravity_auto_start_failed_at = 0.0
+            self._antigravity_proxy_started()
+            return
+        self._antigravity_auto_start_failed_at = time.monotonic()
+        error = str(status.get("error") or "proxy could not be started")
+        self.append_log(f"⚠️ Antigravity proxy unavailable for the automatic model poll: {error}")
 
     def _poll_antigravity_catalog_after_proxy_start(self):
         """Reuse the catalog TTL while ignoring an offline pre-start attempt."""
@@ -15189,10 +15732,26 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         def _worker():
             try:
-                from antigravity_proxy import ensure_proxy_running
-                self._manual_catalog_proxy_status = ensure_proxy_running(
+                from antigravity_proxy import ensure_proxy_running, last_update_check
+                # An explicit refresh checks GitHub main now (no 5-minute
+                # interval, no earlier failed download blocking it) and
+                # restarts the proxy only when a newer revision exists.
+                status = ensure_proxy_running(
+                    log_fn=self.append_log,
                     notify_started=False,
+                    force_update_check=True,
                 )
+                status = dict(status or {})
+                status["update_check"] = last_update_check()
+                self._manual_catalog_proxy_status = status
+                if status.get("running"):
+                    try:
+                        from antigravity_proxy import expired_accounts_notice, get_stored_account_summary
+                        notice = expired_accounts_notice(get_stored_account_summary())
+                    except Exception:
+                        notice = ""
+                    if notice:
+                        self.append_log(f"⚠️ {notice}")
             except Exception as exc:
                 self._manual_catalog_proxy_status = {
                     "running": False,
@@ -15223,6 +15782,17 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         if poll_button is not None:
             poll_button.setText("⏳ Polling…")
         if status.get("running"):
+            version = str(status.get("version") or "").strip()
+            update_check = status.get("update_check") or {}
+            if version:
+                self.append_log(f"🛸 Antigravity proxy v{version} is running.")
+            # A proxy that was already healthy ran this refresh's update check.
+            if (update_check and not update_check.get("resolved")
+                    and not status.get("auto_launched")):
+                self.append_log(
+                    "⚠️ Antigravity: could not reach GitHub to check for a proxy update; "
+                    "polling the running proxy."
+                )
             if poll_status is not None:
                 poll_status.setText("Antigravity proxy ready. Contacting provider catalogs…")
         else:
@@ -15243,9 +15813,16 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
     def _auto_poll_current_provider_catalog(self):
         """Poll only the selected provider when its persisted 24-hour TTL is due."""
+        source = getattr(self, '_current_provider_catalog_source', None)
+        poll_border = None
         try:
-            active_model = self.model_combo.currentText().strip()
-            active_api_key = self.api_key_entry.text().strip()
+            if callable(source):
+                active_model, active_api_key, poll_border = source()
+                active_model = str(active_model or '').strip()
+                active_api_key = str(active_api_key or '').strip()
+            else:
+                active_model = self.model_combo.currentText().strip()
+                active_api_key = self.api_key_entry.text().strip()
         except (AttributeError, RuntimeError):
             return
 
@@ -15277,26 +15854,71 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             active_model,
             active_api_key,
             custom_routes,
+            starts_antigravity_proxy=True,
         )
         if not provider:
             return
+        if provider == "antigravity":
+            # Its catalog lives behind the local proxy: start or check it off
+            # the Qt thread, then poll once through the proxy-start hook.
+            self._start_antigravity_proxy_then_poll()
+            return
+        # another model field than the main one polls with its own model, key and border
+        field = {} if not callable(source) else {
+            'active_model': active_model,
+            'active_api_key': active_api_key,
+            'poll_border': poll_border,
+        }
         started = self._start_provider_model_catalog_refresh(
             only_provider=provider,
             automatic=True,
+            **field,
         )
         if not started:
             # A manual/startup request may already be finishing. Recheck its
             # persisted attempt timestamp shortly rather than dropping this
             # provider or launching a duplicate request.
-            self._schedule_current_provider_catalog_refresh(1500)
+            if field:
+                self._schedule_current_provider_catalog_refresh(1500, source=source)
+            else:
+                self._schedule_current_provider_catalog_refresh(1500)
+
+    def _start_model_field_catalog_refresh(self, active_model, active_api_key='', poll_border=None):
+        """"🌐 Refresh Online Models" of another model field (a Multi API Key Manager model
+        field): that field's provider first, so its models show within seconds, then the full
+        sweep queued behind it (the main field's refresh is that sweep alone)."""
+        try:
+            custom_routes = self._normalize_custom_prefix_routes(
+                getattr(self, 'custom_prefix_routes', self.config.get('custom_prefix_routes', []))
+            )
+        except Exception:
+            custom_routes = []
+        provider = catalog_provider_for_model(active_model, custom_routes)
+        started = self._start_provider_model_catalog_refresh(
+            show_feedback=True,
+            only_provider=provider or None,
+            active_model=str(active_model or '').strip(),
+            active_api_key=str(active_api_key or '').strip(),
+            poll_border=poll_border,
+        )
+        if started and provider:
+            self._provider_model_catalog_full_refresh_pending = True
+        return started
 
     def _start_provider_model_catalog_refresh(
         self,
         show_feedback=False,
         only_provider=None,
         automatic=False,
+        active_model=None,
+        active_api_key=None,
+        poll_border=None,
     ):
-        """Refresh eligible online model catalogs without blocking Qt."""
+        """Refresh eligible online model catalogs without blocking Qt.
+
+        *active_model* / *active_api_key* poll for another model field than the main one, and
+        *poll_border(active)* animates that field instead of the main one.
+        """
         if show_feedback:
             # If startup polling is already active, its result will satisfy
             # this explicit request without launching a duplicate request.
@@ -15326,14 +15948,16 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     )
             return False
 
-        try:
-            active_model = self.model_combo.currentText().strip()
-        except Exception:
-            active_model = str(getattr(self, 'model_var', self.config.get('model', '')) or '').strip()
-        try:
-            active_api_key = self.api_key_entry.text().strip()
-        except Exception:
-            active_api_key = str(self.config.get('api_key', '') or '').strip()
+        if active_model is None:
+            try:
+                active_model = self.model_combo.currentText().strip()
+            except Exception:
+                active_model = str(getattr(self, 'model_var', self.config.get('model', '')) or '').strip()
+        if active_api_key is None:
+            try:
+                active_api_key = self.api_key_entry.text().strip()
+            except Exception:
+                active_api_key = str(self.config.get('api_key', '') or '').strip()
         try:
             custom_routes = self._normalize_custom_prefix_routes(
                 getattr(self, 'custom_prefix_routes', self.config.get('custom_prefix_routes', []))
@@ -15382,9 +16006,13 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             active_api_key=active_api_key,
             custom_routes=custom_routes,
             only_provider=only_provider,
+            automatic=bool(automatic),
         )
         self._provider_model_catalog_poll_active = True
-        set_poll_border = getattr(self, '_set_model_poll_border_active', None)
+        set_poll_border = (
+            poll_border if callable(poll_border)
+            else getattr(self, '_set_model_poll_border_active', None)
+        )
         if callable(set_poll_border):
             set_poll_border(True)
         return True
@@ -15432,7 +16060,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         return True
 
     def _start_selected_provider_then_full_catalog_refresh(self, show_feedback=False):
-        """Explicitly poll selected AuthND, then run the general provider sweep."""
+        """Explicitly poll the Model field's provider first, then run the general provider sweep
+        (owner 2026-12-15: Refresh Online Models should poll the typed prefix first, not
+        everything at once)."""
         try:
             active_model = self.model_combo.currentText().strip()
         except Exception:
@@ -15451,10 +16081,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             custom_routes = []
 
         provider = catalog_provider_for_model(active_model, custom_routes)
-        if provider and provider.split(':', 1)[0] == 'authnd':
-            # AuthND is an on-demand route, not a generic ProviderCatalogSpec.
-            # Poll it as an explicit first stage and always follow with the
-            # full sweep, even if another catalog worker is currently active.
+        if provider:
+            # Its models show within seconds; the full sweep always follows,
+            # even if another catalog worker is currently active.
             self._provider_model_catalog_full_refresh_pending = True
             return self._start_provider_model_catalog_refresh(
                 show_feedback=show_feedback,
@@ -15548,6 +16177,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         combo_blocked = combo.blockSignals(True)
         line_blocked = line_edit.blockSignals(True) if line_edit is not None else False
         try:
+            from hf_search_dialog import SEARCH_ITEM_ROLE
             combo.setIconSize(QSize(14, 14))
             popup = combo.view()
             for row in range(combo.count()):
@@ -15558,7 +16188,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 combo.setItemIcon(row, empty_icon)
                 combo.setItemData(row, is_polled, _MODEL_POLL_MARKER_ROLE)
                 if popup is not None:
-                    popup.setRowHidden(row, bool(hide_unpolled and not is_polled))
+                    popup.setRowHidden(row, bool(hide_unpolled and not is_polled
+                                                 and not combo.itemData(row, SEARCH_ITEM_ROLE)))
         except RuntimeError:
             pass
         finally:
@@ -15619,6 +16250,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 ]
             except (AttributeError, TypeError):
                 dialogs = []
+            # Manage Models > Connect and the welcome screen's model page have model fields too
+            dialogs += list(getattr(self, '_model_field_pages', []) or [])
             for dialog in dialogs:
                 refresh_catalog = getattr(
                     dialog, '_refresh_model_catalog_choices', None
@@ -15672,6 +16305,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 ]
             except (AttributeError, TypeError):
                 key_dialogs = []
+            key_dialogs += list(getattr(self, '_model_field_pages', []) or [])
             for key_dialog in key_dialogs:
                 stop_poll_borders = getattr(
                     key_dialog, '_set_all_model_poll_borders_active', None,
@@ -15816,6 +16450,15 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 total_model_count=len(online_models),
                 online_model_count=online_model_count,
             )
+
+        # A Gemini catalog poll also reads Google's thinking-levels table: say when it found a new level
+        try:
+            from model_catalog_core import thinking_levels_message
+            _thinking_message = thinking_levels_message(result)
+            if _thinking_message:
+                self.append_log(_thinking_message)
+        except Exception:
+            pass
 
         if getattr(self, '_provider_model_catalog_full_refresh_pending', False):
             QTimer.singleShot(100, self._launch_pending_full_provider_catalog_refresh)
@@ -16064,15 +16707,18 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         )
 
         completer = QCompleter(self.model_combo)
-        completer.setModel(completion_model)
         completer.setCaseSensitivity(Qt.CaseInsensitive)
         completer.setFilterMode(Qt.MatchContains)
         completer_popup = completer.popup()
         completer_popup.setObjectName("modelCompleterPopup")
+        # Style the popup while it is still empty: a stylesheet set on a view that already shows the catalog
+        # makes Qt ask the model for every row again (about 0.3 s for 4,000 models, on every Manage Models
+        # save: the delay before that window closed).
         _style_model_popup_view(completer_popup)
         completer_popup.setItemDelegate(
             _ModelPollMarkerDelegate(checked_icon, completer_popup)
         )
+        completer.setModel(completion_model)
         self.model_combo.setCompleter(completer)
         old_popup_filter = getattr(
             self.model_combo, '_model_completion_popup_filter', None,
@@ -16205,12 +16851,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 h = self.model_combo.height()
                 btn_h = self.model_manage_btn.height()
                 y = max(0, (h - btn_h) // 2)
-                self.model_manage_btn.move(6, y)
+                self.model_manage_btn.move(_dpi_px(6), y)
 
-                sep_h = h - 8
+                sep_h = h - _dpi_px(8)
                 sep_y = max(0, (h - sep_h) // 2)
                 self.model_cog_separator.setFixedHeight(max(12, sep_h))
-                self.model_cog_separator.move(30, sep_y)
+                self.model_cog_separator.move(_dpi_px(30), sep_y)
                 self.model_cog_separator.raise_()
                 self.model_manage_btn.raise_()
             except Exception:
@@ -16242,10 +16888,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             lambda: self.model_combo.currentText(), self,
         )
         self.ollama_settings_btn.hide()
-        model_btn_layout.addWidget(self.ollama_settings_btn)
-        
-        # Add info button next to model field with spacing
+
+        # Add info button next to model field with spacing (left of the Ollama button)
         model_info_btn = QPushButton("ℹ️")
+        model_info_icon = os.path.join(self.base_dir, "ui_icons", "model_info.png")
+        if os.path.isfile(model_info_icon):
+            model_info_btn.setText("")
+            model_info_btn.setIcon(QIcon(model_info_icon))
+            model_info_btn.setIconSize(QSize(26, 26))
         model_info_btn.setFixedSize(28, 28)
         model_info_btn.clicked.connect(self._show_model_info_dialog)
         model_info_btn.setStyleSheet(
@@ -16256,9 +16906,10 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             "padding: 0px; "
             "}"
         )
-        model_info_btn.setToolTip("<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>Show API provider information and shortcuts.</p></qt>")
+        model_info_btn.setToolTip("<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>Connect to a model: sign in, use an API key or run a local model (Manage Models &gt; Connect). Provider information and shortcuts are on the Provider Info tab.</p></qt>")
         model_btn_layout.addWidget(model_info_btn)
-        
+        model_btn_layout.addWidget(self.ollama_settings_btn)
+
         self.authds_login_btn = QPushButton("🔐 DeepSeek Login")
         self.authds_login_btn.setToolTip(
             "Sign in on DeepSeek's website in a dedicated Chrome/Edge profile. "
@@ -16268,6 +16919,16 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self.authds_login_btn.clicked.connect(self._authds_login_clicked)
         self.authds_login_btn.hide()
         model_btn_layout.addWidget(self.authds_login_btn)
+
+        # Google Login button (visible only for search/gemini models; optional sign-in)
+        self.search_gemini_login_btn = QPushButton("🔐 Google Login")
+        self.search_gemini_login_btn.setToolTip(
+            "Optional. Sign in on Google's own page in a dedicated Chrome/Edge profile so "
+            "search/gemini runs google.com AI Mode with your account's models. Desktop only."
+        )
+        self.search_gemini_login_btn.clicked.connect(self._search_gemini_login_clicked)
+        self.search_gemini_login_btn.hide()
+        model_btn_layout.addWidget(self.search_gemini_login_btn)
 
         # AuthGPT Login button (visible only for authgpt/ models)
         self.authgpt_login_btn = QPushButton("🔐 ChatGPT Login")
@@ -16388,23 +17049,6 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self.authgem_acct_combo.hide()
         model_btn_layout.addWidget(self.authgem_acct_combo)
         
-        # AuthGem Status button — check quota / verify account (next to login)
-        self.authgem_status_btn = QPushButton("📊")
-        self.authgem_status_btn.setFixedWidth(36)
-        self.authgem_status_btn.setStyleSheet(
-            "background-color: #344c68; color: white; font-weight: bold; "
-            "font-size: 11pt; padding: 4px 0px; border-radius: 4px; "
-            "border: 1px solid #4385f4;"
-        )
-        self.authgem_status_btn.setToolTip(
-            "<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>"
-            "Check your Gemini quota and account verification status.<br>"
-            "If your account needs verification, opens the verification page.</p></qt>"
-        )
-        self.authgem_status_btn.clicked.connect(self._authgem_status_clicked)
-        self.authgem_status_btn.hide()
-        model_btn_layout.addWidget(self.authgem_status_btn)
-        
         # AuthGem GCP Project dropdown (visible after login, managed separately)
         self.authgem_project_combo = QComboBox()
         self.authgem_project_combo.setStyleSheet(
@@ -16445,9 +17089,10 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             "font-size: 11pt; padding: 4px 0px; border-radius: 4px; "
             "border: 1px solid #a78bfa;"
         )
-        self.ocagy_status_btn.setToolTip(
+        from welcome_model_page import wrap_tip
+        self.ocagy_status_btn.setToolTip(wrap_tip(
             "Check live Antigravity and Gemini CLI fallback quota for each OcAgy OAuth account."
-        )
+        ))
         self.ocagy_status_btn.clicked.connect(self._ocagy_status_clicked)
         self.ocagy_status_btn.hide()
         model_btn_layout.addWidget(self.ocagy_status_btn)
@@ -16594,6 +17239,11 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         # Connect signals
         self.model_combo.currentIndexChanged.connect(self._on_model_index_changed)
         self.model_combo.editTextChanged.connect(self._on_model_text_changed)
+        # "🔍 Search Hugging Face…" in the dropdown (only while it is open; it opens the search)
+        from hf_search_dialog import HfSearchComboItem, install_kobold_confirm
+        self._hf_search_item = HfSearchComboItem(
+            self.model_combo, self._open_hf_search, lambda: getattr(self, 'model_var', ''))
+        install_kobold_confirm(self)  # koboldpull/ asks here before downloading KoboldCpp or a model
         self._update_ollama_settings_button(default_model)
         
         # Setup autocomplete bindings
@@ -16719,12 +17369,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 h = self.profile_menu.height()
                 btn_h = self.profile_manage_btn.height()
                 y = max(0, (h - btn_h) // 2)
-                self.profile_manage_btn.move(6, y)
+                self.profile_manage_btn.move(_dpi_px(6), y)
 
-                sep_h = h - 8
+                sep_h = h - _dpi_px(8)
                 sep_y = max(0, (h - sep_h) // 2)
                 self.profile_cog_separator.setFixedHeight(max(12, sep_h))
-                self.profile_cog_separator.move(30, sep_y)
+                self.profile_cog_separator.move(_dpi_px(30), sep_y)
                 self.profile_cog_separator.raise_()
                 self.profile_manage_btn.raise_()
             except Exception:
@@ -17332,7 +17982,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     show_feedback=True,
                 )
             else:
-                self._start_provider_model_catalog_refresh(show_feedback=True)
+                self._start_selected_provider_then_full_catalog_refresh(show_feedback=True)
         elif action == manage_action:
             self._open_model_manager()
         elif action == cut_action and line_edit is not None:
@@ -17441,11 +18091,13 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     return existing
                 existing._model_manager_draft_active = True
                 existing.setAttribute(Qt.WA_DontShowOnScreen, False)
-                _center_dialog(existing)
+                if not existing.isVisible():
+                    _center_dialog(existing)
                 try:
                     existing.setWindowOpacity(1.0)
                 except Exception:
                     pass
+                existing.setWindowState((existing.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
                 existing.show()
                 existing.raise_()
                 existing.activateWindow()
@@ -17455,8 +18107,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         dialog = QDialog(self)
         dialog.setWindowTitle("Manage Models")
-        dialog.setModal(False)
-        dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowStaysOnTopHint)
+        dialog.setWindowModality(Qt.NonModal)
         dialog.setAttribute(Qt.WA_DeleteOnClose, True)
         self._model_manager_dialog = dialog
         dialog._model_manager_saved = False
@@ -17800,13 +18451,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 return
 
             poll_btn.setText("⏳ Polling…")
-            if active_model.startswith('authnd'):
+            if active_model:
                 poll_status.setText(
-                    "Polling selected AuthND catalog, then remaining providers…"
-                )
-            elif active_model.startswith('authza'):
-                poll_status.setText(
-                    "Polling selected AuthZA GLM proxy catalog and remaining providers…"
+                    "Polling the Model field's provider first, then the remaining providers…"
                 )
             else:
                 poll_status.setText("Contacting provider catalogs in the background…")
@@ -18113,15 +18760,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         endpoint_type_options = list(self._CUSTOM_PREFIX_ENDPOINT_TYPES)
 
         def _make_endpoint_type_combo(endpoint_type="/chat/completions"):
-            combo = QComboBox()
-            combo.setEditable(True)
-            combo.addItems(endpoint_type_options)
-            normalized_type = self._normalize_custom_prefix_endpoint_type(endpoint_type)
-            idx = combo.findText(normalized_type)
-            if idx >= 0:
-                combo.setCurrentIndex(idx)
-            else:
-                combo.setEditText(normalized_type)
+            from qt_widget_helpers import fill_endpoint_type_combo
+            combo = fill_endpoint_type_combo(QComboBox(), endpoint_type, endpoint_type_options,
+                                             self._normalize_custom_prefix_endpoint_type)
             combo.installEventFilter(prefix_field_filter)
             try:
                 combo.lineEdit().installEventFilter(prefix_field_filter)
@@ -18202,19 +18843,60 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         tabs.addTab(models_tab, "Models")
         tabs.addTab(prefix_tab, "Custom Prefixes")
+        try:
+            from auth_sessions_tab import SignedInSessionsTab
+            dialog._sessions_tab = SignedInSessionsTab(self, dialog)
+            tabs.addTab(dialog._sessions_tab, "Signed-In Sessions")
+        except Exception as exc:
+            self.append_log(f"⚠️ Signed-In Sessions tab unavailable: {exc}")
+        # Sign In: the welcome screen's model page (Sign in · API key · Local), built the first time the tab opens,
+        # since Manage Models is pre-built off screen at startup and the page's Local tab starts system checks.
+        from PySide6.QtWidgets import QScrollArea, QFrame
+        sign_in_scroll = QScrollArea()
+        sign_in_scroll.setWidgetResizable(True)
+        sign_in_scroll.setFrameShape(QFrame.NoFrame)
+        dialog._sign_in_page = None
+        dialog._sign_in_tab_index = tabs.addTab(sign_in_scroll, "Connect")
+        dialog._provider_info_tab_index = tabs.addTab(self._provider_info_widget(), "Provider Info")
+        dialog._tabs = tabs
+
+        def _build_sign_in_page(index):
+            if index != dialog._sign_in_tab_index or dialog._sign_in_page is not None:
+                return
+            try:
+                from welcome_model_page import WelcomeModelPage
+                dialog._sign_in_page = WelcomeModelPage(self)
+                sign_in_scroll.setWidget(dialog._sign_in_page)
+            except Exception as exc:
+                self.append_log(f"⚠️ Connect tab unavailable: {exc}")
+        tabs.currentChanged.connect(_build_sign_in_page)
         layout.addWidget(tabs)
 
         # Bottom button row
         button_layout = QHBoxLayout()
         button_layout.addStretch()
 
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton("❌ Close")
         cancel_btn.clicked.connect(dialog.reject)
         button_layout.addWidget(cancel_btn)
 
-        save_btn = QPushButton("Save")
+        save_btn = QPushButton("💾 Saved!")
         save_btn.setStyleSheet("background-color: #28a745; color: white; font-weight: bold;")
-        save_btn.clicked.connect(lambda: self._save_model_manager_state(list_widget, prefix_table, dialog))
+        save_btn.ensurePolished()
+        save_btn.setMinimumWidth(save_btn.sizeHint().width())  # the confirmation must not move the row
+        save_btn.setText("💾 Save")
+
+        def save_and_confirm():
+            """Save. The window stays open (owner, 2026-11-14) and a successful save confirms on the button
+            with the Windows sound of a save, like the Refinement Prompt and Placeholder Text Save; a failed
+            save shows its own message and no confirmation."""
+            dialog._model_manager_saved = False
+            self._save_model_manager_state(list_widget, prefix_table, dialog)
+            if dialog._model_manager_saved:
+                from qt_widget_helpers import flash_saved
+                flash_saved(save_btn)
+
+        save_btn.clicked.connect(save_and_confirm)
         button_layout.addWidget(save_btn)
 
         layout.addLayout(button_layout)
@@ -18243,6 +18925,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         ]
         if dialog is not None:
             dialog._model_manager_draft_active = True
+            dialog._model_manager_saved = False  # an edit after a Save is a draft again
         self._refresh_model_combo_catalog(draft_models, force=True)
         refresh_search_state = getattr(self, '_refresh_model_search_poll_state', None)
         if callable(refresh_search_state):
@@ -18332,9 +19015,10 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         if wheel_lock_toggle is not None:
             self._apply_combobox_mousewheel_lock(self.model_combo, 'model_mousewheel_locked', True)
         self.append_log(MODEL_LIST_SAVED_LOG)
+        # Save keeps the window open (owner, 2026-11-14): the saved list is what a later Cancel/Close
+        # goes back to, and the window stays a live draft (_preview_model_manager_order).
         dialog._model_manager_saved = True
-        dialog._model_manager_draft_active = False
-        dialog.accept()
+        dialog._model_manager_original_models = list(new_order)
 
     def _collect_custom_prefix_routes_from_table(self, table, dialog):
         """Validate and collect custom prefix routes from the model manager table."""
@@ -18396,6 +19080,30 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self.config['custom_prefix_routes'] = routes
         self._sync_custom_prefix_routes_env()
         self._save_model_order(list_widget, dialog)
+
+    def _on_custom_prefix_endpoint_found(self, prefix, old_url, new_url, endpoint_type=None, old_endpoint_type=None):
+        """custom_endpoint_discovery listener: keep a corrected custom prefix route in this owner and config.json.
+
+        Runs on the request thread: no widget is touched. The route table dialog reads the config when it
+        opens, and a later save_config writes ``custom_prefix_routes`` from this owner, so both hold the new URL.
+        """
+        from custom_endpoint_discovery import PREVIOUS_ENDPOINT_TYPE_KEY, PREVIOUS_ROUTING_KEY, apply_route_to_config
+        from config_store import update_config_file
+        routes = list(getattr(self, 'custom_prefix_routes', None) or self.config.get('custom_prefix_routes', []))
+        scratch = {'custom_prefix_routes': [dict(r) for r in routes if isinstance(r, dict)],
+                   PREVIOUS_ROUTING_KEY: dict(self.config.get(PREVIOUS_ROUTING_KEY) or {}),
+                   PREVIOUS_ENDPOINT_TYPE_KEY: dict(self.config.get(PREVIOUS_ENDPOINT_TYPE_KEY) or {})}
+        if not apply_route_to_config(scratch, prefix, old_url, new_url, endpoint_type, old_endpoint_type):
+            return False
+        self.custom_prefix_routes = self._normalize_custom_prefix_routes(scratch['custom_prefix_routes'])
+        self.config['custom_prefix_routes'] = self.custom_prefix_routes
+        self.config[PREVIOUS_ROUTING_KEY] = scratch[PREVIOUS_ROUTING_KEY]
+        self.config[PREVIOUS_ENDPOINT_TYPE_KEY] = scratch[PREVIOUS_ENDPOINT_TYPE_KEY]
+        self._sync_custom_prefix_routes_env()
+        update_config_file({'custom_prefix_routes': self.custom_prefix_routes,
+                            PREVIOUS_ROUTING_KEY: scratch[PREVIOUS_ROUTING_KEY],
+                            PREVIOUS_ENDPOINT_TYPE_KEY: scratch[PREVIOUS_ENDPOINT_TYPE_KEY]})
+        return True
 
     def _create_settings_section(self):
         """Create all settings controls"""
@@ -19336,7 +20044,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         def _delete_current_glossary():
             try:
                 epubs = glossary_files.selected_glossary_epubs(
-                    getattr(self, 'selected_files', []),
+                    instance_runs.user_selection(self),
                     getattr(self, 'get_current_epub_path', None),
                 )
                 if not epubs:
@@ -19408,7 +20116,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             """Find the latest backup subfolder across all selected EPUBs."""
             try:
                 epubs = glossary_files.selected_glossary_epubs(
-                    getattr(self, 'selected_files', []),
+                    instance_runs.user_selection(self),
                     getattr(self, 'get_current_epub_path', None),
                 )
                 if not epubs:
@@ -19460,7 +20168,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                         pass
                     # Re-trigger glossary auto-load
                     epub_path = None
-                    files = list(getattr(self, 'selected_files', []) or [])
+                    files = instance_runs.user_selection(self)
                     epubs = [p for p in files if str(p).lower().endswith('.epub')]
                     if len(epubs) == 1:
                         epub_path = epubs[0]
@@ -19530,6 +20238,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         QTimer.singleShot(500, _update_restore_visibility)
         self._update_restore_visibility = _update_restore_visibility
 
+        # (The Interactive Images switch, Image Keys and styles dropdown live in the Progress Manager's Interactive
+        # Images tab only: this row has no room for them.)
         auto_glossary_row_layout.addStretch()
         batch_right_layout.addStretch()
         
@@ -19860,7 +20570,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 )
             return
 
-        if not hasattr(self, 'selected_files') or not self.selected_files:
+        # the user's selection (a multi-instance run narrows selected_files to instance 1's files)
+        selected_files = instance_runs.user_selection(self)
+        if not selected_files:
              # Try to use self.file_path if set (single file legacy/other mode)
              if hasattr(self, 'file_path') and self.file_path:
                  files = [self.file_path]
@@ -19868,7 +20580,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                  QMessageBox.warning(self, "No File Selected", "Please select a file first.")
                  return
         else:
-            files = self.selected_files
+            files = selected_files
             
         if not files:
              QMessageBox.warning(self, "No File Selected", "Please select a file first.")
@@ -20159,6 +20871,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self.prompt_text.textChanged.connect(self._adjust_prompt_and_log_sizes)
         
         self.frame.addWidget(self.prompt_text, 9, 1, 1, 3)  # row, col, rowspan, colspan
+        from qt_widget_helpers import link_placeholders
+        link_placeholders(self.prompt_text, self._SYSTEM_PROMPT_PLACEHOLDERS, self._prompt_placeholder_value)
 
         # Output Token Limit button (row 9, column 0 - below label)
         self.output_btn = QPushButton(f"Output Token Limit: {self.max_output_tokens:,}")
@@ -20294,6 +21008,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self.target_lang_warning.setStyleSheet("color: #5a9fd4; font-size: 7pt; margin-top: 6px;")
         self.target_lang_warning.setTextInteractionFlags(Qt.TextSelectableByMouse)  # Allow copy-paste
         self.target_lang_warning.setWordWrap(True)
+        self._update_target_lang_state()  # {target_lang} like a link, with the current language on hover
         self.target_lang_warning.show()
         output_layout.addWidget(self.target_lang_warning)
         
@@ -20376,7 +21091,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         
         # Create a custom button widget with icon above text
         self.run_button = QPushButton()
-        self.run_button.clicked.connect(self.run_translation_thread)
+        self.run_button.clicked.connect(self._run_translation_clicked)
         
         # Create a container widget for custom layout
         button_container = QWidget()
@@ -20514,10 +21229,41 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         """Keep the target-language placeholder hint label present."""
         try:
             if hasattr(self, 'target_lang_warning') and self.target_lang_warning:
-                self.target_lang_warning.setText("Target Language Placeholder {target_lang}")
+                from qt_widget_helpers import link_placeholders_in_label
+                link_placeholders_in_label(self.target_lang_warning, {'target_lang'}, self._prompt_placeholder_value,
+                                           text="Target Language Placeholder {target_lang}")
                 self.target_lang_warning.show()
         except Exception:
             pass
+
+    #: AI prompt placeholders TransateKRtoEN replaces: in the system prompt (build_system_prompt, request
+    #: merging) and in the refinement prompts (_format_refinement_prompt; {html}/{content} in user prompts).
+    #: Literal here (tests evaluate them from this source); tests/test_placeholder_links.py keeps them equal to
+    #: the prompt_defaults sets the mobile app marks.
+    _SYSTEM_PROMPT_PLACEHOLDERS = frozenset({'target_lang', 'split_marker_instruction'})
+    _REFINEMENT_SYSTEM_PLACEHOLDERS = frozenset({'target_lang', 'QA_Issues', 'QA_ISSUES', 'qa_issues'})
+    _REFINEMENT_USER_PLACEHOLDERS = _REFINEMENT_SYSTEM_PLACEHOLDERS | {'html', 'content'}
+
+    def _prompt_placeholder_value(self, name):
+        """What a translation / refinement prompt placeholder says now (live widgets), for its hover tooltip
+        (prompt_defaults.translation_placeholder_value, shared with mobile)."""
+        from prompt_defaults import translation_placeholder_value
+        language = ''
+        if name == 'target_lang':
+            try:
+                language = self.target_lang_combo.currentText().strip()
+            except (AttributeError, RuntimeError):
+                language = ''
+            language = language or str(self.config.get('output_language') or 'English')
+        return translation_placeholder_value(
+            name, target_lang=language, request_merging=bool(getattr(self, 'request_merging_enabled_var', False)))
+
+    def _assistant_prompt_placeholder_value(self, name):
+        """The Assistant Prompt's placeholders (prompt_defaults.assistant_placeholder_value): only refinement
+        requests replace them; translation requests send the prefill as written."""
+        from prompt_defaults import assistant_placeholder_value
+        language = self._prompt_placeholder_value('target_lang') if name == 'target_lang' else ''
+        return assistant_placeholder_value(name, target_lang=language)
 
     def _create_log_section(self):
         """Create log text area"""
@@ -20557,7 +21303,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         except Exception:
             pass
 
-        self.frame.addWidget(self.api_watchdog_bar, 10, 0, 1, 5)
+        # The bar shares row 10 with the multi-instance watchdog filter, hidden until a run uses
+        # several instances (instance_runs)
+        self.frame.addWidget(instance_runs.watchdog_row(self), 10, 0, 1, 5)
 
         # Log viewer (row 11, spans all 5 columns). QPlainTextEdit uses Qt's
         # block-oriented plain-text layout, which is specifically optimized
@@ -20585,7 +21333,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self.log_text.setMinimumHeight(40)
         # Make sure it greedily expands vertically and horizontally but can also shrink.
         self.log_text.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.frame.addWidget(self.log_text, 11, 0, 1, 5)  # row, col, rowspan, colspan
+        # One log per instance of a multi-instance run; this one is instance 1's (instance_runs)
+        self.frame.addWidget(instance_runs.log_area(self), 11, 0, 1, 5)  # row, col, rowspan, colspan
         
         # Setup context menu
         self.log_text.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -20651,6 +21400,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
     def _update_api_watchdog(self):
         """Update the API watchdog progress bar based on in-flight API calls."""
+        # Multi-instance runs: None shows every instance, a number only that instance (instance_runs)
+        instance_view = instance_runs.watchdog_view(self)
         try:
             unified_api_client = sys.modules.get('unified_api_client')
             if unified_api_client is None:
@@ -20658,6 +21409,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             state = unified_api_client.get_api_watchdog_state()
         except Exception:
             state = {}
+        if instance_view not in (None, 1):
+            state = {}  # this process's own calls are instance 1's
 
         in_flight = 0
         backlog = 0
@@ -20699,8 +21452,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         try:
             watchdog_dir = os.environ.get("GLOSSARION_WATCHDOG_DIR")
             if watchdog_dir and os.path.isdir(watchdog_dir):
-                import glob, json as _json
-                files = glob.glob(os.path.join(watchdog_dir, "api_watchdog_*.json"))
+                import json as _json
+                # this folder plus each instance process's subfolder (instance_runs)
+                files = instance_runs.watchdog_files(watchdog_dir)
                 if files:
                     total_in_flight = 0
                     total_backlog = 0
@@ -20714,6 +21468,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                         try:
                             with open(fp, "r", encoding="utf-8") as f:
                                 st = _json.load(f)
+                            if instance_view is not None and instance_runs.file_instance(st, fp) != instance_view:
+                                continue
                             cnt = int(st.get("in_flight", 0) or 0)
                             total_in_flight += cnt
                             total_backlog += max(0, int(st.get("backlog", 0) or 0))
@@ -20885,7 +21641,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                         if chunk and total and t and t > 1:
                             chunk_part = f" {chunk}/{total}"
 
-                        if source_file.lower().endswith((".srt", ".ass", ".lrc")):
+                        if source_file.lower().endswith(SUBTITLE_EXTENSIONS):
                             return (
                                 f"{source_file} [batch {chapter}]"
                                 f"{chunk_part}{retry_suffix}"
@@ -21022,7 +21778,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                         if chapter is not None:
                             # Build a compact per-chapter token (keep chunk ratio only when total > 1)
                             is_subtitle_source = source_file.lower().endswith(
-                                (".srt", ".ass", ".lrc")
+                                SUBTITLE_EXTENSIONS
                             )
                             token = (
                                 f"{source_file} [{chapter}]"
@@ -21889,6 +22645,10 @@ If you see multiple p-b cookies, use the one with the longest value."""
             if MANGA_SUPPORT:
                 button.setEnabled(True)
                 button.setToolTip("Open the manga panel translator.")
+            elif _manga_scripts_bundled():
+                # The manga packages are missing: the button opens their download screen
+                button.setEnabled(True)
+                button.setToolTip("Manga needs a few downloads first.")
             else:
                 button.setEnabled(False)
                 button.setToolTip(MANGA_IMPORT_ERROR or "Manga translation modules not found.")
@@ -21934,7 +22694,13 @@ If you see multiple p-b cookies, use the one with the longest value."""
             def sizeHint(self):
                 hint = super().sizeHint()
                 if self._full_text:
-                    hint.setWidth(max(hint.width(), self.fontMetrics().horizontalAdvance(self._full_text) + 28))
+                    # Measure with the base font, not the shrunk one: a wrap must not change the hint, or the layout
+                    # widens the button, the label unwraps, and it flickers between the two on narrow screens.
+                    from PySide6.QtGui import QFontMetrics
+                    font = self.font()
+                    font.setPointSizeF(self._base_point_size)
+                    metrics = QFontMetrics(font)
+                    hint.setWidth(max(hint.width(), metrics.horizontalAdvance(self._full_text) + 28))
                 return hint
 
             def _wrap_for_width(self, metrics, available):
@@ -21958,7 +22724,9 @@ If you see multiple p-b cookies, use the one with the longest value."""
 
             def _sync_fitted_text(self):
                 available = max(1, self.width() - 16)
-                min_point_size = 7.0
+                # never above the base size: at a 0.7 GUI scale the base is 6.3 pt, and a fixed 7 pt floor made a
+                # squeezed label grow instead of shrink
+                min_point_size = min(7.0, self._base_point_size * 0.8)
                 chosen_font = self.font()
                 chosen_font.setPointSizeF(self._base_point_size)
                 rendered = self._full_text
@@ -22006,10 +22774,23 @@ If you see multiple p-b cookies, use the one with the longest value."""
             def __init__(self, text="", parent=None, base_point_size=None):
                 super().__init__("", parent)
                 self._full_text = ""
-                self._base_point_size = float(base_point_size) if base_point_size is not None else self.font().pointSizeF()
+                # A given point size follows the GUI scale like every other font (it bypassed it: "QA Scan" wrapped)
+                try:
+                    import dpi_setup
+                    font_scale = float(dpi_setup.font_scale_factor() or 1.0)
+                except Exception:
+                    font_scale = 1.0
+                if base_point_size is not None:
+                    # ...but never below the app font, so it stays as readable as the buttons beside it
+                    from PySide6.QtWidgets import QApplication as _QApplication
+                    app_point_size = _QApplication.font().pointSizeF()
+                    self._base_point_size = max(float(base_point_size) * font_scale,
+                                                min(float(base_point_size), app_point_size))
+                else:
+                    self._base_point_size = self.font().pointSizeF()
                 if self._base_point_size <= 0:
                     self._base_point_size = 10.0
-                self._min_point_size = 6.5
+                self._min_point_size = min(6.5 * font_scale, self._base_point_size)
                 self._rendered_text = ""
                 self._rendered_point_size = self._base_point_size
                 self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
@@ -22340,12 +23121,12 @@ If you see multiple p-b cookies, use the one with the longest value."""
         ])
 
         # Place Manga Translator immediately to the right of Progress Manager.
-        # If imports are still running, the button stays visible but disabled.
-        if MANGA_SUPPORT or MANGA_IMPORT_LOADING or MANGA_IMPORT_FUTURE is not None:
+        # If imports are still running, the button stays visible but disabled. A build with the manga panel
+        # but without its packages shows it too: it opens their download screen.
+        if MANGA_SUPPORT or MANGA_IMPORT_LOADING or MANGA_IMPORT_FUTURE is not None or _manga_scripts_bundled():
             toolbar_items.append(("🖼️ Manga Translator", self.open_manga_translator, "primary"))
 
         toolbar_items.extend([
-            ("📦 Async Translator", self.open_async_processing, "success"),
             ("💾 Save Config", self.save_config, "secondary"),
             ("📄 Load Glossary", self.load_glossary, "glossary"),
             ("Profiles", self._profiles_button_clicked, "secondary"),
@@ -22372,27 +23153,19 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 self._register_startup_prewarm_button(
                     'glossary_settings', btn, loading_text="Loading..."
                 )
-            elif lbl == "ðŸ“¦ Async Translator":
-                self.async_translator_btn = btn
-                self._register_startup_prewarm_button(
-                    'async_translator', btn, loading_text="Loading..."
-                )
-            
+
             if "Glossary Settings" in lbl:
                 self.glossary_settings_btn = btn
                 self._register_startup_prewarm_button(
                     'glossary_settings', btn, loading_text="Loading..."
-                )
-            elif "Async Translator" in lbl:
-                self.async_translator_btn = btn
-                self._register_startup_prewarm_button(
-                    'async_translator', btn, loading_text="Loading..."
                 )
             elif "Manga Translator" in lbl:
                 self.manga_translator_btn = btn
                 self._register_startup_prewarm_button(
                     'manga_imports', btn, loading_text="⌛ Loading Imports"
                 )
+                if not (MANGA_SUPPORT or MANGA_IMPORT_LOADING or MANGA_IMPORT_FUTURE is not None):
+                    btn.setToolTip("Manga needs a few downloads first.")
 
             btn.setMinimumHeight(toolbar_button_height)
             btn.setMinimumWidth(72)
@@ -22402,12 +23175,6 @@ If you see multiple p-b cookies, use the one with the longest value."""
             if lbl in ["Profiles"]:
                 btn.setMinimumWidth(60)
                 btn.setMaximumWidth(120)
-                btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
-
-            # Keep Async Translator compact (but slightly wider)
-            if lbl in ["📦 Async Translator"]:
-                btn.setMinimumWidth(85)
-                btn.setMaximumWidth(155)
                 btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
 
             # Keep Save/Load buttons from eating horizontal space (but slightly wider)
@@ -22468,7 +23235,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             try:
                 if lbl == "Progress Manager":
                     _add_toolbar_button(btn, 4)
-                elif lbl in ("📦 Async Translator", "💾 Save Config", "📄 Load Glossary", "Profiles", "⚙️ Glossary Settings", "🖼️ Manga Translator", "Extract Glossary", "EPUB Converter"):
+                elif lbl in ("💾 Save Config", "📄 Load Glossary", "Profiles", "⚙️ Glossary Settings", "🖼️ Manga Translator", "Extract Glossary", "EPUB Converter"):
                     _add_toolbar_button(btn, 0)
                 else:
                     _add_toolbar_button(btn, 0)
@@ -22687,9 +23454,6 @@ If you see multiple p-b cookies, use the one with the longest value."""
                         border-color: #555555;
                     }}
                 """)
-            elif lbl == "📦 Async Translator":
-                # Track for enable/disable updates
-                self.async_button = btn
             elif lbl == "Progress Manager":
                 # Build a custom button with spinning Halgakos icon and label
                 pm_widget = QWidget()
@@ -22860,7 +23624,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             if hasattr(self, '_multi_file_retranslation_dialog') and self._multi_file_retranslation_dialog:
                 dlg = self._multi_file_retranslation_dialog
                 # Validate selection hasn't changed (user may have cleared/added EPUBs)
-                current_key = tuple(sorted(getattr(self, 'selected_files', [])))
+                current_key = tuple(sorted(instance_runs.user_selection(self)))
                 cached_key = getattr(self, '_multi_file_selection_key', None)
                 if cached_key is not None and current_key != cached_key:
                     # Selection changed — destroy stale dialog so it gets rebuilt
@@ -22880,8 +23644,9 @@ If you see multiple p-b cookies, use the one with the longest value."""
                     except Exception:
                         pass
             # Image folder cache
-            if hasattr(self, '_image_retranslation_dialog_cache') and hasattr(self, 'selected_files') and self.selected_files:
-                first = self.selected_files[0]
+            selected_files = instance_runs.user_selection(self)
+            if hasattr(self, '_image_retranslation_dialog_cache') and selected_files:
+                first = selected_files[0]
                 folder_key = os.path.abspath(first if os.path.isdir(first) else os.path.dirname(first))
                 cache = getattr(self, '_image_retranslation_dialog_cache', None)
                 if isinstance(cache, dict) and folder_key in cache and cache[folder_key]:
@@ -23322,11 +24087,20 @@ If you see multiple p-b cookies, use the one with the longest value."""
             ok_button.setMinimumSize(140, 44)
         return message_box
 
+    def _run_translation_clicked(self, *_args):
+        """The Run Translation button: a multi-instance run when the selection and the Translation
+        keys' instance numbers ask for one (instance_runs.start_run starts instance 1 through
+        run_translation_thread itself), otherwise run_translation_thread exactly as before."""
+        if instance_runs.start_run(self):
+            return
+        self.run_translation_thread()
+
     def run_translation_thread(self):
         """Start translation in a background worker (ThreadPoolExecutor)"""
         # Prevent overlap with glossary extraction
-        if (hasattr(self, 'glossary_thread') and self.glossary_thread and self.glossary_thread.is_alive()) or \
-           (hasattr(self, 'glossary_future') and self.glossary_future and not self.glossary_future.done()):
+        if (instance_runs.run_active(self, 'glossary')
+                or (self.glossary_thread and self.glossary_thread.is_alive())
+                or (self.glossary_future and not self.glossary_future.done())):
             self.append_log("⚠️ Cannot run translation while glossary extraction is in progress.")
             QMessageBox.warning(self, "Process Running", "Please wait for glossary extraction to complete before starting translation.")
             return
@@ -23383,12 +24157,22 @@ If you see multiple p-b cookies, use the one with the longest value."""
         if not self._require_model_selection('starting translation'):
             return
         
+        # An image-only ZIP asks for its reading order the first time it runs; the
+        # order is saved as <book>.content.opf beside its EPUB and reused later.
+        if not self._confirm_image_zip_order():
+            return
+
         # The run set-up and the worker thread body are shared with the mobile JobService
         # (translation_pipeline.TranslationPipelineMixin).
         request = self._prepare_translation_run()
         if request is None:
             return
         
+        try:   # the local read-aloud voice computes in this process: a run takes the computer back
+            import tts_voice_setup
+            tts_voice_setup.interrupt_local_voice("Read-aloud stopped: a translation started.")
+        except Exception:
+            pass
         thread_name = f"TranslationThread_{int(time.time())}"
         try:
             from antigravity_proxy import allow_proxy_update_retry_for_new_run
@@ -23408,15 +24192,43 @@ If you see multiple p-b cookies, use the one with the longest value."""
         
         self.append_log("🟡 Thread started...")
 
+    def _confirm_image_zip_order(self):
+        """Run Translation: the order dialog for each new image-only ZIP (False = cancelled)."""
+        files = list(getattr(self, 'selected_files', None) or [])
+        if not files:
+            entry = getattr(self, 'entry_epub', None)
+            text = entry.text().strip() if entry is not None else ''
+            if text and os.path.isfile(text):
+                files = [text]
+        if not any(str(f).lower().endswith(('.zip', '.cbz')) for f in files):
+            return True
+        try:
+            from image_order_dialog import confirm_image_zip_orders
+        except Exception as exc:
+            self.append_log(f"⚠️ Image order dialog unavailable: {exc}")
+            return True
+        try:
+            confirmed = confirm_image_zip_orders(
+                self, files, getattr(self, '_direct_text_archive_conversion_dir', '') or '')
+        except Exception as exc:
+            self.append_log(f"⚠️ Could not read the image ZIP order: {exc}")
+            return True
+        if not confirmed:
+            self.append_log("⏹️ Translation not started: the image order was not confirmed.")
+        return confirmed
+
     def run_glossary_extraction_thread(self):
         """Start glossary extraction in a background worker (ThreadPoolExecutor)"""
-        if ((hasattr(self, 'translation_thread') and self.translation_thread and self.translation_thread.is_alive()) or
+        if (instance_runs.run_active(self, 'translation') or
+            (hasattr(self, 'translation_thread') and self.translation_thread and self.translation_thread.is_alive()) or
             (hasattr(self, 'translation_future') and self.translation_future and not self.translation_future.done())):
             self.append_log("⚠️ Cannot run glossary extraction while translation is in progress.")
             QMessageBox.warning(self, "Process Running", "Please wait for translation to complete before extracting glossary.")
             return
         
-        if self.glossary_thread and self.glossary_thread.is_alive():
+        if (instance_runs.run_active(self, 'glossary')
+                or (self.glossary_thread and self.glossary_thread.is_alive())
+                or (self.glossary_future and not self.glossary_future.done())):
             self.stop_glossary_extraction()
             return
 
@@ -23431,7 +24243,13 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 QMessageBox.critical(self, "Error", "Please select file(s) to extract glossary from.")
                 return
             self.selected_files = [file_path]
-        
+
+        if instance_runs.start_run(self, kind='glossary'):
+            return
+        self._start_glossary_extraction(self.run_glossary_extraction_direct)
+
+    def _start_glossary_extraction(self, worker):
+        """Start the local glossary worker for a standalone run or instance 1."""
         # Reset stop flags
         self.stop_requested = False
         self.graceful_stop_active = False  # Reset graceful stop state
@@ -23455,6 +24273,11 @@ If you see multiple p-b cookies, use the one with the longest value."""
         except Exception:
             pass
 
+        try:   # the local read-aloud voice computes in this process: a run takes the computer back
+            import tts_voice_setup
+            tts_voice_setup.interrupt_local_voice("Read-aloud stopped: a glossary extraction started.")
+        except Exception:
+            pass
         # Clear shared stop file before starting extraction
         prepare_glossary_stop_file()
         
@@ -23466,20 +24289,18 @@ If you see multiple p-b cookies, use the one with the longest value."""
             pass
         self._ensure_executor()
         if self.executor:
-            self.glossary_future = self.executor.submit(self.run_glossary_extraction_direct)
-            # Add callback to clean up when done (button update handled by thread_complete_signal in finally block)
-            def _glossary_done_callback(f):
-                try:
+            future = self.executor.submit(worker)
+            self.glossary_future = future
+
+            def _glossary_done_callback(completed):
+                if self.glossary_future is completed:
                     self.glossary_future = None
-                except Exception:
-                    pass
-            try:
-                self.glossary_future.add_done_callback(_glossary_done_callback)
-            except Exception:
-                pass
+                    self.thread_complete_signal.emit()
+
+            future.add_done_callback(_glossary_done_callback)
         else:
             thread_name = f"GlossaryThread_{int(time.time())}"
-            self.glossary_thread = threading.Thread(target=self.run_glossary_extraction_direct, name=thread_name, daemon=True)
+            self.glossary_thread = threading.Thread(target=worker, name=thread_name, daemon=True)
             self.glossary_thread.start()
         
         # Delay auto-scroll so first log is readable (set to 0 for immediate scrolling)
@@ -23650,7 +24471,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
        """Open the review generation dialog for the currently selected file."""
        try:
            # Find selected file (any supported type)
-           files = list(getattr(self, 'selected_files', []) or [])
+           files = instance_runs.user_selection(self)
            if not files:
                # Flash button text and play warning sound
                try:
@@ -23699,7 +24520,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
        try:
            if not hasattr(self, 'review_indicator_label'):
                return
-           files = list(getattr(self, 'selected_files', []) or [])
+           files = instance_runs.user_selection(self)
            if not files:
                self.review_indicator_label.hide()
                return
@@ -23720,9 +24541,11 @@ If you see multiple p-b cookies, use the one with the longest value."""
        """Check if any background process is currently running"""
        translation_running = (
            (hasattr(self, 'translation_thread') and self.translation_thread and self.translation_thread.is_alive()) or
-           (hasattr(self, 'translation_future') and self.translation_future and not self.translation_future.done())
+           (hasattr(self, 'translation_future') and self.translation_future and not self.translation_future.done()) or
+           instance_runs.run_active(self, 'translation')
        )
        glossary_running = (
+           instance_runs.run_active(self, 'glossary') or
            (hasattr(self, 'glossary_thread') and self.glossary_thread and self.glossary_thread.is_alive()) or
            (hasattr(self, 'glossary_future') and self.glossary_future and not self.glossary_future.done())
        )
@@ -23738,15 +24561,20 @@ If you see multiple p-b cookies, use the one with the longest value."""
            (hasattr(self, 'pdf_thread') and self.pdf_thread and self.pdf_thread.is_alive()) or
            (hasattr(self, 'pdf_future') and self.pdf_future and not self.pdf_future.done())
        )
-       return translation_running or glossary_running or qa_running or epub_running or pdf_running
+       return (translation_running or glossary_running or qa_running or epub_running or pdf_running
+               or _interactive_images_busy(self))
 
     def update_run_button(self):
        """Switch Run↔Stop depending on whether a process is active."""
        translation_running = (
            (hasattr(self, 'translation_thread') and self.translation_thread and self.translation_thread.is_alive()) or
-           (hasattr(self, 'translation_future') and self.translation_future and not self.translation_future.done())
+           (hasattr(self, 'translation_future') and self.translation_future and not self.translation_future.done()) or
+           instance_runs.run_active(self, 'translation') or
+           # Interactive Images (Build / Generate references / the Characters page): Run Translation is its Stop
+           _interactive_images_busy(self)
        )
        glossary_running = (
+           instance_runs.run_active(self, 'glossary') or
            (hasattr(self, 'glossary_thread') and self.glossary_thread and self.glossary_thread.is_alive()) or
            (hasattr(self, 'glossary_future') and self.glossary_future and not self.glossary_future.done())
        )
@@ -23758,8 +24586,21 @@ If you see multiple p-b cookies, use the one with the longest value."""
            (hasattr(self, 'epub_thread') and self.epub_thread and self.epub_thread.is_alive()) or
            (hasattr(self, 'epub_future') and self.epub_future and not self.epub_future.done())
        )
-       
+
        any_process_running = self._is_any_process_running()
+
+       # the Interactive Images buttons (Progress Manager, Characters page) follow the same state; told only when
+       # it changed (their refresh reads the book's files)
+       _ix_state = (bool(translation_running), bool(any_process_running))
+       if _ix_state != getattr(self, '_interactive_images_run_state', None):
+           self._interactive_images_run_state = _ix_state
+           try:
+               import sys as _sys
+               _ix = _sys.modules.get('interactive_images_gui')
+               if _ix is not None:
+                   _ix.notify_run_state(self, from_window=True)
+           except Exception:
+               pass
        
        # Disable delete/restore buttons while any process is running
        if hasattr(self, 'delete_glossary_btn'):
@@ -23806,7 +24647,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
                    background-color: #218838;
                }
            """)
-           self.run_button.clicked.connect(self.run_translation_thread)
+           self.run_button.clicked.connect(self._run_translation_clicked)
            self.run_button.setEnabled(not any_process_running)
            # Stop spinning animation gracefully with deceleration
            if hasattr(self, 'icon_spin_animation') and hasattr(self, 'run_button_icon') and hasattr(self, 'icon_stop_animation'):
@@ -24150,6 +24991,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             state.setdefault("last_change_ts", now)
             state["updated_ts"] = now
             state["pid"] = os.getpid()
+            state["instance"] = instance_plan.current_instance()  # the watchdog filter reads it
             path = os.path.join(watchdog_dir, f"api_watchdog_{os.getpid()}.json")
             tmp_path = f"{path}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
@@ -24268,6 +25110,16 @@ If you see multiple p-b cookies, use the one with the longest value."""
             cleanup_thread_created=lambda thread: setattr(self, '_translation_stop_cleanup_thread', thread),
         )
 
+        # Interactive Images jobs on their own threads (Progress Manager Build / Generate references, the
+        # Characters page): the same Stop. An immediate stop's flags above also end their requests in flight.
+        try:
+            import sys as _sys
+            _ix = _sys.modules.get('interactive_images_gui')
+            if _ix is not None:
+                _ix.stop_jobs(self)
+        except Exception:
+            pass
+
         # Only poke the EPUB converter stop flag when the converter itself is
         # running. Translation/image stop should not wake or dirty converter
         # state just because the module is importable.
@@ -24305,6 +25157,10 @@ If you see multiple p-b cookies, use the one with the longest value."""
 
         # Schedule stop-flag reset once the worker has halted
         QTimer.singleShot(500, self._reset_stop_flags_if_idle)
+
+        # Multi-instance: the same Stop for every instance process (a stop file each; a double
+        # click or a second Stop ends their process trees) (instance_runs)
+        instance_runs.stop_children(self, graceful=graceful_stop, force=force_stop)
 
     def preserve_file_path(self, file_path):
        """Helper to ensure file path stays in the entry field"""
@@ -24347,6 +25203,9 @@ If you see multiple p-b cookies, use the one with the longest value."""
                srts = [p for p in files if p.lower().endswith('.srt')]
                asses = [p for p in files if p.lower().endswith('.ass')]
                lrcs = [p for p in files if p.lower().endswith('.lrc')]
+               ssas = [p for p in files if p.lower().endswith('.ssa')]
+               vtts = [p for p in files if p.lower().endswith('.vtt')]
+               sbvs = [p for p in files if p.lower().endswith('.sbv')]
 
                summary_parts = []
                if epubs:
@@ -24369,6 +25228,12 @@ If you see multiple p-b cookies, use the one with the longest value."""
                    summary_parts.append(f"{len(asses)} ASS")
                if lrcs:
                    summary_parts.append(f"{len(lrcs)} LRC")
+               if ssas:
+                   summary_parts.append(f"{len(ssas)} SSA")
+               if vtts:
+                   summary_parts.append(f"{len(vtts)} VTT")
+               if sbvs:
+                   summary_parts.append(f"{len(sbvs)} SBV")
                if images:
                    summary_parts.append(f"{len(images)} images")
 
@@ -24484,6 +25349,12 @@ If you see multiple p-b cookies, use the one with the longest value."""
                     border-color: #555555;
                 }
             """)
+
+        if instance_runs.run_active(self, 'glossary'):
+            instance_runs.stop_children(self, graceful=graceful_stop)
+            if not ((self.glossary_thread and self.glossary_thread.is_alive())
+                    or (self.glossary_future and not self.glossary_future.done())):
+                return  # Only the child instances still need to stop.
 
         # The stop protocol (stop_control.request_glossary_stop, desktop order): GRACEFUL_STOP ->
         # graceful: silence HTTP logs -> stop_requested -> immediate: cancel env, module stop
@@ -24658,7 +25529,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
                     """)
                     self.qa_button.setEnabled(True)
                 
-                self.append_log("⏳ Graceful stop — waiting for in-flight QA scan API calls to complete...")
+                self.append_log("⏳ Graceful stop — the QA scan ends now, once any API calls in flight finish")
                 self.append_log("   💡 Click again to force immediate stop")
                 
                 # Start polling for completion
@@ -24667,7 +25538,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 gen = getattr(self, '_qa_stop_poll_current_gen', 0) + 1
                 self._qa_stop_poll_current_gen = gen
                 self._qa_stop_poll_generation = gen
-                QTimer.singleShot(1000, self._check_qa_stop_done)
+                QTimer.singleShot(100, self._check_qa_stop_done)
             else:
                 # Graceful stop disabled — go straight to force
                 self._qa_stop_phase = 'force'
@@ -24730,7 +25601,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
         gen = getattr(self, '_qa_stop_poll_current_gen', 0) + 1
         self._qa_stop_poll_current_gen = gen
         self._qa_stop_poll_generation = gen
-        QTimer.singleShot(500, self._check_qa_stop_done)
+        QTimer.singleShot(100, self._check_qa_stop_done)
 
     def _check_qa_stop_done(self):
         """Poll until QA scan thread/future finishes, then reset button state."""
@@ -24752,7 +25623,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
         
         if qa_still_running:
             # Still running — keep polling
-            QTimer.singleShot(500, self._check_qa_stop_done)
+            QTimer.singleShot(100, self._check_qa_stop_done)
         else:
             # Done (or timeout) — reset button state first
             self._qa_stop_phase = 'idle'
@@ -24929,7 +25800,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 and hasattr(translation_future, 'done')
                 and not translation_future.done()
             )
-            if translation_thread_running or translation_future_running:
+            if translation_thread_running or translation_future_running or instance_runs.run_active(self, 'translation'):
                 return
         except Exception:
             return
@@ -24979,8 +25850,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 and hasattr(translation_future, 'done')
                 and not translation_future.done()
             )
-            if translation_thread_running or translation_future_running:
-                # Keep the stop latched until the worker has actually returned.
+            if translation_thread_running or translation_future_running or _interactive_images_busy(self):
+                # Keep the stop latched until the worker (or an Interactive Images job) has actually returned.
                 QTimer.singleShot(500, self._reset_stop_flags_if_idle)
                 return
         except Exception:
@@ -26002,9 +26873,11 @@ If you see multiple p-b cookies, use the one with the longest value."""
        """Show context menu for log text"""
        context_menu = QMenu(self)
        context_menu.setStyleSheet("QMenu::item { padding: 4px 16px; }")
-       
+       # The log on screen: instance 1's log_text, or another instance's (instance_runs)
+       log_widget = instance_runs.visible_log(self)
+
        # Check if there's selected text
-       cursor = self.log_text.textCursor()
+       cursor = log_widget.textCursor()
        has_selection = cursor.hasSelection()
        
        copy_action = context_menu.addAction("Copy")
@@ -26025,11 +26898,11 @@ If you see multiple p-b cookies, use the one with the longest value."""
        )
        
        # Show the context menu at the cursor position
-       context_menu.exec(self.log_text.mapToGlobal(pos))
+       context_menu.exec(log_widget.mapToGlobal(pos))
 
     def copy_selection(self):
        """Copy selected text from log to clipboard"""
-       cursor = self.log_text.textCursor()
+       cursor = instance_runs.visible_log(self).textCursor()
        if cursor.hasSelection():
            selected_text = cursor.selectedText()
            clipboard = QApplication.clipboard()
@@ -26037,7 +26910,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
 
     def select_all_log(self):
        """Select all text in the log"""
-       self.log_text.selectAll()
+       instance_runs.visible_log(self).selectAll()
 
     # File Selection Methods
     def dragEnterEvent(self, event):
@@ -26056,8 +26929,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
         supported_extensions = {
             '.epub', '.zip', '.cbz', '.pdf', '.txt', '.json', '.csv', '.md',
             '.html', '.htm', '.xhtml',
-            '.sdlxliff', '.srt', '.ass', '.lrc', '.png', '.jpg', '.jpeg', '.gif',
-            '.bmp', '.webp', '.mp4',
+            '.sdlxliff', *SUBTITLE_EXTENSIONS, '.png', '.jpg', '.jpeg', '.gif',
+            '.bmp', '.webp', *MEDIA_EXTENSIONS,
         }
         for url in urls:
             local = url.toLocalFile()
@@ -26587,7 +27460,9 @@ If you see multiple p-b cookies, use the one with the longest value."""
     def open_parallel_epub_pair_dialog(self):
         """Show the persistent EPUB mapper and prepare an accepted pair."""
         if (
-            (getattr(self, "translation_thread", None) and self.translation_thread.is_alive())
+            instance_runs.run_active(self, 'translation')
+            or instance_runs.run_active(self, 'glossary')
+            or (getattr(self, "translation_thread", None) and self.translation_thread.is_alive())
             or (
                 getattr(self, "translation_future", None)
                 and not self.translation_future.done()
@@ -26624,7 +27499,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
     def browse_files(self):
         """Select one or more files - automatically handles single/multiple selection"""
         file_filter = (
-            "Supported files (*.epub *.zip *.cbz *.pdf *.html *.htm *.xhtml *.txt *.json *.csv *.md *.sdlxliff *.srt *.ass *.lrc *.png *.jpg *.jpeg *.gif *.bmp *.webp *.mp4 *.exe);;"
+            f"Supported files (*.epub *.zip *.cbz *.pdf *.html *.htm *.xhtml *.txt *.json *.csv *.md *.sdlxliff {SUBTITLE_FILE_PATTERNS} *.png *.jpg *.jpeg *.gif *.bmp *.webp {VIDEO_FILE_PATTERNS} {AUDIO_FILE_PATTERNS} *.exe);;"
             "EPUB/ZIP/CBZ (*.epub *.zip *.cbz);;"
             "EPUB files (*.epub);;"
             "ZIP files (*.zip);;"
@@ -26632,7 +27507,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             "PDF files (*.pdf);;"
             "HTML files (*.html *.htm *.xhtml);;"
             "Text files (*.txt *.json *.csv *.md);;"
-            "Subtitle and lyric files (*.srt *.ass *.lrc);;"
+            f"Subtitle and lyric files ({SUBTITLE_FILE_PATTERNS});;"
             "SDLXLIFF files (*.sdlxliff);;"
             "CSV files (*.csv);;"
             "Markdown files (*.md);;"
@@ -26642,7 +27517,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
             "GIF files (*.gif);;"
             "BMP files (*.bmp);;"
             "WebP files (*.webp);;"
-            "Video files (*.mp4);;"
+            f"Video files ({VIDEO_FILE_PATTERNS});;"
+            f"Audio files ({AUDIO_FILE_PATTERNS});;"
             "RPG Maker Game (*.exe);;"
             "All files (*.*)"
         )
@@ -26664,7 +27540,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
         )
         if folder_path:
             # Find all supported files in the folder
-            supported_extensions = {'.epub', '.zip', '.cbz', '.pdf', '.html', '.htm', '.xhtml', '.txt', '.json', '.csv', '.md', '.sdlxliff', '.srt', '.ass', '.lrc', '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', '.mp4', '.exe'}
+            supported_extensions = {'.epub', '.zip', '.cbz', '.pdf', '.html', '.htm', '.xhtml', '.txt', '.json', '.csv', '.md', '.sdlxliff', *SUBTITLE_EXTENSIONS, '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', *MEDIA_EXTENSIONS, '.exe'}
             files = []
             
             # Recursively find files if deep scan is enabled
@@ -26688,7 +27564,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 self.append_log(f"📁 Found {len(files)} supported files in: {os.path.basename(folder_path)}")
             else:
                 QMessageBox.warning(self, "No Files Found", 
-                                     f"No supported files found in:\n{folder_path}\n\nSupported formats: EPUB, HTML, HTM, XHTML, SDLXLIFF, SRT, ASS, LRC, TXT, MD, PNG, JPG, JPEG, GIF, BMP, WebP, MP4")
+                                     f"No supported files found in:\n{folder_path}\n\nSupported formats: EPUB, HTML, HTM, XHTML, SDLXLIFF, SRT, ASS, SSA, VTT, SBV, LRC, TXT, MD, PNG, JPG, JPEG, GIF, BMP, WebP, video and audio files")
 
     def clear_file_selection(self):
         """Clear all selected files"""
@@ -26917,6 +27793,9 @@ If you see multiple p-b cookies, use the one with the longest value."""
             srts = [p for p in processed_paths if p.lower().endswith('.srt')]
             asses = [p for p in processed_paths if p.lower().endswith('.ass')]
             lrcs = [p for p in processed_paths if p.lower().endswith('.lrc')]
+            ssas = [p for p in processed_paths if p.lower().endswith('.ssa')]
+            vtts = [p for p in processed_paths if p.lower().endswith('.vtt')]
+            sbvs = [p for p in processed_paths if p.lower().endswith('.sbv')]
             
             summary_parts = []
             if epubs:
@@ -26937,6 +27816,12 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 summary_parts.append(f"{len(asses)} ASS")
             if lrcs:
                 summary_parts.append(f"{len(lrcs)} LRC")
+            if ssas:
+                summary_parts.append(f"{len(ssas)} SSA")
+            if vtts:
+                summary_parts.append(f"{len(vtts)} VTT")
+            if sbvs:
+                summary_parts.append(f"{len(sbvs)} SBV")
             if images:
                 summary_parts.append(f"{len(images)} images")
             
@@ -27967,7 +28852,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
 
     def _show_glossary_mode_welcome(self):
         """Show a one-time welcome dialog explaining glossary modes, extraction formats,
-        model prefixes, and program guide across 5 pages with Halgakos.ico mascot.
+        translation toggles, the AI model choice (Sign in / API key / Local) and the program
+        guide across 5 pages with Halgakos.ico mascot.
         """
         try:
             if self.config.get('glossary_mode_dialog_shown', False):
@@ -27980,7 +28866,9 @@ If you see multiple p-b cookies, use the one with the longest value."""
             from PySide6.QtGui import QFont, QIcon, QPixmap
             
             # ── Proportional sizing ──
-            screen = QApplication.primaryScreen().geometry()
+            # the work area (availableGeometry): the taskbar is not room the dialog can use
+            _welcome_screen = self.screen() or QApplication.primaryScreen()
+            screen = _welcome_screen.availableGeometry()
             sw, sh = screen.width(), screen.height()
             dialog = QDialog(self)
             dialog.setWindowTitle("Welcome to Glossarion")
@@ -28097,9 +28985,12 @@ If you see multiple p-b cookies, use the one with the longest value."""
             page_indicator.setAlignment(Qt.AlignCenter)
             main_layout.addWidget(page_indicator)
             
-            stack = QStackedWidget()
+            # as tall as the page it shows: a plain QStackedWidget kept the tallest page's minimum height, so the
+            # short model page could not shrink the dialog and sat over a block of empty space
+            from welcome_model_page import CurrentPageStack
+            stack = CurrentPageStack()
             main_layout.addWidget(stack, 1)
-            
+
             # ════════════════════════════════════════════
             # PAGE 1: Glossary Mode Selection
             # ════════════════════════════════════════════
@@ -28358,7 +29249,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 fmt_lay.addWidget(card, 0, idx)
                 
                 cl = QVBoxLayout(card)
-                cl.setContentsMargins(12, 12, 12, 8)
+                cl.setContentsMargins(12, 10, 12, 10)
+                cl.setSpacing(4)
                 
                 el = QLabel(fi["emoji"])
                 el.setFont(QFont("Arial", emoji_px))
@@ -28380,8 +29272,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 sl.setAlignment(Qt.AlignCenter)
                 sl.setStyleSheet(f"background:transparent; color:{fi['accent']}; border:none;")
                 cl.addWidget(sl)
-                cl.addSpacing(8)
-                
+                cl.addSpacing(4)
+
                 for feat in fi["features"]:
                     fl = QLabel(feat)
                     fl.setFont(QFont("Arial", feat_pt))
@@ -28394,19 +29286,17 @@ If you see multiple p-b cookies, use the one with the longest value."""
                     rl = QLabel(fi["rec"])
                     rl.setFont(QFont("Segoe UI Semibold", feat_pt, QFont.Bold))
                     rl.setWordWrap(True)
-                    rl.setStyleSheet(f"background-color: rgba(255,255,255,0.08); color:white; border: 2px solid {fi['accent']}; padding:4px 8px; border-radius:3px;")
+                    rl.setStyleSheet(f"background-color: rgba(255,255,255,0.08); color:white; border: 2px solid {fi['accent']}; padding:3px 8px; border-radius:3px;")
                     rl.setAlignment(Qt.AlignCenter)
                     cl.addWidget(rl)
-                
-                cl.addStretch()
-                
+
                 def _ext_click(v=fi["value"]):
                     def h(event=None):
                         update_ext_selection(v)
                     return h
                 card.mousePressEvent = _ext_click()
             
-            p2_lay.addWidget(fmt_w, 1)
+            p2_lay.addWidget(fmt_w)
 
             
             # Profile suffix info section
@@ -28467,6 +29357,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             m3_row.addStretch()
             p3_lay.addLayout(m3_row)
             
+            import settings_rules as _streaming_rules
             toggle_data = [
                 {
                     "key": "translate_book_title", "emoji": "📖", "title": "Translate Book Title / Metadata",
@@ -28482,8 +29373,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 },
                 {
                     "key": "enable_streaming", "emoji": "🛰️", "title": "Enable Streaming",
-                    "desc": "Stream API responses token-by-token for real-time output.\nStreaming logs are hidden during batch mode unless explicitly enabled in Other Settings.",
-                    "default": False,
+                    "desc": "Stream API responses token-by-token for real-time output.\nAlso switches thinking logs and streaming logs during batch mode.",
+                    "default": _streaming_rules.STREAMING_DEFAULT,
                     "bg": "#1e1828", "accent": "#a878d8",
                 },
                 {
@@ -28543,7 +29434,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             toggles_w = QWidget()
             toggles_w.setStyleSheet("background: transparent;")
             toggles_lay = QGridLayout(toggles_w)
-            toggles_lay.setSpacing(8)
+            toggles_lay.setSpacing(6)
             for c in range(2):
                 toggles_lay.setColumnStretch(c, 1)
             
@@ -28556,18 +29447,18 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 card.setStyleSheet(f"QFrame {{ background-color: {td['bg']}; border: 1px solid {td['accent']}; border-radius: 5px; }}")
                 
                 cl = QHBoxLayout(card)
-                cl.setContentsMargins(10, 8, 10, 8)
+                cl.setContentsMargins(10, 6, 10, 6)
                 cl.setSpacing(10)
                 
                 # Text column with inline emoji
                 text_col = QVBoxLayout()
                 text_col.setSpacing(1)
                 tl = QLabel(f"{td['emoji']} {td['title']}")
-                tl.setFont(QFont("Arial", 15, QFont.Bold))
+                tl.setFont(QFont("Arial", 12, QFont.Bold))
                 tl.setStyleSheet("background:transparent; color:white; border:none;")
                 text_col.addWidget(tl)
                 dl = QLabel(td["desc"])
-                dl.setFont(QFont("Arial", 11))
+                dl.setFont(QFont("Arial", 9))
                 dl.setWordWrap(True)
                 dl.setStyleSheet("background:transparent; color:#e8eef8; border:none;")
                 text_col.addWidget(dl)
@@ -28610,9 +29501,6 @@ If you see multiple p-b cookies, use the one with the longest value."""
                     def handler(state):
                         toggle_states[key] = checkbox.isChecked()
                         chk_lbl.setStyleSheet(f"color: {'#1a1a2e' if checkbox.isChecked() else 'transparent'}; background: transparent; border: none;")
-                        # When streaming is toggled ON, also enable stream thinking logs
-                        if key == 'enable_streaming':
-                            toggle_states['stream_thinking_logs'] = checkbox.isChecked()
                     return handler
                 cb.stateChanged.connect(_make_toggle_handler(td["key"], cb, check_label, td["accent"]))
                 
@@ -28639,101 +29527,10 @@ If you see multiple p-b cookies, use the one with the longest value."""
 
             
             # ════════════════════════════════════════════
-            # PAGE 4: Model Provider Prefixes
+            # PAGE 4: AI model (Sign in · API key · Local, like the mobile welcome; welcome_model_page)
             # ════════════════════════════════════════════
-            page4 = QWidget()
-            page4.setStyleSheet("background: transparent;")
-            p4_lay = QVBoxLayout(page4)
-            p4_lay.setContentsMargins(10, 10, 10, 0)
-            p4_lay.setSpacing(8)
-            
-            # Mascot row
-            m4_row = QHBoxLayout()
-            m4_row.addStretch()
-            m4_row.addWidget(_make_mascot(48))
-            m4_row.addStretch()
-            p4_lay.addLayout(m4_row)
-            
-            prefix_data = [
-                ("LR", "lr/", "LiteRouter", "Free & full-context routes", "#102030", "#38bdf8"),
-                ("🌐", "or/", "OpenRouter", "Any model via OpenRouter", "#122040", "#5b9df6"),
-                ("⚡", "eh/", "ElectronHub", "Affordable AI proxy", "#122018", "#2dd4a0"),
-                ("🚀", "chutes/", "Chute AI", "Open-source model hosting", "#1e1828", "#a878d8"),
-                ("🔧", "groq/", "Groq", "Ultra-fast inference", "#241c0c", "#f5b820"),
-                ("☁️", "vertex/", "Google Vertex", "Enterprise Google Cloud AI", "#181e28", "#b0c0d8"),
-                ("🔑", "authgpt/", "AuthGPT", "ChatGPT via OAuth login", "#281418", "#e88080"),
-                ("🔑", "authnan/", "AuthNan", "NanoGPT subscription via browser login", "#281418", "#e88080"),
-                ("🏟️", "autharena/", "AuthArena", "Arena Login; no API key", "#123028", "#34d399"),
-                ("✕", "authgrok/", "AuthGrok", "Grok via xAI OAuth login", "#111111", "#d8d8d8"),
-                ("🔒", "authcd/", "AuthCD", "Claude via CLI login", "#1e1438", "#d97706"),
-                ("☁️", "authgem-vertex/", "AuthGem Vertex", "Vertex AI (GCP billing)", "#143840", "#34a853"),
-                ("🤖", "antigravity/", "Cloud Code", "Local proxy (localhost)", "#181830", "#a0a0f0"),
-                ("🟢", "nd/", "NVIDIA", "NVIDIA Integrate models", "#143014", "#60d060"),
-                ("🟢", "authnd/", "AuthND", "NVIDIA Build browser route", "#143014", "#8ee88e"),
-                ("🇨🇳", "za/", "Zhipu Intl.", "GLM international endpoint", "#1e2030", "#60c0e0"),
-                ("🌌", "nan/", "NanoGPT", "Generative & text models", "#1a1025", "#c084fc"),
-                ("⚙️", "sam/", "SambaNova", "SambaNova Cloud API", "#1a1e14", "#7cb343"),
-                ("🦙", "ollamapull/", "Ollama Pull", "Install and pull local models", "#1d2c22", "#86cda0"),
-                ("🦙", "ollama/", "Ollama", "Local server at port 11434", "#1d2c22", "#86cda0"),
-                ("🖥️", "lmstudio/", "LM Studio", "Local server at port 1234", "#1c2732", "#8fc6ef"),
-                ("🔓", "oc/ · ocz/", "OpenCode", "Paid (oc/) & free (ocz/) tiers", "#101828", "#38bdf8"),
-            ]
-            
-            pfx_w = QWidget()
-            pfx_w.setStyleSheet("background: transparent;")
-            pfx_lay = QGridLayout(pfx_w)
-            pfx_lay.setSpacing(6)
-            for c in range(3):
-                pfx_lay.setColumnStretch(c, 1)
-            
-            for idx, (emoji, prefix, name, desc, bg, accent) in enumerate(prefix_data):
-                row, col = divmod(idx, 3)
-                card = QFrame()
-                card.setFrameShape(QFrame.StyledPanel)
-                card.setStyleSheet(f"QFrame {{ background-color: {bg}; border: 1px solid {accent}; border-radius: 5px; }}")
-                pfx_lay.addWidget(card, row, col)
-                
-                cl = QVBoxLayout(card)
-                cl.setContentsMargins(8, 6, 8, 6)
-                cl.setSpacing(2)
-                
-                h = QHBoxLayout()
-                el = QLabel(emoji)
-                el.setFont(QFont("Arial", 14))
-                el.setStyleSheet("background:transparent; border:none;")
-                h.addWidget(el)
-                pl = QLabel(f"<code>{prefix}</code>")
-                pl.setFont(QFont("Arial", 12, QFont.Bold))
-                pl.setTextFormat(Qt.RichText)
-                pl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-                pl.setStyleSheet(f"background:transparent; color:{accent}; border:none;")
-                h.addWidget(pl)
-                h.addStretch()
-                cl.addLayout(h)
-                
-                nl = QLabel(name)
-                nl.setFont(QFont("Arial", 11, QFont.Bold))
-                nl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-                nl.setStyleSheet("background:transparent; color:white; border:none;")
-                cl.addWidget(nl)
-                
-                dl = QLabel(desc)
-                dl.setFont(QFont("Arial", 10))
-                dl.setWordWrap(True)
-                dl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-                dl.setStyleSheet("background:transparent; color:#e8eef8; border:none;")
-                cl.addWidget(dl)
-            
-            p4_lay.addWidget(pfx_w, 1)
-            
-            pfx_note = QLabel("💡 Type any model name in the Model field. Add the provider prefix to route through a specific service.\n"
-                             "Example: lr/deepseek-v3.2:free routes through LiteRouter. Custom prefixes can be added in Model Manager.")
-            pfx_note.setWordWrap(True)
-            pfx_note.setAlignment(Qt.AlignCenter)
-            pfx_note.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            pfx_note.setFont(QFont("Arial", 9))
-            pfx_note.setStyleSheet("color: #9ca3af; padding-bottom: 8px;")
-            p4_lay.addWidget(pfx_note)
+            from welcome_model_page import WelcomeModelPage
+            page4 = WelcomeModelPage(self)
             stack.addWidget(page4)
             
             # ════════════════════════════════════════════
@@ -28743,7 +29540,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             page5.setStyleSheet("background: transparent;")
             p5_lay = QVBoxLayout(page5)
             p5_lay.setContentsMargins(20, 10, 20, 0)
-            p5_lay.setSpacing(12)
+            p5_lay.setSpacing(10)
             
             # Mascot
             m5_row = QHBoxLayout()
@@ -28809,7 +29606,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 ("Choose Your Glossary Mode", "Select how glossary extraction runs when you translate"),
                 ("🔬 Text Extraction Modes", "How text is extracted from your EPUB files for translation"),
                 ("⚙️ Translation Toggles", "Choose which extra translation features to enable"),
-                ("🌐 Model Provider Prefixes", "Route API calls through different providers using prefixes"),
+                ("🤖 Choose Your AI Model", "Sign in, use your own API key, or run a model on this PC"),
                 ("🗺️ Quick Guide", "How to use Glossarion with your selected mode"),
             ]
             
@@ -28881,11 +29678,51 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 # roomier size for the remaining information-heavy pages.
                 if not dialog.isMaximized() and not dialog.isFullScreen():
                     target_size = compact_page_size if ci == 0 else regular_page_size
+                    fit_pages = {1: page2, 2: page3, 3: page4, 4: page5}
+                    if ci in fit_pages:
+                        # Short pages: the dialog shrinks to fit the page (the model page, the extraction modes,
+                        # the toggles and the quick guide) instead of leaving empty space under it.
+                        base_size = compact_page_size if ci == 3 else regular_page_size
+                        fit_w = base_size.width()
+                        page = fit_pages[ci]
+                        page_w = max(1, fit_w - (dialog.width() - stack.width()))
+                        page_h = page.sizeHint().height()
+                        if ci != 3 and page.hasHeightForWidth() and page.heightForWidth(page_w) > 0:
+                            # wrapped text at the page's real width (the size hint guesses a narrower one);
+                            # the model page keeps its size hint (its lists scroll)
+                            page_h = page.heightForWidth(page_w)
+                        fit_h = dialog.height() - stack.height() + page_h + 12
+                        dialog.setMinimumHeight(min(int(sh * 0.52), fit_h))
+                        target_size = QSize(fit_w, min(base_size.height(), fit_h))
+                    else:
+                        dialog.setMinimumHeight(int(sh * 0.52))
                     old_center = dialog.frameGeometry().center()
                     dialog.resize(target_size)
                     resized_geo = dialog.frameGeometry()
                     resized_geo.moveCenter(old_center)
                     dialog.move(resized_geo.topLeft())
+                    _keep_in_work_area()
+
+            def _keep_in_work_area():
+                """Move the dialog (title bar and frame included) fully inside the work area, above the taskbar;
+                a frame taller than the work area is shrunk to it."""
+                if dialog.isMaximized() or dialog.isFullScreen():
+                    return
+                frame = dialog.frameGeometry()
+                extra_h = frame.height() - dialog.height()
+                if frame.height() > screen.height():
+                    dialog.resize(dialog.width(), max(dialog.minimumHeight(), screen.height() - extra_h))
+                    frame = dialog.frameGeometry()
+                x = min(max(frame.left(), screen.left()), screen.right() - frame.width() + 1)
+                y = min(max(frame.top(), screen.top()), screen.bottom() - frame.height() + 1)
+                if (x, y) != (frame.left(), frame.top()):
+                    dialog.move(x, max(screen.top(), y))
+
+            def _fit_model_tab():
+                # Sign in / API key / Local differ in height: refit when the user switches tabs
+                if stack.currentIndex() == 3:
+                    QTimer.singleShot(0, _update_nav)
+            page4.size_changed.connect(_fit_model_tab)
             
             def go_next():
                 if _nav_locked[0]:
@@ -28952,14 +29789,18 @@ If you see multiple p-b cookies, use the one with the longest value."""
                     self.config['batch_translate_headers'] = tb_headers
                     self.batch_translate_headers_var = tb_headers
                     # Save additional toggles from page 3
-                    tb_streaming = toggle_states.get('enable_streaming', False)
-                    self.config['enable_streaming'] = tb_streaming
-                    self.enable_streaming_var = tb_streaming
-                    # Stream thinking follows streaming: if user enables streaming, also enable stream thinking
-                    tb_stream_thinking = toggle_states.get('stream_thinking_logs', tb_streaming)
-                    self.config['stream_thinking_logs'] = tb_stream_thinking
-                    self.stream_thinking_logs_var = tb_stream_thinking
-                    os.environ['STREAM_THINKING_LOGS'] = '1' if tb_stream_thinking else '0'
+                    # Enable Streaming drives every real-time streaming toggle (settings_rules.STREAMING_KEYS:
+                    # streaming responses, thinking logs, batch-mode logs, forced-stream batch logs)
+                    import settings_rules as _streaming_rules
+                    tb_streaming = bool(toggle_states.get('enable_streaming', _streaming_rules.STREAMING_DEFAULT))
+                    for _stream_key in _streaming_rules.STREAMING_KEYS:
+                        self.config[_stream_key] = tb_streaming
+                        setattr(self, f'{_stream_key}_var', tb_streaming)
+                        os.environ[_streaming_rules.STREAMING_ENV[_stream_key]] = '1' if tb_streaming else '0'
+                    if tb_streaming:
+                        # stream thinking ON locks Enable thoughts on (other_settings._sync_thoughts_lock_state)
+                        os.environ.update(_streaming_rules.apply_thoughts_lock(self.config, True))
+                        self.enable_thoughts_var = True
                     tb_pdf = toggle_states.get('enable_pdf_output', False)
                     self.config['enable_pdf_output'] = tb_pdf
                     self.enable_pdf_output_var = tb_pdf
@@ -29029,11 +29870,12 @@ If you see multiple p-b cookies, use the one with the longest value."""
             back_btn.clicked.connect(go_back)
             skip_btn.clicked.connect(skip_welcome)
             
-            # Center dialog on screen
+            # Center dialog in the work area
             dialog_geo = dialog.frameGeometry()
             dialog_geo.moveCenter(screen.center())
             dialog.move(dialog_geo.topLeft())
-            
+            QTimer.singleShot(0, _keep_in_work_area)  # once shown, the frame (title bar) has its real size
+
             dialog.exec()
             
         except Exception as e:
@@ -29597,7 +30439,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
 
         # If multiple EPUBs are selected, let the user map glossaries per-EPUB.
         try:
-            epubs = [p for p in getattr(self, 'selected_files', []) if str(p).lower().endswith('.epub')]
+            epubs = [p for p in instance_runs.user_selection(self) if str(p).lower().endswith('.epub')]
         except Exception:
             epubs = []
         if len(epubs) > 1:
@@ -30210,9 +31052,21 @@ if __name__ == "__main__":
             dpi_setup.apply_font_scale(qapp)
         except Exception:
             pass
-        
-        # Initialize the app (modules already available)  
+        # Dropdowns open at once: Windows' roll-open effect draws a copy of the list for ~170 ms before the real one
+        # appears, which shows as a flicker on the larger popups (the Profile dropdown).
+        try:
+            qapp.setEffectEnabled(Qt.UI_AnimateCombo, False)
+        except Exception:
+            pass
+
+        # Initialize the app (modules already available)
         main_window = TranslatorGUI()
+        try:
+            # A 404 on a custom prefix finds the real endpoint (custom_endpoint_discovery) and tells the owner.
+            from custom_endpoint_discovery import register_route_listener
+            register_route_listener(main_window._on_custom_prefix_endpoint_found)
+        except Exception:
+            pass
 
         should_start_manga_imports = bool(globals().get('manga_available', False)) and not MANGA_SUPPORT
         if should_start_manga_imports:
@@ -30285,6 +31139,13 @@ if __name__ == "__main__":
                 QTimer.singleShot(300, main_window._show_glossary_mode_welcome)
         except Exception as e:
             print(f"⚠️ Welcome dialog scheduling failed: {e}")
+
+        try:
+            if getattr(main_window, '_config_recovery_notice', None):
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(200, main_window._show_config_recovery_notice)
+        except Exception as e:
+            print(f"⚠️ Config recovery notice scheduling failed: {e}")
 
         # Re-enable quitOnLastWindowClosed now that the main window is visible.
         # This was disabled in splash_utils to prevent macOS from auto-quitting

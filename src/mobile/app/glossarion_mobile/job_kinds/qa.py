@@ -29,6 +29,24 @@ pickers, mismatch question - happen on the QA screen before the job is queued):
   desktop default stays ``qa_scan_runtime``'s 1000). It is applied inside the per-folder
   settings loader, so every folder of a bulk scan gets it; a saved value always wins and the
   config is never written here;
+* the workers (owner 2026-11-01: "just assign half of all cores"): config.json
+  ``ai_hunter_config.ai_hunter_max_workers`` up to the device's cores; none saved, or the desktop's
+  0 ("all cores"), scans with half the cores (``scan_workers``, ``qa_scan_runtime.mobile_qa_max_workers``);
+* the UI while it scans (``_scan_runtime``, owner 2026-11-01: "the mobile GUI was lagging a lot"): every CPU batch of
+  a scan runs in a child interpreter with its own GIL (``_ScanChildren``, ``services.interpreters``), also in the
+  scan a translation's Multipass refinement runs (``multipass_scan_turns``). Measured on the emulator (4 vCPU, real
+  chapters, same findings), 4 workers on threads taking turns against interpreters: Quick 100 chapters 13.4 to 6.9 s,
+  Aggressive 80 chapters 63.2 to 25 s, memory +160 to +200 MB at the peak, about 40 MB a worker. They are started when
+  the first batch comes, reused by all the scan's pools and kept for the next job until the app ends: a destroyed one
+  leaves about 17 MB in the process for good (``services.interpreters``);
+* where a child cannot start (``_ScanChildren``: not enough free memory, or a device where it fails; iOS is untested)
+  the scan says so once in its log and runs on threads, with the same findings. Those are in the interpreter that
+  runs the Flet loop, so each one takes its share of the GIL from it. Measured on the host (``tools/qa_scan_bench.py``):
+  1, 2, 4 and 8 workers scan about equally fast, a burst of work on the loop takes (workers + 1) times as long, and log
+  lines and repaints are about 1 % of the loop's time. So they take turns between their files or comparisons
+  (``_WorkerTurns``: one holds the GIL against the loop, not all of them). On both paths the GIL switch interval is
+  ``SCAN_SWITCH_INTERVAL``: the scan's own thread still runs its sequential stages next to the loop;
+* the API pools of the scan (AI / silent truncation) stay on threads: they wait on the network, not on a GIL;
 * Stop follows the desktop QA escalation (``next_qa_stop_phase``): the first Stop sets the
   graceful flags (``apply_qa_graceful_stop_flags``: scan loop stop, ``GRACEFUL_STOP``,
   ``TRANSLATION_CANCELLED``), a force stop (graceful stop off, or the second Stop) the force
@@ -57,13 +75,24 @@ fills the one key the saved settings lack.
 
 from __future__ import annotations
 
+import collections
+import concurrent.futures
+import contextlib
 import os
+import sys
+import threading
+import time
 import traceback
-from typing import Any, Callable, Mapping, Optional, Sequence
+from functools import partial
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
+
+from glossarion_mobile.state.config_store import QA_SDLXLIFF_CHECK, QA_SDLXLIFF_DEFAULT
 
 __all__ = ["KINDS", "MOBILE_QUICK_SAMPLE_SIZE", "MODES", "QUICK_SAMPLE_KEY", "REPORT_FILE",
-           "SCAN_PHASE_SOURCE_EXTENSIONS", "normalize_targets", "report_path_for", "run", "run_scan_phase",
-           "saved_quick_sample_size", "scan", "scan_phase_mode", "with_mobile_qa_defaults"]
+           "SCAN_INTERPRETERS", "SCAN_PHASE_SOURCE_EXTENSIONS", "SCAN_SWITCH_INTERVAL", "SCAN_WORKER_TURNS", "WORKERS_KEY",
+           "default_scan_workers", "multipass_scan_turns",
+           "normalize_targets", "report_path_for", "run", "run_scan_phase", "saved_quick_sample_size",
+           "saved_scan_workers", "scan", "scan_phase_mode", "scan_workers", "with_mobile_qa_defaults"]
 
 MODES = ("quick-scan", "aggressive", "ai-hunter", "custom")
 REPORT_FILE = "validation_results.html"
@@ -75,6 +104,28 @@ QUICK_SAMPLE_KEY = ("qa_scanner_settings", "quick_scan_sample_size")
 #: Glossarion Mobile's value when config.json has none (owner 2026-10-08: the duplicate check is
 #: off by default on phones; the desktop default stays ``qa_scan_runtime``'s 1000)
 MOBILE_QUICK_SAMPLE_SIZE = 0
+#: config.json path of the desktop's "Maximum parallel workers:" (env ``AI_HUNTER_MAX_WORKERS``)
+WORKERS_KEY = ("ai_hunter_config", "ai_hunter_max_workers")
+#: the GIL switch interval (s) while a scan runs. Python's default is 5 ms: on the host 1 ms costs no scan time and
+#: cuts the median wait of the loop's timers to about 1.5 ms. 0.5 ms made a 4-worker scan 6 times slower on Windows.
+#: In interpreters too (emulator, Aggressive 80 chapters, 4 workers, 3 runs each): the scan's own thread still competes
+#: with the loop (reading the source, language detection, the reports). 25.0 s at 1 ms, 25 s at 5 ms; the loop's lateness
+#: p95 8 to 9 ms at 1 ms, 13 to 38 ms at 5 ms.
+SCAN_SWITCH_INTERVAL = 0.001
+#: A scan's CPU workers run in child interpreters (``_ScanChildren``). False: on threads, like a device where a child
+#: cannot start.
+SCAN_INTERPRETERS = True
+#: On threads a scan's CPU workers run one at a time (``_WorkerTurns``). False lets all of them run: at most 10 % less
+#: scan time on the host, and with 4 workers bursts of work on the loop up to 2.5 times as slow in Aggressive's all-pairs
+#: stage. False also leaves the interpreters out: the scanner's ``_submit_worker`` as it is.
+SCAN_WORKER_TURNS = True
+#: how long (s) a worker keeps its turn over short items (comparisons) before it hands over
+TURN_SLICE = 0.02
+
+
+def default_scan_workers() -> int:
+    """Half the device's cores, at least 1 (``qa_scan_runtime.mobile_qa_max_workers`` without a setting)."""
+    return max(1, (os.cpu_count() or 4) // 2)
 
 
 def report_path_for(folder: str) -> str:
@@ -92,12 +143,246 @@ def saved_quick_sample_size(config: Optional[Mapping[str, Any]]) -> Any:
 
 
 def with_mobile_qa_defaults(settings: Mapping[str, Any], config: Optional[Mapping[str, Any]]) -> dict:
-    """``settings`` (``load_current_qa_settings``) with the mobile Quick Scan sample size when the
-    saved config has none (the shared normaliser fills in the desktop 1000 otherwise)."""
-    out = dict(settings or {})
+    """Apply mobile scan defaults only to keys absent from the saved config."""
+    out = _with_mobile_sdlxliff_default(settings, config)
     if saved_quick_sample_size(config) is None:
         out[QUICK_SAMPLE_KEY[1]] = MOBILE_QUICK_SAMPLE_SIZE
     return out
+
+
+def _with_mobile_sdlxliff_default(settings: Mapping[str, Any], config: Optional[Mapping[str, Any]]) -> dict:
+    out = dict(settings or {})
+    parent, key = QA_SDLXLIFF_CHECK
+    saved = (config or {}).get(parent)
+    if not isinstance(saved, Mapping) or key not in saved:
+        out[key] = QA_SDLXLIFF_DEFAULT
+    return out
+
+
+def saved_scan_workers(config: Optional[Mapping[str, Any]]) -> Any:
+    """``ai_hunter_config.ai_hunter_max_workers`` saved in config.json (None when there is none)."""
+    settings = (config or {}).get(WORKERS_KEY[0]) if isinstance(config, Mapping) else None
+    return settings.get(WORKERS_KEY[1]) if isinstance(settings, Mapping) else None
+
+
+def scan_workers(config: Optional[Mapping[str, Any]], qa: Any = None) -> int:
+    """The workers a mobile scan uses with this config (the QA screen shows the same number)."""
+    qa = qa if qa is not None else _qa_runtime()
+    saved = saved_scan_workers(config)
+    return qa.mobile_qa_max_workers(0 if saved is None else saved)
+
+
+class _WorkerTurns:
+    """The scan's CPU workers, one at a time and in order. They call ``take`` between their items, and ``leave``
+    when their batch ends. Threads inside the GIL gain no speed from running together (measured), but each one
+    running takes a share of the GIL from the UI loop."""
+
+    def __init__(self, turn: float = TURN_SLICE) -> None:
+        self._turn = turn
+        self._changed = threading.Condition()
+        self._holder: Optional[int] = None
+        self._since = 0.0
+        self._waiting: collections.deque = collections.deque()
+
+    def take(self, stopped: Callable[[], Any]) -> None:
+        """Returns when this thread has the turn, or at once after a stop."""
+        me = threading.get_ident()
+        with self._changed:
+            if self._holder == me:
+                if not self._waiting or time.monotonic() - self._since < self._turn:
+                    return
+                self._hand_over()
+            elif self._holder is None and not self._waiting:
+                self._holder, self._since = me, time.monotonic()
+                return
+            self._waiting.append(me)
+            while self._holder != me:
+                if stopped():
+                    self._waiting.remove(me)
+                    return
+                self._changed.wait(0.05)
+
+    def run(self, worker: Callable[..., Any], args: Any, should_stop: Callable[[], Any]) -> Any:
+        """``worker(args, check)`` with a turn: ``check`` waits for the next one between its items."""
+        def check() -> Any:
+            self.take(should_stop)
+            return should_stop()
+
+        try:
+            self.take(should_stop)  # a batch's own set-up, and batches without a check between their items
+            return worker(args, check)
+        finally:
+            self.leave()
+
+    def leave(self) -> None:
+        me = threading.get_ident()
+        with self._changed:
+            if self._holder == me:
+                self._hand_over()
+            elif me in self._waiting:
+                self._waiting.remove(me)
+
+    def _hand_over(self) -> None:
+        self._holder = self._waiting.popleft() if self._waiting else None
+        self._since = time.monotonic()
+        self._changed.notify_all()
+
+
+def _taking_turns(submit: Callable[..., Any], turns: Optional[_WorkerTurns] = None) -> Callable[..., Any]:
+    """``scan_html_folder._submit_worker`` (every CPU batch of a scan, and nothing else) with ``_WorkerTurns``."""
+    turns = turns if turns is not None else _WorkerTurns()
+
+    def submit_taking_turns(pool: Any, worker: Callable[..., Any], args: Any, should_stop: Callable[[], Any]) -> Any:
+        if not isinstance(pool, concurrent.futures.ThreadPoolExecutor):
+            return submit(pool, worker, args, should_stop)
+        return submit(pool, lambda batch_args, _check: turns.run(worker, batch_args, should_stop), args, should_stop)
+
+    return submit_taking_turns
+
+
+class _ScanChildren:
+    """``scan_html_folder._submit_worker`` in child interpreters: a batch stays a job of the scanner's own pool (its
+    ``_stoppable_pool`` drops what is queued and leaves what runs, as on threads), and that pool's thread runs it in a
+    free child. No turns here: a child holds no GIL against the loop.
+
+    The first batch starts them, so a scan that never reaches one costs nothing. When there is not enough free memory,
+    or a child cannot start or do a batch, the scan says so once and that batch and all the next run on threads
+    (``threads``, ``turns``): no second try at something that failed. A worker a child cannot find (not at the top level
+    of its module) runs on a thread too. An exception from a worker is the worker's, not a reason to change path: it
+    is raised from the batch's future as on threads."""
+
+    def __init__(self, threads: Callable[..., Any], turns: _WorkerTurns, log: Callable[[Any], Any]) -> None:
+        from glossarion_mobile.services import interpreters
+
+        self._threads = threads
+        self._turns = turns
+        self._job = interpreters.JobChildren(log, "Scanning", preload=("scan_html_folder",),
+                                             after_call=("glossarion_mobile.services.scan_child", "forget_caches"))
+
+    def submit(self, pool: Any, worker: Callable[..., Any], args: Any, should_stop: Callable[[], Any]) -> Any:
+        if self._job.gone or not isinstance(pool, concurrent.futures.ThreadPoolExecutor):
+            return self._threads(pool, worker, args, should_stop)
+        from glossarion_mobile.services import interpreters
+
+        if not interpreters.importable(worker):
+            return self._threads(pool, worker, args, should_stop)
+        return pool.submit(self._batch, worker, args, should_stop, getattr(pool, "_max_workers", default_scan_workers()))
+
+    def _batch(self, worker: Callable[..., Any], args: Any, should_stop: Callable[[], Any], workers: int) -> Any:
+        from glossarion_mobile.services import interpreters
+
+        children = self._job.pool(workers)
+        if children is not None:
+            try:
+                return children.call(worker.__module__, worker.__name__, args, should_stop=should_stop)
+            except interpreters.InterpreterUnavailable as exc:
+                self._job.fall_back(str(exc))
+        return self._turns.run(worker, args, should_stop)
+
+    def close(self) -> None:
+        """The scan ended: the children stay for the next job (one a Stop left in a batch is free when that batch ends)."""
+        self._job.close()
+
+
+@contextlib.contextmanager
+def _scan_turns(turns: bool = True, log: Callable[[Any], Any] = print) -> Iterator[None]:
+    """The workers in child interpreters (``_ScanChildren``), else taking turns (``SCAN_WORKER_TURNS``), and the short
+    GIL switch interval, restored after."""
+    previous_interval = sys.getswitchinterval()
+    scanner: Any = None
+    if turns and SCAN_WORKER_TURNS:
+        try:
+            import scan_html_folder as scanner
+        except Exception:  # pragma: no cover - the scan itself reports a build without the scanner
+            scanner = None
+    submit = getattr(scanner, "_submit_worker", None)
+    children: Optional[_ScanChildren] = None
+    if callable(submit):
+        worker_turns = _WorkerTurns()
+        on_threads = _taking_turns(submit, worker_turns)
+        scanner._submit_worker = on_threads
+        if SCAN_INTERPRETERS:
+            children = _ScanChildren(on_threads, worker_turns, log)
+            scanner._submit_worker = children.submit
+    sys.setswitchinterval(min(previous_interval, SCAN_SWITCH_INTERVAL))
+    try:
+        yield
+    finally:
+        sys.setswitchinterval(previous_interval)
+        if callable(submit):
+            scanner._submit_worker = submit
+        if children is not None:
+            children.close()
+
+
+@contextlib.contextmanager
+def _scan_runtime(config: Optional[Mapping[str, Any]], qa: Any, log: Callable[[Any], Any] = print) -> Iterator[None]:
+    """A running scan: the saved workers in ``AI_HUNTER_MAX_WORKERS`` (this job's config snapshot, not a mirror an
+    earlier run left in the env) and ``_scan_turns``. All restored after."""
+    previous_workers = os.environ.get("AI_HUNTER_MAX_WORKERS")
+    known = callable(getattr(qa, "mobile_qa_max_workers", None))
+    if known:
+        os.environ["AI_HUNTER_MAX_WORKERS"] = str(scan_workers(config, qa))
+    try:
+        with _scan_turns(known, log):
+            yield
+    finally:
+        if previous_workers is None:
+            os.environ.pop("AI_HUNTER_MAX_WORKERS", None)
+        else:
+            os.environ["AI_HUNTER_MAX_WORKERS"] = previous_workers
+
+
+@contextlib.contextmanager
+def multipass_scan_turns(phase: Optional[Callable[[str], Any]] = None, *, chat_attachment: bool = False,
+                        config: Optional[Mapping[str, Any]] = None) -> Iterator[None]:
+    """A translation job: the QA scan its Multipass refinement runs on its own (``run_qa_scan_path`` in the backend,
+    with the workers of ``mobile_qa_env_overrides``) goes through ``_scan_turns`` too, like a QA scan job. Its lines
+    reach the job's log through ``print`` (``job_runner`` tees it), like the lines around that call."""
+    try:
+        import TransateKRtoEN as backend
+    except Exception:  # pragma: no cover - the translation itself reports a build without the backend
+        backend = None
+    original = getattr(backend, "_run_multipass_refinement_qa_scan", None)
+    refine = getattr(backend, "_process_refinement_or_tts_mode", None)
+    if not callable(original):
+        yield
+        return
+
+    def scan_taking_turns(*args: Any, **kwargs: Any) -> Any:
+        if "qa_settings" in kwargs:
+            kwargs["qa_settings"] = _with_mobile_sdlxliff_default(kwargs["qa_settings"], config)
+        if chat_attachment:
+            from qa_scan_runtime import run_qa_scan_path
+
+            kwargs["scan_path"] = partial(run_qa_scan_path, allow_direct_text=True)
+        if phase is not None:
+            phase("Multipass QA scan")
+        try:
+            with _scan_turns():
+                return original(*args, **kwargs)
+        finally:
+            if phase is not None:
+                phase("Translating")
+
+    def show_refinement(config: Any, *args: Any, **kwargs: Any) -> Any:
+        if config.OUTPUT_MODE != "refinement" or not getattr(config, "MULTIPASS_MODE", False):
+            return refine(config, *args, **kwargs)
+        phase("Multipass refinement")
+        try:
+            return refine(config, *args, **kwargs)
+        finally:
+            phase("Translating")
+
+    backend._run_multipass_refinement_qa_scan = scan_taking_turns
+    if phase is not None and callable(refine):
+        backend._process_refinement_or_tts_mode = show_refinement
+    try:
+        yield
+    finally:
+        backend._run_multipass_refinement_qa_scan = original
+        if phase is not None and callable(refine):
+            backend._process_refinement_or_tts_mode = refine
 
 
 def normalize_targets(params: Mapping[str, Any], inputs: Sequence[str], *, with_flags: bool = False) -> list:
@@ -253,22 +538,23 @@ def scan(ctx: Any, targets: Sequence[tuple], mode: str, *, disable_word_count: b
     # only a chat-submitted Direct Text workspace opts out of run_qa_scan_path's Direct Text guard
     opt_in: dict = {"allow_direct_text": True} if chat_scan else {}
     try:
-        successful, _failed = qa.run_bulk_qa_scan(
-            folders,
-            mode=mode,
-            epub_path=allowed[0][1] if total == 1 else None,
-            qa_settings=qa_settings,
-            load_settings=load_settings,
-            selected_mode_value=mode,
-            disable_word_count_for_run=bool(disable_word_count),
-            epub_basename_map=epub_basename_map,
-            global_selected_files=None,
-            log=scan_log,
-            stop_flag=stop_flag,
-            owner=ctx.owner,
-            on_report=on_report,
-            **opt_in,
-        )
+        with _scan_runtime(config, qa, log):
+            successful, _failed = qa.run_bulk_qa_scan(
+                folders,
+                mode=mode,
+                epub_path=allowed[0][1] if total == 1 else None,
+                qa_settings=qa_settings,
+                load_settings=load_settings,
+                selected_mode_value=mode,
+                disable_word_count_for_run=bool(disable_word_count),
+                epub_basename_map=epub_basename_map,
+                global_selected_files=None,
+                log=scan_log,
+                stop_flag=stop_flag,
+                owner=ctx.owner,
+                on_report=on_report,
+                **opt_in,
+            )
     finally:
         if stop_state["phase"] != "idle":
             qa.clear_qa_stop_flags()

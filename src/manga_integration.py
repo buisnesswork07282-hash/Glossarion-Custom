@@ -188,7 +188,11 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
     _preload_in_progress = False
     _preload_lock = threading.RLock()
     _preload_completed_models = set()  # Track which models have been loaded
-    
+
+    # Inpainting > Local (Light-weight) model dropdown. 'custom-image-edit' is not listed: it is
+    # the API (Recommended) method (manga_inpaint_method 'api').
+    LOCAL_INPAINT_MODEL_CHOICES = ('aot', 'aot_onnx', 'lama', 'lama_onnx', 'anime', 'anime_onnx', 'mat', 'ollama', 'sd_local')
+
     def __init__(self, parent_widget, main_gui, dialog, scroll_area=None):
         """Initialize manga translation interface
         
@@ -448,7 +452,7 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             return False
         inpaint_settings = self.main_gui.config.get('manga_settings', {}).get('inpainting', {})
         inpainting_method = inpaint_settings.get('method', 'local')
-        return inpainting_method == 'local'
+        return inpainting_method in ('local', 'api')  # 'api' = the custom-image-edit inpainter
 
     def _record_inpainter_preload_result(self, result, source: str = "preload", error: str = ""):
         """Record whether a local inpainter preload actually produced a usable model."""
@@ -762,7 +766,7 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         bubble_detection_enabled = ocr_settings.get('bubble_detection_enabled', True)
         skip_inpainting = self.main_gui.config.get('manga_skip_inpainting', False)
         inpainting_method = inpaint_settings.get('method', 'local')
-        inpainting_enabled = not skip_inpainting and inpainting_method == 'local'
+        inpainting_enabled = not skip_inpainting and inpainting_method in ('local', 'api')
         
         # Check if models need loading
         try:
@@ -801,8 +805,10 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             
             if inpainting_enabled:
                 # Check top-level config first (manga_local_inpaint_model), then nested config
-                local_method = self.main_gui.config.get('manga_local_inpaint_model', 
+                local_method = self.main_gui.config.get('manga_local_inpaint_model',
                                                         inpaint_settings.get('local_method', 'anime_onnx'))
+                if inpainting_method == 'api':
+                    local_method = 'custom-image-edit'
                 model_path = self.main_gui.config.get(f'manga_{local_method}_model_path', '')
                 # Fallback to non-prefixed key if not found
                 if not model_path:
@@ -1962,21 +1968,23 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
                     except Exception as e:
                         raise  # Re-raise to be caught by outer exception handler
 
-                elif provider == 'hayai-ocr':
-                    # Hayai OCR: the manga_models registry files (pinned revision, resumable,
-                    # sha256-verified) on a worker thread; Cancel / closing the dialog stops it
-                    # and keeps the partial file for the next attempt.
+                elif provider in ('hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl'):
+                    # Hayai OCR / Qota-OCR / PP-OCRv5 Korean / PaddleOCR-VL: the manga_models registry
+                    # files (pinned revision, resumable, sha256-verified) on a worker thread; Cancel /
+                    # closing the dialog stops it and keeps the partial file for the next attempt.
                     import manga_models
-                    hayai_specs = manga_models.specs_for_ocr_provider('hayai-ocr')
+                    model_name = {'hayai-ocr': 'Hayai OCR v2.5 Nova'}.get(
+                        provider, dict(manga_models.LOCAL_MODEL_OCR_PROVIDERS).get(provider, provider))
+                    hayai_specs = manga_models.specs_for_ocr_provider(provider)
                     grand_total = max(1, sum(spec.size for spec in hayai_specs))
                     mb = 1024 * 1024
                     hayai_cancel = threading.Event()
                     cancel_btn.clicked.connect(hayai_cancel.set)
                     download_dialog.finished.connect(lambda *_: hayai_cancel.set())
                     cancel_btn.setText("Cancel")
-                    progress_label.setText("Downloading Hayai OCR model...")
-                    add_log(f"Downloading Hayai OCR v2.5 Nova ({manga_models.format_size(grand_total)}) "
-                            f"from Hugging Face ({hayai_specs[0].repo_id})")
+                    progress_label.setText(f"Downloading {model_name.split(' (')[0]} model...")
+                    add_log(f"Downloading {model_name.split(' (')[0]} ({manga_models.format_size(grand_total)}) "
+                            f"from {', '.join(dict.fromkeys(spec.repo_id for spec in hayai_specs))}")
 
                     def download_hayai():
                         done = 0
@@ -2001,7 +2009,7 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
 
                             def finished():
                                 progress_bar.setValue(100)
-                                progress_label.setText("✅ Hayai OCR downloaded")
+                                progress_label.setText(f"✅ {model_name.split(' (')[0]} downloaded")
                                 status_label.setText("Click 'Load Model' (or start a run) to use it")
                                 speed_label.setText("")
                                 add_log("✅ Model files downloaded and verified")
@@ -2428,11 +2436,14 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
                 # Dependencies installed but model not loaded
                 self.provider_status_label.setText("📦 Dependencies ready")
                 self.provider_status_label.setStyleSheet("color: orange;")
-                if provider == 'hayai-ocr' and provider_instance is not None and not provider_instance.models_downloaded():
-                    self.provider_status_label.setText("📥 Model not downloaded (downloads on load)")
+                if provider in ('hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl') and provider_instance is not None and not provider_instance.models_downloaded():
+                    import manga_models
+                    size_note = dict(manga_models.LOCAL_MODEL_OCR_PROVIDERS).get(provider, '').partition(' (')[2].rstrip(')')
+                    self.provider_status_label.setText(
+                        f"📥 Model not downloaded ({size_note + ', ' if size_note else ''}downloads on load)")
                 self.provider_setup_btn.setText("Load Model")
                 self.provider_setup_btn.setVisible(True)
-                if provider in ['Qwen2-VL', 'manga-ocr', 'hayai-ocr']:
+                if provider in ['Qwen2-VL', 'manga-ocr', 'hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl']:
                     self.ocr_download_model_btn.setText("Download Model")
                     self.ocr_download_model_btn.setVisible(True)
             else:
@@ -2440,10 +2451,14 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
                 self.provider_status_label.setText("❌ Not installed")
                 self.provider_status_label.setStyleSheet("color: red;")
                 # Categorize providers
-                huggingface_providers = ['manga-ocr', 'hayai-ocr', 'Qwen2-VL', 'rapidocr']  # Move rapidocr here
+                huggingface_providers = ['manga-ocr', 'hayai-ocr', 'Qwen2-VL', 'rapidocr', 'qota-ocr', 'ppocrv5-korean']  # Move rapidocr here
                 pip_providers = ['easyocr', 'paddleocr', 'doctr']  # Remove rapidocr from here
 
-                if provider in huggingface_providers:
+                if provider == 'paddleocr-vl':
+                    # no llama.cpp build for this machine: say why (paddleocr_vl.available())
+                    reason = getattr(provider_instance, 'last_error', None) or "PaddleOCR-VL cannot run here"
+                    self.provider_status_label.setText(f"❌ {reason}")
+                elif provider in huggingface_providers:
                     # For HuggingFace models, show BOTH buttons
                     self.provider_setup_btn.setText("Load Model")
                     self.provider_setup_btn.setVisible(True)
@@ -2775,10 +2790,10 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
                         except Exception as load_error:
                             self._log(f"Exception during default load_provider: {str(load_error)}", "error")
                             success = False
-                elif provider == 'hayai-ocr':
+                elif provider in ('hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl'):
                     # downloads the missing model files first (manga_models), with progress here
                     success = ocr_manager.load_provider(provider, progress_callback=lambda pct, done_mb, total_mb, _speed: (
-                        update_progress(f"Downloading Hayai OCR: {done_mb:.0f}/{total_mb:.0f} MB", pct)))
+                        update_progress(f"Downloading {provider}: {done_mb:.0f}/{total_mb:.0f} MB", pct)))
                 else:
                     print(f"Loading {provider} without model_size parameter")
                     self._log(f"DEBUG: Loading {provider} without model_size parameter")
@@ -2896,6 +2911,9 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             'azure-document-intelligence': "Azure Document Intelligence - successor to Azure AI Vision (requires API key)",
             'manga-ocr': "Manga OCR - optimized for Japanese manga",
             'hayai-ocr': "Hayai OCR - local Japanese / Chinese / Korean / English bubble OCR (ONNX, no PyTorch)",
+            'qota-ocr': "Qota-OCR - local Korean + CJK line reader (about 27 MB)",
+            'ppocrv5-korean': "PP-OCRv5 Korean - local Korean line reader (about 13 MB)",
+            'paddleocr-vl': "PaddleOCR-VL 1.8 - local vision-language OCR (about 1.8 GB, slow without a GPU)",
             'rapidocr': "RapidOCR - fast local OCR with region detection",
             'Qwen2-VL': "Qwen2-VL - a big model", 
             'easyocr': "EasyOCR - multi-language support",
@@ -3267,48 +3285,19 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         file_frame_layout.setContentsMargins(10, 10, 10, 8)
         file_frame_layout.setSpacing(6)
         
-        # Sorting buttons (first row - above file list)
-        sort_btn_frame = QWidget()
-        sort_btn_layout = QHBoxLayout(sort_btn_frame)
-        sort_btn_layout.setContentsMargins(0, 0, 0, 0)
-        sort_btn_layout.setSpacing(4)
-        
-        sort_label = QLabel("Sort:")
-        sort_label.setStyleSheet("color: #e0e0e0; font-weight: bold;")
-        sort_btn_layout.addWidget(sort_label)
-        
+        # Sorting buttons (first row - above file list): the shared image order
+        # sort bar (image_order_dialog; the image ZIP order dialog uses it too)
+        from image_order_dialog import build_sort_bar
+        from image_sort_core import INITIAL_SORT_ASCENDING
+
         # Number starts sorted ascending, so its next click reverses the order.
-        self._sort_ascending = {'name': True, 'numeric': False, 'date': True}
-        
-        # Name sort button
-        self.sort_name_btn = QPushButton("↑ Name")
-        self.sort_name_btn.setToolTip("Sort by filename (A-Z). Click again to reverse.")
-        self.sort_name_btn.clicked.connect(lambda: self._toggle_sort('name'))
-        self.sort_name_btn.setStyleSheet("QPushButton { background-color: #6c757d; color: white; padding: 4px 8px; font-size: 9pt; } QPushButton:hover { background-color: #5a6268; }")
-        sort_btn_layout.addWidget(self.sort_name_btn)
-        
-        # Numeric sort button
-        self.sort_numeric_btn = QPushButton("↑ Number")
-        self.sort_numeric_btn.setToolTip("Sorted numerically (1, 2, 10). Click to reverse.")
-        self.sort_numeric_btn.clicked.connect(lambda: self._toggle_sort('numeric'))
-        self.sort_numeric_btn.setStyleSheet("QPushButton { background-color: #6c757d; color: white; padding: 4px 8px; font-size: 9pt; } QPushButton:hover { background-color: #5a6268; }")
-        sort_btn_layout.addWidget(self.sort_numeric_btn)
-        
-        # Date sort button
-        self.sort_date_btn = QPushButton("↑ Date")
-        self.sort_date_btn.setToolTip("Sort by file date (oldest first). Click again to reverse.")
-        self.sort_date_btn.clicked.connect(lambda: self._toggle_sort('date'))
-        self.sort_date_btn.setStyleSheet("QPushButton { background-color: #6c757d; color: white; padding: 4px 8px; font-size: 9pt; } QPushButton:hover { background-color: #5a6268; }")
-        sort_btn_layout.addWidget(self.sort_date_btn)
-        
-        # Reverse button
-        reverse_btn = QPushButton("⇅ Reverse")
-        reverse_btn.setToolTip("Reverse current order")
-        reverse_btn.clicked.connect(lambda: self._sort_files('reverse'))
-        reverse_btn.setStyleSheet("QPushButton { background-color: #6c757d; color: white; padding: 4px 8px; font-size: 9pt; } QPushButton:hover { background-color: #5a6268; }")
-        sort_btn_layout.addWidget(reverse_btn)
-        
-        sort_btn_layout.addStretch()
+        self._sort_ascending = dict(INITIAL_SORT_ASCENDING)
+
+        sort_btn_frame, sort_buttons = build_sort_bar(
+            self._toggle_sort, lambda: self._sort_files('reverse'))
+        self.sort_name_btn = sort_buttons['name']
+        self.sort_numeric_btn = sort_buttons['numeric']
+        self.sort_date_btn = sort_buttons['date']
         file_frame_layout.addWidget(sort_btn_frame)
 
         range_frame = QWidget()
@@ -3428,29 +3417,11 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         file_frame_layout.addWidget(grouping_frame)
 
         # File listbox (QListWidget handles scrolling automatically)
-        self.file_listbox = QListWidget()
-        self.file_listbox.setSelectionMode(QListWidget.ExtendedSelection)
+        # Style + drag and drop reordering: the shared image order list (image_order_dialog)
+        from image_order_dialog import configure_order_list
+        self.file_listbox = configure_order_list(QListWidget())
         self.file_listbox.setMinimumHeight(250)
-        self.file_listbox.setStyleSheet(
-            "QListWidget { background-color: #17191c; color: #d8dee7; "
-            "border: 1px solid #3a4149; border-radius: 4px; outline: none; }"
-            "QListWidget[mangaDropActive=\"true\"] { background-color: #1b2730; "
-            "border: 2px dashed #62c8ff; }"
-            "QListWidget::item { background-color: #23262a; color: #d8dee7; "
-            "padding: 1px 8px; border-left: 4px solid transparent; "
-            "border-bottom: 1px solid #17191c; }"
-            "QListWidget::item:hover:!selected { background-color: #30363d; color: #ffffff; }"
-            "QListWidget::item:selected { background-color: #175f86; color: #ffffff; "
-            "border-left: 4px solid #62c8ff; font-weight: bold; }"
-            "QListWidget::item:selected:!active { background-color: #175f86; color: #ffffff; "
-            "border-left: 4px solid #62c8ff; }"
-        )
-        # Enable drag and drop reordering
-        self.file_listbox.setDragDropMode(QListWidget.InternalMove)
-        self.file_listbox.setDefaultDropAction(Qt.MoveAction)
-        self.file_listbox.setAcceptDrops(True)
         self.file_listbox.installEventFilter(self)
-        self.file_listbox.viewport().setAcceptDrops(True)
         self.file_listbox.viewport().installEventFilter(self)
         self._manga_drop_targets = {
             file_frame,
@@ -3614,6 +3585,13 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         self.image_preview_widget.export_ocr_clicked.connect(self._export_manual_ocr_text)
         self.image_preview_widget.translate_all_clicked.connect(lambda: ImageRenderer._on_translate_all_clicked(self))
         
+        # Format toolbar (per-box font, size, bold / italic / underline, alignment, colour)
+        try:
+            from manga_format_toolbar import install_format_toolbar
+            install_format_toolbar(self.image_preview_widget, self)
+        except Exception as format_err:
+            print(f"[FORMAT] Format toolbar unavailable: {format_err}")
+        
         # Connect viewer click signal to sync file list selection with current image
         self.image_preview_widget.viewer.viewer_clicked.connect(self._sync_file_selection_to_preview)
         
@@ -3683,6 +3661,9 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             ('rapidocr', '⚡ RapidOCR (Fast & Local)'),
             ('manga-ocr', '🇯🇵 Manga OCR (Japanese)'),
             ('hayai-ocr', '🌏 Hayai OCR (CJK, Local)'),
+            ('qota-ocr', 'Qota-OCR (Korean + CJK, about 27 MB)'),
+            ('ppocrv5-korean', 'PP-OCRv5 Korean (about 13 MB)'),
+            ('paddleocr-vl', 'PaddleOCR-VL 1.8 (most capable, about 1.8 GB, slow without a GPU)'),
             ('Qwen2-VL', '🇰🇷 Qwen2-VL (Korean)'),
             ('easyocr', '🌏 EasyOCR (Multi-lang)'),
             #('paddleocr', '🐼 PaddleOCR'),
@@ -3702,6 +3683,8 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         )
         self.provider_combo = QComboBox()
         self.provider_combo.addItems(provider_values)
+        for index, (_value, description) in enumerate(ocr_providers):
+            self.provider_combo.setItemData(index, description, Qt.ToolTipRole)
         self.provider_combo.setCurrentText(self.ocr_provider_value)
         self.provider_combo.setMinimumWidth(120)  # Reduced for better fit
         self.provider_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -4190,13 +4173,39 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         manga_glossary_help_btn.clicked.connect(lambda: self._show_help_dialog(
             "Manga Glossary Workflow",
             "When enabled, the batch first runs OCR on every selected page, sends all OCR text in one glossary generation request, and then translates each page with that glossary appended to the translation prompt.\n\n"
-            "The Generate Glossary button runs the OCR and glossary generation step without translating pages."
+            "The Generate Glossary button runs the OCR and glossary generation step without translating pages.\n\n"
+            "Include page images in glossary generation (on by default): the page images go with the OCR text, so the model "
+            "can see who is speaking, genders and what a name refers to, and correct OCR misreads. Tall pages are cut into "
+            "chunks the way image translation cuts them, one request per chunk (all in one request only in the Direct "
+            "image legacy mode). The pages are sent in batches (the glossary Request Merging count, or one page per "
+            "request when merging is off), and the entries of all requests are merged and de-duplicated. "
+            "A model that cannot take images falls back to the text-only request. Off: all OCR text in one text-only request."
         ))
         manga_glossary_help_btn.setStyleSheet("QPushButton { background-color: #17a2b8; color: white; padding: 5px; }")
         manga_glossary_toggle_layout.addWidget(manga_glossary_help_btn)
         manga_glossary_toggle_layout.addStretch()
 
         manga_glossary_layout.addWidget(manga_glossary_toggle_frame)
+
+        manga_glossary_images_frame = QWidget()
+        manga_glossary_images_layout = QHBoxLayout(manga_glossary_images_frame)
+        manga_glossary_images_layout.setContentsMargins(20, 0, 0, 0)
+        manga_glossary_images_layout.setSpacing(10)
+
+        self.manga_glossary_include_images_checkbox = self._create_styled_checkbox("Include page images in glossary generation")
+        self.manga_glossary_include_images_checkbox.setChecked(bool(getattr(self, 'manga_glossary_include_images_value', self.main_gui.config.get('manga_glossary_include_images', True))))
+        self.manga_glossary_include_images_checkbox.setToolTip(
+            "Send the page images with the OCR text when generating the manga glossary (Generate Glossary\n"
+            "and the glossary step of a batch run), so the model can see speakers, genders and what a name\n"
+            "refers to, and correct OCR misreads. Tall pages are cut into chunks like image translation\n"
+            "(one request per chunk unless the Direct image legacy mode sends them together).\n"
+            "Pages per request: the glossary Request Merging count, or one page when merging is off.\n"
+            "A model without image input falls back to text only. Off: one text-only request."
+        )
+        self.manga_glossary_include_images_checkbox.stateChanged.connect(self._on_manga_glossary_include_images_toggle)
+        manga_glossary_images_layout.addWidget(self.manga_glossary_include_images_checkbox)
+        manga_glossary_images_layout.addStretch()
+        manga_glossary_layout.addWidget(manga_glossary_images_frame)
 
         manga_glossary_compress_frame = QWidget()
         manga_glossary_compress_layout = QHBoxLayout(manga_glossary_compress_frame)
@@ -4477,13 +4486,20 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         method_selection_layout.setContentsMargins(0, 0, 0, 0)
         method_selection_layout.setSpacing(10)
 
-        self.inpaint_method_value = self.main_gui.config.get('manga_inpaint_method', 'local')
+        # The custom image edit endpoint used to be the 'local' method with the local model
+        # 'custom-image-edit'; such configs move to the 'api' method here (saved with the next save).
+        from manga_models import migrate_inpaint_method, normalize_inpaint_method
+        migrate_inpaint_method(self.main_gui.config)
+        self.inpaint_method_value = normalize_inpaint_method(
+            self.main_gui.config.get('manga_inpaint_method', 'local'),
+            self.main_gui.config.get('manga_local_inpaint_model', ''),
+        )
         self.inpaint_method_group = QButtonGroup()
 
         # Set smaller font for radio buttons
         radio_font = QFont('Arial', 9)
-        
-        cloud_radio = QRadioButton("Replicate API")
+
+        cloud_radio = QRadioButton("Replicate (Bad)")
         cloud_radio.setFont(radio_font)
         cloud_radio.setToolTip(
             "Use Replicate for cloud inpainting with the configured Replicate API key and cloud inpaint model.\n"
@@ -4494,22 +4510,32 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         self.inpaint_method_group.addButton(cloud_radio, 0)
         method_selection_layout.addWidget(cloud_radio)
 
-        local_radio = QRadioButton("Local / API Model")
+        local_radio = QRadioButton("Local (Light-weight)")
         local_radio.setFont(radio_font)
         local_radio.setToolTip(
-            "For best local performance, select anime_onnx from the model dropdown.\n"
-            "For best results, select custom-image-edit and use a modern image edit model.\n"
-            "Recommended for image edit models such as Nano Banana 2 and Wan 2.6 Image Edit."
+            "Run a local inpainting model on this computer.\n"
+            "For best local performance, select anime_onnx from the model dropdown."
         )
         local_radio.setChecked(self.inpaint_method_value == 'local')
         local_radio.toggled.connect(lambda checked: self._on_inpaint_method_change() if checked else None)
         self.inpaint_method_group.addButton(local_radio, 1)
         method_selection_layout.addWidget(local_radio)
 
-        hybrid_radio = QRadioButton("Hybrid")
+        api_radio = QRadioButton("API (Recommended)")
+        api_radio.setFont(radio_font)
+        api_radio.setToolTip(
+            "Clean the text with an image edit model through the custom image edit endpoint.\n"
+            "Recommended for image edit models such as Nano Banana 2 and Wan 2.6 Image Edit."
+        )
+        api_radio.setChecked(self.inpaint_method_value == 'api')
+        api_radio.toggled.connect(lambda checked: self._on_inpaint_method_change() if checked else None)
+        self.inpaint_method_group.addButton(api_radio, 3)
+        method_selection_layout.addWidget(api_radio)
+
+        hybrid_radio = QRadioButton("Hybrid (Trash)")
         hybrid_radio.setFont(radio_font)
         hybrid_radio.setToolTip(
-            "Show and use both cloud and local/API inpainting settings.\n"
+            "Show and use both cloud and local inpainting settings.\n"
             "Experimental and not recommended for normal use."
         )
         hybrid_radio.setChecked(self.inpaint_method_value == 'hybrid')
@@ -4520,6 +4546,7 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         # Store references to radio buttons
         self.cloud_radio = cloud_radio
         self.local_radio = local_radio
+        self.api_radio = api_radio
         self.hybrid_radio = hybrid_radio
         
         inpaint_method_layout.addWidget(method_selection_frame)
@@ -4633,9 +4660,17 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
                 endpoint = self.main_gui.config.get('custom_image_edit_endpoint', '')
                 if endpoint:
                     self.main_gui.config['manga_custom-image-edit_model_path'] = endpoint
+        # The Local radio lists the local inpainting models only; the API radio is the
+        # custom-image-edit inpainter and has no dropdown.
+        local_choices = list(self.LOCAL_INPAINT_MODEL_CHOICES)
+        if self.local_model_type_value not in local_choices:
+            self.local_model_type_value = 'anime_onnx'
+        local_model_choice = self.local_model_type_value
+        if self.inpaint_method_value == 'api':
+            self.local_model_type_value = 'custom-image-edit'
         local_model_combo = QComboBox()
-        local_model_combo.addItems(['aot', 'aot_onnx', 'lama', 'lama_onnx', 'anime', 'anime_onnx', 'custom-image-edit', 'mat', 'ollama', 'sd_local'])
-        local_model_combo.setCurrentText(self.local_model_type_value)
+        local_model_combo.addItems(local_choices)
+        local_model_combo.setCurrentText(local_model_choice)
         local_model_combo.setMinimumWidth(150)
         local_model_combo.setMaximumWidth(150)
         local_combo_font = QFont('Arial', 9)
@@ -4725,15 +4760,16 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             'lama_onnx': 'LaMa ONNX (Optimized)',
             'custom-image-edit': 'Custom OpenAI-compatible image edit endpoint (.gguf)',
         }
-        self.model_desc_label = QLabel(model_desc.get(self.local_model_type_value, ''))
+        self.model_desc_label = QLabel(model_desc.get(local_model_choice, ''))
         desc_font = QFont('Arial', 8)
         self.model_desc_label.setFont(desc_font)
         self.model_desc_label.setStyleSheet("color: gray;")
         self.model_desc_label.setMaximumWidth(420)
         local_model_layout.addWidget(self.model_desc_label)
         local_model_layout.addStretch()
-        
+
         local_inpaint_layout.addWidget(local_model_frame)
+        self.local_model_frame = local_model_frame
 
         custom_image_edit_controls_frame = QWidget()
         custom_image_edit_controls_layout = QHBoxLayout(custom_image_edit_controls_frame)
@@ -4890,7 +4926,8 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         model_info_btn.clicked.connect(self._show_model_info)
         model_info_btn.setStyleSheet("QPushButton { background-color: #6c757d; color: white; padding: 5px 15px; }")
         local_inpaint_layout.addWidget(model_info_btn)
-        
+        self.model_info_btn = model_info_btn
+
         # Add local_inpaint_frame to inpaint_group
         inpaint_group_layout.addWidget(self.local_inpaint_frame)
         
@@ -6026,7 +6063,19 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             hover="#338b5d",
             pressed="#1d5739",
         )
+        # Import OCR's merge option (this session's imports; off = the import replaces detection)
+        self.batch_ocr_import_merge_checkbox = self._create_styled_checkbox("Merge with detection")
+        self.batch_ocr_import_merge_checkbox.setChecked(bool(getattr(self, '_imported_ocr_merge', False)))
+        self.batch_ocr_import_merge_checkbox.setToolTip(
+            "Off: an imported page skips detection and uses only the imported regions.\n"
+            "On: the page is still detected and the imported regions are added; an imported "
+            "region replaces every detected region it overlaps (for example an SFX-only OCR file "
+            "adds its sound effects and keeps the detected dialogue)."
+        )
+        self.batch_ocr_import_merge_checkbox.toggled.connect(
+            lambda checked: setattr(self, '_imported_ocr_merge', bool(checked)))
         ocr_io_layout.addWidget(self.batch_ocr_import_btn, stretch=1)
+        ocr_io_layout.addWidget(self.batch_ocr_import_merge_checkbox)
         ocr_io_layout.addWidget(self.batch_ocr_open_btn, stretch=1)
         control_layout.addWidget(ocr_io_row)
 
@@ -7048,6 +7097,15 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         self.manga_glossary_enabled_value = enabled
         self._save_rendering_settings()
 
+    def _on_manga_glossary_include_images_toggle(self, state=None):
+        """Persist the manga glossary page-images toggle."""
+        try:
+            enabled = bool(self.manga_glossary_include_images_checkbox.isChecked()) if hasattr(self, 'manga_glossary_include_images_checkbox') else bool(state)
+        except Exception:
+            enabled = bool(state)
+        self.manga_glossary_include_images_value = enabled
+        self._save_rendering_settings()
+
     def _on_manga_compress_glossary_toggle(self, state=None):
         """Persist the shared glossary compression toggle from the manga panel."""
         try:
@@ -7226,27 +7284,12 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             action.triggered.connect(lambda checked=False, path=filepath: self._toggle_skip_processing_for_path(path))
 
             menu.addSeparator()
-            can_reorder = bool(getattr(self, '_file_selection_editing_enabled', True))
-            last_row = max(0, len(self.selected_files) - 1)
-            move_up_action = menu.addAction("↑ Move Up One")
-            move_up_action.setEnabled(can_reorder and row > 0)
-            move_up_action.triggered.connect(
-                lambda checked=False, path=filepath: self._move_manga_file_entry(path, 'up')
-            )
-            move_down_action = menu.addAction("↓ Move Down One")
-            move_down_action.setEnabled(can_reorder and row < last_row)
-            move_down_action.triggered.connect(
-                lambda checked=False, path=filepath: self._move_manga_file_entry(path, 'down')
-            )
-            move_top_action = menu.addAction("⇈ Move to Top")
-            move_top_action.setEnabled(can_reorder and row > 0)
-            move_top_action.triggered.connect(
-                lambda checked=False, path=filepath: self._move_manga_file_entry(path, 'top')
-            )
-            move_bottom_action = menu.addAction("⇊ Move to Bottom")
-            move_bottom_action.setEnabled(can_reorder and row < last_row)
-            move_bottom_action.triggered.connect(
-                lambda checked=False, path=filepath: self._move_manga_file_entry(path, 'bottom')
+            # Move Up One / Down One / to Top / to Bottom, shared with the image ZIP order dialog
+            from image_order_dialog import add_move_actions
+            add_move_actions(
+                menu, row, len(self.selected_files),
+                lambda direction, path=filepath: self._move_manga_file_entry(path, direction),
+                enabled=bool(getattr(self, '_file_selection_editing_enabled', True)),
             )
             menu.exec(self.file_listbox.mapToGlobal(position))
         except Exception as e:
@@ -7477,6 +7520,10 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         prompt_editor = QTextEdit()
         prompt_editor.setPlainText(getattr(self, 'manga_glossary_prompt', self._default_manga_glossary_prompt()))
         layout.addWidget(prompt_editor)
+        # Balanced/Full placeholders like links, with what each says now on hover (the request is build_prompt)
+        link_glossary = getattr(self.main_gui, '_link_glossary_prompt_placeholders', None)
+        if callable(link_glossary):
+            link_glossary(prompt_editor, 'balanced', prompt=prompt_editor.toPlainText)
 
         button_layout = QHBoxLayout()
 
@@ -8577,7 +8624,7 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
                 try:
                     if not self.skip_inpainting_value and not getattr(self, '_shutting_down', False):
                         method = str(getattr(self, 'inpaint_method_value', '') or '').lower()
-                        if method == 'local':
+                        if method in ('local', 'api'):
                             self._trigger_inpainter_preload_after_toggle()
                 except Exception as _pre_err:
                     print(f"⚠️ Failed to schedule inpainter preload after toggle: {_pre_err}")
@@ -8646,26 +8693,51 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             method = 'cloud'
         elif self.local_radio.isChecked():
             method = 'local'
+        elif getattr(self, 'api_radio', None) is not None and self.api_radio.isChecked():
+            method = 'api'
         elif self.hybrid_radio.isChecked():
             method = 'hybrid'
         else:
             method = 'local'  # Default fallback
-        
+
         # Update the stored value
         self.inpaint_method_value = method
-        
+
+        # API (Recommended) is the custom-image-edit inpainter; the other methods use the
+        # Local Model dropdown's model.
+        previous_model = str(getattr(self, 'local_model_type_value', '') or '')
+        if method == 'api':
+            model = 'custom-image-edit'
+        else:
+            model = self.local_model_combo.currentText() if hasattr(self, 'local_model_combo') else previous_model
+
         # Show/hide frames based on method
         # Cloud frame: visible for cloud and hybrid
-        # Local frame: visible for local and hybrid
+        # Local frame: visible for local, api and hybrid (api hides the model dropdown)
         if method == 'cloud':
             self.cloud_inpaint_frame.show()
             self.local_inpaint_frame.hide()
-        elif method == 'local':
+        elif method in ('local', 'api'):
             self.cloud_inpaint_frame.hide()
             self.local_inpaint_frame.show()
         elif method == 'hybrid':
             self.cloud_inpaint_frame.show()
             self.local_inpaint_frame.show()
+        if hasattr(self, 'local_model_frame'):
+            self.local_model_frame.setVisible(method != 'api')
+        if hasattr(self, 'model_info_btn'):
+            self.model_info_btn.setVisible(method != 'api')
+
+        if model and model != previous_model:
+            if getattr(self, '_initializing', False) or method == 'cloud':
+                # nothing to load: Replicate does not use the local model
+                self.local_model_type_value = model
+                self._apply_custom_image_edit_ui_state()
+            else:
+                # Same path as picking the model in the dropdown: load / endpoint state, then save
+                self.local_model_type_value = model
+                self._on_local_model_change(model)
+                return
         
         # Force layout update
         if hasattr(self, 'parent_widget') and self.parent_widget:
@@ -8790,7 +8862,15 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             pass
 
     def _edit_custom_image_edit_prompt(self):
-        """Open dialog to edit the prompt used by manga custom-image-edit inpainting."""
+        """Open dialog to edit the prompt used by manga custom-image-edit inpainting.
+
+        A profile row like the review / glossary prompt profiles (review_dialog's shared row over
+        manga_env.ImageEditPromptProfiles): Default (the prompt used before profiles), the built-in
+        Translate SFX and Translate SFX + background text, and the user's own profiles. The selected
+        profile's prompts are the ones the image edit requests send."""
+        from review_dialog import build_prompt_profile_row, refresh_prompt_profile_row, confirm_prompt_profile_action
+        from manga_env import ImageEditPromptProfiles
+
         dialog = QDialog(self.dialog)
         dialog.setWindowTitle("Custom Image Edit Prompt")
         screen = QApplication.primaryScreen().geometry()
@@ -8799,54 +8879,136 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         layout = QVBoxLayout(dialog)
         instructions = QLabel(
             "Edit prompts sent only to the custom-image-edit inpainter request. "
-            "Use {target_lang} where the selected target language should be inserted."
+            "Use {target_lang} where the selected target language should be inserted. "
+            "A prompt with {target_lang} asks the model to draw translated text (Translate SFX profiles): "
+            "the whole crop is sent, not only the detected text boxes, so sound effects and "
+            "background text the detector missed are translated too. Only what the model redrew is kept "
+            "(the source art elsewhere), and Glossarion letters only the speech bubbles and captions."
         )
         instructions.setWordWrap(True)
         layout.addWidget(instructions)
 
         system_label = QLabel("System Prompt:")
-        layout.addWidget(system_label)
         system_prompt_editor = QTextEdit()
-        system_prompt_editor.setPlainText(
-            getattr(self, 'custom_image_edit_system_prompt_value', '')
-            or self.main_gui.config.get('custom_image_edit_system_prompt', '')
-            or self.main_gui.config.get('custom_image_edit_prompt', '')
-            or self._default_custom_image_edit_system_prompt()
-        )
-        layout.addWidget(system_prompt_editor)
-
         user_label = QLabel("User Prompt (optional):")
-        layout.addWidget(user_label)
         user_prompt_editor = QTextEdit()
         user_prompt_editor.setPlaceholderText("Optional extra instruction for this image edit request")
-        user_prompt_editor.setPlainText(
-            getattr(self, 'custom_image_edit_user_prompt_value', '')
-            or self.main_gui.config.get('custom_image_edit_user_prompt', '')
-        )
+        # {target_lang} like a link, with the language it becomes on hover (local_inpainter fills it with the
+        # output language of the text translation)
+        from qt_widget_helpers import link_placeholders, link_placeholders_in_label, target_language_now
+        target_lang_now = lambda name: target_language_now(self.main_gui)
+        for prompt_widget in (system_prompt_editor, user_prompt_editor):
+            link_placeholders(prompt_widget, {'target_lang'}, target_lang_now)
+        link_placeholders_in_label(instructions, {'target_lang'}, target_lang_now)
+
+        def persist():
+            try:
+                return self.main_gui.save_config(show_message=False)
+            except Exception:
+                return False
+
+        def write_runtime(texts):
+            # The selected profile's prompts are what the runs read (tab values, main GUI vars, config).
+            self._sync_custom_image_edit_prompt(
+                system_prompt=texts.get('system', ''), user_prompt=texts.get('user', ''), source='save')
+
+        profiles = ImageEditPromptProfiles(
+            self.main_gui, persist=persist, log=lambda message: self._log(message, "info"), on_runtime=write_runtime)
+        dialog._image_edit_prompt_profiles = profiles
+
+        def editor_texts():
+            return {'system': system_prompt_editor.toPlainText(), 'user': user_prompt_editor.toPlainText()}
+
+        def show_selected():
+            texts = profiles.texts
+            system_prompt_editor.setPlainText(texts.get('system') or self._default_custom_image_edit_system_prompt())
+            user_prompt_editor.setPlainText(texts.get('user', ''))
+            refresh_prompt_profile_row(
+                combo, buttons, profiles,
+                "Restore the built-in '{name}' image edit prompts", "Delete the selected image edit prompt profile")
+
+        def show_box(box):
+            if box:
+                QMessageBox.warning(dialog, box[0], box[1])
+            return box
+
+        def select_profile(name):
+            name = str(name or '').strip()
+            if not name or name == profiles.selected_name() or profiles.profile_texts(name) is None:
+                return
+            # Unsaved edits stay with the profile they were made in.
+            profiles.stage(profiles.selected_name(), editor_texts())
+            if profiles.select(name) is None:
+                return
+            show_selected()
+            persist()
+
+        def new_profile():
+            profiles.stage(profiles.selected_name(), editor_texts())
+            box = profiles.new()
+            show_selected()
+            show_box(box)
+
+        def save_profile():
+            box = profiles.save(combo.currentText(), editor_texts())
+            if show_box(box):
+                return False
+            show_selected()
+            self._save_rendering_settings()
+            self._log("Updated custom image edit prompts", "success")
+            return True
+
+        def delete_or_reset_profile():
+            name = profiles.selected_name()
+            if profiles.is_builtin(name):
+                if not confirm_prompt_profile_action(
+                        dialog, "Reset Profile",
+                        f"Reset the built-in '{name}' image edit prompt profile to its shipped prompts?"):
+                    return
+                box = profiles.reset(name)
+            else:
+                box = profiles.delete(name, confirm=lambda n: confirm_prompt_profile_action(
+                    dialog, "Delete Profile", f"Delete image edit prompt profile '{n}'?"))
+            show_selected()
+            show_box(box)
+
+        row, combo, buttons = build_prompt_profile_row(
+            "Profile:", "image_edit",
+            "Select an image edit prompt profile, or edit its name and save to rename it.\n"
+            "Each profile stores the system prompt and the optional user prompt.",
+            {'new': new_profile, 'save': save_profile, 'delete': delete_or_reset_profile},
+            select_profile)
+        dialog._image_edit_profile_combo = combo
+        dialog._image_edit_profile_buttons = buttons
+        layout.addWidget(row)
+        layout.addWidget(system_label)
+        layout.addWidget(system_prompt_editor)
+        layout.addWidget(user_label)
         layout.addWidget(user_prompt_editor)
+        dialog._image_edit_prompt_editors = (system_prompt_editor, user_prompt_editor)
+        show_selected()
 
         button_layout = QHBoxLayout()
 
         def save_prompt():
-            system_prompt = system_prompt_editor.toPlainText().strip() or self._default_custom_image_edit_system_prompt()
-            user_prompt = user_prompt_editor.toPlainText().strip()
-            self._sync_custom_image_edit_prompt(system_prompt=system_prompt, user_prompt=user_prompt, source='manga')
-            self._save_rendering_settings()
-            self._log("Updated custom image edit prompts", "success")
-            dialog.accept()
+            if save_profile():
+                dialog.accept()
 
         def reset_prompt():
+            name = profiles.selected_name()
+            shipped = profiles.builtin_texts(name) or profiles.builtin_texts('Default')
             reply = QMessageBox.question(
                 dialog,
                 "Reset Custom Image Edit Prompts",
-                "Reset the custom image edit system prompt to the default and clear the optional user prompt?",
+                f"Reset the editors to the shipped prompts of '{name}'"
+                + ("" if profiles.is_builtin(name) else " (the default prompt)") + "? Save to keep them.",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No
             )
             if reply != QMessageBox.Yes:
                 return
-            system_prompt_editor.setPlainText(self._default_custom_image_edit_system_prompt())
-            user_prompt_editor.clear()
+            system_prompt_editor.setPlainText(shipped.get('system', '') or self._default_custom_image_edit_system_prompt())
+            user_prompt_editor.setPlainText(shipped.get('user', ''))
 
         save_btn = QPushButton("Save")
         save_btn.clicked.connect(save_prompt)
@@ -9013,6 +9175,7 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
                 source='manga'
             )
             self._apply_custom_image_edit_ui_state()
+            self._sync_skip_inpainter_pool_lock()
             self._save_rendering_settings()
             return
         
@@ -9043,6 +9206,8 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             self.local_model_status_label.setStyleSheet("color: gray;")
 
         self._apply_custom_image_edit_ui_state()
+        # Skip Inpainter follows the pool at once, not on the tracker's next 2 s tick
+        self._sync_skip_inpainter_pool_lock()
         
         self._save_rendering_settings()
 
@@ -10440,19 +10605,12 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         
         # Toggle the state for next click
         self._sort_ascending[sort_type] = not is_ascending
-        
-        # Update button text to show current direction
-        arrow = "↓" if not is_ascending else "↑"  # Down arrow for descending, up for ascending
-        
-        if sort_type == 'name':
-            self.sort_name_btn.setText(f"{arrow} Name")
-            self.sort_name_btn.setToolTip(f"Sort by filename ({'Z-A' if not is_ascending else 'A-Z'}). Click to switch.")
-        elif sort_type == 'numeric':
-            self.sort_numeric_btn.setText(f"{arrow} Number")
-            self.sort_numeric_btn.setToolTip(f"Sort numerically ({'10, 2, 1' if not is_ascending else '1, 2, 10'}). Click to switch.")
-        elif sort_type == 'date':
-            self.sort_date_btn.setText(f"{arrow} Date")
-            self.sort_date_btn.setToolTip(f"Sort by date ({'newest first' if not is_ascending else 'oldest first'}). Click to switch.")
+
+        # Update button text to show current direction (shared with the image ZIP order dialog)
+        from image_order_dialog import apply_sort_button_text
+        apply_sort_button_text(
+            {'name': self.sort_name_btn, 'numeric': self.sort_numeric_btn, 'date': self.sort_date_btn},
+            sort_type, is_ascending)
 
     def _on_files_reordered(self, parent, start, end, destination, row):
         """Handle drag-and-drop reordering of files in the listbox.
@@ -12475,12 +12633,18 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             state_manager = getattr(self, 'image_state_manager', None)
             preview = getattr(self, 'image_preview_widget', None)
             if state_manager is not None:
+                merge = bool(getattr(self, '_imported_ocr_merge', False))
                 for image_path, page in matches.items():
-                    imported_state = (
-                        imported_states.get(image_path)
-                        if imported_states is not None else None
-                    ) or manga_ocr_io.editor_state_from_page(page)
                     existing_state = state_manager.get_state(image_path) or {}
+                    if merge:
+                        # Merge with detection: the page's own boxes stay, except those
+                        # an imported region overlaps
+                        imported_state = manga_ocr_io.editor_state_for_import(page, existing_state, merge=True)
+                    else:
+                        imported_state = (
+                            imported_states.get(image_path)
+                            if imported_states is not None else None
+                        ) or manga_ocr_io.editor_state_from_page(page)
                     existing_state.update(imported_state)
                     state_manager.set_state(image_path, existing_state, save=False)
                 if hasattr(state_manager, 'flush_async'):

@@ -659,6 +659,13 @@ class FFCInpaintModel(BaseModel):  # Use BaseModel instead of nn.Module
             raise RuntimeError(f"FFC block failed: {e}")
 
 
+def custom_image_edit_prompt_translates(system_prompt, user_prompt=''):
+    """True when a custom image edit prompt asks the model to draw translated text: it uses the
+    ``{target_lang}`` placeholder (manga_env's Translate SFX profiles). The manga pipeline then leaves
+    the text outside speech bubbles to the model's redraw (MangaTranslator._image_edit_translates_text)."""
+    return '{target_lang}' in str(system_prompt or '') or '{target_lang}' in str(user_prompt or '')
+
+
 class LocalInpainter:
     """Local inpainter with full backward compatibility"""
     
@@ -1362,34 +1369,19 @@ class LocalInpainter:
             pass
         return cfg
     
-    def _save_config(self):
-        # Don't save if config is empty (prevents purging)
-        if not getattr(self, 'config', None):
-            return
+    def _save_config(self, values):
+        """Remember *values* (model path keys this inpainter owns) and write only them into config.json.
+
+        self.config is a copy read when the inpainter was created: writing it back whole would
+        undo every setting the GUI saved since (key pools, the active profile, ...).
+        """
+        if isinstance(getattr(self, 'config', None), dict):
+            self.config.update(values)
         try:
-            # Load existing (best-effort)
-            full_config = {}
-            if self.config_path and os.path.exists(self.config_path):
-                try:
-                    with open(self.config_path, 'r', encoding='utf-8') as f:
-                        full_config = json.load(f)
-                except Exception as read_err:
-                    logger.debug(f"Config read during save failed (non-critical): {read_err}")
-                    full_config = {}
-            # Update
-            full_config.update(self.config)
-            # Atomic write: write to temp then replace
+            # A file that cannot be read is not written: it would be replaced by these values alone
+            from config_store import update_config_file
             _cfg_fallback = self.config_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.json')
-            tmp_path = _cfg_fallback + '.tmp'
-            with open(tmp_path, 'w', encoding='utf-8') as f:
-                json.dump(full_config, f, indent=2, ensure_ascii=False)
-            try:
-                os.replace(tmp_path, _cfg_fallback)
-            except Exception as replace_err:
-                logger.debug(f"Config atomic replace failed, trying direct write: {replace_err}")
-                # Fallback to direct write
-                with open(_cfg_fallback, 'w', encoding='utf-8') as f:
-                    json.dump(full_config, f, indent=2, ensure_ascii=False)
+            update_config_file(values, _cfg_fallback)
         except Exception as save_err:
             # Never crash on config save, but log for debugging
             logger.debug(f"Config save failed (non-critical): {save_err}")
@@ -2754,10 +2746,70 @@ class LocalInpainter:
 
         return ranges
 
+    def _custom_image_edit_prompt_templates(self):
+        """``(system, user)`` prompt templates the custom image edit request sends ({target_lang} unfilled)."""
+        system = (
+            getattr(self, '_custom_image_edit_request_system_prompt', None)
+            or self.config.get('custom_image_edit_system_prompt')
+            or self.config.get('custom_image_edit_prompt')
+            or os.environ.get('QWEN_IMAGE_EDIT_INPAINT_PROMPT')
+            or (
+                "Remove the written text from this image. Redraw only the areas it covered to match their immediate surroundings. "
+                "Keep speech-bubble outlines, text-box borders, panel frames, other artwork, and image dimensions unchanged. "
+                "Do not add text. Return only the edited image."
+            )
+        )
+        return system, self.config.get('custom_image_edit_user_prompt', '')
+
+    def _custom_image_edit_translates_text(self):
+        """True when the prompt asks the model to draw text in the target language: it uses ``{target_lang}``
+        like the translation prompt profiles (manga_env's Translate SFX profiles). Such an edit works on the
+        whole crop: crops without a detected text box are sent too and the model gets the whole crop as its
+        edit area (sound effects and background text are mostly outside the detected boxes). Its output is
+        kept in the text mask and where it redrew text (``_custom_image_edit_redrawn_text``), the source art
+        elsewhere. The manga pipeline leaves the free text (outside bubbles) out of the mask, so the
+        leftover-text check still judges the bubbles / captions the model must empty."""
+        return custom_image_edit_prompt_translates(*self._custom_image_edit_prompt_templates())
+
+    def _custom_image_edit_redrawn_text(self, crop_bgr, out_bgr):
+        """Mask (uint8, 255) of where a translate prompt's output redrew text (image_edit_check
+        ``redrawn_text_mask``), or None when it cannot be measured (the whole output is then limited
+        to the text mask like the default prompt)."""
+        try:
+            from image_edit_check import redrawn_text_mask
+            redrawn, stats = redrawn_text_mask(crop_bgr, out_bgr)
+        except Exception as exc:
+            logger.warning(f"Custom image edit redrawn-text mask failed: {exc}")
+            return None
+        if redrawn is not None:
+            self._log(
+                f"🖼️ Custom image edit translate prompt: keeping {len(stats)} redrawn text area(s) "
+                f"({100.0 * np.count_nonzero(redrawn) / max(1, redrawn.size):.1f}% of the crop) and the text mask; "
+                "source art elsewhere",
+                "info",
+            )
+        return redrawn
+
+    @staticmethod
+    def _custom_image_edit_target_language(config):
+        """The language ``{target_lang}`` becomes: the output language the text translation uses (the
+        translation prompt profiles fill it from OUTPUT_LANGUAGE), then the config's."""
+        return (
+            os.environ.get('OUTPUT_LANGUAGE')
+            or config.get('output_language')
+            or os.environ.get('GLOSSARY_TARGET_LANGUAGE')
+            or os.environ.get('TARGET_LANGUAGE')
+            or os.environ.get('TARGET_LANG')
+            or config.get('glossary_target_language')
+            or 'English'
+        )
+
     def _custom_image_edit_inpaint_chunked(self, image, mask, iterations=None):
         """Send one image-edit request per masked crop and assemble the page."""
+        self.last_image_edit_unremoved_mask = None
         if self._custom_image_edit_force_stopped():
             return None
+        translate_text = self._custom_image_edit_translates_text()
 
         def log_crop_progress(message, level="info"):
             # The image-edit request trace is printed to the console; keep crop
@@ -2781,13 +2833,13 @@ class LocalInpainter:
         if len(mask.shape) == 3:
             mask = cv2.cvtColor(mask, cv2.COLOR_BGR2GRAY)
         if image.shape[0] <= chunk_height:
-            request_count = int(np.any(mask))
+            request_count = int(translate_text or np.any(mask))
             request_label = f"{request_count} crop request{'s' if request_count != 1 else ''}"
             log_crop_progress(f"Custom image edit: {request_label} for {image.shape[0]}px page")
             ranges = [(0, image.shape[0])]
         else:
             ranges = self._custom_image_edit_chunk_ranges(mask, chunk_height, overlap)
-            request_count = sum(bool(np.any(mask[start:end])) for start, end in ranges)
+            request_count = sum(bool(translate_text or np.any(mask[start:end])) for start, end in ranges)
             request_label = f"{request_count} crop request{'s' if request_count != 1 else ''}"
             log_crop_progress(
                 f"Custom image edit: {request_label} for {image.shape[0]}px page "
@@ -2800,6 +2852,12 @@ class LocalInpainter:
                 )
         if not request_count:
             return image.copy()
+        if translate_text:
+            log_crop_progress(
+                "Custom image edit prompt translates text ({target_lang}): every crop is sent; the model's output "
+                "is kept in the text mask and where it redrew text (sound effects / background text outside the "
+                "detected boxes), the source art elsewhere"
+            )
 
         enabled = self._bool_config_value(self.config.get('manga_batch_image_requests_enabled', True), True)
         raw_workers = (
@@ -2821,7 +2879,7 @@ class LocalInpainter:
         self._sync_inpainter_key_pool_from_config()
         jobs = []
         for range_index, (start, end) in enumerate(ranges):
-            if np.any(mask[start:end]):
+            if translate_text or np.any(mask[start:end]):
                 jobs.append((range_index, len(jobs) + 1, start, end))
 
         def edit_crop(job):
@@ -2829,10 +2887,20 @@ class LocalInpainter:
             if self._custom_image_edit_force_stopped():
                 return None
             log_crop_progress(f"Custom image edit request {request_index}/{request_count}: rows {start}-{end}")
-            edited = self._custom_image_edit_inpaint(
-                image[start:end], mask[start:end], iterations=iterations, _pool_prepared=True
-            )
+            try:
+                edited = self._custom_image_edit_inpaint(
+                    image[start:end], mask[start:end], iterations=iterations, _pool_prepared=True
+                )
+            except Exception:
+                if not optional_crop(start, end):
+                    raise
+                edited = None
             return None if self._custom_image_edit_force_stopped() else edited
+
+        def optional_crop(start, end):
+            # A translate prompt also sends the crops without a detected text box: there is no text to
+            # remove in them, so a failed one (a blocked request) keeps the source art, not failing the page.
+            return translate_text and not np.any(mask[start:end])
 
         edited_crops = {}
         if workers == 1:
@@ -2848,6 +2916,11 @@ class LocalInpainter:
                 if self._custom_image_edit_force_stopped():
                     return None
                 if edited is None or edited.shape != image[start:end].shape:
+                    if optional_crop(start, end):
+                        log_crop_progress(
+                            f"Custom image edit crop {request_index}/{request_count} failed; it has no detected "
+                            "text, so its source art is kept", "warning")
+                        continue
                     log_crop_progress(f"Custom image edit crop {request_index}/{request_count} failed", "error")
                     return None
                 edited_crops[range_index] = edited
@@ -2869,7 +2942,11 @@ class LocalInpainter:
                 continue
             edited = edited_crops[range_index]
             overlap_end = min(previous_end, end)
-            if overlap_end > start:
+            if overlap_end > start and translate_text:
+                # A translate prompt keeps each crop's redrawn text, and two redraws of the same rows differ:
+                # a cross-fade would show the text twice. Cut in the middle of the overlap (a text-free gap).
+                overlap_end = start + (overlap_end - start) // 2
+            elif overlap_end > start:
                 count = overlap_end - start
                 weight = (np.arange(1, count + 1, dtype=np.float32) / (count + 1))[:, None, None]
                 blended = (result[start:overlap_end].astype(np.float32) * (1 - weight)
@@ -2877,7 +2954,103 @@ class LocalInpainter:
                 result[start:overlap_end] = np.clip(blended, 0, 255).astype(np.uint8)
             result[overlap_end:end] = edited[overlap_end - start:]
             previous_end = end
+        if self._custom_image_edit_force_stopped():
+            return None
+        # A translate prompt too: its mask holds only the bubbles / captions (the free text it redraws is
+        # left out by the manga pipeline), which it must empty like the default prompt.
+        result = self._custom_image_edit_check_text_removed(image, result, mask, log_crop_progress)
         return None if self._custom_image_edit_force_stopped() else result
+
+    def _register_custom_image_edit_output(self, crop_bgr, out_bgr, crop_mask):
+        """Return the image-edit output aligned to ``crop_bgr`` outside the text mask."""
+        try:
+            from image_edit_check import register_to_source
+            aligned, info = register_to_source(crop_bgr, out_bgr, crop_mask)
+        except Exception as exc:
+            logger.warning(f"Custom image edit alignment skipped: {exc}")
+            return out_bgr
+        if info.get('applied'):
+            self._log(
+                f"📐 Custom image edit output aligned to the source: shift "
+                f"({info['dx']:+.1f}, {info['dy']:+.1f}) px, scale "
+                f"{info['scale_x']:.3f}x{info['scale_y']:.3f} "
+                f"(difference outside text {info['error_before']:.1f} -> {info['error_after']:.1f})",
+                "info",
+            )
+        return aligned
+
+    def _without_unchecked_regions(self, mask):
+        """``mask`` without the mask components that touch ``_image_edit_unchecked_mask``.
+
+        The editor sets that mask to the boxes the user drew that OCR read no text in (a sound effect or
+        sign the detector missed): there is no recognized text to look for there, and such a box usually
+        holds drawn art (a poster's picture, a character) that the leftover-text check would count as ink
+        the edit left, putting the source art back over a good edit. Whole components are dropped, so a
+        detected box merged with the user's box, and the mask margin around it, are not judged either.
+        """
+        skip = getattr(self, '_image_edit_unchecked_mask', None)
+        if skip is None or mask is None:
+            return mask
+        try:
+            gray = cv2.cvtColor(mask, cv2.COLOR_BGR2GRAY) if mask.ndim == 3 else mask
+            skip = cv2.cvtColor(skip, cv2.COLOR_BGR2GRAY) if skip.ndim == 3 else skip
+            if skip.shape[:2] != gray.shape[:2] or not np.any(skip):
+                return mask
+            binary = (gray > 0).astype(np.uint8)
+            _count, labels = cv2.connectedComponents(binary, connectivity=8)
+            touched = np.unique(labels[(skip > 0) & (binary > 0)])
+            touched = touched[touched > 0]
+            if not touched.size:
+                return mask
+            kept = gray.copy()
+            kept[np.isin(labels, touched)] = 0
+            return kept
+        except Exception as exc:
+            logger.warning(f"Custom image edit unchecked regions ignored: {exc}")
+            return mask
+
+    def _custom_image_edit_check_text_removed(self, image, result, mask, log=None):
+        """Undo the edit where the text inside the mask is still there.
+
+        For each text component whose source lettering is still drawn in ``result``, the
+        area the edit changed around it gets the source art back, and
+        ``last_image_edit_unremoved_mask`` marks it so the caller does not letter a
+        translation over it. No local inpainter (LaMa / AOT / ...) cleans it instead: the
+        owner wants the image edit's quality everywhere, so a text the image edit missed stays
+        as drawn. Under a translate prompt (``{target_lang}``) the check looks for the source's
+        own letters, not for ink: a sign or card the model redrew translated has new ink where
+        the old letters were and is kept (``unremoved_text_mask(same_lettering=True)``).
+        """
+        log = log or self._log
+        self.last_image_edit_unremoved_mask = None
+        mask = self._without_unchecked_regions(mask)
+        try:
+            from image_edit_check import unremoved_text_mask, edit_footprint
+            failed, stats = unremoved_text_mask(
+                image, result, mask, same_lettering=self._custom_image_edit_translates_text())
+        except Exception as exc:
+            logger.warning(f"Custom image edit text check skipped: {exc}")
+            return result
+        failed_stats = [entry for entry in stats if entry.get('failed')]
+        if not failed_stats:
+            return result
+        for entry in failed_stats:
+            x, y, w, h = entry['bbox']
+            log(
+                f"Custom image edit left the text in place at x={x}, y={y}, {w}x{h} "
+                f"({entry['kept']:.0%} of its ink still drawn)",
+                "warning",
+            )
+        footprint, redo = edit_footprint(image, result, failed, mask)
+        patched = result.copy()
+        patched[footprint] = image[footprint]
+        self.last_image_edit_unremoved_mask = redo
+        log(
+            f"Kept the original art for {len(failed_stats)} region(s) the image edit missed "
+            "(no local inpainter fallback with the image edit); they will not be lettered",
+            "warning",
+        )
+        return patched
 
     def _custom_image_edit_inpaint(self, image, mask, iterations=None, _pool_prepared=False):
         """Inpaint through an OpenAI-compatible /images/edits endpoint."""
@@ -2890,7 +3063,8 @@ class LocalInpainter:
             else:
                 mask_gray = mask.copy()
             _, mask_gray = cv2.threshold(mask_gray, 0, 255, cv2.THRESH_BINARY)
-            if np.count_nonzero(mask_gray) == 0:
+            translate_text = self._custom_image_edit_translates_text()
+            if np.count_nonzero(mask_gray) == 0 and not translate_text:
                 return image.copy()
             if self._custom_image_edit_force_stopped():
                 return None
@@ -2995,37 +3169,15 @@ class LocalInpainter:
             crop_bgr = image[top:bottom, left:right].copy()
             crop_mask = mask_gray[top:bottom, left:right].copy()
             proc_bgr = crop_bgr
-            proc_mask = crop_mask
+            # A translate prompt edits the whole crop (sound effects / background text lie outside the boxes).
+            proc_mask = np.full_like(crop_mask, 255) if translate_text else crop_mask
 
-            system_prompt_template = (
-                getattr(self, '_custom_image_edit_request_system_prompt', None)
-                or self.config.get('custom_image_edit_system_prompt')
-                or self.config.get('custom_image_edit_prompt')
-                or os.environ.get('QWEN_IMAGE_EDIT_INPAINT_PROMPT')
-                or (
-                    "Remove the written text from this image. Redraw only the areas it covered to match their immediate surroundings. "
-                    "Keep speech-bubble outlines, text-box borders, panel frames, other artwork, and image dimensions unchanged. "
-                    "Do not add text. Return only the edited image."
-                )
-            )
-            user_prompt_template = self.config.get('custom_image_edit_user_prompt', '')
-            target_lang = (
-                os.environ.get('GLOSSARY_TARGET_LANGUAGE')
-                or os.environ.get('OUTPUT_LANGUAGE')
-                or os.environ.get('TARGET_LANGUAGE')
-                or os.environ.get('TARGET_LANG')
-                or self.config.get('output_language')
-                or self.config.get('glossary_target_language')
-                or 'English'
-            )
-            try:
-                system_prompt = system_prompt_template.format(target_lang=target_lang)
-            except Exception:
-                system_prompt = str(system_prompt_template).replace('{target_lang}', str(target_lang))
-            try:
-                user_prompt = str(user_prompt_template or '').format(target_lang=target_lang).strip()
-            except Exception:
-                user_prompt = str(user_prompt_template or '').replace('{target_lang}', str(target_lang)).strip()
+            system_prompt_template, user_prompt_template = self._custom_image_edit_prompt_templates()
+            # {target_lang} is filled the way the translation prompt profiles fill it (TransateKRtoEN
+            # build_system_prompt: the output language, plain text replacement).
+            target_lang = str(self._custom_image_edit_target_language(self.config))
+            system_prompt = str(system_prompt_template).replace('{target_lang}', target_lang)
+            user_prompt = str(user_prompt_template or '').replace('{target_lang}', target_lang).strip()
             prompt = system_prompt
             if user_prompt:
                 prompt = f"{system_prompt}\n\nUser prompt:\n{user_prompt}"
@@ -3512,6 +3664,11 @@ class LocalInpainter:
                     )
                 out_bgr = cv2.resize(out_bgr, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
 
+            # Image-edit models may move or rescale the content inside the returned
+            # image. Align it to the source crop on the pixels outside the text before
+            # any of it is pasted, or bubble outlines break where the patch meets the art.
+            out_bgr = self._register_custom_image_edit_output(crop_bgr, out_bgr, crop_mask)
+
             # Endpoint-backed image edit models can optionally own the whole
             # returned page. The edit-output-area percentage controls how much
             # of the AI result is trusted:
@@ -3541,6 +3698,12 @@ class LocalInpainter:
                     except (ValueError, TypeError):
                         _raw_area_pct = 10
             edit_area_pct = max(0, min(100, _raw_area_pct))
+            redrawn = None
+            if translate_text and edit_area_pct < 100:
+                # The translated sound effects / background text lie outside the text mask, but the model's
+                # copy of the rest is resampled, softened and partly moved: take the edit only in the text
+                # mask and where it redrew text, keep the source art everywhere else.
+                redrawn = self._custom_image_edit_redrawn_text(crop_bgr, out_bgr)
 
             if (
                 edit_area_pct >= 100
@@ -3572,6 +3735,8 @@ class LocalInpainter:
                     f"(dilation={dilation_px}px, kernel={kernel_size}x{kernel_size})",
                     "info"
                 )
+            if redrawn is not None:
+                mask_for_blend = cv2.bitwise_or(mask_for_blend, redrawn)
 
             mask_float = mask_for_blend.astype(np.float32) / 255.0
             mask_float = cv2.GaussianBlur(mask_float, (21, 21), 5)
@@ -3673,9 +3838,8 @@ class LocalInpainter:
             self.use_onnx_cpp = False
             self.is_jit_model = False
             self._qwen_image_edit_model_ref = model_ref
-            self.config['qwen_image_edit_model_path'] = model_ref
-            self.config['manga_qwen_image_edit_model_path'] = model_ref
-            self._save_config()
+            self._save_config({'qwen_image_edit_model_path': model_ref,
+                               'manga_qwen_image_edit_model_path': model_ref})
             logger.info("Qwen-Image-Edit pipeline loaded successfully")
             return True
         except Exception as e:
@@ -4080,9 +4244,8 @@ class LocalInpainter:
                             self.current_method = method
                         # Save with BOTH key formats for compatibility (non-critical - do last)
                         try:
-                            self.config[f'{method}_model_path'] = model_path
-                            self.config[f'manga_{method}_model_path'] = model_path
-                            self._save_config()
+                            self._save_config({f'{method}_model_path': model_path,
+                                               f'manga_{method}_model_path': model_path})
                         except Exception as cfg_err:
                             logger.debug(f"Config save after ONNX load failed (non-critical): {cfg_err}")
                         logger.info(f"✅ {method.upper()} ONNX loaded with method: {self.current_method}")
@@ -4187,9 +4350,8 @@ class LocalInpainter:
                             logger.warning(f"INT8 quantization skipped: {_qe}")
                     
                     # Save with BOTH key formats for compatibility
-                    self.config[f'{method}_model_path'] = model_path
-                    self.config[f'manga_{method}_model_path'] = model_path
-                    self._save_config()
+                    self._save_config({f'{method}_model_path': model_path,
+                                       f'manga_{method}_model_path': model_path})
                     
                     # ONNX CONVERSION (optionally in background)
                     if AUTO_CONVERT_TO_ONNX and self.model_loaded:
@@ -4376,8 +4538,7 @@ class LocalInpainter:
             self.model_loaded = True
             self.current_method = method
             
-            self.config[f'{method}_model_path'] = model_path
-            self._save_config()
+            self._save_config({f'{method}_model_path': model_path})
             
             logger.info(f"✅ {method.upper()} loaded!")
             
@@ -5457,8 +5618,7 @@ class LocalInpainter:
         
         if self.bubble_detector.load_model(model_path):
             self.bubble_model_loaded = True
-            self.config['bubble_model_path'] = model_path
-            self._save_config()
+            self._save_config({'bubble_model_path': model_path})
             logger.info("✅ Bubble detection model loaded")
             return True
         

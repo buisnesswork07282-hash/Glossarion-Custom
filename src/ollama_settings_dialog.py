@@ -232,8 +232,12 @@ def _size_gib(value: int) -> str:
     return f"{value / (1024 ** 3):.1f} GiB"
 
 
-def _hardware_status() -> dict[str, str]:
-    """Best-effort local hardware snapshot; called only from a background job."""
+def _hardware_status() -> dict:
+    """Best-effort local hardware snapshot; called only from a background job.
+
+    The ``ram`` / ``vram`` / ``gpu`` / ``cpu`` texts are what the dialog shows; ``ram_total_bytes`` and
+    ``vram_total_bytes`` (the largest NVIDIA GPU) are the measured numbers when known (the Hugging Face
+    search's fit hint, ``hf_search_core.fit_hint``)."""
     result = {"ram": "Unavailable", "gpu": "Unavailable", "vram": "Unavailable", "cpu": "Unavailable"}
     system = platform.system()
     cpu_name = platform.processor().strip()
@@ -283,6 +287,7 @@ def _hardware_status() -> dict[str, str]:
         import psutil
         memory = psutil.virtual_memory()
         result["ram"] = f"{_size_gib(memory.total)} total · {_size_gib(memory.available)} available"
+        result["ram_total_bytes"] = int(memory.total)
     except (ImportError, AttributeError, OSError):
         if system == "Windows":
             class MemoryStatus(ctypes.Structure):
@@ -297,11 +302,13 @@ def _hardware_status() -> dict[str, str]:
             memory.dwLength = ctypes.sizeof(memory)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
                 result["ram"] = f"{_size_gib(memory.ullTotalPhys)} total · {_size_gib(memory.ullAvailPhys)} available"
+                result["ram_total_bytes"] = int(memory.ullTotalPhys)
         elif system == "Linux":
             try:
                 with open("/proc/meminfo", encoding="utf-8") as stream:
                     fields = {key.rstrip(":"): int(value.split()[0]) * 1024 for key, value in (line.split(":", 1) for line in stream if ":" in line)}
                 result["ram"] = f"{_size_gib(fields['MemTotal'])} total · {_size_gib(fields['MemAvailable'])} available"
+                result["ram_total_bytes"] = int(fields["MemTotal"])
             except (OSError, KeyError, ValueError):
                 pass
         elif system == "Darwin":
@@ -312,6 +319,7 @@ def _hardware_status() -> dict[str, str]:
                 )
                 if process.returncode == 0:
                     result["ram"] = f"{_size_gib(int(process.stdout.strip()))} total"
+                    result["ram_total_bytes"] = int(process.stdout.strip())
             except (OSError, subprocess.SubprocessError, ValueError):
                 pass
 
@@ -330,6 +338,7 @@ def _hardware_status() -> dict[str, str]:
                     f"{float(row[1]) / 1024:.1f} GiB total · {float(row[2]) / 1024:.1f} GiB free"
                     for row in devices if len(row) >= 3
                 )
+                result["vram_total_bytes"] = int(max(float(row[1]) for row in devices if len(row) >= 3) * 1024 ** 2)
                 return result
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
@@ -451,10 +460,17 @@ class _OllamaJob(QRunnable):
 
     def run(self):
         try:
-            result = self.function(self.signals.progress.emit)
-            self.signals.finished.emit((id(self), self.operation, result, None))
+            outcome = (id(self), self.operation, self.function(self.signals.progress.emit), None)
         except Exception as exc:
-            self.signals.finished.emit((id(self), self.operation, None, str(exc)))
+            outcome = (id(self), self.operation, None, str(exc))
+        try:
+            self.signals.finished.emit(outcome)
+        except RuntimeError:
+            # Qt deleted the signal source (the app quit while this job was still
+            # running on the pool), so nobody is left to receive the outcome.
+            from shiboken6 import isValid
+            if isValid(self.signals):
+                raise
 
 
 class OllamaRouteButtonController(QObject):
@@ -523,8 +539,10 @@ class OllamaRouteButtonController(QObject):
     def _begin_install(self):
         self._stop_event.clear()
         self.button.setText("Installing Ollama…")
+        from PySide6.QtWidgets import QApplication
+        # non-modal, so it must belong to an open modal window (the welcome dialog) or that window blocks it
         progress_dialog = QProgressDialog(
-            "Installing Ollama…", "Cancel", 0, 0, self.dialog_parent,
+            "Installing Ollama…", "Cancel", 0, 0, QApplication.activeModalWidget() or self.dialog_parent,
         )
         progress_dialog.setWindowTitle("Download Ollama")
         progress_dialog.setWindowModality(Qt.NonModal)
@@ -769,6 +787,8 @@ class OllamaSettingsDialog(QDialog):
             tab = QWidget()
             form = QFormLayout(tab)
             form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+            if group_name == "Sampling":
+                self._add_script_ban_rows(form)
             for key, label, kind in rows:
                 field = _OptionEditor(key, kind, options.get(key))
                 field.setObjectName(f"ollama_option_{key}")
@@ -1078,8 +1098,67 @@ class OllamaSettingsDialog(QDialog):
                 pass
         self.refresh_status()
 
+    def _add_script_ban_rows(self, form):
+        """The two script-ban switches of Other Settings › Anti-Duplicate Parameters › Logit Bias: the same
+        settings, so each dialog shows what the other saved (``_save_script_ban_toggles``)."""
+        gui = self.translator_gui
+        self.block_other_scripts_checkbox = _styled_checkbox(
+            "Block other scripts in translations (adaptive, all models)"
+        )
+        self.block_other_scripts_checkbox.setChecked(bool(
+            getattr(gui, "block_other_scripts_var", gui.config.get("block_other_scripts", False))
+        ))
+        self.block_other_scripts_checkbox.setToolTip(
+            "Bans every token of the scripts the target language does not use while the model generates, like the\n"
+            "on-device engine on mobile: the request runs on the llama-server that comes with Ollama, on the same\n"
+            "model file, because Ollama's own API has no logit bias. It works without Enable Anti-Duplicate\n"
+            "Parameters. The same setting as in Other Settings."
+        )
+        form.addRow(self.block_other_scripts_checkbox)
+        self.script_ban_allow_kaomoji_checkbox = _styled_checkbox(
+            "Allow emoticons and symbols from other scripts (kaomoji)"
+        )
+        self.script_ban_allow_kaomoji_checkbox.setChecked(bool(
+            getattr(gui, "script_ban_allow_kaomoji_var", gui.config.get("script_ban_allow_kaomoji", False))
+        ))
+        self.script_ban_allow_kaomoji_checkbox.setToolTip(
+            "Lets kaomoji through the script ban; the same setting as in Other Settings."
+        )
+        form.addRow(self.script_ban_allow_kaomoji_checkbox)
+        self.script_ban_whitelist_source_checkbox = _styled_checkbox("Whitelist source text")
+        self.script_ban_whitelist_source_checkbox.setChecked(bool(
+            getattr(gui, "script_ban_whitelist_source_var", gui.config.get("script_ban_whitelist_source", False))
+        ))
+        self.script_ban_whitelist_source_checkbox.setToolTip(
+            "Every blocked request may also use the characters of its own source text, which also lets a model\n"
+            "copy the source. Extract Glossary, the single-pass auto glossary and refinement always do.\n"
+            "The same setting as in Other Settings."
+        )
+        form.addRow(self.script_ban_whitelist_source_checkbox)
+
+    def _save_script_ban_toggles(self):
+        """Save the two switches where the run (its environment), the config and Other Settings read them; an
+        open Other Settings page's checkboxes follow."""
+        gui = self.translator_gui
+        pairs = (
+            ("block_other_scripts", "BLOCK_OTHER_SCRIPTS", self.block_other_scripts_checkbox),
+            ("script_ban_allow_kaomoji", "SCRIPT_BAN_ALLOW_KAOMOJI", self.script_ban_allow_kaomoji_checkbox),
+            ("script_ban_whitelist_source", "SCRIPT_BAN_WHITELIST_SOURCE", self.script_ban_whitelist_source_checkbox),
+        )
+        for key, env_name, checkbox in pairs:
+            checked = checkbox.isChecked()
+            gui.config[key] = checked
+            setattr(gui, f"{key}_var", checked)
+            os.environ[env_name] = "1" if checked else "0"
+            other = getattr(gui, f"{key}_checkbox", None)
+            if other is not None:
+                try:
+                    other.setChecked(checked)
+                except RuntimeError:  # its page was closed
+                    pass
+
     def _collect_model_settings(self):
-        extra_options = _json_object(self.extra_options_edit.toPlainText(), "Additional options")
+        extra_options =_json_object(self.extra_options_edit.toPlainText(), "Additional options")
         duplicates = COMMON_OPTION_KEYS.intersection(extra_options)
         if duplicates:
             raise ValueError("Additional options duplicate a named field: " + ", ".join(sorted(duplicates)))
@@ -1145,6 +1224,7 @@ class OllamaSettingsDialog(QDialog):
             settings["models"][self.model_name] = model_settings
         self.translator_gui.config["ollama_settings"] = settings
         os.environ["OLLAMA_SETTINGS_JSON"] = ollama_settings_json(self.translator_gui.config)
+        self._save_script_ban_toggles()
         save = getattr(self.translator_gui, "save_config", None)
         if callable(save):
             saved = save(show_message=False)
@@ -1162,6 +1242,28 @@ def open_ollama_settings(translator_gui, routed_model: str, parent=None):
     """Open the shared dialog for either the translator or key manager."""
     if not is_ollamapull_route(routed_model):
         return None
-    dialog = OllamaSettingsDialog(translator_gui, routed_model, parent)
-    return dialog.exec_()
+    # a normal window, like the Progress Manager: it never blocks the other windows, and a second click brings the
+    # open one to the front; opened from a modal window (the welcome dialog), that window owns it
+    from PySide6.QtWidgets import QApplication
+    existing = getattr(translator_gui, "_ollama_settings_dialog", None)
+    if existing is not None:
+        try:
+            if existing.isVisible() and existing.model_name == ollamapull_model_name(routed_model):
+                existing.setWindowState((existing.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+                existing.raise_()
+                existing.activateWindow()
+                return existing
+        except RuntimeError:  # closed and deleted
+            pass
+    dialog = OllamaSettingsDialog(translator_gui, routed_model, QApplication.activeModalWidget() or parent)
+    dialog.setWindowModality(Qt.NonModal)
+    dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+    try:
+        translator_gui._ollama_settings_dialog = dialog
+    except Exception:
+        pass
+    dialog.show()
+    dialog.raise_()
+    dialog.activateWindow()
+    return dialog
 

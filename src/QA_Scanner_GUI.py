@@ -342,7 +342,7 @@ class QAScannerMixin:
             with open(os.path.join(folder, output_file), "r", encoding="utf-8", errors="ignore") as f:
                 markup = f.read()
         except OSError as e:
-            self._glossary_name_message(parent, "Preview", str(e), QMessageBox.Warning)
+            self._glossary_name_message(parent, "Preview", f"Could not open the preview: {e}", QMessageBox.Warning)
             return
         if output_file in name_check.TITLE_FILES:
             translated, source = name_check.finding_snippets(_html.escape(markup), finding), []
@@ -353,7 +353,7 @@ class QAScannerMixin:
 
         def lines(snippets, color):
             if not snippets:
-                return "<p style='color:#888'>None found.</p>"
+                return "<p style='color:#888'>No matching text found.</p>"  # Flet and the Rust app say the same
             return "".join(
                 f"<p style='margin:4px 0 8px 0'>{_html.escape(before)}"
                 f"<span style='color:{color}; font-weight:bold'>{_html.escape(found)}</span>"
@@ -362,11 +362,11 @@ class QAScannerMixin:
         origin = finding.origin or "Book glossary"
         body = (f"<p><b>{_html.escape(' / '.join(finding.variants))}</b> → "
                 f"<b style='color:#5a9fd4'>{_html.escape(finding.expected)}</b> "
-                f"<span style='color:#888'>({_html.escape(finding.raw)}, {_html.escape(finding.entry_type)}, "
-                f"{_html.escape(origin)})</span></p>"
-                f"<h4>In the translation ({len(translated)})</h4>{lines(translated, '#f0ad4e')}")
+                f"<span style='color:#888'>{_html.escape(finding.raw)} · {_html.escape(finding.entry_type)} · "
+                f"{_html.escape(origin)}</span></p>"
+                f"<h4>In the translation</h4>{lines(translated, '#f0ad4e')}")
         if output_file not in name_check.TITLE_FILES:
-            body += f"<h4>In the source chapter ({len(source)})</h4>{lines(source, '#5a9fd4')}"
+            body += f"<h4>In the raw source chapter</h4>{lines(source, '#5a9fd4')}"
         dialog = QDialog(parent)
         dialog.setWindowTitle(f"Preview — {output_file}")
         dialog.resize(760, 520)
@@ -401,10 +401,11 @@ class QAScannerMixin:
         folder = _normalize_qa_dialog_path(QFileDialog.getExistingDirectory(parent, caption, start))
         return [folder] if folder else []
 
-    def _glossary_name_review_with_progress(self, parent, title, folders, use_ner):
+    def _glossary_name_review_with_progress(self, parent, title, folders):
         """``review_folder`` for each folder on a worker thread behind a progress dialog (the NER model
         download, then the chapters, several at once with NER: QA scanner › Maximum parallel workers),
-        so the window keeps responding. Returns the ``FolderReview`` list; None when cancelled."""
+        so the window keeps responding. Returns the ``FolderReview`` list; after a Stop, the folders it
+        did not finish are ``stopped``."""
         import glossary_name_check as name_check
         scope = self._glossary_name_check_scope()
         # only the glossaries a translation request uses: the book's, then Add Additional Glossary's
@@ -432,14 +433,15 @@ class QAScannerMixin:
                 state.update(text=f"{where['text']}Checking chapter {done + 1} of {total}...", value=done,
                              maximum=total)
 
-            ner = name_check.resolve_ner(use_ner, logs.append, progress=on_download, cancel=cancelled, retry=True)
+            ner = name_check.resolve_ner(logs.append, progress=on_download, cancel=cancelled, retry=True)
             workers = name_check.chapter_workers(ner, chosen=name_check.workers_from_config(
                 {"glossary_name_check_workers": getattr(self, 'glossary_name_check_workers_var',
                                                         self.config.get('glossary_name_check_workers', 0))}))
             reviews = []
             for index, folder in enumerate(folders):
                 if cancelled():
-                    break
+                    reviews.append(name_check.FolderReview(folder=folder, stopped=True))
+                    continue
                 if len(folders) > 1:
                     where["text"] = f"{os.path.basename(folder)} ({index + 1} of {len(folders)})\n"
                 state.update(text=f"{where['text']}Checking glossary names...", value=0, maximum=0)
@@ -456,7 +458,7 @@ class QAScannerMixin:
 
         from qt_widget_helpers import run_with_progress
         return run_with_progress(parent, title, work, text="Checking glossary names...", on_tick=flush_logs,
-                                 thread_name="GlossaryNameReview")
+                                 thread_name="GlossaryNameReview", partial=True)
 
     def _glossary_name_check_scope(self):
         """Emergency Glossary Compliance's entry types and the name check's minimum length (live values)."""
@@ -475,30 +477,30 @@ class QAScannerMixin:
         the output folder of every selected input file and fix the checked ones."""
         import glossary_name_check as name_check
         parent = parent or self
-        title = "Check Glossary Names"
+        title = name_check.DIALOG_TITLE
         folders = self._glossary_name_fix_folders(parent)
         if not folders:
             return
-        use_ner = bool(getattr(self, 'glossary_name_check_use_ner_var',
-                               self.config.get('glossary_name_check_use_ner', True)))
-        if use_ner:
-            import ner_names
-            if ner_names.runtime_available() and not ner_names.model_installed():
-                answer = self._glossary_name_message(
-                    parent, title,
-                    "The glossary name check finds names with an English named-entity model (NER, 104 MB).\n"
-                    "Download it now? No uses the capitalization heuristic this time.",
-                    QMessageBox.Question, QMessageBox.Yes | QMessageBox.No)
-                use_ner = answer == QMessageBox.Yes
+        # NER only (owner 2026-12-21): without it nothing is checked, so it is installed first
+        if name_check.ner_status() != name_check.NER_READY:
+            from other_settings import offer_glossary_name_ner_install
+            offer_glossary_name_ner_install(self, parent)
+            state = name_check.ner_status()
+            if state != name_check.NER_READY:
+                self._glossary_name_message(parent, title, name_check.NO_NER.format(
+                    status=name_check.NER_STATUS_TEXTS[state]))
+                return
         try:
-            reviews = self._glossary_name_review_with_progress(parent, title, folders, use_ner)
+            reviews = self._glossary_name_review_with_progress(parent, title, folders)
         except Exception as e:
             self._glossary_name_message(parent, title, f"The glossary name check failed:\n{e}", QMessageBox.Warning)
             return
         if reviews is None:
             return
         if not any(r.chapters for r in reviews):
-            lines = [r.problem or name_check.ALL_MATCH for r in reviews]
+            if any(r.stopped for r in reviews):
+                return  # stopped with nothing to review yet
+            lines = [r.nothing_text for r in reviews]
             if len(reviews) > 1:
                 lines = [f"{os.path.basename(r.folder)}: {line}" for r, line in zip(reviews, lines)]
             self._glossary_name_message(parent, title, "\n\n".join(lines))
@@ -531,8 +533,12 @@ class QAScannerMixin:
                         "Each changed file is backed up to <i>glossary_name_check_backup</i> first.")
                 label = f"{os.path.basename(folder_review.folder)} — {total} name(s)"
             else:
-                text = _html.escape(folder_review.problem or name_check.ALL_MATCH)
-                label = f"{os.path.basename(folder_review.folder)} — {'not checked' if folder_review.problem else 'all match'}"
+                text = _html.escape(folder_review.nothing_text)
+                label = (f"{os.path.basename(folder_review.folder)} — "
+                         f"{'not checked' if folder_review.problem else 'nothing found' if folder_review.stopped else 'all match'}")
+            if folder_review.stopped:
+                text = f"<b style='color:#f0ad4e'>{_html.escape(name_check.STOPPED_EARLY)}</b><br>{text}"
+                label += ", stopped early"
             intro = QLabel(text)
             intro.setTextFormat(Qt.RichText)
             intro.setWordWrap(True)
@@ -575,12 +581,12 @@ class QAScannerMixin:
         uncheck_all = QPushButton("Uncheck all")
         apply_btn = QPushButton("Apply checked")
         apply_btn.setStyleSheet("background-color: #28a745; color: white; padding: 4px 12px;")
-        cancel_btn = QPushButton("Cancel")
+        close_btn = QPushButton("Close")
         for button in (check_all, uncheck_all):
             buttons.addWidget(button)
         buttons.addStretch()
         buttons.addWidget(apply_btn)
-        buttons.addWidget(cancel_btn)
+        buttons.addWidget(close_btn)
         layout.addLayout(buttons)
 
         def _set_shown(state):
@@ -592,7 +598,7 @@ class QAScannerMixin:
 
         check_all.clicked.connect(lambda: _set_shown(Qt.Checked))
         uncheck_all.clicked.connect(lambda: _set_shown(Qt.Unchecked))
-        cancel_btn.clicked.connect(review.reject)
+        close_btn.clicked.connect(review.reject)
 
         def _apply():
             plans = {}
@@ -672,6 +678,7 @@ class QAScannerMixin:
                     'sdlxliff_tag_surplus_tolerance': 0.05,
                     'sdlxliff_min_source_paragraph_tags': 20,
                     'check_invalid_nesting': False,
+                    'check_missing_tag_bracket': True,
                     'cache_enabled': True,
                     'cache_auto_size': False,
                     'cache_show_stats': False,
@@ -693,9 +700,12 @@ class QAScannerMixin:
         primary_epub_path = None
         # First check if current selection contains a supported source file.
         current_epub_files = []
-        if hasattr(self, 'selected_files') and self.selected_files:
+        from instance_runs import user_selection  # every file of a multi-instance run
+
+        selected_files = user_selection(self)
+        if selected_files:
             current_epub_files = [
-                f for f in self.selected_files
+                f for f in selected_files
                 if f.lower().endswith(('.epub', '.txt', '.pdf', '.md', '.html', '.htm', '.xhtml'))
             ]
             epub_count = len([f for f in current_epub_files if f.lower().endswith('.epub')])
@@ -1081,6 +1091,7 @@ class QAScannerMixin:
             mode_data = [
             {
                 "value": "ai-hunter",
+                "image": "Halgakos.ico",
                 "emoji": "🤖",
                 "title": "AI HUNTER",
                 "subtitle": "30% threshold",
@@ -1100,6 +1111,7 @@ class QAScannerMixin:
             },
             {
                 "value": "aggressive",
+                "image": "ui_icons/qa_aggressive.png",
                 "emoji": "🔥",
                 "title": "AGGRESSIVE",
                 "subtitle": "75% threshold",
@@ -1119,6 +1131,7 @@ class QAScannerMixin:
             },
             {
                 "value": "quick-scan",
+                "image": "ui_icons/qa_quick_scan.png",
                 "emoji": "⚡",
                 "title": "QUICK SCAN",
                 "subtitle": "85% threshold, Speed optimized",
@@ -1138,6 +1151,7 @@ class QAScannerMixin:
             },
             {
                 "value": "custom",
+                "image": "ui_icons/qa_custom.png",
                 "emoji": "⚙️",
                 "title": "CUSTOM",
                 "subtitle": "Configurable",
@@ -1207,17 +1221,17 @@ class QAScannerMixin:
                 icon_container_layout.setContentsMargins(0, 0, 0, 0)
                 icon_container_layout.setAlignment(Qt.AlignCenter)
 
-                # Icon/Emoji - use Halgakos.ico for AI Hunter, emoji for others (HiDPI, multi-path, sharp)
-                if mi["value"] == "ai-hunter":
+                # Card image (Halgakos art, HiDPI, multi-path, sharp); the emoji only when the image is missing
+                if mi.get("image"):
                     icon_label = None
                     try:
                         import sys
                         candidates = [
-                            os.path.join(getattr(self, "base_dir", os.getcwd()), "Halgakos.ico"),
-                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "Halgakos.ico"),
-                            os.path.join(os.getcwd(), "Halgakos.ico"),
-                            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Halgakos.ico"),
-                            os.path.join(getattr(sys, "_MEIPASS", os.getcwd()), "Halgakos.ico"),
+                            os.path.join(getattr(self, "base_dir", os.getcwd()), mi["image"]),
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), mi["image"]),
+                            os.path.join(os.getcwd(), mi["image"]),
+                            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), mi["image"]),
+                            os.path.join(getattr(sys, "_MEIPASS", os.getcwd()), mi["image"]),
                         ]
                         ico_path = next((p for p in candidates if os.path.isfile(p)), None)
                         if ico_path:
@@ -1271,7 +1285,6 @@ class QAScannerMixin:
                         emoji_label.setStyleSheet("background-color: transparent; color: white; border: none;")
                         icon_container_layout.addWidget(emoji_label)
                 else:
-                    # Use emoji for other cards
                     emoji_label = QLabel(mi["emoji"])
                     emoji_label.setFont(QFont("Arial", emoji_px))
                     emoji_label.setAlignment(Qt.AlignCenter)
@@ -1908,9 +1921,9 @@ class QAScannerMixin:
                     # Get config file path
                     config_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.json')
 
-                    # Write to file
-                    with open(config_file, 'w', encoding='utf-8') as f:
-                        json.dump(encrypted_config, f, ensure_ascii=False, indent=2)
+                    # Write to file (atomically: a failed write never truncates config.json)
+                    from app_paths import _atomic_json_write
+                    _atomic_json_write(config_file, encrypted_config)
 
                     # Show success message
                     self.append_log("✅ Custom settings saved to config.json")
@@ -1920,6 +1933,8 @@ class QAScannerMixin:
                     original_text = save_config_btn.text()
                     original_style = save_config_btn.styleSheet()
                     save_config_btn.setText("💾 Saved!")
+                    from qt_widget_helpers import saved_beep
+                    saved_beep()  # the Windows sound of a save, like the Multi API Key Manager
                     save_config_btn.setStyleSheet("""
                         QPushButton {
                             background-color: #28a745;
@@ -3746,56 +3761,35 @@ class QAScannerMixin:
             check_glossary_checkbox.setChecked(qa_settings.get('check_glossary_leakage', True))
             detection_layout.addWidget(check_glossary_checkbox)
 
-            # the label says whether NER does the check (owner 2026-10-27: ✓ when its model is installed); it
-            # follows "Use Named Entity Recognition model (NER)" below as that changes (owner 2026-10-28)
+            # the label says the check uses NER and its status sits beside it (owner 2026-12-21: no "Use NER"
+            # toggle, no heuristic); turning it on offers the install when NER is missing
             import glossary_name_check as name_check
-            ner_labels = {
-                "installed": "Check glossary names with NER (Experimental)",
-                "missing": "Check glossary names (Experimental) — NER not installed (downloads on first use)",
-                "unsupported": "Check glossary names (Experimental) — NER not supported in this build",
-                "off": "Check glossary names (Experimental) — NER off",
-            }
-            check_glossary_names_checkbox = self._create_styled_checkbox(ner_labels["installed"])
+            from other_settings import (glossary_entry_types_row, glossary_name_autofix_row,
+                                        glossary_name_inflection_types_row, glossary_name_ner_status_label,
+                                        glossary_name_numbers_row, glossary_name_plural_row, glossary_name_tense_row,
+                                        glossary_name_workers_row, offer_glossary_name_ner_install)
+            check_glossary_names_checkbox = self._create_styled_checkbox(name_check.QA_TOGGLE_LABEL)
             check_glossary_names_checkbox.setChecked(qa_settings.get('check_glossary_names', False))
-            check_glossary_names_checkbox.setToolTip(
-                "Flags chapters where a glossary name from the source chapter was translated with a\n"
-                "different spelling (e.g. 'Walter Argent' for glossary 'Valter Argent').\n"
-                "Names are found with a named-entity recognition model (NER, 104 MB, downloaded on\n"
-                "first use); \"Use Named Entity Recognition model (NER)\" below turns it off for a\n"
-                "capitalization heuristic (builds without ONNX Runtime always use the heuristic).\n"
-                "The settings below are the same as the name check's in Other Settings (a change in\n"
-                "either shows in both). Flagged chapters count as QA failures like other issues.")
+            check_glossary_names_checkbox.setToolTip(name_check.QA_TOGGLE_TOOLTIP)
             check_glossary_names_row = QWidget()
             check_glossary_names_layout = QHBoxLayout(check_glossary_names_row)
             check_glossary_names_layout.setContentsMargins(0, 0, 0, 0)
+            check_glossary_names_layout.setSpacing(10)
             check_glossary_names_layout.addWidget(check_glossary_names_checkbox)
-            ner_installed_icon = QLabel("✓")
-            ner_installed_icon.setStyleSheet("color: #4caf50; font-weight: bold; font-size: 12pt;")
-            ner_installed_icon.setToolTip("The named-entity model (NER) is installed")
-            check_glossary_names_layout.addWidget(ner_installed_icon)
+            check_glossary_names_layout.addWidget(glossary_name_ner_status_label(self))
             check_glossary_names_layout.addStretch()
             detection_layout.addWidget(check_glossary_names_row)
-
-            def _refresh_ner_label(_checked=None):
-                state = name_check.ner_status(bool(getattr(self, 'glossary_name_check_use_ner_var',
-                                                           self.config.get('glossary_name_check_use_ner', True))))
-                check_glossary_names_checkbox.setText(ner_labels[state])
-                ner_installed_icon.setVisible(state == "installed")
-            _refresh_ner_label()
+            check_glossary_names_checkbox.clicked.connect(
+                lambda checked: checked and offer_glossary_name_ner_install(self, dialog))
 
             # Other Settings' name check settings, one setting each (a change in either dialog shows in both):
             # entry types, Auto-fix strength, Chapters checked at once, Names keep their numbers, plural / tense
-            # exclusion (and the types they skip) and Use NER
-            from other_settings import (glossary_entry_types_row, glossary_name_autofix_row,
-                                        glossary_name_inflection_types_row, glossary_name_ner_row,
-                                        glossary_name_numbers_row, glossary_name_plural_row, glossary_name_tense_row,
-                                        glossary_name_workers_row)
+            # exclusion (and the types they skip)
             for glossary_names_setting_row in (glossary_entry_types_row(self, lambda: dialog),
                                                glossary_name_autofix_row(self), glossary_name_workers_row(self),
                                                glossary_name_numbers_row(self), glossary_name_plural_row(self),
                                                glossary_name_tense_row(self),
-                                               glossary_name_inflection_types_row(self, lambda: dialog),
-                                               glossary_name_ner_row(self, on_change=_refresh_ner_label)):
+                                               glossary_name_inflection_types_row(self, lambda: dialog)):
                 detection_layout.addWidget(glossary_names_setting_row)
                 glossary_names_setting_row.setVisible(check_glossary_names_checkbox.isChecked())
                 check_glossary_names_checkbox.toggled.connect(glossary_names_setting_row.setVisible)
@@ -3803,7 +3797,7 @@ class QAScannerMixin:
             glossary_names_fix_row = QWidget()
             glossary_names_fix_layout = QHBoxLayout(glossary_names_fix_row)
             glossary_names_fix_layout.setContentsMargins(20, 0, 0, 5)
-            glossary_names_fix_btn = QPushButton("Check glossary names in existing output…")
+            glossary_names_fix_btn = QPushButton(name_check.FIX_BUTTON_LABEL)
             glossary_names_fix_btn.setStyleSheet(
                 "background-color: #3a5f8a; color: white; padding: 4px 8px; border-radius: 3px;")
             glossary_names_fix_btn.setToolTip(
@@ -3821,6 +3815,20 @@ class QAScannerMixin:
             check_potential_truncation_checkbox = self._create_styled_checkbox("Check for potential truncation (last sentence missing ending punctuation)")
             check_potential_truncation_checkbox.setChecked(qa_settings.get('check_potential_truncation', False))
             detection_layout.addWidget(check_potential_truncation_checkbox)
+
+            check_link_targets_checkbox = self._create_styled_checkbox(
+                "Check link targets (links lost or changed from the source)"
+            )
+            check_link_targets_checkbox.setChecked(qa_settings.get('check_link_targets', False))
+            check_link_targets_checkbox.setToolTip(
+                _wrapped_tooltip_html(
+                    "Flags a chapter whose links differ from its source chapter: a link that is "
+                    "missing, or one whose address changed or was added. Needs \"Check source "
+                    "resources\" on. Off by default: models often move a picture out of its link "
+                    "or turn an address shown as text into a link."
+                )
+            )
+            detection_layout.addWidget(check_link_targets_checkbox)
 
             check_missing_beautifulsoup_tags_checkbox = self._create_styled_checkbox(
                 "Use SDLXLIFF subfolder for source -> output h1/p tag checks"
@@ -4068,6 +4076,25 @@ class QAScannerMixin:
             min_spacing_text_layout.addStretch()
             file_layout.addWidget(min_spacing_text_widget)
 
+            # The one QA setting that changes the translated files.
+            auto_repair_image_links_checkbox = self._create_styled_checkbox(
+                "Auto Link / Image Tag Repair (changes the chapter files)"
+            )
+            auto_repair_image_links_checkbox.setChecked(qa_settings.get('auto_repair_image_links', False))
+            auto_repair_image_links_checkbox.setToolTip(
+                _wrapped_tooltip_html(
+                    "Before a chapter is scanned, repairs its image and link tags when the scan "
+                    "would flag them: an image link that points at a renamed or re-encoded file "
+                    "or at the wrong folder, and a picture that left the link it has in the "
+                    "source. When the extracted images came from another build of the source "
+                    "EPUB, it is extracted again first. Chapters without such an issue are not "
+                    "touched. Needs \"Check source resources\" on; link issues count only with "
+                    "\"Check link targets\" on. Off by default: this is the only QA setting that "
+                    "rewrites the translated files."
+                )
+            )
+            file_layout.addWidget(auto_repair_image_links_checkbox)
+
             scroll_layout.addSpacing(15)
             yield
 
@@ -4259,8 +4286,10 @@ class QAScannerMixin:
                 source_exts = ('.epub', '.txt', '.pdf', '.md', '.html', '.htm', '.xhtml')
                 files = []
                 try:
+                    from instance_runs import user_selection  # every file of a multi-instance run
+
                     files = [
-                        f for f in (getattr(self, 'selected_files', []) or [])
+                        f for f in user_selection(self)
                         if isinstance(f, str) and f.lower().endswith(source_exts)
                     ]
                 except Exception:
@@ -4484,6 +4513,11 @@ class QAScannerMixin:
             check_invalid_nesting_checkbox.setChecked(qa_settings.get('check_invalid_nesting', False))
             additional_layout.addWidget(check_invalid_nesting_checkbox)
 
+            # Missing tag bracket check (LLM token issue, separate toggle)
+            check_missing_tag_bracket_checkbox = self._create_styled_checkbox("Check for missing tag brackets (<p\"Hello\"</p>)")
+            check_missing_tag_bracket_checkbox.setChecked(qa_settings.get('check_missing_tag_bracket', True))
+            additional_layout.addWidget(check_missing_tag_bracket_checkbox)
+
             # Silent truncation detection (optional, requires heavy deps)
             check_truncation_checkbox = self._create_styled_checkbox("Silent truncation detection (compares tail paragraphs via back-translation + embeddings)")
             additional_layout.addWidget(check_truncation_checkbox)
@@ -4497,7 +4531,7 @@ class QAScannerMixin:
                 check_truncation_checkbox.setEnabled(False)
                 check_truncation_checkbox.setStyleSheet("color: #606060;")
                 missing_str = ", ".join(_truncation_deps_missing)
-                truncation_desc = QLabel(f"⚠️ Missing dependencies: {missing_str}\n"
+                truncation_desc = QLabel(f"⚠️ Not supported in this build. Missing dependencies: {missing_str}\n"
                                          f"Install with: pip install {' '.join(_truncation_deps_missing)}")
                 truncation_desc.setFont(QFont('Arial', 9))
                 truncation_desc.setStyleSheet("color: #b06040;")
@@ -4686,142 +4720,22 @@ class QAScannerMixin:
             """)
 
             def _open_prompt_editor():
-                prompt_dlg = QDialog(dialog)
-                prompt_dlg.setWindowTitle("AI Truncation Detection — Edit Prompt")
-                prompt_dlg.resize(620, 400)
-                prompt_dlg.setStyleSheet("background-color: #1e1e1e; color: white;")
-                playout = QVBoxLayout(prompt_dlg)
-                playout.setContentsMargins(12, 12, 12, 12)
-
-                # ─── Prompt role toggle (System / User) ───
-                role_row = QWidget()
-                role_h = QHBoxLayout(role_row)
-                role_h.setContentsMargins(0, 0, 0, 6)
-                role_h.setSpacing(12)
-
-                role_label = QLabel("Send prompt as:")
-                role_label.setFont(QFont('Arial', 9))
-                role_label.setStyleSheet("color: #9ca3af;")
-                role_h.addWidget(role_label)
-
-                _radio_style = """
-                    QRadioButton {
-                        color: #e0e0e0;
-                        font-size: 9pt;
-                        spacing: 4px;
-                    }
-                    QRadioButton::indicator {
-                        width: 14px;
-                        height: 14px;
-                    }
-                    QRadioButton::indicator:checked {
-                        background-color: #4a90d9;
-                        border: 2px solid #6bade0;
-                        border-radius: 7px;
-                    }
-                    QRadioButton::indicator:unchecked {
-                        background-color: #353535;
-                        border: 2px solid #555;
-                        border-radius: 7px;
-                    }
-                """
-
-                system_radio = QRadioButton("System prompt")
-                system_radio.setStyleSheet(_radio_style)
-                system_radio.setToolTip(
-                    "The prompt is sent as a system message (role='system').\n"
-                    "Best for models that support system instructions."
-                )
-                user_radio = QRadioButton("User prompt")
-                user_radio.setStyleSheet(_radio_style)
-                user_radio.setToolTip(
-                    "The prompt is prepended to the user message (role='user').\n"
-                    "Use this for models that ignore or don't support system prompts."
-                )
-
-                if _ai_trunc_prompt_role_holder[0] == 'user':
-                    user_radio.setChecked(True)
-                else:
-                    system_radio.setChecked(True)
-
-                role_group = QButtonGroup(prompt_dlg)
-                role_group.addButton(system_radio, 0)
-                role_group.addButton(user_radio, 1)
-                role_h.addWidget(system_radio)
-                role_h.addWidget(user_radio)
-                role_h.addStretch()
-                playout.addWidget(role_row)
-
-                plabel = QLabel("Prompt sent to your AI model for each chapter check:")
-                plabel.setFont(QFont('Arial', 9))
-                plabel.setStyleSheet("color: #9ca3af;")
-                playout.addWidget(plabel)
-
-                p_edit = QTextEdit()
-                p_edit.setPlainText(_ai_trunc_prompt_holder[0])
-                p_edit.setFont(QFont('Consolas', 10))
-                p_edit.setStyleSheet("""
-                    QTextEdit {
-                        background-color: #2d2d2d;
-                        color: #e0e0e0;
-                        border: 1px solid #4a5568;
-                        border-radius: 3px;
-                        padding: 6px;
-                    }
-                """)
-                playout.addWidget(p_edit)
-
-                btn_row = QHBoxLayout()
-                reset_btn = QPushButton("🔄 Reset to Default")
-                reset_btn.setStyleSheet(
-                    "QPushButton { background-color: #ffc107; color: black; padding: 6px 14px; "
-                    "border-radius: 3px; font-weight: bold; } "
-                    "QPushButton:hover { background-color: #e0a800; }"
-                )
-                def _reset_all_defaults():
-                    reply = QMessageBox.question(
-                        prompt_dlg, "Confirm Reset",
-                        "Are you sure you want to reset the prompt to its default?\nThis action cannot be undone.",
-                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No
-                    )
-                    if reply == QMessageBox.Yes:
-                        p_edit.setPlainText(_ai_trunc_default_prompt)
-                        system_radio.setChecked(True)
-                reset_btn.clicked.connect(_reset_all_defaults)
-                btn_row.addWidget(reset_btn)
-                btn_row.addStretch()
-
-                save_btn = QPushButton("💾 Save")
-                save_btn.setStyleSheet(
-                    "QPushButton { background-color: #28a745; color: white; padding: 6px 14px; "
-                    "border-radius: 3px; font-weight: bold; } "
-                    "QPushButton:hover { background-color: #218838; }"
-                )
-                def _save_prompt():
-                    _ai_trunc_prompt_holder[0] = p_edit.toPlainText().strip()
-                    _ai_trunc_prompt_role_holder[0] = 'user' if user_radio.isChecked() else 'system'
-                    # Update status label
-                    if _ai_trunc_prompt_holder[0] != _ai_trunc_default_prompt or _ai_trunc_prompt_role_holder[0] != 'system':
-                        prompt_status_label.setText(f"(custom prompt, {_ai_trunc_prompt_role_holder[0]} role)")
+                from qt_widget_helpers import open_qa_prompt_editor
+                def _save(new_text, new_role):
+                    _ai_trunc_prompt_holder[0] = new_text
+                    _ai_trunc_prompt_role_holder[0] = new_role
+                    if new_text != _ai_trunc_default_prompt or new_role != 'system':
+                        prompt_status_label.setText(f"(custom prompt, {new_role} role)")
                         prompt_status_label.setStyleSheet("color: #f0ad4e;")
                     else:
                         prompt_status_label.setText("(using default prompt)")
                         prompt_status_label.setStyleSheet("color: #808080;")
-                    prompt_dlg.accept()
-                save_btn.clicked.connect(_save_prompt)
-                btn_row.addWidget(save_btn)
 
-                cancel_btn = QPushButton("Cancel")
-                cancel_btn.setStyleSheet(
-                    "QPushButton { background-color: #6c757d; color: white; padding: 6px 14px; "
-                    "border-radius: 3px; } "
-                    "QPushButton:hover { background-color: #5a6268; }"
-                )
-                cancel_btn.clicked.connect(prompt_dlg.reject)
-                btn_row.addWidget(cancel_btn)
-
-                playout.addLayout(btn_row)
-                prompt_dlg.show()
+                open_qa_prompt_editor(
+                    dialog, "AI Truncation Detection — Edit Prompt",
+                    "Prompt sent to your AI model for each chapter check:",
+                    _ai_trunc_prompt_holder[0], _ai_trunc_default_prompt, _save,
+                    role=_ai_trunc_prompt_role_holder[0])
 
             edit_prompt_btn.clicked.connect(_open_prompt_editor)
             ai_trunc_btn_layout.addWidget(edit_prompt_btn)
@@ -5182,6 +5096,113 @@ class QAScannerMixin:
             # Indent this group under the main checkbox
             ai_api_group.setContentsMargins(20, 0, 0, 0)
             additional_layout.addWidget(ai_api_group)
+
+            yield
+            # ---- AI Image Review (Interactive Images pictures): the AI truncation detector's model and keys ----
+            additional_layout.addSpacing(10)
+            check_ai_image_review_checkbox = self._create_styled_checkbox(
+                "AI Image Review (checks the Interactive Images pictures against the characters and for drawing mistakes)"
+            )
+            check_ai_image_review_checkbox.setChecked(qa_settings.get('check_ai_image_review', False))
+            additional_layout.addWidget(check_ai_image_review_checkbox)
+
+            ai_image_review_desc = QLabel(
+                "Sends each chapter's Interactive Images pictures to your AI model with their scene prompt, the text around\n"
+                "them, each character's glossary line and profile, and the character reference images, and asks which\n"
+                "pictures show a character that does not match, or anatomy errors (fingers, knees, toes, limbs).\n"
+                "A failed picture is marked QA failed in the Progress Manager's Interactive Images tab and redone once.\n"
+                "Uses the AI Truncation Detector API Settings above (model, key, key pool, endpoint); no other key settings."
+            )
+            ai_image_review_desc.setFont(QFont('Arial', 9))
+            ai_image_review_desc.setStyleSheet("color: gray;")
+            ai_image_review_desc.setWordWrap(True)
+            ai_image_review_desc.setMaximumWidth(700)
+            ai_image_review_desc.setContentsMargins(20, 0, 0, 0)
+            additional_layout.addWidget(ai_image_review_desc)
+
+            ai_image_redo_checkbox = self._create_styled_checkbox("Redo failed pictures once (the Fix this image request)")
+            ai_image_redo_checkbox.setChecked(bool(qa_settings.get('ai_image_review_redo', True)))
+            ai_image_redo_row = QHBoxLayout()
+            ai_image_redo_row.setContentsMargins(20, 2, 0, 0)
+            ai_image_redo_row.addWidget(ai_image_redo_checkbox)
+            ai_image_redo_row.addStretch()
+            additional_layout.addLayout(ai_image_redo_row)
+
+            from prompt_defaults import (DEFAULT_QA_IMAGE_REVIEW_PROMPT, DEFAULT_QA_IMAGE_REVIEW_PICTURE_PROMPT,
+                                         DEFAULT_QA_IMAGE_REDO_PROMPT, PROMPT_INPUT_PLACEHOLDERS)
+            _ai_image_default_prompt = DEFAULT_QA_IMAGE_REVIEW_PROMPT
+            _ai_image_picture_default_prompt = DEFAULT_QA_IMAGE_REVIEW_PICTURE_PROMPT
+            _ai_image_redo_default_prompt = DEFAULT_QA_IMAGE_REDO_PROMPT
+            _ai_image_prompt_holder = [qa_settings.get('ai_image_review_prompt', _ai_image_default_prompt)]
+            _ai_image_picture_prompt_holder = [qa_settings.get(
+                'ai_image_review_picture_prompt', _ai_image_picture_default_prompt)]
+            _ai_image_redo_prompt_holder = [qa_settings.get('ai_image_redo_prompt', _ai_image_redo_default_prompt)]
+
+            ai_image_btn_row = QWidget()
+            ai_image_btn_layout = QHBoxLayout(ai_image_btn_row)
+            ai_image_btn_layout.setContentsMargins(20, 2, 0, 0)
+            ai_image_btn_layout.setSpacing(8)
+            ai_image_prompt_buttons = []
+            for _btn_text, _btn_title, _btn_label, _btn_holder, _btn_default, _btn_key in (
+                ("✏️  Review Prompt", "AI Image Review — Edit Review Prompt",
+                 "Prompt sent to your AI model for each chapter's pictures (the pictures follow it):",
+                 _ai_image_prompt_holder, _ai_image_default_prompt, 'ai_image_review_prompt'),
+                ("✏️  Picture Prompt", "AI Image Review — Edit Picture Prompt",
+                 "Text of each picture inside the review prompt ({pictures}):",
+                 _ai_image_picture_prompt_holder, _ai_image_picture_default_prompt, 'ai_image_review_picture_prompt'),
+                ("✏️  Redo Prompt", "AI Image Review — Edit Redo Prompt",
+                 "Fix this image request that redoes a failed picture (the picture follows it):",
+                 _ai_image_redo_prompt_holder, _ai_image_redo_default_prompt, 'ai_image_redo_prompt'),
+            ):
+                _image_prompt_btn = QPushButton(_btn_text)
+                _image_prompt_btn.setFixedWidth(150)
+                _image_prompt_btn.setStyleSheet(edit_prompt_btn.styleSheet())
+                _image_prompt_btn.setToolTip("Edit this prompt; placeholders show what they are filled with on hover.")
+
+                def _open_image_prompt_editor(_checked=False, t=_btn_title, lab=_btn_label, holder=_btn_holder,
+                                              default=_btn_default, key=_btn_key):
+                    from qt_widget_helpers import open_qa_prompt_editor
+                    def _save(new_text, _role):
+                        holder[0] = new_text
+                    open_qa_prompt_editor(
+                        dialog, t, lab, holder[0], default, _save,
+                        placeholders=PROMPT_INPUT_PLACEHOLDERS['qa_scanner_settings.' + key])
+                _image_prompt_btn.clicked.connect(_open_image_prompt_editor)
+                ai_image_btn_layout.addWidget(_image_prompt_btn)
+                ai_image_prompt_buttons.append(_image_prompt_btn)
+            ai_image_btn_layout.addStretch()
+            additional_layout.addWidget(ai_image_btn_row)
+
+            def _toggle_ai_image_review(checked):
+                ai_image_redo_checkbox.setEnabled(checked)
+                for _image_prompt_btn in ai_image_prompt_buttons:
+                    _image_prompt_btn.setEnabled(checked)
+
+            def _persist_ai_image_review_toggle(checked):
+                """Persist the toggle on click (see _persist_ai_truncation_toggle)."""
+                try:
+                    qa_cfg = self.config.setdefault('qa_scanner_settings', {})
+                    qa_cfg['check_ai_image_review'] = bool(checked)
+                    qa_settings['check_ai_image_review'] = bool(checked)
+                    try:
+                        os.environ['QA_SCANNER_SETTINGS_JSON'] = self._get_qa_scanner_settings_json()
+                    except Exception:
+                        os.environ['QA_SCANNER_SETTINGS_JSON'] = json.dumps(qa_cfg, ensure_ascii=False)
+                    self.save_config(show_message=False)
+                except Exception:
+                    pass
+
+            def _sync_ai_api_section(_checked=False):
+                # the API settings above serve the AI truncation detector and the image review
+                _toggle_ai_api_section(check_ai_truncation_checkbox.isChecked()
+                                       or check_ai_image_review_checkbox.isChecked())
+
+            check_ai_image_review_checkbox.toggled.connect(_toggle_ai_image_review)
+            check_ai_image_review_checkbox.toggled.connect(_persist_ai_image_review_toggle)
+            check_ai_image_review_checkbox.toggled.connect(_sync_ai_api_section)
+            check_ai_truncation_checkbox.toggled.connect(_sync_ai_api_section)
+            _toggle_ai_image_review(check_ai_image_review_checkbox.isChecked())
+            _sync_ai_api_section()
 
             scroll_layout.addSpacing(20)
             yield
@@ -5619,6 +5640,8 @@ class QAScannerMixin:
                         'check_glossary_names': (check_glossary_names_checkbox, lambda x: x.isChecked()),
                         'check_potential_truncation': (check_potential_truncation_checkbox, lambda x: x.isChecked()),
                         'check_missing_images': (check_missing_images_checkbox, lambda x: x.isChecked()),
+                        'check_link_targets': (check_link_targets_checkbox, lambda x: x.isChecked()),
+                        'auto_repair_image_links': (auto_repair_image_links_checkbox, lambda x: x.isChecked()),
                         'min_file_length': (min_length_spinbox, lambda x: x.value()),
                         'min_duplicate_word_count': (min_dup_words_spinbox, lambda x: x.value()),
                         'min_text_length_for_spacing': (min_spacing_text_spinbox, lambda x: x.value()),
@@ -5638,6 +5661,7 @@ class QAScannerMixin:
                         'check_all_text_in_header': (check_all_text_in_header_checkbox, lambda x: x.isChecked()),
                         'check_invalid_tag_mismatch': (check_invalid_tag_mismatch_checkbox, lambda x: x.isChecked()),
                         'check_invalid_nesting': (check_invalid_nesting_checkbox, lambda x: x.isChecked()),
+                        'check_missing_tag_bracket': (check_missing_tag_bracket_checkbox, lambda x: x.isChecked()),
                         'check_silent_truncation': (check_truncation_checkbox, lambda x: x.isChecked()),
                         'truncation_cheap_threshold': (truncation_cheap_slider, lambda x: x.value()),
                         'truncation_borderline_score': (truncation_borderline_slider, lambda x: x.value()),
@@ -5655,6 +5679,11 @@ class QAScannerMixin:
                         'ai_truncation_api_call_delay_max': (ai_delay_spin, lambda x: _qa_delay_values(x)['ai_truncation_api_call_delay_max']),
                         'ai_truncation_endpoint_url': (ai_url_entry, lambda x: x.text().strip()),
                         'ai_truncation_disable_thinking': (ai_disable_thinking_check, lambda x: x.isChecked()),
+                        'check_ai_image_review': (check_ai_image_review_checkbox, lambda x: x.isChecked()),
+                        'ai_image_review_redo': (ai_image_redo_checkbox, lambda x: x.isChecked()),
+                        'ai_image_review_prompt': (_ai_image_prompt_holder, lambda x: x[0]),
+                        'ai_image_review_picture_prompt': (_ai_image_picture_prompt_holder, lambda x: x[0]),
+                        'ai_image_redo_prompt': (_ai_image_redo_prompt_holder, lambda x: x[0]),
                         'word_count_min_ratio': (ratio_min_spin, lambda x: x.currentText()),
                         'word_count_max_ratio': (ratio_max_spin, lambda x: x.currentText()),
                     }
@@ -5859,6 +5888,8 @@ class QAScannerMixin:
                             ('QA_CHECK_GLOSSARY_LEAKAGE', '1' if qa_settings.get('check_glossary_leakage', True) else '0'),
                             ('QA_CHECK_GLOSSARY_NAMES', '1' if qa_settings.get('check_glossary_names', False) else '0'),
                             ('QA_CHECK_MISSING_IMAGES', '1' if qa_settings.get('check_missing_images', True) else '0'),
+                            ('QA_CHECK_LINK_TARGETS', '1' if qa_settings.get('check_link_targets', False) else '0'),
+                            ('QA_AUTO_REPAIR_IMAGE_LINKS', '1' if qa_settings.get('auto_repair_image_links', False) else '0'),
                             ('QA_MIN_FILE_LENGTH', str(qa_settings.get('min_file_length', 0))),
                             ('QA_MIN_DUPLICATE_WORD_COUNT', str(qa_settings.get('min_duplicate_word_count', 500))),
                             ('QA_REPORT_FORMAT', qa_settings.get('report_format', 'detailed')),
@@ -6022,6 +6053,8 @@ class QAScannerMixin:
                     ('check_glossary_names', check_glossary_names_checkbox, False),
                     ('check_potential_truncation', check_potential_truncation_checkbox, False),
                     ('check_missing_images', check_missing_images_checkbox, True),
+                    ('check_link_targets', check_link_targets_checkbox, False),
+                    ('auto_repair_image_links', auto_repair_image_links_checkbox, False),
                     ('min_file_length', min_length_spinbox, 0),
                     ('min_duplicate_word_count', min_dup_words_spinbox, 500),
                     ('min_text_length_for_spacing', min_spacing_text_spinbox, 0),
@@ -6037,6 +6070,7 @@ class QAScannerMixin:
                     ('check_all_text_in_header', check_all_text_in_header_checkbox, True),
                     ('check_invalid_tag_mismatch', check_invalid_tag_mismatch_checkbox, False),
                     ('check_invalid_nesting', check_invalid_nesting_checkbox, False),
+                    ('check_missing_tag_bracket', check_missing_tag_bracket_checkbox, True),
                     ('check_silent_truncation', check_truncation_checkbox, False),
                     ('truncation_cheap_threshold', truncation_cheap_slider, 12),
                     ('truncation_borderline_score', truncation_borderline_slider, 40),
@@ -6050,6 +6084,8 @@ class QAScannerMixin:
                     ('ai_truncation_max_tokens', ai_tokens_spin, 0),
                     ('ai_truncation_endpoint_url', ai_url_entry, ''),
                     ('ai_truncation_disable_thinking', ai_disable_thinking_check, False),
+                    ('check_ai_image_review', check_ai_image_review_checkbox, False),
+                    ('ai_image_review_redo', ai_image_redo_checkbox, True),
                     ('word_count_min_ratio', ratio_min_spin, 'Auto'),
                     ('word_count_max_ratio', ratio_max_spin, 'Auto'),
                     ('cache_enabled', cache_enabled_checkbox, True),
@@ -6126,6 +6162,11 @@ class QAScannerMixin:
                     0, s.get('ai_truncation_prompt', _ai_trunc_prompt_holder[0])))
                 _apply(lambda: _ai_trunc_prompt_role_holder.__setitem__(
                     0, s.get('ai_truncation_prompt_role', _ai_trunc_prompt_role_holder[0])))
+                # --- AI image review prompt holders (edited via sub-dialogs) ---
+                for _holder, _key in ((_ai_image_prompt_holder, 'ai_image_review_prompt'),
+                                      (_ai_image_picture_prompt_holder, 'ai_image_review_picture_prompt'),
+                                      (_ai_image_redo_prompt_holder, 'ai_image_redo_prompt')):
+                    _apply(lambda h=_holder, k=_key: h.__setitem__(0, s.get(k, h[0])))
 
                 # --- Per-cache size spinboxes ---
                 def _set_cache_sizes():
@@ -6252,6 +6293,8 @@ class QAScannerMixin:
                     check_glossary_checkbox.setChecked(True)
                     check_potential_truncation_checkbox.setChecked(False)
                     check_missing_images_checkbox.setChecked(True)
+                    check_link_targets_checkbox.setChecked(False)
+                    auto_repair_image_links_checkbox.setChecked(False)
                     min_length_spinbox.setValue(0)
                     # Set 'detailed' radio button as checked
                     for rb, value in format_radio_buttons:
@@ -6268,6 +6311,7 @@ class QAScannerMixin:
                     check_all_text_in_header_checkbox.setChecked(True)
                     check_invalid_tag_mismatch_checkbox.setChecked(False)
                     check_invalid_nesting_checkbox.setChecked(False)
+                    check_missing_tag_bracket_checkbox.setChecked(True)
                     check_truncation_checkbox.setChecked(False)
                     truncation_cheap_slider.setValue(12)
                     truncation_borderline_slider.setValue(40)
@@ -6277,6 +6321,11 @@ class QAScannerMixin:
                     ai_truncation_tail_spinbox.setValue(400)
                     _ai_trunc_prompt_holder[0] = _ai_trunc_default_prompt
                     _ai_trunc_prompt_role_holder[0] = 'system'
+                    check_ai_image_review_checkbox.setChecked(False)
+                    ai_image_redo_checkbox.setChecked(True)
+                    _ai_image_prompt_holder[0] = _ai_image_default_prompt
+                    _ai_image_picture_prompt_holder[0] = _ai_image_picture_default_prompt
+                    _ai_image_redo_prompt_holder[0] = _ai_image_redo_default_prompt
                     ai_key_entry.setText('')
                     ai_model_combo.setCurrentText('')
                     ai_temp_spin.setValue(0.0)

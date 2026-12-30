@@ -30,6 +30,8 @@ from qa_scan_runtime import (
 )
 from scan_html_folder import (
     _format_ai_truncation_last_p_preview,
+    _collect_custom_tag_names,
+    _count_custom_tag_occurrences,
     _count_quotation_marks,
     _html_preservation_profile,
     _missing_ending_quotation_paragraphs,
@@ -401,6 +403,232 @@ def test_svg_graphic_reference_check_honors_image_rename_map():
     )
 
 
+_SVG_PICTURE_RENAME_MAP = {"0010.jpg": "ch_img_1.jpg", "0011.jpg": "ch_img_2.jpg"}
+
+
+def _svg_picture(href, attribute="xlink:href", extra=""):
+    return (
+        '<div class="pic"><svg xmlns="http://www.w3.org/2000/svg" '
+        'xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 433 580">'
+        f'<image {attribute}="{href}" width="433" height="580"/>'
+        f'<desc>pic</desc>{extra}</svg></div>'
+    )
+
+
+def _picture_issues(source_body, output_body, rename_map=_SVG_PICTURE_RENAME_MAP):
+    source_profile = _html_preservation_profile(
+        f"<html><body>{source_body}</body></html>", rename_map
+    )
+    output_profile = _html_preservation_profile(
+        f"<html><body>{output_body}</body></html>", rename_map
+    )
+    return [
+        issue for issue, _preview in _preservation_count_issues(
+            source_profile, output_profile
+        )
+    ]
+
+
+def test_svg_wrapped_picture_turned_into_renamed_img_is_not_lost():
+    source = _svg_picture("../Images/0010.jpg") + _svg_picture("../Images/0011.jpg")
+    output = (
+        '<p><img height="580" src="../Images/ch_img_1.jpg" width="433"/></p>'
+        '<p><img height="580" src="../Images/ch_img_2.jpg" width="433"/></p>'
+    )
+
+    assert _picture_issues(source, output) == []
+    # Reverse direction: a source <img> shown as an svg-wrapped picture.
+    assert _picture_issues(output, source) == []
+
+
+def test_svg_wrapped_picture_mixed_forms_and_path_only_changes():
+    source = (
+        _svg_picture("../Images/0010.jpg")
+        + '<p><img src="images/0011.jpg"/></p>'
+    )
+    output = (
+        '<p><img src="ch_img_1.jpg"/></p>'
+        + _svg_picture("../other/dir/ch_img_2.jpg", attribute="href")
+    )
+
+    assert _picture_issues(source, output) == []
+
+
+def test_svg_wrapped_picture_kept_as_svg_is_not_reported():
+    source = _svg_picture("../Images/0010.jpg")
+    output = _svg_picture("images/ch_img_1.jpg")
+
+    assert _picture_issues(source, output) == []
+
+
+def test_svg_wrapped_picture_really_missing_is_still_reported():
+    source = _svg_picture("../Images/0010.jpg") + _svg_picture("../Images/0011.jpg")
+    output = '<p><img src="../Images/ch_img_1.jpg"/></p>'
+
+    issues = _picture_issues(source, output)
+
+    assert "missing_graphics_svg_1_lost_(1/2)" in issues
+    assert "missing_graphics_image_1_lost_(1/2)" in issues
+    assert "changed_graphic_references_1_found" in issues
+
+
+def test_svg_wrapped_picture_replaced_by_other_file_is_still_reported():
+    source = _svg_picture("../Images/0010.jpg")
+    output = '<p><img src="../Images/unrelated.jpg"/></p>'
+
+    issues = _picture_issues(source, output)
+
+    assert "missing_graphics_svg_1_lost_(0/1)" in issues
+    assert "missing_graphics_image_1_lost_(0/1)" in issues
+    assert "changed_graphic_references_1_found" in issues
+
+
+def test_svg_with_drawing_content_lost_is_still_reported():
+    source = _svg_picture("../Images/0010.jpg", extra='<path d="M0 0"/>')
+    output = '<p><img src="../Images/ch_img_1.jpg"/></p>'
+
+    issues = _picture_issues(source, output)
+
+    assert "missing_graphics_svg_1_lost_(0/1)" in issues
+    assert "missing_graphics_path_1_lost_(0/1)" in issues
+
+
+def test_svg_wrapping_several_pictures_partly_kept_reports_only_lost_one():
+    source = (
+        '<svg xmlns="http://www.w3.org/2000/svg" '
+        'xmlns:xlink="http://www.w3.org/1999/xlink">'
+        '<image xlink:href="../Images/0010.jpg"/>'
+        '<image xlink:href="../Images/0011.jpg"/></svg>'
+    )
+    output = '<p><img src="../Images/ch_img_1.jpg"/></p>'
+
+    source_profile = _html_preservation_profile(
+        f"<html><body>{source}</body></html>", _SVG_PICTURE_RENAME_MAP
+    )
+    output_profile = _html_preservation_profile(
+        f"<html><body>{output}</body></html>", _SVG_PICTURE_RENAME_MAP
+    )
+    results = dict(_preservation_count_issues(source_profile, output_profile))
+
+    assert "missing_graphics_image_1_lost_(1/2)" in results
+    assert not any(issue.startswith("missing_graphics_svg") for issue in results)
+    preview = results["changed_graphic_references_1_found"]
+    assert "ch_img_2.jpg" in preview
+    assert "ch_img_1.jpg" not in preview
+
+
+def _custom_tag_scan(tmp_path, source_body, output_body):
+    source_html = f"<html><body><p>Text.</p>{source_body}</body></html>"
+    output_html = f"<html><body><p>Text.</p>{output_body}</body></html>"
+    (tmp_path / "0035_.xhtml").write_text(output_html, encoding="utf-8")
+    preservation_info = {
+        1: dict(
+            _html_preservation_profile(source_html, _SVG_PICTURE_RENAME_MAP),
+            filename="0035_.xhtml",
+        )
+    }
+    word_counts = {
+        1: {
+            "word_count": 5,
+            "filename": "0035_.xhtml",
+            "spine_index": 1,
+            "custom_tags_count": _count_custom_tag_occurrences(source_html),
+            "custom_tag_names": _collect_custom_tag_names(source_html),
+        }
+    }
+    results = process_html_file_batch((
+        [(0, "0035_.xhtml")], str(tmp_path),
+        {"check_invalid_tag_mismatch": True, "check_missing_images": True},
+        "quick-scan", word_counts, {}, False, {}, {}, {},
+        preservation_info, _SVG_PICTURE_RENAME_MAP,
+    ))
+    return [
+        issue for issue in results[0]["issues"]
+        if issue.startswith("source_custom_tags_missing")
+    ]
+
+
+def test_svg_desc_leaving_with_picture_turned_into_img_is_not_a_lost_tag(tmp_path):
+    source = _svg_picture("../Images/0010.jpg") + _svg_picture("../Images/0011.jpg")
+    output = (
+        '<p><img src="../Images/ch_img_1.jpg"/></p>'
+        '<p><img src="../Images/ch_img_2.jpg"/></p>'
+    )
+
+    assert _custom_tag_scan(tmp_path, source, output) == []
+    # A real story tag next to the converted picture is still reported.
+    lost = _custom_tag_scan(tmp_path, source + "<p><concept>x</concept></p>", output)
+    assert len(lost) == 1 and lost[0].startswith("source_custom_tags_missing_2_of_6")
+    # The picture really gone: its <desc> stays counted as before.
+    lost = _custom_tag_scan(tmp_path, source, '<p><img src="../Images/ch_img_1.jpg"/></p>')
+    assert len(lost) == 1 and lost[0].startswith("source_custom_tags_missing_2_of_4")
+
+
+def test_same_svg_picture_twice_in_source_once_in_output_reports_one():
+    source = _svg_picture("../Images/0010.jpg") + _svg_picture("../Images/0010.jpg")
+    output = '<p><img src="../Images/ch_img_1.jpg"/></p>'
+
+    issues = _picture_issues(source, output)
+
+    assert "missing_graphics_svg_1_lost_(1/2)" in issues
+    assert "missing_graphics_image_1_lost_(1/2)" in issues
+
+
+def test_missing_image_check_counts_svg_pictures_shown_as_img(tmp_path):
+    # Source chapter: one <img> plus one svg-wrapped picture. The output shows
+    # both as <img>; neither extra_images nor a graphics loss may be reported.
+    source_html = (
+        "<html><body><p>Text.</p><p><img src=\"../Images/0011.jpg\"/></p>"
+        + _svg_picture("../Images/0010.jpg")
+        + "</body></html>"
+    )
+    output_html = (
+        "<html><body><p>Text.</p><p><img src=\"../Images/ch_img_2.jpg\"/></p>"
+        "<p><img src=\"../Images/ch_img_1.jpg\"/></p></body></html>"
+    )
+    (tmp_path / "0035_.xhtml").write_text(output_html, encoding="utf-8")
+    preservation_info = {
+        1: dict(
+            _html_preservation_profile(source_html, _SVG_PICTURE_RENAME_MAP),
+            filename="0035_.xhtml",
+        )
+    }
+    image_info = {
+        1: {
+            "image_count": 1,
+            "image_srcs": ["../Images/0011.jpg"],
+            "filename": "0035_.xhtml",
+            "spine_index": 1,
+        }
+    }
+
+    def scan(output_text):
+        (tmp_path / "0035_.xhtml").write_text(output_text, encoding="utf-8")
+        results = process_html_file_batch((
+            [(0, "0035_.xhtml")], str(tmp_path), {"check_missing_images": True},
+            "quick-scan", {}, {}, False, image_info, {}, {},
+            preservation_info, _SVG_PICTURE_RENAME_MAP,
+        ))
+        return [
+            issue for issue in results[0]["issues"]
+            if "image" in issue or "graphic" in issue
+        ]
+
+    assert scan(output_html) == []
+    # Forms swapped: the source <img> became an svg picture and vice versa.
+    assert scan(
+        "<html><body><p>Text.</p>" + _svg_picture("../Images/ch_img_2.jpg")
+        + "<p><img src=\"../Images/ch_img_1.jpg\"/></p></body></html>"
+    ) == []
+    # The svg picture really missing: still reported, once.
+    lost = scan(
+        "<html><body><p>Text.</p><p><img src=\"../Images/ch_img_2.jpg\"/></p>"
+        "</body></html>"
+    )
+    assert "missing_graphics_svg_1_lost_(0/1)" in lost
+    assert not any(issue.startswith(("missing_images", "extra_images")) for issue in lost)
+
+
 def test_pdf_bookmark_qa_preserves_structure_without_exact_sdlxliff_name(tmp_path):
     source_pdf = tmp_path / "book.pdf"
     source_pdf.write_bytes(b"%PDF-1.4\n")
@@ -458,6 +686,7 @@ def test_pdf_bookmark_qa_preserves_structure_without_exact_sdlxliff_name(tmp_pat
     settings.update({
         "check_word_count_ratio": False,
         "check_missing_images": True,
+        "check_link_targets": True,
         "check_missing_beautifulsoup_tags": True,
         "sdlxliff_tag_retention_threshold": 1.0,
         "sdlxliff_tag_surplus_tolerance": 0.0,
@@ -2268,6 +2497,255 @@ def test_cached_header_translation_can_update_untouched_source_heading(
     assert "<p>BODY</p>" in updated
 
 
+_AO3_WORK_LINK = "https://archiveofourown.org/works/1/chapters/2"
+_AO3_CHAPTER_HTML = (
+    "<html><head><title>Old Title</title></head><body>"
+    '<div class="chapter preface group">'
+    f'<h1 class="title"><a href="{_AO3_WORK_LINK}">Old Title</a></h1>'
+    '<p>(See the end of the chapter for <a href="#chapter_1_endnotes">more notes</a>.)</p>'
+    "</div><p>BODY</p></body></html>"
+)
+
+
+def _header_update(tmp_path, html, new_title, current_title, *, exact=True):
+    filename = "response_1_chapter.html"
+    path = tmp_path / filename
+    path.write_text(html, encoding="utf-8")
+    translator = BatchHeaderTranslator(None, {})
+    if exact:
+        translator._update_html_headers_exact(
+            str(tmp_path),
+            {1: new_title},
+            {1: {"title": current_title, "filename": filename}},
+        )
+    else:
+        translator._update_html_headers(str(tmp_path), {1: new_title})
+    return path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_header_update_keeps_the_link_inside_the_heading(tmp_path, monkeypatch, exact):
+    monkeypatch.delenv("BATCH_HEADER_PREPEND_NUMBER_PATTERN", raising=False)
+    updated = _header_update(tmp_path, _AO3_CHAPTER_HTML, "New Title", "Old Title", exact=exact)
+
+    assert f'<h1 class="title"><a href="{_AO3_WORK_LINK}">New Title</a></h1>' in updated
+    assert "<title>New Title</title>" in updated
+    assert _preservation_count_issues(
+        _html_preservation_profile(_AO3_CHAPTER_HTML),
+        _html_preservation_profile(updated),
+    ) == []
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_header_update_still_replaces_a_plain_heading(tmp_path, monkeypatch, exact):
+    monkeypatch.delenv("BATCH_HEADER_PREPEND_NUMBER_PATTERN", raising=False)
+    html = "<html><head><title>Old</title></head><body><h1>Old</h1><p>BODY</p></body></html>"
+
+    updated = _header_update(tmp_path, html, "New & Better", "Old", exact=exact)
+
+    # the BeautifulSoup path escapes the text, the regex path writes it as given
+    expected = "<h1>New &amp; Better</h1>" if exact else "<h1>New & Better</h1>"
+    assert expected in updated
+    assert "<p>BODY</p>" in updated
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_header_update_of_a_mixed_heading_keeps_its_link_and_picture(
+    tmp_path, monkeypatch, capsys, exact
+):
+    monkeypatch.delenv("BATCH_HEADER_PREPEND_NUMBER_PATTERN", raising=False)
+    heading = (
+        f'<h1 class="title"><a href="{_AO3_WORK_LINK}">Chapter 1</a>: Old Name'
+        '<img src="../Images/deco.png"/></h1>'
+    )
+    html = (
+        "<html><head><title>Chapter 1: Old Name</title></head><body>"
+        f"{heading}<p>Chapter 1: Old Name</p></body></html>"
+    )
+
+    updated = _header_update(tmp_path, html, "New Name", "Chapter 1: Old Name", exact=exact)
+
+    # the whole translated title replaces the heading text; the link and the
+    # picture stay
+    assert (
+        f'<h1 class="title"><a href="{_AO3_WORK_LINK}">New Name</a>'
+        '<img src="../Images/deco.png"/></h1>'
+    ) in updated
+    assert "<title>New Name</title>" in updated
+    assert "<p>Chapter 1: Old Name</p>" in updated
+    assert "cannot be placed in" not in capsys.readouterr().out
+    assert _preservation_count_issues(
+        _html_preservation_profile(html), _html_preservation_profile(updated)
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "<h1>Chapter 1<br/>Old Title</h1>",
+        '<h1><span class="num">1</span> Old Title</h1>',
+        "<h1>The <em>Old</em> Title</h1>",
+        "<h1><span>Old</span> <strong>Title</strong></h1>",
+        "<h1><ruby>旧<rt>kyu</rt></ruby>題</h1>",
+    ],
+)
+@pytest.mark.parametrize("exact", [True, False])
+def test_header_update_still_replaces_a_heading_with_only_layout_markup(
+    tmp_path, monkeypatch, capsys, heading, exact
+):
+    from bs4 import BeautifulSoup
+
+    monkeypatch.delenv("BATCH_HEADER_PREPEND_NUMBER_PATTERN", raising=False)
+    current = BeautifulSoup(heading, "html.parser").get_text().strip()
+    html = f"<html><head><title>{current}</title></head><body>{heading}<p>BODY</p></body></html>"
+
+    updated = _header_update(tmp_path, html, "New Title", current, exact=exact)
+
+    # nothing in these headings is checked by QA: the heading gets the new
+    # title as its whole content, as before
+    assert "<h1>New Title</h1>" in updated
+    assert "<title>New Title</title>" in updated
+    out = capsys.readouterr().out
+    assert "Kept the" not in out and "Could not find" not in out
+    assert "Updated 1 HTML files" in out
+
+
+def test_header_update_log_says_only_the_title_changed_when_the_heading_is_kept(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.delenv("BATCH_HEADER_PREPEND_NUMBER_PATTERN", raising=False)
+    html = (
+        "<html><head><title></title></head><body>"
+        '<h1><img src="../Images/title.png"/></h1><p>BODY</p></body></html>'
+    )
+
+    updated = _header_update(tmp_path, html, "New Title", "")
+
+    assert '<h1><img src="../Images/title.png"/></h1>' in updated
+    assert "<title>New Title</title>" in updated
+    out = capsys.readouterr().out
+    assert "Kept the <h1>" in out
+    assert "Updated the title of response_1_chapter.html (heading kept)" in out
+    assert "Could not find" not in out
+
+
+def test_header_update_skips_an_equal_title(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("BATCH_HEADER_PREPEND_NUMBER_PATTERN", raising=False)
+    updated = _header_update(tmp_path, _AO3_CHAPTER_HTML, "Old Title ", "Old Title")
+
+    assert updated == _AO3_CHAPTER_HTML
+    assert "1 file(s) already up-to-date" in capsys.readouterr().out
+
+
+def test_heading_text_replacement_keeps_child_markup():
+    from bs4 import BeautifulSoup
+    from metadata_batch_translator import replace_heading_text_keep_markup
+
+    soup = BeautifulSoup(
+        '<h1><span class="x"><a href="a.html">Old</a></span><img src="p.png"/></h1>'
+        '<h2>Plain</h2><h3><ruby>漢<rt>kan</rt></ruby>字</h3><h4><img src="q.png"/></h4>',
+        "html.parser",
+    )
+    h1, h2, h3, h4 = soup.find_all(["h1", "h2", "h3", "h4"])
+
+    assert replace_heading_text_keep_markup(h1, "New") == "updated"
+    assert str(h1) == '<h1><span class="x"><a href="a.html">New</a></span><img src="p.png"/></h1>'
+    assert replace_heading_text_keep_markup(h1, "New") == "unchanged"
+    assert replace_heading_text_keep_markup(h2, "Other") == "updated"
+    assert str(h2) == "<h2>Other</h2>"
+    assert replace_heading_text_keep_markup(h2, "Other") == "unchanged"
+    # ruby is layout only: the heading is replaced as a whole
+    assert replace_heading_text_keep_markup(h3, "Kanji") == "updated"
+    assert str(h3) == "<h3>Kanji</h3>"
+    # a picture with no text: there is no place for the text
+    assert replace_heading_text_keep_markup(h4, "Picture") == "kept"
+    assert str(h4) == '<h4><img src="q.png"/></h4>'
+
+    mixed = BeautifulSoup(
+        '<h1><a href="#n">Chapter 4</a>: Name<span style="background:url(x.png)"> </span>'
+        '<em>more</em></h1>',
+        "html.parser",
+    ).h1
+    assert replace_heading_text_keep_markup(mixed, "Chapter 4: Translated") == "updated"
+    assert str(mixed) == (
+        '<h1><a href="#n">Chapter 4: Translated</a>'
+        '<span style="background:url(x.png)"> </span><em></em></h1>'
+    )
+
+
+def test_image_only_chapter_header_translation_keeps_heading_links():
+    # TransateKRtoEN's image-only chapter path puts the translated header text
+    # into the body's headings with the same helper.
+    from bs4 import BeautifulSoup
+    from metadata_batch_translator import replace_heading_text_keep_markup
+
+    source = Path(__file__).resolve().parents[1] / "src" / "TransateKRtoEN.py"
+    text = source.read_text(encoding="utf-8")
+    assert "orig.string = trans.get_text(strip=True)" not in text
+    assert "replace_heading_text_keep_markup(orig, trans.get_text(strip=True))" in text
+
+    soup_body = BeautifulSoup(
+        f'<h1 class="title"><a href="{_AO3_WORK_LINK}">원래 제목</a></h1>'
+        '<p><img src="../Images/page1.jpg"/></p>',
+        "html.parser",
+    )
+    soup_headers = BeautifulSoup("<h1>Translated Title</h1>", "html.parser")
+    for orig, trans in zip(soup_body.find_all(["h1"]), soup_headers.find_all(["h1"])):
+        replace_heading_text_keep_markup(orig, trans.get_text(strip=True))
+
+    assert f'<h1 class="title"><a href="{_AO3_WORK_LINK}">Translated Title</a></h1>' in str(soup_body)
+
+    # a source heading in several pieces with no link still gets the
+    # translated header (it used to stay in the source language)
+    soup_body = BeautifulSoup("<h1>제1화<br/>시작</h1><p><img src='p.jpg'/></p>", "html.parser")
+    soup_headers = BeautifulSoup("<h1>Episode 1<br/>Start</h1>", "html.parser")
+    for orig, trans in zip(soup_body.find_all(["h1"]), soup_headers.find_all(["h1"])):
+        assert replace_heading_text_keep_markup(orig, trans.get_text(strip=True)) == "updated"
+    assert str(soup_body.h1) == "<h1>Episode 1Start</h1>"
+
+
+def test_header_update_restores_a_heading_link_lost_from_the_output(tmp_path, capsys):
+    # The output heading is plain text (its link went before the keep-markup
+    # fix); the source EPUB heading still has it.
+    epub = tmp_path / "source.epub"
+    with zipfile.ZipFile(epub, "w") as archive:
+        archive.writestr(
+            "OEBPS/Text/0002_Two.xhtml",
+            f'<html><body><h1 class="title">\n  <a href="{_AO3_WORK_LINK}">Chapter 2</a>: Two\n</h1>'
+            '<p>Body <a href="#note">note</a></p></body></html>',
+        )
+        archive.writestr("OEBPS/Text/0003_Three.xhtml", "<html><body><h1>Chapter 3</h1></body></html>")
+    (tmp_path / "source_epub.txt").write_text(str(epub), encoding="utf-8")
+    lost = tmp_path / "response_0002_Two.html"
+    lost.write_text('<html><body><h1>Chương 2: Hai</h1><p>Thân <a href="#note">chú</a></p></body></html>',
+                    encoding="utf-8")
+    plain = tmp_path / "response_0003_Three.html"
+    plain.write_text("<html><body><h1>Chương 3</h1></body></html>", encoding="utf-8")
+    plain_before = plain.read_bytes()
+    current_titles = {
+        2: {"title": "Chương 2: Hai", "filename": lost.name},
+        3: {"title": "Chương 3", "filename": plain.name},
+    }
+    translator = BatchHeaderTranslator(None, {})
+
+    # the titles are already up to date: only the link comes back
+    translator._update_html_headers_exact(str(tmp_path), {2: "Chương 2: Hai", 3: "Chương 3"}, current_titles)
+
+    assert lost.read_text(encoding="utf-8") == (
+        f'<html><body><h1><a href="{_AO3_WORK_LINK}">Chương 2: Hai</a></h1>'
+        '<p>Thân <a href="#note">chú</a></p></body></html>'
+    )
+    assert plain.read_bytes() == plain_before
+    assert capsys.readouterr().out.count("Restored the heading link") == 1
+
+    # a second run changes nothing, and a new title keeps the restored link
+    restored = lost.read_bytes()
+    translator._update_html_headers_exact(str(tmp_path), {2: "Chương 2: Hai"}, current_titles)
+    assert lost.read_bytes() == restored
+    translator._update_html_headers_exact(str(tmp_path), {2: "Chương 2: Số Hai"}, current_titles)
+    assert f'<h1><a href="{_AO3_WORK_LINK}">Chương 2: Số Hai</a></h1>' in lost.read_text(encoding="utf-8")
+
+
 def test_missing_header_html_mappings_are_logged_once(tmp_path, capsys):
     translator = BatchHeaderTranslator(None, {})
 
@@ -3582,12 +4060,12 @@ def test_epub_writer_renames_windows_invalid_and_too_long_title(tmp_path, monkey
     max_path = len(os.path.abspath(tmp_path)) + 1 + 18 + len(".epub")
     captured = {}
 
-    def fake_write_epub(out_path, _book, _opts):
+    def fake_write_epub(out_path, _book, _opts, _is_stopped):
         captured["out_path"] = out_path
         Path(out_path).write_bytes(b"epub")
 
     monkeypatch.setattr(FileUtils, "WINDOWS_MAX_PATH", max_path)
-    monkeypatch.setattr(epub_converter.epub, "write_epub", fake_write_epub)
+    monkeypatch.setattr(epub_converter, "_write_epub_stoppable", fake_write_epub)
     monkeypatch.setattr(epub_converter, "_replace_organized_library_epub", lambda *_args: None)
 
     class Book:
@@ -4853,7 +5331,79 @@ def test_preserve_asterisk_separator_lines_toggle_defaults_on(
     assert '<p>*****</p>' not in converted_html
 
 
-_STANDARD_OPF_CONTAINER = """<?xml version="1.0"?>
+def test_markdown_link_targets_in_angle_brackets_stay_links(monkeypatch):
+    # html2text writes enhanced-mode links as [text](<href>) and a link whose
+    # text is its URL as <https://...>; neither is prose to escape
+    from TransateKRtoEN import convert_enhanced_text_to_html
+    from scan_html_folder import _html_preservation_profile
+
+    monkeypatch.setenv('SKIP_MARKDOWN_TO_HTML', '0')
+    monkeypatch.setenv('USE_MARKDOWN2_CONVERTER', '0')
+    source = (
+        '# [Title](<https://example.org/c/1>)\n\n'
+        'See [notes](<#notes_1>), [b](<a b.xhtml>), [c](<../Text/c.xhtml>) '
+        'and <https://example.org/bare>.\n\n<Status Window> opened.'
+    )
+
+    html = convert_enhanced_text_to_html(source, {'preserve_structure': True})
+
+    assert _html_preservation_profile(html)['link_hrefs'] == {
+        'https://example.org/c/1': 1, '#notes_1': 1, 'a b.xhtml': 1,
+        '../Text/c.xhtml': 1, 'https://example.org/bare': 1,
+    }
+    assert '&lt;Status Window&gt; opened.' in html
+
+
+def test_linked_picture_stays_inside_its_link(monkeypatch):
+    # <a href><img/></a>: html2text wrote the raw <img> before it opened the
+    # link, so the chapter came back as <img/><a href></a>
+    from bs4 import BeautifulSoup
+    from enhanced_text_extractor import EnhancedTextExtractor
+    from TransateKRtoEN import convert_enhanced_text_to_html
+
+    monkeypatch.setenv('SKIP_MARKDOWN_TO_HTML', '0')
+    href = 'https://52943.mitemin.net/i1279056/?a=1&b=2'
+
+    def pictures(markdown):
+        html = convert_enhanced_text_to_html(markdown, {'preserve_structure': True})
+        soup = BeautifulSoup(html, 'html.parser')
+        # the legacy markdown2 converter curls the quotes of a raw <img>
+        # attribute (smarty-pants); not what this test is about
+        return [
+            (img.get('src').strip('’”'), getattr(img.find_parent('a'), 'attrs', None))
+            for img in soup.find_all('img')
+        ], [a.get('href') for a in soup.find_all('a')]
+
+    def extracted(body):
+        return EnhancedTextExtractor().extract_chapter_content(
+            f'<html><body><p>前の文。</p>{body}<p>後の文。</p></body></html>'
+        )[0]
+
+    # an ASCII tag: one with CJK text in it is shielded from html2text as
+    # prose and was always written inside its link
+    linked = extracted(
+        f'<p><a href="{href.replace("&", "&amp;")}"><img src="../Images/a.webp" alt="fig] 1"/></a></p>'
+    )
+    two = extracted(f'<p><a href="{href.replace("&", "&amp;")}"><img src="a.webp"/><img src="b.webp"/></a></p>')
+    apart = extracted(f'<p><img src="a.webp" alt="a"/></p><p><a href="{href.replace("&", "&amp;")}">リンク</a></p>')
+    assert f'](<{href}>)' in linked and '[](' not in linked
+    # chapter extractions cached before the extractor fix, and a model that
+    # drops the angle brackets of the target
+    cached = f"<img src='../Images/a.webp' alt='挿絵] 1' />[](<{href}>)"
+    bare = "<img src='../Images/a.webp' alt='a' />[](https://example.org/i/1)"
+
+    for markdown2 in ('0', '1'):
+        monkeypatch.setenv('USE_MARKDOWN2_CONVERTER', markdown2)
+        assert pictures(linked) == ([('../Images/a.webp', {'href': href})], [href])
+        assert pictures(cached) == ([('../Images/a.webp', {'href': href})], [href])
+        assert pictures(bare) == (
+            [('../Images/a.webp', {'href': 'https://example.org/i/1'})], ['https://example.org/i/1']
+        )
+        assert pictures(two) == ([('a.webp', {'href': href}), ('b.webp', {'href': href})], [href])
+        assert pictures(apart) == ([('a.webp', None)], [href])
+
+
+_STANDARD_OPF_CONTAINER ="""<?xml version="1.0"?>
 <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
            version="1.0">
   <rootfiles>

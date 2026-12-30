@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, Slot, QEvent
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QGraphicsOpacityEffect
+# The user's input selection (a multi-instance run narrows selected_files to instance 1's files)
+from instance_runs import user_selection
 
 from review_generator import (
     DEFAULT_REVIEW_PROMPT,
@@ -62,6 +64,139 @@ def _halgakos_arrow_style(size=14):
     """The dialog's dropdown arrow: the Halgakos icon (font combo, review profile combo)."""
     icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Halgakos.ico').replace('\\', '/')
     return f'QComboBox::down-arrow {{ image: url({icon_path}); width: {size}px; height: {size}px; }}'
+
+
+# ─── Prompt profile row (shared: the review dialog, the manga Custom Image Edit Prompt dialog) ──────
+
+#: (key, label, fixed width, background, border, hover, hover border, pressed): the Glossary Manager
+#: prompt profile row buttons.
+PROMPT_PROFILE_ROW_BUTTONS = (
+    ('new', "+ New Profile", None, '#2d5a2d', '#3a7a3a', '#3a7a3a', '#4a9a4a', '#1e3e1e'),
+    ('save', "💾 Save Profile", 120, '#2f5f8f', '#4a78a8', '#3f78ad', '#5a91c8', '#244766'),
+    ('delete', "🗑 Delete Profile", 128, '#6f2f2f', '#944545', '#8a3a3a', '#b65252', '#512424'),
+)
+
+
+def build_prompt_profile_row(label, object_prefix, tooltip, actions, on_select):
+    """Profile dropdown + New / Save / Delete (Reset for built-ins), styled like the Glossary Manager's prompt
+    profile rows. ``actions`` maps 'new' / 'save' / 'delete' to callbacks; ``on_select(name)`` runs when a
+    profile is picked (or Enter is pressed in the editable name). Object names: ``<prefix>_prompt_profile_combo``
+    and ``<prefix>_profile_<key>_button``. Returns ``(row, combo, buttons)``."""
+    row = QWidget()
+    layout = QHBoxLayout(row)
+    layout.setContentsMargins(0, 0, 0, 6)
+    layout.setSpacing(8)
+    layout.addWidget(QLabel(label))
+
+    combo = QComboBox()
+    combo.setObjectName(f"{object_prefix}_prompt_profile_combo")
+    combo.setEditable(True)
+    combo.setInsertPolicy(QComboBox.NoInsert)
+    combo.setCompleter(None)
+    combo.setMinimumWidth(PROMPT_PROFILE_COMBO_MIN_WIDTH)
+    combo.setMaximumWidth(PROMPT_PROFILE_COMBO_MAX_WIDTH)
+    combo.lineEdit().setPlaceholderText("Profile name")
+    combo.setToolTip(tooltip)
+    combo.setFocusPolicy(Qt.StrongFocus)
+    combo.wheelEvent = lambda e: e.ignore()
+    combo.setStyleSheet(_halgakos_arrow_style(16) + """
+        QComboBox { padding-right: 4px; }
+        QComboBox::drop-down {
+            subcontrol-origin: padding;
+            subcontrol-position: top right;
+            width: 18px;
+            border-left: 1px solid #4a5568;
+        }
+    """)
+    layout.addWidget(combo)
+
+    buttons = {}
+    for key, text, width, background, border, hover, hover_border, pressed in PROMPT_PROFILE_ROW_BUTTONS:
+        button = QPushButton(text)
+        button.setObjectName(f"{object_prefix}_profile_{key}_button")
+        button.setAutoDefault(False)
+        button.setFixedHeight(28)
+        if width is not None:
+            button.setFixedWidth(width)
+        button.setStyleSheet(f"""
+            QPushButton {{ background-color: {background}; color: #ffffff;
+                font-size: 11px; font-weight: bold; border: 1px solid {border};
+                border-radius: 4px; padding: 0px 8px; }}
+            QPushButton:hover {{ background-color: {hover}; border-color: {hover_border}; }}
+            QPushButton:pressed {{ background-color: {pressed}; }}
+        """)
+        button.clicked.connect(lambda _checked=False, action=actions[key]: action())
+        layout.addWidget(button)
+        buttons[key] = button
+    layout.addStretch()
+
+    combo.currentIndexChanged.connect(
+        lambda index: on_select(combo.itemText(index)) if index >= 0 else None)
+    combo.lineEdit().returnPressed.connect(lambda: on_select(combo.currentText()))
+    return row, combo, buttons
+
+
+#: The profile combo's width bounds (px): ``fit_prompt_profile_combo_width`` sizes it to its longest name.
+PROMPT_PROFILE_COMBO_MIN_WIDTH = 220
+PROMPT_PROFILE_COMBO_MAX_WIDTH = 420
+
+
+def fit_prompt_profile_combo_width(combo):
+    """Give the profile combo a minimum width that shows its longest name whole ("Translate SFX + background
+    text" was cut off at the left in the editable name field): the text, the item icon, the drop-down
+    arrow and the frame / padding, within ``PROMPT_PROFILE_COMBO_MIN_WIDTH``..``PROMPT_PROFILE_COMBO_MAX_WIDTH``."""
+    metrics = combo.fontMetrics()
+    names = [combo.itemText(index) for index in range(combo.count())] + [combo.currentText()]
+    text = max((metrics.horizontalAdvance(name) for name in names if name), default=0)
+    icon = combo.iconSize().width() + 6 if any(not combo.itemIcon(i).isNull() for i in range(combo.count())) else 0
+    width = text + icon + 18 + 36  # drop-down arrow (style sheet: 18 px) + frame, padding and caret room
+    combo.setMinimumWidth(max(PROMPT_PROFILE_COMBO_MIN_WIDTH, min(PROMPT_PROFILE_COMBO_MAX_WIDTH, width)))
+    return combo.minimumWidth()
+
+
+def refresh_prompt_profile_row(combo, buttons, profiles, reset_tooltip, delete_tooltip):
+    """Show ``profiles`` (a ``prompt_profiles.PromptSetProfiles``) in the row: its names with the Halgakos
+    icon, the selected one, and Delete as ↺ Reset for a built-in (``reset_tooltip`` takes ``{name}``)."""
+    selected = profiles.selected_name()
+    blocked = combo.blockSignals(True)
+    try:
+        combo.clear()
+        combo.addItems(profiles.names)
+        combo.setCurrentIndex(max(0, combo.findText(selected)))
+        combo.setEditText(selected)
+        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Halgakos.ico')
+        if os.path.exists(icon_path):
+            from PySide6.QtCore import QSize
+            icon = QIcon(icon_path)
+            for index in range(combo.count()):
+                combo.setItemIcon(index, icon)
+            combo.setIconSize(QSize(18, 18))
+        fit_prompt_profile_combo_width(combo)
+    finally:
+        combo.blockSignals(blocked)
+    button = buttons.get('delete')
+    if button is not None:
+        builtin = profiles.is_builtin(selected)
+        button.setText("↺ Reset Profile" if builtin else "🗑 Delete Profile")
+        button.setToolTip(reset_tooltip.format(name=selected) if builtin else delete_tooltip)
+
+
+def confirm_prompt_profile_action(parent, title, text):
+    """The profile rows' Yes/No question (No is the default)."""
+    from PySide6.QtWidgets import QMessageBox
+    confirmation = QMessageBox(parent)
+    confirmation.setWindowTitle(title)
+    confirmation.setIcon(QMessageBox.Question)
+    confirmation.setText(text)
+    confirmation.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+    confirmation.setDefaultButton(QMessageBox.No)
+    button_box = confirmation.findChild(QDialogButtonBox)
+    if button_box is not None:
+        button_box.setCenterButtons(True)
+        button_box.layout().setSpacing(12)
+        for button in button_box.buttons():
+            button.setMinimumWidth(button.sizeHint().width() + 12)
+    return confirmation.exec() == QMessageBox.Yes
 
 
 def _natural_path_key(path: str):
@@ -545,7 +680,7 @@ class ReviewDialog(QDialog):
         _REVIEW_EXTS = ('.epub', '.pdf', '.txt', '.html', '.htm', '.xhtml', '.md')
         self._all_epub_paths = []
         selected = getattr(self.translator_gui, 'selected_epub_files', None) or \
-                   getattr(self.translator_gui, 'selected_files', None) or []
+                   user_selection(self.translator_gui)
         for f in selected:
             f_str = str(f)
             if f_str.lower().endswith(_REVIEW_EXTS) and os.path.exists(f_str):
@@ -672,6 +807,7 @@ class ReviewDialog(QDialog):
         prompt_layout.addWidget(self._create_review_profile_row())
         prompt_layout.addWidget(self.prompt_edit)
         self.prompt_edit.textChanged.connect(self._stage_review_prompts)
+        self._link_review_placeholders(self.prompt_edit)
 
         # ── 2. Log / Summary field ──
         log_group = QGroupBox("Review Output")
@@ -1291,7 +1427,7 @@ class ReviewDialog(QDialog):
         # Build authoritative list from translator_gui — do NOT keep stale file_path
         new_paths = []
         selected = getattr(self.translator_gui, 'selected_epub_files', None) or \
-                   getattr(self.translator_gui, 'selected_files', None) or []
+                   user_selection(self.translator_gui)
         for f in selected:
             f_str = str(f)
             if f_str.lower().endswith(_REVIEW_EXTS) and os.path.exists(f_str):
@@ -1400,67 +1536,15 @@ class ReviewDialog(QDialog):
         """Profile dropdown + New / Save / Delete (Reset for the built-in Default and On-device), like the
         Glossary Manager's prompt profile rows. A profile holds the review prompt (this editor) and the
         Full Review Mode final prompt (📝 Final Prompt); edit the name and save to rename it."""
-        row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 6)
-        layout.setSpacing(8)
-        layout.addWidget(QLabel("Profile:"))
-
-        combo = QComboBox()
-        combo.setObjectName("review_prompt_profile_combo")
-        combo.setEditable(True)
-        combo.setInsertPolicy(QComboBox.NoInsert)
-        combo.setCompleter(None)
-        combo.setMinimumWidth(220)
-        combo.setMaximumWidth(420)
-        combo.lineEdit().setPlaceholderText("Profile name")
-        combo.setToolTip("Select a review prompt profile, or edit its name and save to rename it.\n"
-                         "Each profile stores the review prompt and the Full Review Mode final prompt.")
-        combo.setFocusPolicy(Qt.StrongFocus)
-        combo.wheelEvent = lambda e: e.ignore()
-        combo.setStyleSheet(_halgakos_arrow_style(16) + """
-            QComboBox { padding-right: 4px; }
-            QComboBox::drop-down {
-                subcontrol-origin: padding;
-                subcontrol-position: top right;
-                width: 18px;
-                border-left: 1px solid #4a5568;
-            }
-        """)
-        layout.addWidget(combo)
+        row, combo, buttons = build_prompt_profile_row(
+            "Profile:", "review",
+            "Select a review prompt profile, or edit its name and save to rename it.\n"
+            "Each profile stores the review prompt and the Full Review Mode final prompt.",
+            {'new': self._new_review_profile, 'save': self._save_review_profile,
+             'delete': self._delete_or_reset_review_profile},
+            self._select_review_profile)
         self._review_profile_combo = combo
-
-        self._review_profile_buttons = {}
-        actions = (
-            ('new', "+ New Profile", self._new_review_profile, None,
-             '#2d5a2d', '#3a7a3a', '#3a7a3a', '#4a9a4a', '#1e3e1e'),
-            ('save', "💾 Save Profile", self._save_review_profile, 120,
-             '#2f5f8f', '#4a78a8', '#3f78ad', '#5a91c8', '#244766'),
-            ('delete', "🗑 Delete Profile", self._delete_or_reset_review_profile, 128,
-             '#6f2f2f', '#944545', '#8a3a3a', '#b65252', '#512424'),
-        )
-        for key, label, callback, width, background, border, hover, hover_border, pressed in actions:
-            button = QPushButton(label)
-            button.setObjectName(f"review_profile_{key}_button")
-            button.setAutoDefault(False)
-            button.setFixedHeight(28)
-            if width is not None:
-                button.setFixedWidth(width)
-            button.setStyleSheet(f"""
-                QPushButton {{ background-color: {background}; color: #ffffff;
-                    font-size: 11px; font-weight: bold; border: 1px solid {border};
-                    border-radius: 4px; padding: 0px 8px; }}
-                QPushButton:hover {{ background-color: {hover}; border-color: {hover_border}; }}
-                QPushButton:pressed {{ background-color: {pressed}; }}
-            """)
-            button.clicked.connect(lambda _checked=False, action=callback: action())
-            layout.addWidget(button)
-            self._review_profile_buttons[key] = button
-        layout.addStretch()
-
-        combo.currentIndexChanged.connect(
-            lambda index: self._select_review_profile(combo.itemText(index)) if index >= 0 else None)
-        combo.lineEdit().returnPressed.connect(lambda: self._select_review_profile(combo.currentText()))
+        self._review_profile_buttons = buttons
         return row
 
     def _load_review_profiles(self):
@@ -1496,29 +1580,9 @@ class ReviewDialog(QDialog):
         profiles = getattr(self, '_review_profiles', None)
         if combo is None or profiles is None:
             return
-        selected = profiles.selected_name()
-        blocked = combo.blockSignals(True)
-        try:
-            combo.clear()
-            combo.addItems(profiles.names)
-            combo.setCurrentIndex(max(0, combo.findText(selected)))
-            combo.setEditText(selected)
-            icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Halgakos.ico')
-            if os.path.exists(icon_path):
-                from PySide6.QtCore import QSize
-                icon = QIcon(icon_path)
-                for index in range(combo.count()):
-                    combo.setItemIcon(index, icon)
-                combo.setIconSize(QSize(18, 18))
-        finally:
-            combo.blockSignals(blocked)
-        button = getattr(self, '_review_profile_buttons', {}).get('delete')
-        if button is not None:
-            builtin = profiles.is_builtin(selected)
-            button.setText("↺ Reset Profile" if builtin else "🗑 Delete Profile")
-            button.setToolTip(
-                f"Restore the built-in '{selected}' review and final prompts" if builtin
-                else "Delete the selected review prompt profile")
+        refresh_prompt_profile_row(
+            combo, getattr(self, '_review_profile_buttons', {}), profiles,
+            "Restore the built-in '{name}' review and final prompts", "Delete the selected review prompt profile")
 
     def _apply_review_profile_texts(self):
         """Show the selected profile: its review prompt in the editor, its final prompt for 📝 Final Prompt."""
@@ -1542,6 +1606,12 @@ class ReviewDialog(QDialog):
             except RuntimeError:
                 pass
         self._refresh_review_profile_combo()
+
+    def _link_review_placeholders(self, editor):
+        """{target_lang} like a link, with the target language the review is written in on hover
+        (review_generator replaces it with the main window's target language)."""
+        from qt_widget_helpers import link_placeholders, target_language_now
+        link_placeholders(editor, {'target_lang'}, lambda name: target_language_now(self.translator_gui))
 
     def _stage_review_prompts(self, *_args):
         """An edit of the review prompt (or a saved final prompt) goes into the selected profile and the
@@ -1568,20 +1638,7 @@ class ReviewDialog(QDialog):
         return box
 
     def _confirm_review_profile(self, title, text):
-        from PySide6.QtWidgets import QMessageBox
-        confirmation = QMessageBox(self)
-        confirmation.setWindowTitle(title)
-        confirmation.setIcon(QMessageBox.Question)
-        confirmation.setText(text)
-        confirmation.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        confirmation.setDefaultButton(QMessageBox.No)
-        button_box = confirmation.findChild(QDialogButtonBox)
-        if button_box is not None:
-            button_box.setCenterButtons(True)
-            button_box.layout().setSpacing(12)
-            for button in button_box.buttons():
-                button.setMinimumWidth(button.sizeHint().width() + 12)
-        return confirmation.exec() == QMessageBox.Yes
+        return confirm_prompt_profile_action(self, title, text)
 
     def _new_review_profile(self):
         box = self._review_profiles.new()
@@ -1662,6 +1719,7 @@ class ReviewDialog(QDialog):
         prompt_edit = QPlainTextEdit()
         prompt_edit.setPlainText(getattr(self, '_final_review_prompt', '') or DEFAULT_FINAL_REVIEW_PROMPT)
         prompt_edit.setPlaceholderText("Enter the final review synthesis prompt...")
+        self._link_review_placeholders(prompt_edit)
         prompt_edit.setStyleSheet("""
             QPlainTextEdit {
                 background-color: #383838;
@@ -1907,10 +1965,37 @@ class ReviewDialog(QDialog):
 
     # ─── Review generation ───────────────────────────────────────────
 
+    def _main_run_active(self) -> bool:
+        """A translation, glossary, QA, EPUB or PDF run of the main window is going (its Stop would stop a review too)."""
+        check = getattr(self.translator_gui, '_is_any_process_running', None)
+        if check is None:
+            return False
+        try:
+            return bool(check())
+        except Exception:
+            return False
+
+    def _enable_start_buttons(self, enabled: bool = True):
+        """Start Review / Review all Files: enabled only while no main-window run is going."""
+        allowed = bool(enabled) and not self._main_run_active()
+        try:
+            self.start_btn.setEnabled(allowed)
+            if hasattr(self, 'generate_all_btn'):
+                self.generate_all_btn.setEnabled(allowed)
+        except RuntimeError:
+            pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._enable_start_buttons(self.start_btn.isEnabled())
+
     def _on_start_review(self):
         """Start the review generation in a background thread."""
         if self._review_thread and self._review_thread.is_alive():
             return  # Already running
+        if self._main_run_active():
+            self._enable_start_buttons(False)
+            return
 
         # Warn only if a saved review file exists on disk
         review_paths = self._get_review_paths()
@@ -2068,6 +2153,9 @@ class ReviewDialog(QDialog):
         """Generate reviews for all selected EPUBs (sequential or parallel)."""
         if self._review_thread and self._review_thread.is_alive():
             return  # Already running
+        if self._main_run_active():
+            self._enable_start_buttons(False)
+            return
 
         if self._is_volume_mode():
             self._on_start_review()
@@ -2216,8 +2304,7 @@ class ReviewDialog(QDialog):
                     self._stop_spinner_timer.stop()
                     self.start_btn.show()
                     self.generate_all_btn.show()
-                    self.start_btn.setEnabled(True)
-                    self.generate_all_btn.setEnabled(True)
+                    self._enable_start_buttons()
                     self.volume_mode_checkbox.setEnabled(True)
                     self._volume_order_btn.setEnabled(True)
                     self.save_btn.setEnabled(True)
@@ -2735,11 +2822,10 @@ class ReviewDialog(QDialog):
         self.stop_btn.hide()
         self._stop_spinner_timer.stop()
         self.start_btn.show()
-        self.start_btn.setEnabled(True)
         if (hasattr(self, 'generate_all_btn') and len(self._all_epub_paths) > 1
                 and not self._is_volume_mode()):
             self.generate_all_btn.show()
-            self.generate_all_btn.setEnabled(True)
+        self._enable_start_buttons()
         self.volume_mode_checkbox.setEnabled(True)
         self._volume_order_btn.setEnabled(True)
 
@@ -2801,13 +2887,7 @@ class ReviewDialog(QDialog):
 
         # SAFETY: Always re-enable buttons after max 3 seconds, even if animation fails
         def _safety_reenable():
-            try:
-                if not self.start_btn.isEnabled():
-                    self.start_btn.setEnabled(True)
-                if hasattr(self, 'generate_all_btn') and not self.generate_all_btn.isEnabled():
-                    self.generate_all_btn.setEnabled(True)
-            except RuntimeError:
-                pass
+            self._enable_start_buttons()
         QTimer.singleShot(3000, _safety_reenable)
 
         opacity_effect = QGraphicsOpacityEffect(self.log_field)
@@ -2845,11 +2925,7 @@ class ReviewDialog(QDialog):
                 pass
             # Re-enable start button ALWAYS (outside try/except)
             def _reenable_btns():
-                try:
-                    self.start_btn.setEnabled(True)
-                    self.generate_all_btn.setEnabled(True)
-                except RuntimeError:
-                    pass
+                self._enable_start_buttons()
             QTimer.singleShot(200, _reenable_btns)
 
         fade_out.finished.connect(_swap_and_fade_in)
@@ -3077,6 +3153,8 @@ class ReviewDialog(QDialog):
                 "QPushButton:disabled { background-color: #555; color: #888; }"
             )
             self.save_btn.setText("✅ Saved!")
+            from qt_widget_helpers import saved_beep
+            saved_beep()  # the Windows sound of a save, like the Multi API Key Manager
             self.save_btn.setStyleSheet(
                 "QPushButton { background-color: #1a8f3a; color: white; font-weight: bold; "
                 "padding: 10px 24px; border-radius: 4px; font-size: 11pt; }"
@@ -3124,11 +3202,11 @@ class ReviewDialog(QDialog):
 
             # Ensure start button is usable after delete
             self.start_btn.show()
-            self.start_btn.setEnabled(True)
+            self.start_btn.setEnabled(not self._main_run_active())
             if (hasattr(self, 'generate_all_btn') and len(self._all_epub_paths) > 1
                     and not self._is_volume_mode()):
                 self.generate_all_btn.show()
-                self.generate_all_btn.setEnabled(True)
+                self.generate_all_btn.setEnabled(not self._main_run_active())
 
             # Update the review indicator in main GUI
             try:

@@ -25,6 +25,12 @@ BACKUP_DIR_NAME = "config_backups"
 BACKUP_PREFIX = "config_"
 BACKUP_SUFFIX = ".json.bak"
 BACKUP_RETENTION_HOURS = 72
+#: Backups past the retention are still kept while they are among the newest of this many different configs.
+BACKUP_KEEP_VERSIONS = 10
+#: How often config.json is read before it counts as unreadable (antivirus, cloud sync and an
+#: older writer hold it or show it half-written for a moment, right after an update too).
+READ_ATTEMPTS = 5
+READ_RETRY_SECONDS = 0.5
 
 
 def _resolve(path):
@@ -33,6 +39,14 @@ def _resolve(path):
 
 def _is_backup_name(name):
     return name.startswith(BACKUP_PREFIX) and name.endswith(BACKUP_SUFFIX)
+
+
+def _report(text):
+    """Print a recovery message. A console that cannot show it must not stop the recovery."""
+    try:
+        print(text)
+    except Exception:
+        pass
 
 
 def load_config(path=None, *, decrypt=True):
@@ -49,6 +63,31 @@ def load_config(path=None, *, decrypt=True):
             import api_key_encryption
             config = api_key_encryption.decrypt_config(config)
     return config
+
+
+def load_config_retrying(path=None, *, decrypt=True):
+    """``load_config`` that looks again before giving up (``READ_ATTEMPTS``); raises the last error.
+
+    A config that is not an object raises ValueError. A missing file is only looked for again
+    when backups show it existed: a first run starts at once.
+    """
+    config_file = _resolve(path)
+    error = None
+    for attempt in range(READ_ATTEMPTS):
+        if attempt:
+            time.sleep(READ_RETRY_SECONDS)
+        try:
+            config = load_config(config_file, decrypt=decrypt)
+            if isinstance(config, dict):
+                return config
+            error = ValueError("config.json does not contain a JSON object")
+        except FileNotFoundError as e:
+            error = e
+            if not list_config_backups(config_file):
+                break
+        except Exception as e:
+            error = e
+    raise error
 
 
 def save_config_file(config, path=None, *, backup=True):
@@ -70,6 +109,29 @@ def save_config_file(config, path=None, *, backup=True):
 
     json.dumps(encrypted_config, ensure_ascii=False, indent=2) # Validation check
     app_paths._atomic_json_write(config_file, encrypted_config)
+
+
+def update_config_file(values, path=None):
+    """Write *values* into config.json atomically, keeping the rest of the file as it is on disk.
+
+    For writers that own a few keys (bubble_detector / local_inpainter model paths): pass only
+    the keys you changed, never a whole config dict read earlier. A copy read before the GUI's
+    last save writes its old settings back (2026-11-06: ``use_inpainter_keys`` and
+    ``active_profile`` reverted whenever a manga model loaded).
+
+    The current file is read and written under the config write lock, so a save from another
+    thread of this process cannot land in between. No decrypting or encrypting: for callers
+    holding the file's own raw values. Raises, and writes nothing, when the existing file
+    cannot be read: it would otherwise be replaced by *values* alone. A missing file is created.
+    """
+    config_file = _resolve(path)
+    with app_paths._ATOMIC_WRITE_LOCK:
+        try:
+            current = load_config_retrying(config_file, decrypt=False)
+        except FileNotFoundError:
+            current = {}
+        current.update(values)
+        app_paths._atomic_json_write(config_file, current)
 
 
 def config_backup_dir(path=None):
@@ -103,27 +165,51 @@ def backup_config_file(path=None, retention_hours=BACKUP_RETENTION_HOURS):
         backup_name = f"config_{time.strftime('%Y%m%d_%H%M%S')}.json.bak"
         backup_path = os.path.join(backup_dir, backup_name)
 
-        # Copy the file
-        shutil.copy2(config_file, backup_path)
+        # Copy the file. A new file on purpose: its age is the backup's, not the time config.json
+        # was last saved (copy2 kept that, and a config unused for 72 h had its backup removed at once).
+        with open(config_file, 'rb') as source:
+            contents = source.read()
+        _replace_config_contents(backup_path, contents)
 
-        # Clean backups older than 72 hours
-        cutoff_time = time.time() - (retention_hours * 60 * 60)  # 72 hours in seconds
-        backups = [os.path.join(backup_dir, f) for f in os.listdir(backup_dir)
-                   if _is_backup_name(f)]
-
-        # Remove backups older than 72 hours
-        for backup_file in backups:
-            try:
-                if os.path.getmtime(backup_file) <= cutoff_time:
-                    os.remove(backup_file)
-            except Exception:
-                pass  # Ignore errors when cleaning old backups
+        # Only now that the new backup exists
+        try:
+            _prune_backups(config_file, retention_hours)
+        except Exception:
+            pass  # Ignore errors when cleaning old backups
 
         return backup_path
     except Exception as e:
         # Silent exception - don't interrupt normal operation if backup fails
-        print(f"Warning: Could not create config backup: {e}")
+        _report(f"Warning: Could not create config backup: {e}")
         return None
+
+
+def _prune_backups(path, retention_hours):
+    """Remove backups older than *retention_hours*, except the newest ``BACKUP_KEEP_VERSIONS`` different configs.
+
+    Age alone emptied the folder after 72 h without opening the app, so the first save of a new
+    version was left with no backup of the old settings. Copies of one config count once, or a
+    few saves in a row would push out everything older. One that cannot be read now is left alone.
+    """
+    cutoff_time = time.time() - (retention_hours * 60 * 60)
+    backups = list_config_backups(path)  # newest first
+    if not any(entry['mtime'] is not None and entry['mtime'] <= cutoff_time for entry in backups):
+        return
+    kept_versions = set()
+    for entry in backups:
+        try:
+            contents = _read_backup_contents(entry['path'])
+        except OSError:
+            continue
+        except ValueError:
+            contents = None
+        if contents is not None and contents not in kept_versions and len(kept_versions) < BACKUP_KEEP_VERSIONS:
+            kept_versions.add(contents)
+        elif entry['mtime'] is not None and entry['mtime'] <= cutoff_time:
+            try:
+                os.remove(entry['path'])
+            except OSError:
+                pass
 
 
 def list_config_backups(path=None):
@@ -172,17 +258,20 @@ def latest_backup(path=None):
 
 
 def restore_latest_backup(path=None):
-    """Copy the most recent backup over config.json; returns its path or None.
+    """Atomically replace config.json with the most recent valid backup; returns its path or None.
 
-    Errors propagate (the desktop caller reports them in a dialog).
+    Errors writing config.json propagate (the desktop caller reports them in a dialog).
     """
     config_file = _resolve(path)
-    latest = latest_backup(config_file)
-    if not latest:
-        return None
-    # Copy backup to config file
-    shutil.copy2(latest, config_file)
-    return latest
+    for entry in list_config_backups(config_file):
+        try:
+            contents = _read_backup_contents(entry['path'])
+        except (OSError, ValueError) as e:
+            _report(f"⚠️ Skipping config backup {entry['name']}: {e}")
+            continue
+        _replace_config_contents(config_file, contents)
+        return entry['path']
+    return None
 
 
 def restore_config_backup_file(path, backup_path, *, safety_backup=None):
@@ -196,14 +285,25 @@ def restore_config_backup_file(path, backup_path, *, safety_backup=None):
     """
     config_file = _resolve(path)
     # Read first: creating a safety backup may prune the selected old backup.
-    with open(backup_path, 'rb') as source:
-        contents = source.read()
-    if not isinstance(json.loads(contents), dict):
-        raise ValueError("The backup must contain a configuration object.")
+    contents = _read_backup_contents(backup_path)
     if safety_backup is None:
         backup_config_file(config_file)
     else:
         safety_backup()
+    _replace_config_contents(config_file, contents)
+
+
+def _read_backup_contents(backup_path):
+    """Bytes of *backup_path*; raises unless they hold a JSON configuration object."""
+    with open(backup_path, 'rb') as source:
+        contents = source.read()
+    if not isinstance(json.loads(contents), dict):
+        raise ValueError("The backup must contain a configuration object.")
+    return contents
+
+
+def _replace_config_contents(config_file, contents):
+    """Atomically replace *config_file* with *contents* (temp file + fsync + os.replace)."""
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -218,6 +318,122 @@ def restore_config_backup_file(path, backup_path, *, safety_backup=None):
     finally:
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
+
+
+# ---------------------------------------------------------------------------
+# Startup recovery of an unreadable config.json
+# ---------------------------------------------------------------------------
+
+def move_corrupt_config_aside(path=None):
+    """Rename an unreadable config.json to ``config.corrupt-<time>.json`` (kept, never deleted).
+
+    Returns the new path, or None when there was nothing to move or the rename failed.
+    """
+    config_file = _resolve(path)
+    if not os.path.exists(config_file):
+        return None
+    root, ext = os.path.splitext(config_file)
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    target = f"{root}.corrupt-{stamp}{ext}"
+    counter = 1
+    while os.path.exists(target):
+        target = f"{root}.corrupt-{stamp}_{counter}{ext}"
+        counter += 1
+    try:
+        os.replace(config_file, target)
+    except OSError:
+        try:
+            # Locked (Windows): keep a copy instead; the restore then replaces the original.
+            shutil.copy2(config_file, target)
+        except OSError as e:
+            _report(f"Warning: Could not keep a copy of the unreadable config: {e}")
+            return None
+    return target
+
+
+def load_config_or_restore_backup(path=None, *, decrypt=True):
+    """Load config.json; when it exists but cannot be read, restore a backup first.
+
+    Returns ``(config, notice)``. ``notice`` is None when config.json loaded (or does not
+    exist yet: first run, ``config`` is ``{}``). It is read several times first
+    (``load_config_retrying``). Then ``recover_unreadable_config`` runs, and ``notice``
+    says what it did, for the log.
+    """
+    config_file = _resolve(path)
+    try:
+        return load_config_retrying(config_file, decrypt=decrypt), None
+    except FileNotFoundError:
+        return {}, None
+    except Exception as e:
+        load_error = e
+    _report(f"⚠️ config.json could not be loaded: {load_error}")
+    recovery = recover_unreadable_config(config_file, load_error, decrypt=decrypt)
+    return recovery['config'], recovery['notice']
+
+
+def recover_unreadable_config(path, load_error, *, decrypt=True):
+    """What to run on after config.json could not be read; returns a dict.
+
+    ``state`` is one of:
+
+    * ``'restored'``: the unreadable file is kept aside (``move_corrupt_config_aside``) and the
+      newest valid backup (owner's choice: the least lost) atomically became config.json.
+    * ``'defaults'``: kept aside too, but no backup is valid, so ``config`` is ``{}``.
+    * ``'protected'``: the file still could not be opened or kept. It may well be fine, so it is
+      not replaced and this process cannot write it (``app_paths.protect_file_from_writes``);
+      ``config`` comes from the newest valid backup, or is ``{}``.
+
+    ``notice`` says what happened, ``corrupt_copy`` is the kept file or None.
+    """
+    config_file = _resolve(path)
+    # Read the backups before anything else writes: a later backup_config_file prunes old ones.
+    backups = list_config_backups(config_file)  # newest first
+    corrupt_copy = None if isinstance(load_error, OSError) else move_corrupt_config_aside(config_file)
+    if isinstance(load_error, OSError) or (corrupt_copy is None and os.path.exists(config_file)):
+        return _use_backup_without_writing(config_file, backups, load_error, decrypt)
+    kept = (f" The unreadable file was kept as {os.path.basename(corrupt_copy)}."
+            if corrupt_copy else "")
+    for entry in backups:
+        try:
+            contents = _read_backup_contents(entry['path'])
+            _replace_config_contents(config_file, contents)
+            config = load_config(config_file, decrypt=decrypt)
+        except Exception as e:
+            _report(f"⚠️ Skipping config backup {entry['name']}: {e}")
+            continue
+        notice = (f"config.json could not be loaded ({load_error}); restored settings from "
+                  f"backup {entry['name']}.{kept}")
+        _report(f"♻️ {notice}")
+        return {'config': config, 'notice': notice, 'state': 'restored', 'corrupt_copy': corrupt_copy,
+                'backup': entry['name']}
+    notice = (f"config.json could not be loaded ({load_error}) and no valid backup was found; "
+              f"settings were reset to defaults.{kept}")
+    _report(f"⚠️ {notice}")
+    return {'config': {}, 'notice': notice, 'state': 'defaults', 'corrupt_copy': corrupt_copy, 'backup': None}
+
+
+def _use_backup_without_writing(config_file, backups, load_error, decrypt):
+    """``recover_unreadable_config`` for a file that must stay as it is: see ``'protected'`` there."""
+    app_paths.protect_file_from_writes(config_file)
+    unchanged = ("config.json was not changed, and changes made now will not be saved. "
+                 "Close whatever is holding the file and restart Glossarion.")
+    for entry in backups:
+        try:
+            config = json.loads(_read_backup_contents(entry['path']))
+            if decrypt:
+                import api_key_encryption
+                config = api_key_encryption.decrypt_config(config)
+        except Exception as e:
+            _report(f"⚠️ Skipping config backup {entry['name']}: {e}")
+            continue
+        notice = (f"config.json could not be read ({load_error}); using settings from backup "
+                  f"{entry['name']} for now. {unchanged}")
+        _report(f"⚠️ {notice}")
+        return {'config': config, 'notice': notice, 'state': 'protected', 'corrupt_copy': None,
+                'backup': entry['name']}
+    notice = f"config.json could not be read ({load_error}) and no valid backup was found; using defaults for now. {unchanged}"
+    _report(f"⚠️ {notice}")
+    return {'config': {}, 'notice': notice, 'state': 'protected', 'corrupt_copy': None, 'backup': None}
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +494,7 @@ def reset_preserved_keys(current_config):
         'truncation_retry_keys',
         'inpainter_keys',
         'tts_keys',
+        'transcription_keys',
     ):
         if _pool_key in current_config:
             keys_to_preserve[_pool_key] = current_config[_pool_key]
@@ -329,6 +546,7 @@ def reset_preserved_keys(current_config):
         'use_truncation_retry_keys',
         'use_inpainter_keys',
         'use_tts_keys',
+        'use_transcription_keys',
     ):
         if _toggle_key in current_config:
             keys_to_preserve[_toggle_key] = current_config[_toggle_key]

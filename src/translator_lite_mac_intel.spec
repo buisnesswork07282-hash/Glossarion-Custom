@@ -75,6 +75,9 @@ app_files = [
     ('epub_package.py', '.'),
     ('epub_special_files.py', '.'),
     ('gender_tracking.py', '.'),
+    ('relations_tracking.py', '.'),
+    ('description_tracking.py', '.'),
+    ('relations_diagram_dialog.py', '.'),
     ('title_tag_translation.py', '.'),
     ('chapter_chunk_progress.py', '.'),
     ('chapter_display_numbering.py', '.'),
@@ -103,11 +106,30 @@ app_files = [
     ('refinement_prompts.py', '.'),
     ('unified_api_client.py', '.'),
     ('ollamapull.py', '.'),
+    ('koboldpull.py', '.'),
+    ('chrome_for_testing.py', '.'),
+    ('tts_reasoning.py', '.'),
+    ('verified_download.py', '.'),
+    ('ffmpeg_deps.py', '.'),
+    ('video_media.py', '.'),
+    ('whisper_on_device.py', '.'),
+    ('transcription_core.py', '.'),
+    ('subtitle_settings.py', '.'),
+    ('subtitle_ocr.py', '.'),
+    ('ppocr_engine.py', '.'),
+    ('manga_models.py', '.'),
+    ('subtitle_style.py', '.'),
+    ('subtitle_style_dialog.py', '.'),
+    ('video_subtitle_job.py', '.'),
+    ('video_subtitle_dialogs.py', '.'),
+    ('gguf_shards.py', '.'),
     ('google_free_translate.py', '.'),
     
     # File processors
     ('epub_converter.py', '.'),
     ('image_archive_epub.py', '.'),
+    ('image_sort_core.py', '.'),
+    ('image_order_dialog.py', '.'),
     ('html_archive_epub.py', '.'),
     ('html_tag_entities.py', '.'),
     ('emoticon_patterns.py', '.'),
@@ -151,6 +173,7 @@ app_files = [
     ('api_key_encryption.py', '.'), 
     ('http_logger.py', '.'),
     ('shutdown_utils.py', '.'),
+    ('console_window.py', '.'),
     
     # AI Hunter Enhanced
     ('ai_hunter_enhanced.py', '.'),
@@ -194,8 +217,13 @@ app_files = [
 	
 	('multi_api_key_manager.py', '.'),
 	('key_contexts.py', '.'),
+	('script_ban_core.py', '.'),
+	('forced_truncation.py', '.'),
 	('request_schedule.py', '.'),
 	('ollama_settings_dialog.py', '.'),
+	('hf_search_core.py', '.'),
+	('hf_search_dialog.py', '.'),
+	('welcome_model_page.py', '.'),
 	('individual_endpoint_dialog.py', '.'),
 	('model_options.py', '.'),
 	('hyphen_textwrap.py', '.'),
@@ -235,6 +263,8 @@ app_files = [
 
 	# EPUB Library & Reader
 	('epub_library.py', '.'),
+	('library_cloud_ui.py', '.'),  # Library settings / Share (Qt; with epub_library)
+	('reader_tts_ui.py', '.'),  # read-aloud bar (with epub_library)
 
 	# RPG Maker handler
 	('rpgmaker_handler.py', '.'),
@@ -250,6 +280,11 @@ app_files = [
     ('html_output_utils.py', '.'),
     ('unified_glossary.py', '.'),
     ('vision_ocr_source_epub.py', '.'),
+    # Multi-instance translation: GUI-free file -> instance planning
+    ('instance_plan.py', '.'),
+    # ... the instance processes and the main window's side of a run (Qt)
+    ('instance_worker.py', '.'),
+    ('instance_runs.py', '.'),
     # Mobile rewrite U1: GUI-free shared core + runtime gates
     ('mobile_runtime.py', '.'),
     ('app_paths.py', '.'),
@@ -283,20 +318,38 @@ app_files = [
     ('settings_rules.py', '.'),
     ('model_catalog_core.py', '.'),
     ('prompt_profiles.py', '.'),
+    ('auto_redaction.py', '.'),
     ('key_pool_service.py', '.'),
     ('oauth_session.py', '.'),
+    ('auth_sessions_tab.py', '.'),
     # Mobile rewrite U5: Library covers, the reader document + live stream and the Progress Manager /
     # Glossary Progress cores (epub_library, Retranslation_GUI and TransateKRtoEN import them)
     ('library_covers.py', '.'),
     ('reader_doc.py', '.'),
     ('live_stream.py', '.'),
     ('progress_core.py', '.'),
+    ('source_update.py', '.'),
+    ('update_epub_tab.py', '.'),
     ('progress_actions.py', '.'),
     ('glossary_progress_core.py', '.'),
+    ('interactive_css_presets.py', '.'),
+    ('interactive_images_core.py', '.'),
+    ('interactive_images_media.py', '.'),
+    ('tts_core.py', '.'),
+    ('tts_voice_setup.py', '.'),
+    ('runtime_packages.py', '.'),  # downloaded packages (manga, PyTorch...): loader, installer, self-test
+    ('tts_playback.py', '.'),
+    ('interactive_images_progress_core.py', '.'),
+    ('qa_image_review_core.py', '.'),
+    ('qa_scan_client.py', '.'),
+    ('interactive_images_runner.py', '.'),
+    ('interactive_images_gui.py', '.'),
     # Mobile rewrite U6: the Glossary Editor document, the main window's glossary file actions and the
     # Parallel EPUB pair core (GlossaryManager_GUI, translator_gui and parallel_epub_glossary import them)
     ('glossary_document.py', '.'),
     ('glossary_files.py', '.'),
+    ('glossary_history.py', '.'),
+    ('glossary_history_dialog.py', '.'),
     ('parallel_epub_core.py', '.'),
     # Mobile rewrite U7: the image / generative and RPG Maker runners (translation_pipeline), the async
     # batch core (async_api_processor), the output tools core (other_settings) and the SDLXLIFF reviewer
@@ -310,11 +363,29 @@ app_files = [
     # registers a driver) and the GUI-free release check update_manager inherits (update_core)
     ('browser_driver.py', '.'),
     ('update_core.py', '.'),
+    ('custom_endpoint_discovery.py', '.'),
+    # Library cloud (Google Drive sync + Share via link): GUI-free shared core, also used by
+    # Glossarion Mobile; the compile hooks in the core desktop modules import it
+    ('share_hosting.py', '.'),
+    ('share_hosting_gofile.py', '.'),
+    ('share_hosting_litterbox.py', '.'),
+    ('share_hosting_pixeldrain.py', '.'),
+    ('share_hosting_send.py', '.'),
+    ('share_hosting_transferit.py', '.'),
+    ('google_drive_core.py', '.'),
+    ('drive_sync_core.py', '.'),
+    ('library_cloud.py', '.'),
     ('safe_image.py', '.'),
     ('tor_proxy.py', '.'),
 ]
 # Add application files to datas
 datas.extend(app_files)
+# Interactive Images' built-in art style reference pictures (interactive_images_core.STYLE_REFERENCE_BUILTINS)
+datas.append((os.path.join('art_style_refs', 'halgakos_human.jpg'), 'art_style_refs'))
+datas.append((os.path.join('art_style_refs', 'halgakos_features.jpg'), 'art_style_refs'))
+datas.append((os.path.join('art_style_refs', 'lilith.jpg'), 'art_style_refs'))
+for _ui_icon in ('model_info.png', 'qa_aggressive.png', 'qa_quick_scan.png', 'qa_custom.png', 'use_button.png', 'tts_reasoning.png'):
+    datas.append((os.path.join('ui_icons', _ui_icon), 'ui_icons'))
 datas.append(('memory_usage_reporter.py', '.'))
 datas.append(('tqdm_safety.py', '.'))
 datas.append(('debug_env_vars.py', '.'))
@@ -332,6 +403,9 @@ app_modules = [
     'epub_package',
     'epub_special_files',
     'gender_tracking',
+    'relations_tracking',
+    'description_tracking',
+    'relations_diagram_dialog',
     'title_tag_translation',
     'chapter_chunk_progress',
     'chapter_display_numbering',
@@ -378,6 +452,8 @@ app_modules = [
     'PatternManager',
     'epub_converter',
     'image_archive_epub',
+    'image_sort_core',
+    'image_order_dialog',
     'html_archive_epub',
     'html_tag_entities',
     'emoticon_patterns',
@@ -386,6 +462,23 @@ app_modules = [
     'scan_html_folder',
     'unified_api_client',
     'ollamapull',
+    'koboldpull',
+    'chrome_for_testing',
+    'tts_reasoning',
+    'verified_download',
+    'ffmpeg_deps',
+    'video_media',
+    'whisper_on_device',
+    'transcription_core',
+    'subtitle_settings',
+    'subtitle_ocr',
+    'ppocr_engine',
+    'manga_models',
+    'subtitle_style',
+    'subtitle_style_dialog',
+    'video_subtitle_job',
+    'video_subtitle_dialogs',
+    'gguf_shards',
     'google_free_translate',
     'chapter_splitter',
     'history_manager',
@@ -403,6 +496,7 @@ app_modules = [
     'api_key_encryption',
 	'http_logger',
 	'shutdown_utils',
+	'console_window',
 	'async_api_processor',
 	'metadata_batch_translator',
 	'translate_headers_standalone',
@@ -448,6 +542,8 @@ app_modules = [
 	'antigravity_proxy',  # Antigravity Cloud Code proxy
 	'grpc_gemini_client',  # gRPC Gemini client
 	'epub_library',  # EPUB Library & Reader
+	'library_cloud_ui',  # Library settings / Share (Qt; with epub_library)
+	'reader_tts_ui',  # read-aloud bar (with epub_library)
 	'rpgmaker_handler',  # RPG Maker game file handler
 
     # Added: src modules that were missing from this spec
@@ -463,11 +559,21 @@ app_modules = [
     'individual_endpoint_dialog',
     'multi_api_key_manager',
     'key_contexts',
+    'script_ban_core',
+    'forced_truncation',
     'request_schedule',
     'ollama_settings_dialog',
+    'hf_search_core',
+    'hf_search_dialog',
+    'welcome_model_page',
     'tqdm_safety',
     'unified_glossary',
     'vision_ocr_source_epub',
+    # Multi-instance translation: GUI-free file -> instance planning
+    'instance_plan',
+    # ... the instance processes and the main window's side of a run (Qt)
+    'instance_worker',
+    'instance_runs',
     # Mobile rewrite U1: GUI-free shared core + runtime gates
     'mobile_runtime',
     'app_paths',
@@ -501,20 +607,38 @@ app_modules = [
     'settings_rules',
     'model_catalog_core',
     'prompt_profiles',
+    'auto_redaction',
     'key_pool_service',
     'oauth_session',
+    'auth_sessions_tab',
     # Mobile rewrite U5: Library covers, the reader document + live stream and the Progress Manager /
     # Glossary Progress cores (epub_library, Retranslation_GUI and TransateKRtoEN import them)
     'library_covers',
     'reader_doc',
     'live_stream',
     'progress_core',
+    'source_update',
+    'update_epub_tab',
     'progress_actions',
     'glossary_progress_core',
+    'interactive_css_presets',
+    'interactive_images_core',
+    'interactive_images_media',
+    'tts_core',
+    'tts_voice_setup',
+    'runtime_packages',  # downloaded packages (manga, PyTorch...): loader, installer, self-test
+    'tts_playback',
+    'interactive_images_progress_core',
+    'qa_image_review_core',
+    'qa_scan_client',
+    'interactive_images_runner',
+    'interactive_images_gui',
     # Mobile rewrite U6: the Glossary Editor document, the main window's glossary file actions and the
     # Parallel EPUB pair core (GlossaryManager_GUI, translator_gui and parallel_epub_glossary import them)
     'glossary_document',
     'glossary_files',
+    'glossary_history',
+    'glossary_history_dialog',
     'parallel_epub_core',
     # Mobile rewrite U7: the image / generative and RPG Maker runners (translation_pipeline), the async
     # batch core (async_api_processor), the output tools core (other_settings) and the SDLXLIFF reviewer
@@ -528,6 +652,18 @@ app_modules = [
     # registers a driver) and the GUI-free release check update_manager inherits (update_core)
     'browser_driver',
     'update_core',
+    'custom_endpoint_discovery',
+    # Library cloud (Google Drive sync + Share via link): GUI-free shared core, also used by
+    # Glossarion Mobile; the compile hooks in the core desktop modules import it
+    'share_hosting',
+    'share_hosting_gofile',
+    'share_hosting_litterbox',
+    'share_hosting_pixeldrain',
+    'share_hosting_send',
+    'share_hosting_transferit',
+    'google_drive_core',
+    'drive_sync_core',
+    'library_cloud',
     'safe_image',
     'tor_proxy',
 ]
@@ -653,6 +789,10 @@ api_modules = [
     'google',
 	'google.genai',
 	'google.genai.types',
+	# Interactions (Gemini Omni, Lyria 3) are imported lazily by Client.interactions
+	'google.genai.interactions',
+	'google.genai._gaos',
+	'google.genai._gaos.google_genai',
     'google.auth',
     'google.auth.transport',
     'google.auth.transport.requests',
@@ -716,13 +856,12 @@ api_modules = [
 	
 	# DeepL
 	'deepl',
-	'deepl.translator',
+	'deepl.deepl_client',
+	'deepl.api_data',
+	'deepl._base_client',
+	'deepl._http_client',
 	'deepl.exceptions',
-	'deepl.api',
-	'deepl.http',
 	'deepl.util',
-	'deepl.auth',
-	'deepl.model',	
     
     'proto',
     'proto.message',
@@ -730,13 +869,6 @@ api_modules = [
     'grpcio_status',
     'googleapis_common_protos',
 	
-	# Google Vertex AI:
-    # NOTE: aiplatform_v1 and aiplatform_v1beta1 are omitted — they are
-    # auto-generated proto stub trees (~60 MB packed) stripped in a.pure below.
-    'google.cloud.aiplatform',
-    'vertexai',
-    'vertexai.generative_models',
-    'vertexai.language_models',
     
     # OpenAI
     'openai',
@@ -801,6 +933,21 @@ api_modules = [
     'anyio._core._eventloop',
     'anyio.streams',
     'anyio.streams.memory',
+    # httpx2 stack: openai 3, anthropic 2, mistralai 3, google-genai 3
+    'httpx2',
+    'httpx2._client',
+    'httpx2._config',
+    'httpx2._transports',
+    'httpx2._transports.default',
+    'httpcore2',
+    'truststore',
+    'jiter',
+    'distro',
+    'docstring_parser',
+    'opentelemetry',
+    'opentelemetry.trace',
+    'opentelemetry.context',
+    'opentelemetry.context.contextvars_context',
 ]
 
 # Text Processing & NLP
@@ -1175,11 +1322,14 @@ hiddenimports = list(set(hiddenimports))
 # EXCLUSIONS (Packages to exclude to reduce size)
 # ============================================================================
 
+# websocket-client: cdp_browser (authchatgpt, authds) and opera_aria import it inside functions
+hiddenimports.append('websocket')
+
 excludes = [
-    # POE / websocket-client (no longer needed; imports guarded by try/except)
+    'av', 'av.*',  # PyAV: only the phone app uses it (desktop runs the ffmpeg program)
+    # POE (no longer needed; imports guarded by try/except)
     'poe_api_wrapper', 'poe_api_wrapper.*',
     'ballyregan', 'ballyregan.*',
-    'websocket', 'websocket.*',
 
     # ============================================================================
     # MACHINE LEARNING & AI FRAMEWORKS (MAJOR SIZE REDUCTION)
@@ -1264,7 +1414,6 @@ excludes = [
     'numpy.tests',
     'numpy.distutils',
     'numpy.distutils.*',
-    'docstring_parser.numpydoc',  # This is pulling in numpy incorrectly
     'numpy.doc',
     'numpy.conftest',
     # ============================================================================

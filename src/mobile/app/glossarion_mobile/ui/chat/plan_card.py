@@ -16,8 +16,7 @@ files the range translates (``plan_model.range_preview`` on the io pool: the des
 ``_preview_chapter_range_files`` texts), writing ``chapter_range`` / ``use_spine_order`` through
 the same store as the Run options.
 
-``DESTINATIONS`` / ``destination_sheet`` - "Save to: This chat" (Direct Text semantics) or
-"Save to: Library" (the normal pipeline: a ``translate`` job, the workspace in the output root).
+Document workspaces follow the automatic Library workflow; no destination chooser is exposed.
 """
 
 from __future__ import annotations
@@ -29,14 +28,15 @@ from typing import Any, Callable, Optional, Sequence
 
 import flet as ft
 
+from glossarion_mobile.ui.theme import toggle
+
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.chat.plan_model import (RUN_OPTION_KEYS, SUMMARY_KEYS, RunOverlayStore, range_label,
                                                   run_options_summary)
-from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.dialogs import close_dialog
 from glossarion_mobile.ui.components.sheet import scroll_sheet
 
-__all__ = ["ChooseChaptersSheet", "DESTINATIONS", "PANEL_KEYS", "RunOptionsPanel", "destination_sheet"]
+__all__ = ["ChooseChaptersSheet", "PANEL_KEYS", "RunOptionsPanel"]
 
 log = logging.getLogger("glossarion.chat.plan")
 
@@ -67,31 +67,6 @@ def _edited(tile: Any) -> bool:
     return bool(edited()) if callable(edited) else False
 
 
-#: Plan destinations: (id, chip label, sheet subtitle)
-DESTINATIONS = (
-    ("chat", "Save to: This chat", "Direct Text: the run's files stay in this chat's workspace"),
-    ("library", "Save to: Library",
-     "The normal pipeline: the workspace goes to the output root and the book appears in the Library"),
-)
-
-
-def destination_label(destination: Optional[str]) -> str:
-    return next((label for did, label, _s in DESTINATIONS if did == destination), DESTINATIONS[0][1])
-
-
-def destination_sheet(current: Optional[str], on_choose: Callable[[str], Any], *, tablet: bool = False,
-                      library_reason: Optional[str] = None) -> ActionSheet:
-    items = []
-    for did, label, _subtitle in DESTINATIONS:
-        reason = library_reason if did == "library" else None
-        items.append(ActionItem(label + (" ✓" if did == (current or "chat") else ""),
-                                (lambda d=did: on_choose(d)), icon="CHAT" if did == "chat" else "LOCAL_LIBRARY",
-                                disabled_reason=reason, key=f"dest-{did}"))
-    return ActionSheet(items, title="Where should the output go?",
-                       subtitle=" · ".join(f"{label.split(': ')[-1]}: {sub}" for _d, label, sub in DESTINATIONS),
-                       tablet=tablet)
-
-
 class RunOptionsPanel:
     """"Run options" for one plan (see the module docstring).
 
@@ -109,7 +84,7 @@ class RunOptionsPanel:
         self.tiles: dict = {}
         self._gen = 0
         self._unsub: Any = None
-        self.switch = ft.Switch(label="Only for this run", value=self.only, on_change=self._on_switch,
+        self.switch = toggle(label="Only for this run", value=self.only, on_change=self._on_switch,
                                 key=f"{key}-only")
         self.summary_text = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_SMALL, max_lines=2,
                                     overflow=ft.TextOverflow.ELLIPSIS)
@@ -224,13 +199,7 @@ class RunOptionsPanel:
             self._push(self.control)
 
     def refresh_summary(self) -> None:
-        self.summary_text.value = self.summary()
-        for tile in self.tiles.values():
-            try:
-                tile.refresh(push=False)
-            except Exception:
-                pass
-        self._push(self.control)
+        self._store_changed()
 
     # ---- events ------------------------------------------------------------------------------------
 
@@ -253,13 +222,15 @@ class RunOptionsPanel:
         """A config key the summary reads changed (a tile with the switch off, Settings, another panel): the
         summary and the tiles show it (a field holding a number typed and not submitted yet keeps it), so a
         card built before a Settings change shows, and its Start / Resume runs with, the settings now."""
-        self.summary_text.value = self.summary()
+        from glossarion_mobile.ui.components.dialogs import _unmark
+        _unmark(self.control, "_frozen")
         for tile in list(self.tiles.values()):
             if not _edited(tile):
                 try:
                     tile.refresh(push=False)
                 except Exception:
                     log.debug("refreshing the %s run option failed", getattr(tile, "key", "?"), exc_info=True)
+        self.summary_text.value = self.summary()
         self._push(self.control)
 
     def commit(self) -> None:
@@ -323,7 +294,7 @@ class ChooseChaptersSheet:
         self.range_field = ft.TextField(label="Chapter range", hint_text="e.g. 5 or 5-10 (empty: all chapters)",
                                         value=current, dense=True, on_change=lambda e: self._schedule(),
                                         key="chapters-range", border_radius=tokens.RADII["field"])
-        self.spine_switch = ft.Switch(label="Spine order (OPF positions)", value=spine, disabled=not spine_available,
+        self.spine_switch = toggle(label="Spine order (OPF positions)", value=spine, disabled=not spine_available,
                                       on_change=lambda e: self._schedule(), key="chapters-spine")
         self.header = ft.Text("", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY, key="chapters-header")
         self.note = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, italic=True, visible=False)
@@ -337,7 +308,6 @@ class ChooseChaptersSheet:
         self.dialog = scroll_sheet("Choose chapters", [
             self.range_field, self.spine_switch, self.header, self.note, self.rows_box, self.legend,
         ], scroll=False, actions=[
-            ft.TextButton(content="All chapters", on_click=lambda e: self.apply(""), key="chapters-all"),
             ft.FilledButton(content="Apply", on_click=lambda e: self.apply(), key="chapters-apply"),
         ], key="chapters-sheet")
         self._page: Any = None

@@ -6,11 +6,16 @@ Handles multiple API keys with round-robin load balancing and rate limit managem
 
 import os
 import sys
+import textwrap
+
 from request_parameters import normalize_request_parameters
 from key_contexts import (CONTEXT_LABELS, POOL_CONTEXTS, context_presets, key_enabled_for_context,
                           normalize_disabled_contexts)
+import auto_redaction
 import key_pool_service
 import request_schedule
+# a key's multi-instance number (instance_plan; 1 when missing or invalid), every pool
+from instance_plan import coerce_instance, key_instance, key_scope
 # per-key API call delay ranges ('5-7'), shared with Glossarion Mobile's key editor
 from settings_rules import DelayRange, clamp_delay_max, parse_delay_range, store_key_delay
 
@@ -482,7 +487,11 @@ def style_preview_pool_button(button):
 
 
 def open_multi_api_key_pool_preview(parent, translator_gui, pool_name: str):
-    """Open the Multi API Key Manager focused on one dedicated pool."""
+    """Open the Multi API Key Manager focused on one dedicated pool. ``'video'`` (and ``'main'``) open the manager
+    on the main key pool: video requests (the Video output mode, Interactive Images' GIF mode) use it, there is no
+    dedicated video pool."""
+    if str(pool_name or '').strip().lower() in ('video', 'main'):
+        return MultiAPIKeyDialog.show_dialog(parent, translator_gui)
     return MultiAPIKeyDialog.show_dialog(parent, translator_gui, preview_pool=pool_name)
 
 
@@ -560,11 +569,17 @@ class APIKeyEntry:
                  individual_key_temperature: Optional[float] = None, api_call_delay: float = 0.0,
                  api_call_delay_max=None,
                  request_parameters: Optional[dict] = None, disabled_contexts=None,
-                 disable_schedule=None, queue_schedule=None):
+                 disable_schedule=None, queue_schedule=None, instance=1,
+                 tts_provider: str = '', tts_voice: str = ''):
         self.api_key = api_key
         self.model = model
+        # Audio / TTS pool entries: explicit provider ('' = auto from the model / key) and voice id
+        self.tts_provider = str(tts_provider or '').strip()
+        self.tts_voice = str(tts_voice or '').strip()
         self.cooldown = cooldown
         self.enabled = enabled
+        # Multi-instance translation: the instance whose runs use this key (instance_plan)
+        self.instance = coerce_instance(instance)
         self.disabled_contexts = normalize_disabled_contexts(disabled_contexts)
         # Time-based scheduling (request_schedule): 🗓️ Disable schedule / ⏳ Request Queue windows
         self.disable_schedule = request_schedule.normalize_config(disable_schedule)
@@ -695,6 +710,11 @@ class APIKeyEntry:
             # Schedules are written only when set (configs without them stay unchanged)
             **({'disable_schedule': dict(self.disable_schedule)} if getattr(self, 'disable_schedule', None) else {}),
             **({'queue_schedule': dict(self.queue_schedule)} if getattr(self, 'queue_schedule', None) else {}),
+            # ... and so is a multi-instance number other than the default 1
+            **({'instance': self.instance} if getattr(self, 'instance', 1) != 1 else {}),
+            # Audio / TTS entries only; written when set so other pools' configs stay unchanged
+            **({'tts_provider': self.tts_provider} if getattr(self, 'tts_provider', '') else {}),
+            **({'tts_voice': self.tts_voice} if getattr(self, 'tts_voice', '') else {}),
         }
 
     @classmethod
@@ -725,6 +745,9 @@ class APIKeyEntry:
             api_call_delay_max=data.get('api_call_delay_max'),
             disable_schedule=data.get('disable_schedule'),
             queue_schedule=data.get('queue_schedule'),
+            instance=data.get('instance', 1),
+            tts_provider=data.get('tts_provider', ''),
+            tts_voice=data.get('tts_voice', ''),
         )
         # Restore persisted usage counter and last-test results
         entry.times_used = data.get('times_used', 0) or 0
@@ -819,6 +842,9 @@ class APIKeyPool:
                     api_call_delay_max=key_data.get('api_call_delay_max'),
                     disable_schedule=key_data.get('disable_schedule'),
                     queue_schedule=key_data.get('queue_schedule'),
+                    instance=key_data.get('instance', 1),
+                    tts_provider=key_data.get('tts_provider', ''),
+                    tts_voice=key_data.get('tts_voice', ''),
                 )
                 entry._queue_peers = self.keys
                 # Load saved test results and usage counter
@@ -1024,15 +1050,30 @@ class APIKeyPool:
             logger.error(f"[Thread-{thread_name}] No keys available at all")
             return None
 
-    def get_key_for_request(self, force_rotation: bool = False,
-                            rotation_frequency: int = 1, context=None) -> Optional[Tuple[APIKeyEntry, int, str]]:
+    def seconds_until_ready(self, exclude=(), context=None) -> Optional[float]:
+        """How long until a key can take a request: 0 when one can now, None when only keys in ``exclude`` (indexes),
+        disabled ones or ones in their Request Queue window are left."""
+        with self.key_selection_lock:
+            waits = []
+            for index, key in enumerate(self.keys):
+                if index in exclude or key.queue_deferred(context) or not key_enabled_for_context(key, context):
+                    continue
+                rest = self._rate_limit_cache.get_remaining_cooldown(f"Key#{index+1} ({key.model})")
+                if key.is_cooling_down and key.last_error_time:
+                    cooldown = getattr(key, 'error_cooldown', None) or key.cooldown
+                    rest = max(rest, cooldown - (time.time() - key.last_error_time))
+                waits.append(max(0.0, rest))
+            return min(waits, default=None)
+
+    def get_key_for_request(self, force_rotation: bool = False, rotation_frequency: int = 1, context=None,
+                            exclude=()) -> Optional[Tuple[APIKeyEntry, int, str]]:
         """Select a key for a stateless request while respecting rotation frequency.
 
         Dedicated batch/parallel requests use a fresh temporary client for each
         call, so thread assignments cannot carry their request count. This
         pool-level selector keeps one count shared by those calls. A key that
         enters cooldown is replaced immediately, regardless of the configured
-        frequency.
+        frequency. ``exclude``: indexes of keys this request has given up on.
         """
         if self._is_stop_requested():
             logger.info("Stop requested during request key selection, returning None")
@@ -1050,7 +1091,7 @@ class APIKeyPool:
 
             current_index = self._request_rotation_index
             current_available = False
-            if current_index is not None and 0 <= current_index < len(self.keys):
+            if current_index is not None and 0 <= current_index < len(self.keys) and current_index not in exclude:
                 current_key = self.keys[current_index]
                 current_key_id = f"Key#{current_index+1} ({current_key.model})"
                 with self.key_locks.get(current_index, threading.Lock()):
@@ -1075,6 +1116,9 @@ class APIKeyPool:
 
                 key_index = self._rotation_index
                 self._rotation_index = (self._rotation_index + 1) % len(self.keys)
+                if key_index in exclude:
+                    attempts += 1
+                    continue
                 key = self.keys[key_index]
                 key_id = f"Key#{key_index+1} ({key.model})"
 
@@ -1192,12 +1236,26 @@ class APIKeyPool:
 
 
 class RefusalPatternsDialog(QDialog):
-    """Dialog for managing AI refusal patterns"""
+    """Dialog for managing AI refusal patterns (and, as AutoRedactionDialog, the words to redact)"""
+
+    WINDOW_TITLE = "Manage Refusal Patterns"
+    HEADING = "Refusal Pattern Management"
+    DESCRIPTION = (
+        "Patterns used to detect AI refusals in responses. "
+        "When detected, fallback keys will be attempted.\n"
+        "Patterns are checked on responses under a configurable length (case-insensitive).")
+    ITEM = "Pattern"       # column header and "Add Pattern", "Add New Pattern"
+    ITEMS = "patterns"     # "Load Patterns", "Saved 3 patterns"
+    LOAD_TOOLTIP = "Import patterns from a text file (one pattern per line)"
+    LOAD_TITLE = "Load Refusal Patterns"
+    SAVE_TEXT = "Save Refusal Patterns"
+    RESET_TEXT = "🔄 Reset to Defaults"
+    RESET_QUESTION = "Reset all patterns to defaults? This will replace your current patterns."
 
     def __init__(self, parent, translator_gui):
         super().__init__(parent)
         self.translator_gui = translator_gui
-        self.setWindowTitle("Manage Refusal Patterns")
+        self.setWindowTitle(self.WINDOW_TITLE)
         self.setAttribute(Qt.WA_DeleteOnClose, False)
 
         # Set dialog size based on screen size (35% width, 40% height)
@@ -1449,7 +1507,7 @@ class RefusalPatternsDialog(QDialog):
         title_layout.addWidget(icon_label_left, 0, Qt.AlignVCenter)
 
         # Title text
-        title_label = QLabel("Refusal Pattern Management")
+        title_label = QLabel(self.HEADING)
         title_font = QFont()
         title_font.setPointSize(14)
         title_font.setBold(True)
@@ -1470,10 +1528,7 @@ class RefusalPatternsDialog(QDialog):
         main_layout.addWidget(title_container)
 
         # Description
-        desc_label = QLabel(
-            "Patterns used to detect AI refusals in responses. "
-            "When detected, fallback keys will be attempted.\n"
-            "Patterns are checked on responses under a configurable length (case-insensitive).")
+        desc_label = QLabel(self.DESCRIPTION)
         desc_label.setStyleSheet("color: gray; padding: 5px 0px 10px 0px;")
         desc_label.setWordWrap(True)
         main_layout.addWidget(desc_label)
@@ -1484,27 +1539,10 @@ class RefusalPatternsDialog(QDialog):
         controls_h = QHBoxLayout(controls_row)
         controls_h.setContentsMargins(0, 0, 0, 10)
 
-        self.disable_refusal_checks_cb = self._create_styled_checkbox("Disable refusal pattern checks")
-        try:
-            self.disable_refusal_checks_cb.setChecked(bool(self.disable_refusal_checks))
-        except Exception:
-            pass
-        controls_h.addWidget(self.disable_refusal_checks_cb)
-
-
-        controls_h.addSpacing(12)
-        controls_h.addWidget(QLabel("Length limit:"))
-        self.refusal_length_limit_entry = QLineEdit()
-        self.refusal_length_limit_entry.setFixedWidth(80)
-        try:
-            self.refusal_length_limit_entry.setText(str(self.refusal_length_limit))
-        except Exception:
-            self.refusal_length_limit_entry.setText("1000")
-        controls_h.addWidget(self.refusal_length_limit_entry)
-        controls_h.addWidget(QLabel("chars"))
+        self._add_controls(controls_h)
         controls_h.addStretch()
 
-        load_btn = QPushButton("📂 Load Patterns")
+        load_btn = QPushButton(f"📂 Load {self.ITEMS.title()}")
         load_btn.setStyleSheet("""
             QPushButton {
                 background-color: #3d5a80;
@@ -1522,7 +1560,7 @@ class RefusalPatternsDialog(QDialog):
                 background-color: #2c4160;
             }
         """)
-        load_btn.setToolTip("Import patterns from a text file (one pattern per line)")
+        load_btn.setToolTip(self.LOAD_TOOLTIP)
         load_btn.clicked.connect(self._load_patterns_from_file)
         self._load_btn = load_btn
         controls_h.addWidget(load_btn)
@@ -1531,7 +1569,7 @@ class RefusalPatternsDialog(QDialog):
 
         # Tree widget for patterns
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Pattern"])
+        self.tree.setHeaderLabels([self.ITEM])
         self.tree.setSelectionMode(QTreeWidget.ExtendedSelection)
         self.tree.header().setStretchLastSection(True)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -1561,7 +1599,7 @@ class RefusalPatternsDialog(QDialog):
         button_layout = QHBoxLayout(button_frame)
         button_layout.setContentsMargins(0, 10, 0, 0)
 
-        add_btn = QPushButton("➕ Add Pattern")
+        add_btn = QPushButton(f"➕ Add {self.ITEM}")
         add_btn.setStyleSheet("""
             QPushButton {
                 background-color: #1a5c1b;
@@ -1626,7 +1664,7 @@ class RefusalPatternsDialog(QDialog):
 
         button_layout.addStretch()
 
-        reset_btn = QPushButton("🔄 Reset to Defaults")
+        reset_btn = QPushButton(self.RESET_TEXT)
         reset_btn.setStyleSheet("""
             QPushButton {
                 background-color: #6b5a1e;
@@ -1662,7 +1700,7 @@ class RefusalPatternsDialog(QDialog):
         cancel_btn.clicked.connect(self.reject)
         save_cancel_layout.addWidget(cancel_btn)
 
-        save_btn = QPushButton("Save Refusal Patterns")
+        save_btn = QPushButton(self.SAVE_TEXT)
         save_btn.setMinimumHeight(38)
         save_btn.setMinimumWidth(200)
         save_btn.setStyleSheet("""
@@ -1683,6 +1721,26 @@ class RefusalPatternsDialog(QDialog):
 
         main_layout.addWidget(save_cancel_frame)
 
+    def _add_controls(self, controls_h):
+        """The switch (and length limit) at the left of the controls row"""
+        self.disable_refusal_checks_cb = self._create_styled_checkbox("Disable refusal pattern checks")
+        try:
+            self.disable_refusal_checks_cb.setChecked(bool(self.disable_refusal_checks))
+        except Exception:
+            pass
+        controls_h.addWidget(self.disable_refusal_checks_cb)
+
+        controls_h.addSpacing(12)
+        controls_h.addWidget(QLabel("Length limit:"))
+        self.refusal_length_limit_entry = QLineEdit()
+        self.refusal_length_limit_entry.setFixedWidth(80)
+        try:
+            self.refusal_length_limit_entry.setText(str(self.refusal_length_limit))
+        except Exception:
+            self.refusal_length_limit_entry.setText("1000")
+        controls_h.addWidget(self.refusal_length_limit_entry)
+        controls_h.addWidget(QLabel("chars"))
+
     def _on_double_click(self, item, column):
         """Edit pattern on double-click"""
         if item:
@@ -1698,7 +1756,7 @@ class RefusalPatternsDialog(QDialog):
         menu = QMenu(self)
         menu.setStyleSheet("QMenu { menu-scrollable: 1; } QMenu::icon { width: 0px; }")
 
-        add_action = menu.addAction("➕ Add New Pattern")
+        add_action = menu.addAction(f"➕ Add New {self.ITEM}")
         add_action.triggered.connect(self._add_pattern)
 
         item = self.tree.itemAt(position)
@@ -1754,9 +1812,16 @@ class RefusalPatternsDialog(QDialog):
         except Exception:
             pass
 
+    def _normalized(self, text):
+        """An edited entry as it is stored"""
+        return text.strip().lower()
+
+    def _is_listed(self, pattern, except_for=None):
+        return pattern in self.patterns
+
     def _on_item_edited(self, item, column):
         """Handle inline edit completion for add/edit"""
-        pattern = item.text(0).strip().lower()
+        pattern = self._normalized(item.text(0))
         is_new = item.data(0, Qt.UserRole) == "new"
         old_pattern = item.data(0, Qt.UserRole + 1)
 
@@ -1772,7 +1837,7 @@ class RefusalPatternsDialog(QDialog):
             return
 
         if is_new:
-            if pattern in self.patterns:
+            if self._is_listed(pattern):
                 index = self.tree.indexOfTopLevelItem(item)
                 if index >= 0:
                     self.tree.takeTopLevelItem(index)
@@ -1781,7 +1846,7 @@ class RefusalPatternsDialog(QDialog):
             item.setData(0, Qt.UserRole, None)
         else:
             if old_pattern and pattern != old_pattern:
-                if pattern in self.patterns:
+                if self._is_listed(pattern, except_for=old_pattern):
                     self.tree.blockSignals(True)
                     item.setText(0, old_pattern)
                     self.tree.blockSignals(False)
@@ -1811,14 +1876,14 @@ class RefusalPatternsDialog(QDialog):
         """Delete selected patterns"""
         selected = self.tree.selectedItems()
         if not selected:
-            QMessageBox.warning(self, "Warning", "Please select patterns to delete")
+            QMessageBox.warning(self, "Warning", f"Please select {self.ITEMS} to delete")
             return
 
         # Confirm deletion
         reply = QMessageBox.question(
             self,
             "Confirm Deletion",
-            f"Delete {len(selected)} pattern(s)?",
+            f"Delete {len(selected)} {self.ITEM.lower()}(s)?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No
         )
@@ -1834,7 +1899,7 @@ class RefusalPatternsDialog(QDialog):
         """Reset patterns to defaults"""
         msg = QMessageBox(self)
         msg.setWindowTitle("Confirm Reset")
-        msg.setText("Reset all patterns to defaults? This will replace your current patterns.")
+        msg.setText(self.RESET_QUESTION)
         msg.setIcon(QMessageBox.Question)
         msg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         msg.setDefaultButton(QMessageBox.No)
@@ -1860,21 +1925,24 @@ class RefusalPatternsDialog(QDialog):
             self._refresh_tree()
 
 
+    def _merge_file(self, filename):
+        """Merge the lines of a text file into the list: (added, skipped)"""
+        with open(filename, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+        return key_pool_service.merge_refusal_pattern_lines(self.patterns, lines)
+
     def _load_patterns_from_file(self):
         """Load patterns from a text file (one per line), merging with existing"""
         filename, _ = QFileDialog.getOpenFileName(
             self,
-            "Load Refusal Patterns",
+            self.LOAD_TITLE,
             "",
             "Text files (*.txt);;All files (*.*)"
         )
         if not filename:
             return
         try:
-            with open(filename, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-
-            added, skipped = key_pool_service.merge_refusal_pattern_lines(self.patterns, lines)
+            added, skipped = self._merge_file(filename)
 
             self._refresh_tree()
 
@@ -1894,7 +1962,7 @@ class RefusalPatternsDialog(QDialog):
                 """)
                 def _restore():
                     try:
-                        self._load_btn.setText("📂 Load Patterns")
+                        self._load_btn.setText(f"📂 Load {self.ITEMS.title()}")
                         self._load_btn.setStyleSheet(_orig_style)
                     except Exception:
                         pass
@@ -1909,43 +1977,51 @@ class RefusalPatternsDialog(QDialog):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load file: {e}")
 
+    def _store_settings(self):
+        """Put the list and its controls into the config"""
+        self.translator_gui.config['refusal_patterns'] = self.patterns
+        # Save refusal controls
+        try:
+            self.translator_gui.config['disable_refusal_checks'] = bool(self.disable_refusal_checks_cb.isChecked())
+            # Keep GUI vars in sync so save_config doesn't overwrite
+            if hasattr(self.translator_gui, 'disable_refusal_checks_var'):
+                self.translator_gui.disable_refusal_checks_var = self.translator_gui.config['disable_refusal_checks']
+        except Exception:
+            pass
+        try:
+            limit_val = key_pool_service.parse_refusal_length_limit(self.refusal_length_limit_entry.text())
+            self.translator_gui.config['refusal_pattern_length_limit'] = limit_val
+            if hasattr(self.translator_gui, 'refusal_pattern_length_limit_var'):
+                self.translator_gui.refusal_pattern_length_limit_var = limit_val
+        except Exception:
+            self.translator_gui.config['refusal_pattern_length_limit'] = 1000
+            if hasattr(self.translator_gui, 'refusal_pattern_length_limit_var'):
+                self.translator_gui.refusal_pattern_length_limit_var = 1000
+
+    def _update_buttons(self):
+        """Show the new state on the buttons that open this dialog"""
+        # Update any refusal pattern buttons to reflect new state
+        _disabled = bool(self.disable_refusal_checks_cb.isChecked())
+        _status = "Disabled" if _disabled else "Enabled"
+        _btn_text = f"🚫 Manage Refusal Patterns ({_status})"
+        for attr in ('_refusal_patterns_btn_other', '_refusal_patterns_btn_multi'):
+            try:
+                btn = getattr(self.translator_gui, attr, None)
+                if btn is not None:
+                    btn.setText(_btn_text)
+            except Exception:
+                pass
+
     def _save_and_close(self):
         """Save patterns and close dialog"""
         if hasattr(self.translator_gui, 'config'):
-            self.translator_gui.config['refusal_patterns'] = self.patterns
-            # Save refusal controls
-            try:
-                self.translator_gui.config['disable_refusal_checks'] = bool(self.disable_refusal_checks_cb.isChecked())
-                # Keep GUI vars in sync so save_config doesn't overwrite
-                if hasattr(self.translator_gui, 'disable_refusal_checks_var'):
-                    self.translator_gui.disable_refusal_checks_var = self.translator_gui.config['disable_refusal_checks']
-            except Exception:
-                pass
-            try:
-                limit_val = key_pool_service.parse_refusal_length_limit(self.refusal_length_limit_entry.text())
-                self.translator_gui.config['refusal_pattern_length_limit'] = limit_val
-                if hasattr(self.translator_gui, 'refusal_pattern_length_limit_var'):
-                    self.translator_gui.refusal_pattern_length_limit_var = limit_val
-            except Exception:
-                self.translator_gui.config['refusal_pattern_length_limit'] = 1000
-                if hasattr(self.translator_gui, 'refusal_pattern_length_limit_var'):
-                    self.translator_gui.refusal_pattern_length_limit_var = 1000
+            self._store_settings()
             self.translator_gui.save_config(show_message=False)
-            # Update any refusal pattern buttons to reflect new state
-            _disabled = bool(self.disable_refusal_checks_cb.isChecked())
-            _status = "Disabled" if _disabled else "Enabled"
-            _btn_text = f"🚫 Manage Refusal Patterns ({_status})"
-            for attr in ('_refusal_patterns_btn_other', '_refusal_patterns_btn_multi'):
-                try:
-                    btn = getattr(self.translator_gui, attr, None)
-                    if btn is not None:
-                        btn.setText(_btn_text)
-                except Exception:
-                    pass
+            self._update_buttons()
             # Animate save button to flash green
             _count = len(self.patterns)
             try:
-                self._save_btn.setText(f"💾 Saved {_count} patterns")
+                self._save_btn.setText(f"💾 Saved {_count} {self.ITEMS}")
                 self._save_btn.setStyleSheet("""
                     QPushButton {
                         background-color: #2e7d32;
@@ -1955,7 +2031,7 @@ class RefusalPatternsDialog(QDialog):
                 """)
                 def _restore_btn():
                     try:
-                        self._save_btn.setText("Save Refusal Patterns")
+                        self._save_btn.setText(self.SAVE_TEXT)
                         self._save_btn.setStyleSheet("""
                             QPushButton {
                                 background-color: #4a7ba7;
@@ -1976,6 +2052,68 @@ class RefusalPatternsDialog(QDialog):
                 winsound.MessageBeep(winsound.MB_OK)
             except Exception:
                 pass
+
+
+class AutoRedactionDialog(RefusalPatternsDialog):
+    """The words Auto Redaction hides from the AI (auto_redaction.py): RefusalPatternsDialog's design"""
+
+    WINDOW_TITLE = "Auto Redaction management"
+    HEADING = "Auto Redaction Management"
+    DESCRIPTION = (
+        "Words and phrases to hide from the AI. Each one is sent as a placeholder such as "
+        "<Context_0001>, and your own word is put back in the reply.\n"
+        "Only the words below are redacted (case-insensitive). The glossary is not redacted.")
+    ITEM = "Word"
+    ITEMS = "words"
+    LOAD_TOOLTIP = "Add words from a text file (one word or phrase per line)"
+    LOAD_TITLE = "Load Words"
+    SAVE_TEXT = "💾 Save"
+    RESET_TEXT = "🧹 Clear All"
+    RESET_QUESTION = "Remove every word from the list?"
+
+    def _load_patterns(self):
+        return auto_redaction.load_words(getattr(self.translator_gui, 'config', None))
+
+    def _get_default_patterns(self):
+        return []
+
+    def _reload_from_config(self):
+        """Reload the words and the switch from config and refresh the controls."""
+        self.patterns = self._load_patterns()
+        self._refresh_tree()
+        self.enable_cb.setChecked(auto_redaction.load_enabled(self.translator_gui.config))
+
+    def _create_dialog(self):
+        super()._create_dialog()
+        # a description that holds "<Context_0001>" must not be read as HTML
+        for label in self.findChildren(QLabel):
+            label.setTextFormat(Qt.PlainText)
+
+    def _add_controls(self, controls_h):
+        self.enable_cb = self._create_styled_checkbox("Enable Auto Redaction")
+        self.enable_cb.setChecked(auto_redaction.load_enabled(getattr(self.translator_gui, 'config', None)))
+        controls_h.addWidget(self.enable_cb)
+
+    def _normalized(self, text):
+        return auto_redaction.clean_word(text)
+
+    def _is_listed(self, pattern, except_for=None):
+        return pattern.casefold() in {word.casefold() for word in self.patterns if word != except_for}
+
+    def _merge_file(self, filename):
+        return auto_redaction.merge_word_lines(self.patterns, auto_redaction.read_word_file(filename))
+
+    def _store_settings(self):
+        self.translator_gui.config[auto_redaction.WORDS_KEY] = list(self.patterns)
+        self.translator_gui.config[auto_redaction.ENABLED_KEY] = bool(self.enable_cb.isChecked())
+
+    def _update_buttons(self):
+        btn = getattr(self.translator_gui, '_auto_redaction_btn', None)
+        if btn is not None:
+            try:
+                btn.setText(auto_redaction.button_text(self.enable_cb.isChecked()))
+            except RuntimeError:
+                pass  # Other Settings was closed and its button deleted
 
 
 def _halgakos_icon_path(base_dir=''):
@@ -2471,6 +2609,7 @@ class MultiAPIKeyDialog(QDialog):
         else:
             dialog = getattr(translator_gui, dialog_attr)
             try:
+                dialog._add_local_transcription_entry(preview_pool)
                 dialog._refresh_visible_key_pool_views()
             except Exception:
                 pass
@@ -3448,7 +3587,12 @@ class MultiAPIKeyDialog(QDialog):
         """Bind this dialog to the UnifiedClient's shared APIKeyPool if available.
         If UnifiedClient has no pool yet, register our pool as the shared pool.
         This keeps Times Used and other counters in sync across UI and runtime.
+        Not while one instance of a multi-instance run narrows the keys (instance_plan.key_scope):
+        that pool holds only the instance's keys, and loading the full list into it would hand the
+        other instances' keys to the running instance.
         """
+        if key_scope() is not None:
+            return
         try:
             from unified_api_client import UnifiedClient
             # If UC already has a pool, use it; otherwise share ours
@@ -3723,10 +3867,9 @@ class MultiAPIKeyDialog(QDialog):
                 google_creds_path = config_snapshot.get('google_cloud_credentials')
                 if google_creds_path:
                     encrypted_config['google_cloud_credentials'] = google_creds_path
-                tmp_path = f"{config_path}.tmp.{os.getpid()}.{threading.get_ident()}"
-                with open(tmp_path, 'w', encoding='utf-8') as f:
-                    json.dump(encrypted_config, f, ensure_ascii=False, indent=2)
-                os.replace(tmp_path, config_path)
+                # Shares the GUI save's write lock; a failed write leaves no temp file behind
+                from app_paths import _atomic_json_write
+                _atomic_json_write(config_path, encrypted_config)
             except Exception as exc:
                 print(f"[MULTI_KEY_SAVE] Warning: lightweight config save failed: {exc}")
 
@@ -3969,6 +4112,15 @@ class MultiAPIKeyDialog(QDialog):
             self.translator_gui.config['use_tts_keys'] = use_tts
             self.translator_gui.use_tts_keys_var = use_tts
 
+            # Save Transcription keys toggle
+            use_transcription = (
+                self.use_transcription_keys_checkbox.isChecked()
+                if hasattr(self, 'use_transcription_keys_checkbox')
+                else bool(self.translator_gui.config.get('use_transcription_keys', False))
+            )
+            self.translator_gui.config['use_transcription_keys'] = use_transcription
+            self.translator_gui.use_transcription_keys_var = use_transcription
+
             # Save config
             self.translator_gui.save_config(show_message=False)
 
@@ -4190,6 +4342,7 @@ class MultiAPIKeyDialog(QDialog):
         if self.preview_pool == 'fallback':
             self._create_fallback_section(scrollable_layout)
         else:
+            self._add_local_transcription_entry(self.preview_pool)
             self._create_dedicated_key_pool_section(scrollable_layout, self.preview_pool)
         scrollable_layout.addStretch(1)
         self._create_button_bar(dialog_layout)
@@ -4216,6 +4369,7 @@ class MultiAPIKeyDialog(QDialog):
             ('qa_scan', self._create_qa_scan_section),
             ('inpainter', self._create_inpainter_section),
             ('tts', self._create_tts_section),
+            ('transcription', self._create_transcription_section),
         )
 
     def _prepare_deferred_key_pool_sections(self, parent_layout):
@@ -4562,6 +4716,7 @@ class MultiAPIKeyDialog(QDialog):
         # Fallback Model
         add_fallback_grid.addWidget(QLabel("Model:"), 0, 3, Qt.AlignLeft)
         self.fallback_model_combo = self._create_model_combo()
+        self.fallback_model_combo._catalog_key_entry = self.fallback_key_entry
         add_fallback_grid.addWidget(self._wrap_model_with_ollama_settings(self.fallback_model_combo), 0, 4)
 
         # Add fallback button
@@ -4596,7 +4751,9 @@ class MultiAPIKeyDialog(QDialog):
         self.fallback_google_region_entry = QLineEdit("us-east5")
         self.fallback_google_region_entry.setStyleSheet("font-size: 7pt;")
         self.fallback_google_region_entry.setMaximumWidth(100)
-        add_fallback_grid.addWidget(self.fallback_google_region_entry, 1, 4, 1, 1, Qt.AlignLeft)
+        add_fallback_grid.addWidget(
+            self._region_with_hf_search(self.fallback_google_region_entry, self.fallback_model_combo, 'fallback'),
+            1, 4, 1, 1, Qt.AlignLeft)
 
         # Row 2: Individual Endpoint Toggle for fallback
         self.fallback_use_individual_endpoint_var = False
@@ -4672,17 +4829,8 @@ class MultiAPIKeyDialog(QDialog):
         self.fallback_tree = QTreeWidget()
         self.fallback_tree.setUniformRowHeights(True)
         self._tighten_api_key_tree_first_column(self.fallback_tree)
-        # Add explicit column for per-key output token limit
-        self.fallback_tree.setHeaderLabels(['API Key', 'Model', 'Output Limit', 'Temperature', 'Delay (s)', 'Status', '\u2705', '\u274c', 'Requests'])
-        self.fallback_tree.setColumnWidth(0, self.API_KEY_TREE_FIRST_COLUMN_WIDTH)  # API Key
-        self.fallback_tree.setColumnWidth(1, 220)  # Model
-        self.fallback_tree.setColumnWidth(2, 105)  # Output Limit
-        self.fallback_tree.setColumnWidth(3, 100)  # Temperature
-        self.fallback_tree.setColumnWidth(4, 90)   # API Delay
-        self.fallback_tree.setColumnWidth(5, 170)  # Status
-        self.fallback_tree.setColumnWidth(6, 42)   # Success
-        self.fallback_tree.setColumnWidth(7, 42)   # Errors
-        self.fallback_tree.setColumnWidth(8, 80)   # Requests
+        # API Key, Model, Instance, per-key Output Limit / Temperature / Delay, Status, \u2705 / \u274c / Requests
+        self._setup_pool_key_tree_columns(self.fallback_tree)
 
         # Set header font to match multi-key tree
         fb_header = self.fallback_tree.header()
@@ -4691,10 +4839,7 @@ class MultiAPIKeyDialog(QDialog):
         fb_header_font.setPointSize(11)
         fb_header.setFont(fb_header_font)
         self._enable_api_key_tree_font_zoom(self.fallback_tree)
-        self._enable_api_key_tree_responsive_columns(
-            self.fallback_tree,
-            (self.API_KEY_TREE_FIRST_COLUMN_WIDTH, 220, 105, 100, 90, 170, 42, 42, 80),
-        )
+        self._enable_api_key_tree_responsive_columns(self.fallback_tree, self._pool_key_tree_widths())
 
         self.fallback_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.fallback_tree.customContextMenuRequested.connect(self._show_fallback_context_menu)
@@ -4772,8 +4917,8 @@ class MultiAPIKeyDialog(QDialog):
         for i in range(self.fallback_tree.topLevelItemCount()):
             item = self.fallback_tree.topLevelItem(i)
             if item:
-                # Status column is index 5 (after Delay)
-                item.setText(5, "⏳ Testing...")
+                # the Status column (after Delay)
+                item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, "⏳ Testing...")
 
         # Submit all tests to executor in parallel
         for i, key_data in enumerate(fallback_keys):
@@ -4795,6 +4940,7 @@ class MultiAPIKeyDialog(QDialog):
                 lambda: (self.translator_gui.save_config(show_message=False), self._load_fallback_keys()),
             ),
             disable_endpoint_callback=lambda i: self._toggle_fallback_individual_endpoint(i, False),
+            set_instance_callback=lambda: self._set_instance_for_selected('fallback'),
             set_cooldown_callback=self._set_fallback_cooldown_for_selected,
             set_limit_callback=self._set_fallback_output_token_limit_for_selected,
             clear_limit_callback=self._clear_fallback_output_token_limit_for_selected,
@@ -4900,7 +5046,8 @@ class MultiAPIKeyDialog(QDialog):
             # Insert into tree (with Success and Errors columns matching multi-key tree)
             success_count = int(key_data.get('success_count', 0))
             error_count = int(key_data.get('error_count', 0))
-            item = QTreeWidgetItem([masked_key, model, output_limit_str, temp_str, delay_str, status, str(success_count), str(error_count), str(times_used)])
+            item = QTreeWidgetItem([masked_key, model, str(key_instance(key_data)), output_limit_str, temp_str,
+                                    delay_str, status, str(success_count), str(error_count), str(times_used)])
             self._center_api_key_tree_item_text(item)
             item.setData(0, Qt.UserRole, config_index)
             # Apply status-based coloring (consistent with multi-key tree)
@@ -4911,6 +5058,7 @@ class MultiAPIKeyDialog(QDialog):
             tooltip = "\n".join(self._key_parameter_tooltip_lines(key_data))
             for col in range(item.columnCount()):
                 item.setToolTip(col, tooltip)
+            item.setToolTip(self.POOL_KEY_TREE_COLUMNS['instance'], self._key_instance_tooltip(key_data))
 
             # Disable drop on this item to prevent nesting (keep it a flat list)
             item.setFlags(item.flags() & ~Qt.ItemIsDropEnabled)
@@ -4959,7 +5107,7 @@ class MultiAPIKeyDialog(QDialog):
             status, color = "Error", Qt.darkRed
         else:
             status, color = "Enabled", Qt.gray
-        item.setText(5, status)
+        item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, status)
         self._decorate_key_context_status(item, key_data or {}, 'fallback')
         for col in range(item.columnCount()):
             item.setForeground(col, color)
@@ -5087,8 +5235,8 @@ class MultiAPIKeyDialog(QDialog):
         if index < self.fallback_tree.topLevelItemCount():
             item = self.fallback_tree.topLevelItem(index)
             if item:
-                # Status column is index 5 (after Delay)
-                item.setText(5, "⏳ Testing...")
+                # the Status column (after Delay)
+                item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, "⏳ Testing...")
 
         key_data = fallback_keys[index]
 
@@ -5117,33 +5265,33 @@ class MultiAPIKeyDialog(QDialog):
         if index < self.fallback_tree.topLevelItemCount():
             item = self.fallback_tree.topLevelItem(index)
             if item:
-                # Update status (column 5) and apply coloring (consistent with multi-key tree)
+                # Update status and apply coloring (consistent with multi-key tree)
                 if success:
-                    item.setText(5, "✅ Passed")
+                    item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, "✅ Passed")
                     color = Qt.darkGreen
                 else:
-                    item.setText(5, "❌ Failed")
+                    item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, "❌ Failed")
                     color = Qt.red
                 key_data = self.translator_gui.config.get('fallback_keys', [])[index]
                 self._decorate_key_context_status(item, key_data, 'fallback')
                 for col in range(item.columnCount()):
                     item.setForeground(col, color)
-                # Update success (col 6) / errors (col 7) cells
+                # Update the success / errors cells (after Status)
                 try:
                     if success:
-                        current = int(item.text(6))
-                        item.setText(6, str(current + 1))
+                        current = int(item.text(self.POOL_KEY_TREE_STATUS_COLUMN + 1))
+                        item.setText(self.POOL_KEY_TREE_STATUS_COLUMN + 1, str(current + 1))
                     else:
-                        current = int(item.text(7))
-                        item.setText(7, str(current + 1))
+                        current = int(item.text(self.POOL_KEY_TREE_STATUS_COLUMN + 2))
+                        item.setText(self.POOL_KEY_TREE_STATUS_COLUMN + 2, str(current + 1))
                 except Exception:
                     pass
-                # Update times used cell (column 8)
+                # Update the times used cell (Requests)
                 try:
-                    current_times = int(item.text(8))
-                    item.setText(8, str(current_times + 1))
+                    current_times = int(item.text(self.POOL_KEY_TREE_STATUS_COLUMN + 3))
+                    item.setText(self.POOL_KEY_TREE_STATUS_COLUMN + 3, str(current_times + 1))
                 except Exception:
-                    item.setText(8, "1")
+                    item.setText(self.POOL_KEY_TREE_STATUS_COLUMN + 3, "1")
 
     @Slot(int) if HAS_GUI else lambda x: x
     def _update_fallback_timeout_status(self, index):
@@ -5151,7 +5299,7 @@ class MultiAPIKeyDialog(QDialog):
         if index < self.fallback_tree.topLevelItemCount():
             item = self.fallback_tree.topLevelItem(index)
             if item:
-                item.setText(5, "⏱️ Timed Out")
+                item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, "⏱️ Timed Out")
                 key_data = self.translator_gui.config.get('fallback_keys', [])[index]
                 self._decorate_key_context_status(item, key_data, 'fallback')
                 for col in range(item.columnCount()):
@@ -5814,19 +5962,21 @@ class MultiAPIKeyDialog(QDialog):
         self.tree = QTreeWidget()
         self.tree.setUniformRowHeights(True)
         self._tighten_api_key_tree_first_column(self.tree)
-        # Add explicit column for per-key output token limit
-        self.tree.setHeaderLabels(['API Key', 'Model', '\u231b', 'Output Limit', 'Temperature', 'Delay (s)', 'Status', '\u2705', '\u274c', 'Requests'])
+        # Add explicit column for per-key output token limit (and the multi-instance Instance column)
+        self.tree.setHeaderLabels(['API Key', 'Model', 'Instance', '\u231b', 'Output Limit', 'Temperature', 'Delay (s)', 'Status', '\u2705', '\u274c', 'Requests'])
+        self.tree.headerItem().setToolTip(self.MAIN_KEY_TREE_COLUMNS['instance'], self.KEY_INSTANCE_HELP)
         # Adjusted column widths: balanced distribution
         self.tree.setColumnWidth(0, self.API_KEY_TREE_FIRST_COLUMN_WIDTH)  # API Key
         self.tree.setColumnWidth(1, 220)  # Model
-        self.tree.setColumnWidth(2, 42)   # Cooldown
-        self.tree.setColumnWidth(3, 105)  # Output Limit
-        self.tree.setColumnWidth(4, 100)  # Temperature
-        self.tree.setColumnWidth(5, 90)   # API Delay
-        self.tree.setColumnWidth(6, 170)  # Status
-        self.tree.setColumnWidth(7, 42)   # Success
-        self.tree.setColumnWidth(8, 42)   # Errors
-        self.tree.setColumnWidth(9, 80)   # Requests
+        self.tree.setColumnWidth(2, 80)   # Instance
+        self.tree.setColumnWidth(3, 42)   # Cooldown
+        self.tree.setColumnWidth(4, 105)  # Output Limit
+        self.tree.setColumnWidth(5, 100)  # Temperature
+        self.tree.setColumnWidth(6, 90)   # API Delay
+        self.tree.setColumnWidth(7, 170)  # Status
+        self.tree.setColumnWidth(8, 42)   # Success
+        self.tree.setColumnWidth(9, 42)   # Errors
+        self.tree.setColumnWidth(10, 80)  # Requests
 
         # Set header font
         header = self.tree.header()
@@ -5837,7 +5987,7 @@ class MultiAPIKeyDialog(QDialog):
         self._enable_api_key_tree_font_zoom(self.tree)
         self._enable_api_key_tree_responsive_columns(
             self.tree,
-            (self.API_KEY_TREE_FIRST_COLUMN_WIDTH, 220, 42, 105, 100, 90, 170, 42, 42, 80),
+            (self.API_KEY_TREE_FIRST_COLUMN_WIDTH, 220, 80, 42, 105, 100, 90, 170, 42, 42, 80),
         )
 
         # Set context menu
@@ -5931,6 +6081,7 @@ class MultiAPIKeyDialog(QDialog):
         # Model
         add_grid.addWidget(QLabel("Model:"), 0, 3, Qt.AlignLeft)
         self.model_combo = self._create_model_combo()
+        self.model_combo._catalog_key_entry = self.api_key_entry   # its catalog auto-poll's key
         add_grid.addWidget(self._wrap_model_with_ollama_settings(self.model_combo), 0, 4)
 
         # Row 1: Cooldown and buttons
@@ -5995,7 +6146,8 @@ class MultiAPIKeyDialog(QDialog):
         self.google_region_entry = QLineEdit("us-east5")
         self.google_region_entry.setStyleSheet("font-size: 8pt;")
         self.google_region_entry.setMaximumWidth(120)
-        add_grid.addWidget(self.google_region_entry, 2, 4, 1, 1, Qt.AlignLeft)
+        add_grid.addWidget(self._region_with_hf_search(self.google_region_entry, self.model_combo, 'main'),
+                           2, 4, 1, 1, Qt.AlignLeft)
 
         # Row 3: Individual Endpoint Toggle
         self.use_individual_endpoint_var = False
@@ -6201,12 +6353,10 @@ class MultiAPIKeyDialog(QDialog):
         if index >= len(fallback_keys):
             return
 
-        # Column 1 = Model (editable)
-        # Column 2 = Output Limit (editable)
-        # Column 3 = Temp (editable)
-        # Column 4 = API Delay (editable)
-        if column == 1:
-            old_value = item.text(1)
+        # Editable columns (POOL_KEY_TREE_COLUMNS): Model, Instance, Output Limit, Temp, API Delay
+        columns = self.POOL_KEY_TREE_COLUMNS
+        if column == columns['model']:
+            old_value = item.text(column)
             new_value, ok = self._show_model_edit_dialog(old_value)
             if ok and new_value and new_value != old_value:
                 fallback_keys[index]['model'] = new_value
@@ -6215,7 +6365,9 @@ class MultiAPIKeyDialog(QDialog):
                 self._load_fallback_keys()
                 self._show_fallback_status(f"Updated model to: {new_value}")
                 self._notify_authgpt_visibility()
-        elif column == 2:  # Output Limit column
+        elif column == columns['instance']:  # Instance column (multi-instance translation)
+            self._set_instance_for_selected('fallback', items=[item], title="Edit Instance")
+        elif column == columns['output_limit']:  # Output Limit column
             value, ok = self._show_output_token_limit_dialog(
                 self._default_output_token_limit([fallback_keys[index]], fallback=0),
                 title="Edit Output Token Limit",
@@ -6228,7 +6380,7 @@ class MultiAPIKeyDialog(QDialog):
                 self.translator_gui.save_config(show_message=False)
                 self._load_fallback_keys()
                 self._show_fallback_status(f"Updated output limit to: {value if value > 0 else 'global'}")
-        elif column == 3:  # Temp column
+        elif column == columns['temperature']:  # Temp column
             value, ok = self._show_key_temperature_dialog(
                 self._default_key_temperature([fallback_keys[index]], allow_global=True),
                 title="Edit Key Temperature",
@@ -6245,7 +6397,7 @@ class MultiAPIKeyDialog(QDialog):
                 self.translator_gui.save_config(show_message=False)
                 self._load_fallback_keys()
                 self._show_fallback_status(f"Updated temperature to: {value if value >= 0 else 'global'}")
-        elif column == 4:  # API Delay column
+        elif column == columns['api_call_delay']:  # API Delay column
             value, ok = self._show_api_call_delay_dialog(
                 self._default_api_call_delay([fallback_keys[index]]),
                 "Edit API Call Delay",
@@ -6307,6 +6459,7 @@ class MultiAPIKeyDialog(QDialog):
             item = QTreeWidgetItem([
                 masked_key,
                 key.model,
+                str(key_instance(key)),
                 self._key_cooldown_text(key),
                 output_limit_str,
                 temp_str,
@@ -6322,6 +6475,7 @@ class MultiAPIKeyDialog(QDialog):
             tooltip = "\n".join(self._key_parameter_tooltip_lines(key))
             for col in range(item.columnCount()):
                 item.setToolTip(col, tooltip)
+            item.setToolTip(self.MAIN_KEY_TREE_COLUMNS['instance'], self._key_instance_tooltip(key))
 
             # Set colors based on status
             if tags == ('active',):
@@ -6389,21 +6543,21 @@ class MultiAPIKeyDialog(QDialog):
 
         key = self.key_pool.keys[index]
 
-        # Column 1 = Model (editable)
-        # Column 2 = Cooldown (editable)
-        # Column 3 = Output Limit (editable)
-        # Column 4 = Temp (editable)
-        # Column 5 = API Delay (editable)
-        if column == 1:  # Model column
+        # Editable columns (MAIN_KEY_TREE_COLUMNS): Model, Instance, Cooldown, Output Limit,
+        # Temp, API Delay
+        columns = self.MAIN_KEY_TREE_COLUMNS
+        if column == columns['model']:  # Model column
             # Create inline editor for model
-            old_value = item.text(1)
+            old_value = item.text(column)
             new_value, ok = self._show_model_edit_dialog(old_value)
             if ok and new_value and new_value != old_value:
                 key.model = new_value
                 self._refresh_key_list()
                 self._show_status(f"Updated model to: {new_value}")
                 self._notify_authgpt_visibility()
-        elif column == 2:  # Cooldown column
+        elif column == columns['instance']:  # Instance column (multi-instance translation)
+            self._set_instance_for_selected('main', items=[item], title="Edit Instance")
+        elif column == columns['cooldown']:  # Cooldown column
             # Create inline editor for cooldown
             old_value = key.cooldown
             new_value, ok = self._show_cooldown_edit_dialog(old_value)
@@ -6411,7 +6565,7 @@ class MultiAPIKeyDialog(QDialog):
                 key.cooldown = new_value
                 self._refresh_key_list()
                 self._show_status(f"Updated cooldown to: {new_value}s")
-        elif column == 3:  # Output Limit column
+        elif column == columns['output_limit']:  # Output Limit column
             value, ok = self._show_output_token_limit_dialog(
                 self._default_output_token_limit([key], fallback=0),
                 title="Edit Output Token Limit",
@@ -6422,7 +6576,7 @@ class MultiAPIKeyDialog(QDialog):
                 key.individual_output_token_limit = value if value > 0 else None
                 self._refresh_key_list()
                 self._show_status(f"Updated output limit to: {value if value > 0 else 'global'}")
-        elif column == 4:  # Temp column
+        elif column == columns['temperature']:  # Temp column
             value, ok = self._show_key_temperature_dialog(
                 self._default_key_temperature([key], allow_global=True),
                 title="Edit Key Temperature",
@@ -6436,7 +6590,7 @@ class MultiAPIKeyDialog(QDialog):
                     key.individual_key_temperature = value
                 self._refresh_key_list()
                 self._show_status(f"Updated temperature to: {value if value >= 0 else 'global'}")
-        elif column == 5:  # API Delay column
+        elif column == columns['api_call_delay']:  # API Delay column
             value, ok = self._show_api_call_delay_dialog(
                 self._default_api_call_delay([key]),
                 "Edit API Call Delay",
@@ -6626,6 +6780,17 @@ class MultiAPIKeyDialog(QDialog):
                                     f"'{text}' is not a delay: enter seconds (5) or a range (5-7).")
                 return current, False
             return DelayRange(*parsed), True
+        if setting == 'instance':
+            # a key's multi-instance number (instance_plan): an integer >= 1
+            return QInputDialog.getInt(
+                self,
+                title or "Set Instance",
+                label or "Instance (1 = default):",
+                coerce_instance(current_value),
+                1,
+                self.KEY_INSTANCE_MAX,
+                1,
+            )
         raise ValueError(f"Unsupported per-key setting: {setting}")
 
     def _show_output_token_limit_dialog(self, current_value, title="Set Output Token Limit", label="Max output tokens:", allow_global=False):
@@ -6656,6 +6821,10 @@ class MultiAPIKeyDialog(QDialog):
             allow_global=True,
         )
 
+    def _show_key_instance_dialog(self, current_value=1, title="Set Instance"):
+        """Shared editor for a key's multi-instance number (every pool)."""
+        return self._show_per_key_setting_dialog('instance', current_value, title=title)
+
     def _show_shared_key_context_menu(
         self, *, tree, position, total_keys, key_at_index, move_callback,
         change_model_callback, configure_endpoint_callback, configure_parameters_callback,
@@ -6664,9 +6833,11 @@ class MultiAPIKeyDialog(QDialog):
         set_temp_callback, clear_temp_callback, set_delay_callback,
         clear_delay_callback, test_callback, enable_callback, disable_callback,
         remove_callback, clear_all_callback=None, index_resolver=None,
-        configure_contexts_callback=None, anchor_tree=None, anchor_item=None
+        configure_contexts_callback=None, anchor_tree=None, anchor_item=None,
+        set_instance_callback=None, edit_tts_callback=None
     ):
-        """Shared context menu for every API key tree.
+        """Shared context menu for every API key tree (*set_instance_callback*: the selected keys'
+        multi-instance number).
 
         *anchor_tree* / *anchor_item*: the menu was requested on another view of the same keys
         (the ⏰ Schedules tab's list, which has already mirrored its selection into *tree*):
@@ -6700,6 +6871,8 @@ class MultiAPIKeyDialog(QDialog):
             menu.addSeparator()
 
         menu.addAction(selected_label("📝 Change Model")).triggered.connect(change_model_callback)
+        if set_instance_callback:
+            menu.addAction(selected_label("🔢 Set Instance")).triggered.connect(set_instance_callback)
         menu.addAction(selected_label("⏳ Set Cooldown")).triggered.connect(set_cooldown_callback)
         menu.addSeparator()
 
@@ -6719,6 +6892,8 @@ class MultiAPIKeyDialog(QDialog):
             menu.addAction("🧩 Custom Request Parameters").triggered.connect(
                 lambda i=key_index: configure_parameters_callback(i)
             )
+            if edit_tts_callback:   # the Audio / TTS pool: the entry's own provider and voice
+                menu.addAction("🔊 TTS Provider / Voice…").triggered.connect(lambda i=key_index: edit_tts_callback(i))
             menu.addSeparator()
 
         menu.addAction(selected_label("🎯 Set Output Token Limit")).triggered.connect(set_limit_callback)
@@ -6780,6 +6955,7 @@ class MultiAPIKeyDialog(QDialog):
                 lambda: (self._save_keys_to_config(), self._refresh_key_list()),
             ),
             disable_endpoint_callback=lambda i: self._toggle_individual_endpoint(i, False),
+            set_instance_callback=lambda: self._set_instance_for_selected('main'),
             set_cooldown_callback=self._set_cooldown_for_selected,
             set_limit_callback=self._set_output_token_limit_for_selected,
             clear_limit_callback=self._clear_output_token_limit_for_selected,
@@ -6812,6 +6988,39 @@ class MultiAPIKeyDialog(QDialog):
                 self.key_pool.keys[idx].cooldown = value
         self._refresh_key_list()
         self._show_status(f"Set cooldown to {value}s for {len(selected_indices)} key(s)")
+
+    def _set_instance_for_selected(self, pool_name='main', items=None, title="Set Instance"):
+        """Set the multi-instance number of *pool_name*'s selected keys (or of *items*: a
+        double-click on the Instance column). Translation keys (APIKeyEntry) are saved with the
+        list's other edits; the other pools' config rows store ``instance`` like
+        ``APIKeyEntry.to_dict`` (left out for 1) and are saved at once."""
+        keys, entries = self._selected_pool_key_entries(pool_name, items)
+        if not entries:
+            return
+        value, ok = self._show_key_instance_dialog(key_instance(entries[0]), title)
+        if not ok:
+            return
+
+        value = coerce_instance(value)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                entry.instance = value
+            elif value != 1:
+                entry['instance'] = value
+            else:
+                entry.pop('instance', None)
+        message = f"Set instance to {value} for {len(entries)} key(s)"
+        if pool_name == 'main':
+            self._refresh_key_list()
+            self._show_status(message)
+            return
+        self._save_pool_key_entries(pool_name, keys)
+        if pool_name == 'fallback':
+            self._show_fallback_status(message)
+        elif pool_name == 'glossary':
+            self._show_glossary_status(message)
+        else:
+            self._dedicated_status(pool_name, message)
 
     def _set_output_token_limit_for_selected(self):
         """Set per-key output token limit for selected multi-key entries"""
@@ -7152,6 +7361,7 @@ class MultiAPIKeyDialog(QDialog):
         # Model
         add_glossary_grid.addWidget(QLabel("Model:"), 0, 3, Qt.AlignLeft)
         self.glossary_model_combo = self._create_model_combo()
+        self.glossary_model_combo._catalog_key_entry = self.glossary_key_entry
         add_glossary_grid.addWidget(self._wrap_model_with_ollama_settings(self.glossary_model_combo), 0, 4)
 
         # Add button
@@ -7183,7 +7393,9 @@ class MultiAPIKeyDialog(QDialog):
         self.glossary_google_region_entry = QLineEdit("us-east5")
         self.glossary_google_region_entry.setStyleSheet("font-size: 7pt;")
         self.glossary_google_region_entry.setMaximumWidth(100)
-        add_glossary_grid.addWidget(self.glossary_google_region_entry, 1, 4, 1, 1, Qt.AlignLeft)
+        add_glossary_grid.addWidget(
+            self._region_with_hf_search(self.glossary_google_region_entry, self.glossary_model_combo, 'glossary'),
+            1, 4, 1, 1, Qt.AlignLeft)
 
         # Row 2: Individual Endpoint Toggle
         self.glossary_use_individual_endpoint_var = False
@@ -7257,16 +7469,7 @@ class MultiAPIKeyDialog(QDialog):
         self.glossary_tree = QTreeWidget()
         self.glossary_tree.setUniformRowHeights(True)
         self._tighten_api_key_tree_first_column(self.glossary_tree)
-        self.glossary_tree.setHeaderLabels(['API Key', 'Model', 'Output Limit', 'Temperature', 'Delay (s)', 'Status', '\u2705', '\u274c', 'Requests'])
-        self.glossary_tree.setColumnWidth(0, self.API_KEY_TREE_FIRST_COLUMN_WIDTH)
-        self.glossary_tree.setColumnWidth(1, 220)
-        self.glossary_tree.setColumnWidth(2, 105)
-        self.glossary_tree.setColumnWidth(3, 100)
-        self.glossary_tree.setColumnWidth(4, 90)
-        self.glossary_tree.setColumnWidth(5, 170)
-        self.glossary_tree.setColumnWidth(6, 42)
-        self.glossary_tree.setColumnWidth(7, 42)
-        self.glossary_tree.setColumnWidth(8, 80)
+        self._setup_pool_key_tree_columns(self.glossary_tree)
 
         gl_header = self.glossary_tree.header()
         gl_header_font = QFont()
@@ -7274,10 +7477,7 @@ class MultiAPIKeyDialog(QDialog):
         gl_header_font.setPointSize(11)
         gl_header.setFont(gl_header_font)
         self._enable_api_key_tree_font_zoom(self.glossary_tree)
-        self._enable_api_key_tree_responsive_columns(
-            self.glossary_tree,
-            (self.API_KEY_TREE_FIRST_COLUMN_WIDTH, 220, 105, 100, 90, 170, 42, 42, 80),
-        )
+        self._enable_api_key_tree_responsive_columns(self.glossary_tree, self._pool_key_tree_widths())
 
         self.glossary_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.glossary_tree.customContextMenuRequested.connect(self._show_glossary_context_menu)
@@ -7386,7 +7586,8 @@ class MultiAPIKeyDialog(QDialog):
 
             success_count = int(key_data.get('success_count', 0))
             error_count = int(key_data.get('error_count', 0))
-            item = QTreeWidgetItem([masked_key, model, output_limit_str, temp_str, delay_str, status, str(success_count), str(error_count), str(times_used)])
+            item = QTreeWidgetItem([masked_key, model, str(key_instance(key_data)), output_limit_str, temp_str,
+                                    delay_str, status, str(success_count), str(error_count), str(times_used)])
             self._center_api_key_tree_item_text(item)
             for col in range(item.columnCount()):
                 item.setForeground(col, color)
@@ -7395,6 +7596,7 @@ class MultiAPIKeyDialog(QDialog):
             tooltip = "\n".join(self._key_parameter_tooltip_lines(key_data))
             for col in range(item.columnCount()):
                 item.setToolTip(col, tooltip)
+            item.setToolTip(self.POOL_KEY_TREE_COLUMNS['instance'], self._key_instance_tooltip(key_data))
 
             item.setFlags(item.flags() & ~Qt.ItemIsDropEnabled)
             self._decorate_key_context_status(item, key_data, 'glossary')
@@ -7525,7 +7727,7 @@ class MultiAPIKeyDialog(QDialog):
         if index < self.glossary_tree.topLevelItemCount():
             item = self.glossary_tree.topLevelItem(index)
             if item:
-                item.setText(5, "⏳ Testing...")
+                item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, "⏳ Testing...")
 
         key_data = glossary_keys[index]
 
@@ -7548,7 +7750,7 @@ class MultiAPIKeyDialog(QDialog):
         for i in range(self.glossary_tree.topLevelItemCount()):
             item = self.glossary_tree.topLevelItem(i)
             if item:
-                item.setText(5, "⏳ Testing...")
+                item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, "⏳ Testing...")
 
         try:
             from unified_api_client import UnifiedClient
@@ -7579,10 +7781,10 @@ class MultiAPIKeyDialog(QDialog):
             item = self.glossary_tree.topLevelItem(index)
             if item:
                 if success:
-                    item.setText(5, "✅ Passed")
+                    item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, "✅ Passed")
                     color = Qt.darkGreen
                 else:
-                    item.setText(5, "❌ Failed")
+                    item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, "❌ Failed")
                     color = Qt.red
                 key_data = self.translator_gui.config.get('glossary_keys', [])[index]
                 self._decorate_key_context_status(item, key_data, 'glossary')
@@ -7590,18 +7792,18 @@ class MultiAPIKeyDialog(QDialog):
                     item.setForeground(col, color)
                 try:
                     if success:
-                        current = int(item.text(6))
-                        item.setText(6, str(current + 1))
+                        current = int(item.text(self.POOL_KEY_TREE_STATUS_COLUMN + 1))
+                        item.setText(self.POOL_KEY_TREE_STATUS_COLUMN + 1, str(current + 1))
                     else:
-                        current = int(item.text(7))
-                        item.setText(7, str(current + 1))
+                        current = int(item.text(self.POOL_KEY_TREE_STATUS_COLUMN + 2))
+                        item.setText(self.POOL_KEY_TREE_STATUS_COLUMN + 2, str(current + 1))
                 except Exception:
                     pass
                 try:
-                    current_times = int(item.text(8))
-                    item.setText(8, str(current_times + 1))
+                    current_times = int(item.text(self.POOL_KEY_TREE_STATUS_COLUMN + 3))
+                    item.setText(self.POOL_KEY_TREE_STATUS_COLUMN + 3, str(current_times + 1))
                 except Exception:
-                    item.setText(8, "1")
+                    item.setText(self.POOL_KEY_TREE_STATUS_COLUMN + 3, "1")
 
     @Slot(int) if HAS_GUI else lambda x: x
     def _update_glossary_timeout_status(self, index):
@@ -7609,7 +7811,7 @@ class MultiAPIKeyDialog(QDialog):
         if index < self.glossary_tree.topLevelItemCount():
             item = self.glossary_tree.topLevelItem(index)
             if item:
-                item.setText(5, "⏱️ Timed Out")
+                item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, "⏱️ Timed Out")
                 key_data = self.translator_gui.config.get('glossary_keys', [])[index]
                 self._decorate_key_context_status(item, key_data, 'glossary')
                 for col in range(item.columnCount()):
@@ -7919,6 +8121,7 @@ class MultiAPIKeyDialog(QDialog):
                 lambda: (self.translator_gui.save_config(show_message=False), self._load_glossary_keys()),
             ),
             disable_endpoint_callback=lambda i: self._toggle_glossary_individual_endpoint(i, False),
+            set_instance_callback=lambda: self._set_instance_for_selected('glossary'),
             set_cooldown_callback=self._set_glossary_cooldown_for_selected,
             set_limit_callback=self._set_glossary_output_token_limit_for_selected,
             clear_limit_callback=self._clear_glossary_output_token_limit_for_selected,
@@ -8007,9 +8210,10 @@ class MultiAPIKeyDialog(QDialog):
         if index >= len(glossary_keys):
             return
 
-        # Column 1 = Model, 2 = Output Limit, 3 = Temp, 4 = API Delay
-        if column == 1:
-            old_value = item.text(1)
+        # Editable columns (POOL_KEY_TREE_COLUMNS): Model, Instance, Output Limit, Temp, API Delay
+        columns = self.POOL_KEY_TREE_COLUMNS
+        if column == columns['model']:
+            old_value = item.text(column)
             new_value, ok = self._show_model_edit_dialog(old_value)
             if ok and new_value and new_value != old_value:
                 glossary_keys[index]['model'] = new_value
@@ -8018,7 +8222,9 @@ class MultiAPIKeyDialog(QDialog):
                 self._load_glossary_keys()
                 self._show_glossary_status(f"Updated model to: {new_value}")
                 self._notify_authgpt_visibility()
-        elif column == 2:  # Output Limit column
+        elif column == columns['instance']:  # Instance column (multi-instance translation)
+            self._set_instance_for_selected('glossary', items=[item], title="Edit Instance")
+        elif column == columns['output_limit']:  # Output Limit column
             value, ok = self._show_output_token_limit_dialog(
                 self._default_output_token_limit([glossary_keys[index]], fallback=0),
                 title="Edit Output Token Limit",
@@ -8031,7 +8237,7 @@ class MultiAPIKeyDialog(QDialog):
                 self.translator_gui.save_config(show_message=False)
                 self._load_glossary_keys()
                 self._show_glossary_status(f"Updated output limit to: {value if value > 0 else 'global'}")
-        elif column == 3:  # Temp column
+        elif column == columns['temperature']:  # Temp column
             value, ok = self._show_key_temperature_dialog(
                 self._default_key_temperature([glossary_keys[index]], allow_global=True),
                 title="Edit Key Temperature",
@@ -8048,7 +8254,7 @@ class MultiAPIKeyDialog(QDialog):
                 self.translator_gui.save_config(show_message=False)
                 self._load_glossary_keys()
                 self._show_glossary_status(f"Updated temperature to: {value if value >= 0 else 'global'}")
-        elif column == 4:  # API Delay column
+        elif column == columns['api_call_delay']:  # API Delay column
             value, ok = self._show_api_call_delay_dialog(
                 self._default_api_call_delay([glossary_keys[index]]),
                 "Edit API Call Delay",
@@ -8547,6 +8753,28 @@ class MultiAPIKeyDialog(QDialog):
         except RuntimeError:
             pass
 
+    @staticmethod
+    def _model_field_catalog_source(combo):
+        """A manager model field as translator_gui's catalog poll source: a callable returning
+        its ``(model, api_key, poll_border)`` (the key of its add-key form, if it has one)."""
+        def source():
+            key_entry = getattr(combo, '_catalog_key_entry', None)
+            return (
+                combo.currentText(),
+                key_entry.text() if key_entry is not None else '',
+                lambda active: MultiAPIKeyDialog._set_combo_model_poll_border_active(combo, active),
+            )
+        return source
+
+    def _schedule_model_field_catalog_poll(self, combo, delay_ms=1200):
+        """Auto-poll the provider typed in a manager model field: the main model field's
+        24-hour per-provider catalog auto-poll, with this field's model and key."""
+        schedule = getattr(
+            getattr(self, 'translator_gui', None), '_schedule_current_provider_catalog_refresh', None,
+        )
+        if callable(schedule):
+            schedule(delay_ms, source=MultiAPIKeyDialog._model_field_catalog_source(combo))
+
     def _show_model_context_menu(self, combo, global_position):
         """Show the translator model field's edit and catalog actions."""
         line_edit = combo.lineEdit() if combo.isEditable() else None
@@ -8582,30 +8810,7 @@ class MultiAPIKeyDialog(QDialog):
         action = menu.exec(global_position)
 
         if action == refresh_action:
-            MultiAPIKeyDialog._set_combo_model_poll_border_active(combo, True)
-            translator = getattr(self, 'translator_gui', None)
-            active_model = combo.currentText().strip().lower()
-            started = False
-            if active_model.startswith('antigravity'):
-                refresh = getattr(
-                    translator, '_start_provider_catalog_refresh_with_antigravity', None,
-                )
-            else:
-                refresh = getattr(
-                    translator, '_start_provider_model_catalog_refresh', None,
-                )
-            if callable(refresh):
-                try:
-                    result = refresh(show_feedback=True)
-                    # Antigravity preflight is asynchronous and intentionally
-                    # returns no result before it starts the catalog worker.
-                    started = result is not False
-                except RuntimeError:
-                    started = False
-            if not started:
-                thread = getattr(translator, '_provider_model_catalog_thread', None)
-                if thread is None or not thread.is_alive():
-                    MultiAPIKeyDialog._set_combo_model_poll_border_active(combo, False)
+            MultiAPIKeyDialog._refresh_model_field_catalog(self, combo)
         elif action == manage_action:
             open_manager = getattr(getattr(self, 'translator_gui', None), '_open_model_manager', None)
             if callable(open_manager):
@@ -8619,6 +8824,38 @@ class MultiAPIKeyDialog(QDialog):
                 clipboard.setText(combo.currentText())
         elif action == paste_action and line_edit is not None:
             line_edit.paste()
+
+    def _refresh_model_field_catalog(self, combo):
+        """"🌐 Refresh Online Models" for one model field: its provider first (not the main model
+        field's), then the full sweep, with the field's poll border animating meanwhile."""
+        MultiAPIKeyDialog._set_combo_model_poll_border_active(combo, True)
+        translator = getattr(self, 'translator_gui', None)
+        active_model = combo.currentText().strip().lower()
+        started = False
+        if active_model.startswith('antigravity'):
+            refresh = getattr(
+                translator, '_start_provider_catalog_refresh_with_antigravity', None,
+            )
+        else:
+            field_refresh = getattr(translator, '_start_model_field_catalog_refresh', None)
+            refresh = None if not callable(field_refresh) else (
+                lambda show_feedback, field=combo: field_refresh(
+                    *MultiAPIKeyDialog._model_field_catalog_source(field)()
+                )
+            )
+        if callable(refresh):
+            try:
+                result = refresh(show_feedback=True)
+                # Antigravity preflight is asynchronous and intentionally
+                # returns no result before it starts the catalog worker.
+                started = result is not False
+            except RuntimeError:
+                started = False
+        if not started:
+            thread = getattr(translator, '_provider_model_catalog_thread', None)
+            if thread is None or not thread.is_alive():
+                MultiAPIKeyDialog._set_combo_model_poll_border_active(combo, False)
+        return started
 
     def _install_model_context_menu(self, combo):
         """Install the shared model menu on both the combo and its editor."""
@@ -8959,6 +9196,44 @@ class MultiAPIKeyDialog(QDialog):
         combo._ollama_route_controller = controller
         return container
 
+    def _region_with_hf_search(self, region_entry, combo, pool=None):
+        """A pool's Region field with "🤗 Search Hugging Face" beside it: always there, whatever the model field
+        holds; "Use with Ollama" puts the ``ollamapull/hf.co/...`` model in this pool's model field (*combo*).
+        The ⏰ Schedules tab borrows these add forms, so it has the button too. The search starts on *pool*'s
+        model types (``hf_search_core.types_for_pool``: voice for Audio/TTS, image for Image gen/edit, vision
+        for Vision, text and vision elsewhere)."""
+        container = QWidget()
+        row = QHBoxLayout(container)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(region_entry)
+        if pool == 'transcription':   # the search lists GGUF models; Whisper files are not among them
+            return container
+        button = QPushButton("🤗 Search Hugging Face")
+        button.setToolTip("Find a GGUF model on Hugging Face and put it in this pool's model field "
+                          "(Ollama runs it through ollamapull/)")
+        button.clicked.connect(lambda _checked=False, c=combo, p=pool: self._open_pool_hf_search(c, p))
+        row.addWidget(button)
+        combo._hf_search_button = button
+        return container
+
+    def _open_pool_hf_search(self, combo, pool=None):
+        """Open the Hugging Face search (one window, shared with the main window) for this pool's model field."""
+        try:  # desktop-only windows (the phone bundle never collects them)
+            import hf_search_core
+            from hf_search_dialog import open_hf_search
+        except ImportError:
+            return None
+
+        def use(model):
+            combo.setCurrentText(model)
+            try:
+                self._show_status(f"🤗 Model set to {model} (Ollama downloads it on first use)")
+            except Exception:
+                pass
+
+        return open_hf_search(self.translator_gui, self, on_use=use, kinds=hf_search_core.types_for_pool(pool))
+
     def _attach_model_autofill(self, combo: QComboBox, on_change=None, model_values=None):
         """Attach the same prefix-priority contains completer used by translator_gui."""
         from PySide6.QtCore import QStringListModel
@@ -9128,6 +9403,13 @@ class MultiAPIKeyDialog(QDialog):
                         [text], add_to_saved=True, refresh=True
                     )
                 )
+            # Typing a provider prefix auto-polls its catalog, as in the main model field.
+            combo.lineEdit().textEdited.connect(
+                lambda _text, target=combo: MultiAPIKeyDialog._schedule_model_field_catalog_poll(self, target)
+            )
+        combo.activated.connect(
+            lambda *_args, target=combo: MultiAPIKeyDialog._schedule_model_field_catalog_poll(self, target, 250)
+        )
 
         combo._model_completer = completer
         combo._model_completer_proxy = completion_model
@@ -9744,17 +10026,18 @@ class MultiAPIKeyDialog(QDialog):
             else:
                 status = "Active"
 
-            # Update status column (column 6)
-            item.setText(6, status)
+            # Update status column (then the ✅ / ❌ / Requests columns)
+            status_column = self._key_status_column('main')
+            item.setText(status_column, status)
             self._decorate_key_context_status(item, key, 'main')
 
             # Update success/error counts
-            item.setText(7, str(key.success_count))
-            item.setText(8, str(key.error_count))
+            item.setText(status_column + 1, str(key.success_count))
+            item.setText(status_column + 2, str(key.error_count))
 
             # Update times used
             times_used = getattr(key, 'times_used', key.success_count + key.error_count)
-            item.setText(9, str(times_used))
+            item.setText(status_column + 3, str(times_used))
 
         # Run in main thread
         QTimer.singleShot(0, update)
@@ -10086,13 +10369,51 @@ class MultiAPIKeyDialog(QDialog):
 
     # The Key Pools tab's own handlers of a pool's key list. The ⏰ Schedules tab mirrors its
     # selection into that list and runs these, so both tabs share one code path per action.
-    # The editable columns of the lists (the Translation list has the extra ⌛ cooldown column):
-    POOL_KEY_TREE_COLUMNS = {'model': 1, 'output_limit': 2, 'temperature': 3, 'api_call_delay': 4}
-    MAIN_KEY_TREE_COLUMNS = {'model': 1, 'cooldown': 2, 'output_limit': 3, 'temperature': 4, 'api_call_delay': 5}
+    # The editable columns of the lists (the Translation list has the extra ⌛ cooldown column) and
+    # the Status column (followed by ✅ / ❌ / Requests):
+    POOL_KEY_TREE_COLUMNS = {'model': 1, 'instance': 2, 'output_limit': 3, 'temperature': 4, 'api_call_delay': 5}
+    MAIN_KEY_TREE_COLUMNS = {'model': 1, 'instance': 2, 'cooldown': 3, 'output_limit': 4, 'temperature': 5,
+                             'api_call_delay': 6}
+    POOL_KEY_TREE_STATUS_COLUMN = 6
+    MAIN_KEY_TREE_STATUS_COLUMN = 7
+    # the Fallback / Glossary / dedicated lists (POOL_KEY_TREE_COLUMNS) and their default widths
+    POOL_KEY_TREE_HEADERS = ('API Key', 'Model', 'Instance', 'Output Limit', 'Temperature', 'Delay (s)', 'Status',
+                             '✅', '❌', 'Requests')
+    POOL_KEY_TREE_WIDTHS = (220, 80, 105, 100, 90, 170, 42, 42, 80)  # after the API Key column
+    # a key's multi-instance number (instance_plan), in every pool
+    KEY_INSTANCE_MAX = 99
+    KEY_INSTANCE_HELP = textwrap.fill(
+        "Instance: with 2 or more input files selected and enabled Translation keys on 2 or "
+        "more instances, each instance translates its own files in its own run, using only "
+        "the keys of its number in every key pool (1 = default). A pool without an enabled "
+        "key of an instance is off for that instance (its Translation keys do the work); the "
+        "main GUI key belongs to instance 1.",
+        width=72,
+    )
+
+    def _pool_key_tree_widths(self):
+        """Default column widths of a Fallback / Glossary / dedicated key list."""
+        return (self.API_KEY_TREE_FIRST_COLUMN_WIDTH,) + self.POOL_KEY_TREE_WIDTHS
+
+    def _setup_pool_key_tree_columns(self, tree):
+        """The columns of a Fallback / Glossary / dedicated key list (``POOL_KEY_TREE_HEADERS``)."""
+        tree.setHeaderLabels(list(self.POOL_KEY_TREE_HEADERS))
+        for column, width in enumerate(self._pool_key_tree_widths()):
+            tree.setColumnWidth(column, width)
+        tree.headerItem().setToolTip(self.POOL_KEY_TREE_COLUMNS['instance'], self.KEY_INSTANCE_HELP)
 
     def _pool_key_tree_columns(self, pool_name):
         """``{field: column}`` of *pool_name*'s Key Pools list (its double-click handler's columns)."""
         return self.MAIN_KEY_TREE_COLUMNS if pool_name == 'main' else self.POOL_KEY_TREE_COLUMNS
+
+    @classmethod
+    def _key_status_column(cls, pool_name):
+        """The Status column of *pool_name*'s Key Pools list."""
+        return cls.MAIN_KEY_TREE_STATUS_COLUMN if pool_name == 'main' else cls.POOL_KEY_TREE_STATUS_COLUMN
+
+    @classmethod
+    def _key_instance_tooltip(cls, key):
+        return f"Instance {key_instance(key)}\n\n{cls.KEY_INSTANCE_HELP}\n\nDouble-click to change."
 
     def _pool_key_tree_actions(self, pool_name):
         """``menu(position, **anchor)``, ``move(direction)``, ``double_click(item, column)``,
@@ -10188,11 +10509,11 @@ class MultiAPIKeyDialog(QDialog):
                 tree.topLevelItem(row).setSelected(True)
 
     def _key_status_clicked(self, pool_name, item, column):
-        if column == (6 if pool_name == 'main' else 5):
+        if column == self._key_status_column(pool_name):
             self._edit_selected_key_contexts(pool_name, items=[item])
 
     def _decorate_key_context_status(self, item, key, pool_name):
-        column = 6 if pool_name == 'main' else 5
+        column = self._key_status_column(pool_name)
         routes = POOL_CONTEXTS[pool_name]
         allowed = [c for c in routes if key_enabled_for_context(key, c, include_schedule=False)]
         if allowed and len(allowed) < len(routes):
@@ -10342,11 +10663,12 @@ class MultiAPIKeyDialog(QDialog):
     SCHEDULE_PARAMETERS_COLUMN = 3
     SCHEDULE_SCHEDULE_COLUMN = 4
     SCHEDULE_STATUS_COLUMN = 5
-    SCHEDULE_PARAMETERS_HELP = ("📤 Output limit · 🌡️ temperature · ⏱️ API call delay (and ⌛ cooldown for "
-                                "Translation keys), as in the 🔑 Key Pools columns; \"global\" uses "
-                                "the global setting. Double-click to edit.")
+    SCHEDULE_PARAMETERS_HELP = ("🔢 Instance · 📤 output limit · 🌡️ temperature · ⏱️ API call delay (and ⌛ "
+                                "cooldown for Translation keys), as in the 🔑 Key Pools columns; \"global\" "
+                                "uses the global setting. Double-click to edit.")
     # the Parameters double-click menu: (label, Key Pools column field), in the text's order
-    SCHEDULE_PARAMETER_EDITS = (("📤 Output limit…", 'output_limit'), ("🌡️ Temperature…", 'temperature'),
+    SCHEDULE_PARAMETER_EDITS = (("🔢 Instance…", 'instance'),
+                                ("📤 Output limit…", 'output_limit'), ("🌡️ Temperature…", 'temperature'),
                                 ("⏱️ API call delay…", 'api_call_delay'), ("⌛ Cooldown…", 'cooldown'))
     SCHEDULE_PARAMETER_ICONS = ("📤", "🌡️", "⏱️")
     # the editor panel's width cap: its widest rows (Days, the windows box title) without clipping
@@ -10491,18 +10813,19 @@ class MultiAPIKeyDialog(QDialog):
         header = self.schedule_key_tree.header()
         header.setStretchLastSection(True)
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        # API Key: the last 4 characters ("…49a6"): just the header's width
+        # API Key: the last 4 characters ("…49a6"): just the header's width (the Status column,
+        # stretched last, gets the rest)
         self.schedule_key_tree.setColumnWidth(1, max(
             header.fontMetrics().horizontalAdvance(self.SCHEDULE_TREE_COLUMNS[1]),
-            self.schedule_key_tree.fontMetrics().horizontalAdvance("…WWWW")) + 24)
+            self.schedule_key_tree.fontMetrics().horizontalAdvance("…8888")) + 16)
         self.schedule_key_tree.setColumnWidth(2, 140)
         self.schedule_key_tree.headerItem().setToolTip(self.SCHEDULE_PARAMETERS_COLUMN, self.SCHEDULE_PARAMETERS_HELP)
         # just wide enough for the "Schedule" header; longer states are elided (the cell tooltip lists them)
         self.schedule_key_tree.setColumnWidth(
             self.SCHEDULE_SCHEDULE_COLUMN,
             header.fontMetrics().horizontalAdvance(self.SCHEDULE_TREE_COLUMNS[self.SCHEDULE_SCHEDULE_COLUMN]) + 24)
-        self.schedule_key_tree.setToolTip("Double-click a model or the parameters to change them; right-click for "
-                                          "the key menu; drag rows or use Reorder to change the key order.")
+        self.schedule_key_tree.setToolTip("Double-click a model or the parameters to change them; right-click "
+                                          "for the key menu; drag rows or use Reorder to change the key order.")
         self.schedule_key_tree.itemSelectionChanged.connect(self._on_schedule_selection_changed)
         list_row.addWidget(self.schedule_key_tree, 1)
         list_layout.addLayout(list_row, 1)
@@ -10830,9 +11153,9 @@ class MultiAPIKeyDialog(QDialog):
         return [entry for _row, entry in sorted(rows, key=lambda pair: pair[0])]
 
     def _refresh_schedule_key_list(self, selected=None, selected_entries=None):
-        """Fill the key list of the chosen pool from the stored keys: key (masked), model,
-        schedule state and the Key Pools list's status. The selection follows the selected
-        keys (by entry, so it survives reorders); *selected* rows replace it."""
+        """Fill the key list of the chosen pool from the stored keys: key (masked), model, parameters
+        (led by the key's instance), schedule state and the Key Pools list's status. The selection follows
+        the selected keys (by entry, so it survives reorders); *selected* rows replace it."""
         tree = self.schedule_key_tree
         pool_name = self._schedule_pool()
         keys = list(self._pool_key_list(pool_name) or [])
@@ -10848,7 +11171,7 @@ class MultiAPIKeyDialog(QDialog):
         pool_items = self._pool_tree_items_by_index(pool_name)
         if len(pool_items) != len(keys):
             pool_items = {}
-        status_column = 6 if pool_name == 'main' else 5
+        status_column = self._key_status_column(pool_name)
         scroll = tree.verticalScrollBar().value()
         blocked = tree.blockSignals(True)
         try:
@@ -10879,6 +11202,7 @@ class MultiAPIKeyDialog(QDialog):
                     item.setForeground(self.SCHEDULE_STATUS_COLUMN, pool_item.foreground(status_column))
                 tree.addTopLevelItem(item)
             self._fit_schedule_parameters_column()
+            self._fit_schedule_status_column()
             for index in selected:
                 if 0 <= index < tree.topLevelItemCount():
                     tree.topLevelItem(index).setSelected(True)
@@ -10888,19 +11212,26 @@ class MultiAPIKeyDialog(QDialog):
         tree.verticalScrollBar().setValue(scroll)
         self._on_schedule_selection_changed()
 
+    def _pool_has_instances(self, pool_name):
+        """Whether *pool_name*'s keys have a multi-instance number (its list's Instance column):
+        every pool's do."""
+        return 'instance' in self._pool_key_tree_columns(pool_name)
+
     def _schedule_parameter_fields(self, pool_name):
-        """The Parameters column's fields of *pool_name*, in order (⌛ cooldown only where the
-        Key Pools list has that column: Translation keys)."""
+        """The Parameters column's fields of *pool_name*, in order (🔢 instance and ⌛ cooldown only
+        where the Key Pools list has those columns: ⌛ only for Translation keys)."""
         columns = self._pool_key_tree_columns(pool_name)
         return [(label, field) for label, field in self.SCHEDULE_PARAMETER_EDITS if field in columns]
 
     def _schedule_parameters_text(self, key, pool_name):
-        """The Key Pools Output Limit · Temperature · Delay (s) texts in one cell, e.g.
-        "16384 · 0.7 · 2.0s" (delay with its unit; "global" as there), plus "⌛60s" for
-        Translation keys (their list's cooldown column)."""
+        """The Key Pools Instance · Output Limit · Temperature · Delay (s) texts in one cell, e.g.
+        "🔢2 · 📤16384 · 🌡️0.7 · ⏱️2.0s" (delay with its unit; "global" as there); Translation keys
+        end with "⌛60s" (their list's cooldown column)."""
         limit, temperature, delay = self._key_parameter_texts(key)
         values = [limit, temperature, delay if delay == "global" else f"{delay}s"]
         parts = [f"{icon}{value}" for icon, value in zip(self.SCHEDULE_PARAMETER_ICONS, values)]
+        if self._pool_has_instances(pool_name):
+            parts.insert(0, f"🔢{key_instance(key)}")
         if 'cooldown' in self._pool_key_tree_columns(pool_name):
             parts.append(f"⌛{self._key_cooldown_text(key)}")
         return " · ".join(parts)
@@ -10908,11 +11239,15 @@ class MultiAPIKeyDialog(QDialog):
     def _schedule_parameters_tooltip(self, key, pool_name):
         lines = [f"{icon} {line}" for icon, line in zip(self.SCHEDULE_PARAMETER_ICONS,
                                                         self._key_parameter_tooltip_lines(key))]
+        if self._pool_has_instances(pool_name):
+            lines.insert(0, f"🔢 Instance {key_instance(key)}")
         if 'cooldown' in self._pool_key_tree_columns(pool_name):
             lines.append(f"⌛ Rate-limit cooldown: {self._key_cooldown_text(key)}")
+        if self._pool_has_instances(pool_name):
+            lines += ["", self.KEY_INSTANCE_HELP]
         return "\n".join(lines + ["", "Double-click to edit."])
 
-    SCHEDULE_PARAMETERS_MAX_WIDTH = "📤global · 🌡️global · ⏱️global · ⌛3600s"
+    SCHEDULE_PARAMETERS_MAX_WIDTH = "🔢10 · 📤global · 🌡️global · ⏱️global · ⌛3600s"
 
     def _fit_schedule_parameters_column(self):
         """The Parameters column fits its texts (as compact as the Schedule column), up to the
@@ -10926,6 +11261,18 @@ class MultiAPIKeyDialog(QDialog):
         width = min(width, metrics.horizontalAdvance(self.SCHEDULE_PARAMETERS_MAX_WIDTH))
         if tree.columnWidth(column) != width + 24:
             tree.setColumnWidth(column, width + 24)
+
+    def _fit_schedule_status_column(self):
+        """The Status column (stretched last) is as wide as its texts when there is no room left
+        to stretch into (Qt otherwise keeps it at the default section size, past the list's edge)."""
+        tree = self.schedule_key_tree
+        column = self.SCHEDULE_STATUS_COLUMN
+        texts = [tree.topLevelItem(row).text(column) for row in range(tree.topLevelItemCount())]
+        width = max([tree.header().fontMetrics().horizontalAdvance(self.SCHEDULE_TREE_COLUMNS[column])]
+                    + [tree.fontMetrics().horizontalAdvance(text) for text in texts]) + 24
+        if tree.columnWidth(column) < width or getattr(self, '_schedule_status_width', None) != width:
+            self._schedule_status_width = width
+            tree.setColumnWidth(column, width)
 
     def _on_schedule_selection_changed(self):
         """Load the first selected key's schedule (and its behaviour) into the editor; a refresh
@@ -11001,9 +11348,9 @@ class MultiAPIKeyDialog(QDialog):
         self._refresh_schedule_tab_after_action(selected_entries)
 
     def _on_schedule_item_double_clicked(self, item, column):
-        """Double-click on a model: the Key Pools list's own double-click model editor; on the
-        parameters: a menu of them, each running the Key Pools list's double-click editor of its
-        column (the clicked key, as a double-click there)."""
+        """Double-click on a model: the Key Pools list's own double-click editor of that column; on
+        the parameters (the key's instance among them): a menu of them, each running the Key
+        Pools list's double-click editor of its column (the clicked key, as a double-click there)."""
         if item is None:
             return
         if column == self.SCHEDULE_MODEL_COLUMN:
@@ -11290,8 +11637,8 @@ class MultiAPIKeyDialog(QDialog):
             if not keys:
                 keys = key_pool_service.read_pool_keys(cfg, 'main')
             return keys
-        if pool_name == 'fallback':
-            return key_pool_service.read_pool_keys(cfg, 'fallback')
+        if pool_name in ('fallback', 'glossary'):
+            return key_pool_service.read_pool_keys(cfg, pool_name)
         try:
             return list(self._dedicated_keys(pool_name) or [])
         except Exception:
@@ -11426,6 +11773,16 @@ class MultiAPIKeyDialog(QDialog):
                 self._load_fallback_keys()
             except Exception:
                 pass
+        elif pool_name == 'glossary':
+            cfg['glossary_keys'] = keys
+            if enabled is not None and toggle_key:
+                cfg[toggle_key] = bool(enabled)
+                self._set_checkbox_silent(getattr(self, 'use_glossary_keys_checkbox', None), enabled)
+            try:
+                self._load_glossary_keys()   # fails harmlessly before its section is built
+            except Exception:
+                pass
+            self._refresh_glossary_pool()   # the in-memory pool the glossary requests use
         else:
             # Dedicated pool: _dedicated_set_keys writes config + refreshes views.
             try:
@@ -11585,6 +11942,17 @@ class MultiAPIKeyDialog(QDialog):
         except Exception:
             pass
 
+    def _add_local_transcription_entry(self, pool_name: Optional[str]) -> bool:
+        """The user opened the Transcription Keys view or turned the pool on: add the free local entry when it has
+        none. Building the section is not enough, the full manager builds every pool's."""
+        if pool_name != 'transcription':
+            return False
+        import transcription_core
+        added = transcription_core.ensure_local_transcription_entry(self.translator_gui.config)
+        if added:
+            self._schedule_key_pool_config_flush(pool_name, refresh_keys=True, refresh_parent=False)
+        return added
+
     def _create_dedicated_key_pool_section(self, parent_layout, pool_name: str):
         spec = self._dedicated_pool_spec(pool_name)
         container = QWidget()
@@ -11664,6 +12032,7 @@ class MultiAPIKeyDialog(QDialog):
 
         add_grid.addWidget(QLabel("Model:"), 0, 3, Qt.AlignLeft)
         model_combo = self._create_model_combo()
+        model_combo._catalog_key_entry = key_entry
         setattr(self, self._dedicated_attr(pool_name, 'model_combo'), model_combo)
         add_grid.addWidget(self._wrap_model_with_ollama_settings(model_combo), 0, 4)
 
@@ -11689,7 +12058,8 @@ class MultiAPIKeyDialog(QDialog):
         region_entry.setStyleSheet("font-size: 7pt;")
         region_entry.setMaximumWidth(100)
         setattr(self, self._dedicated_attr(pool_name, 'google_region_entry'), region_entry)
-        add_grid.addWidget(region_entry, 1, 4, 1, 1, Qt.AlignLeft)
+        add_grid.addWidget(self._region_with_hf_search(region_entry, model_combo, pool_name), 1, 4, 1, 1,
+                           Qt.AlignLeft)
 
         endpoint_toggle = self._create_styled_checkbox("Use Individual Endpoint")
         endpoint_toggle.toggled.connect(lambda _checked=False, p=pool_name: self._dedicated_toggle_endpoint_fields(p))
@@ -11723,11 +12093,72 @@ class MultiAPIKeyDialog(QDialog):
         add_grid.addWidget(api_version_combo, 3, 4, 1, 1, Qt.AlignLeft)
         self._dedicated_toggle_endpoint_fields(pool_name)
 
+        if pool_name == 'tts':
+            # Any voice model: this entry's own provider, voice id and (above) endpoint / model.
+            endpoint_entry.setPlaceholderText("http://localhost:8000/v1/audio/speech (local OpenAI-compatible server; key optional)")
+            add_grid.addWidget(QLabel("Provider:"), 4, 0, Qt.AlignLeft)
+            provider_combo = QComboBox()
+            provider_combo.addItems(["Auto (from model / key)", "Inworld", "OpenAI-compatible / local", "Gemini", "Google Cloud"])
+            self._apply_combobox_icon(provider_combo)
+            self._disable_combobox_mousewheel(provider_combo)
+            provider_combo.setToolTip("Auto picks Inworld for inworld-* models, Gemini for AIza keys, else the OpenAI-compatible endpoint.")
+            setattr(self, self._dedicated_attr(pool_name, 'tts_provider_combo'), provider_combo)
+            add_grid.addWidget(provider_combo, 4, 1, 1, 2)
+            add_grid.addWidget(QLabel("Voice id:"), 4, 3, Qt.AlignLeft)
+            voice_entry = QLineEdit()
+            voice_entry.setPlaceholderText("e.g. community-5fwhmdpiq45g (Inworld), alloy, a speaker name")
+            setattr(self, self._dedicated_attr(pool_name, 'tts_voice_entry'), voice_entry)
+            add_grid.addWidget(voice_entry, 4, 4)
+
+        if pool_name == 'transcription':
+            endpoint_entry.setPlaceholderText("http://localhost:8000/v1/audio/transcriptions (your own server; key optional)")
+            frame_layout.addWidget(self._transcription_run_row())
+
         self._create_dedicated_key_pool_list(frame_layout, pool_name)
         container_layout.addWidget(frame)
         parent_layout.addWidget(container)
         self._dedicated_load_keys(pool_name)
         self._dedicated_toggle_section(pool_name)
+
+    def _transcription_run_row(self):
+        """Which entries transcribe and what koboldpull/ runs on; also where "Don't ask again" of the GPU question is
+        undone."""
+        import transcription_core
+        config = self.translator_gui.config
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 10)
+        layout.setSpacing(8)
+        layout.addWidget(QLabel("Transcribe with:"))
+        self.transcription_backend_combo = QComboBox()
+        for backend, label in transcription_core.BACKENDS:
+            self.transcription_backend_combo.addItem(label, backend)
+        self.transcription_backend_combo.setCurrentIndex(max(
+            0, self.transcription_backend_combo.findData(config.get('video_transcribe_backend', 'ask'))))
+        self.transcription_backend_combo.setToolTip(transcription_core.BACKEND_TIP)
+        layout.addWidget(self.transcription_backend_combo)
+        layout.addSpacing(16)
+        layout.addWidget(QLabel("koboldpull/ transcribes on:"))
+        self.transcription_device_combo = QComboBox()
+        for device, label in transcription_core.DEVICES:
+            self.transcription_device_combo.addItem(label, device)
+        self.transcription_device_combo.setCurrentIndex(max(
+            0, self.transcription_device_combo.findData(config.get('transcription_local_device', 'ask'))))
+        self.transcription_device_combo.setToolTip(transcription_core.DEVICE_TIP)
+        layout.addWidget(self.transcription_device_combo)
+        layout.addStretch()
+
+        def save(key, combo):
+            config[key] = combo.currentData()
+            self._schedule_key_pool_config_flush('transcription', refresh_parent=False)
+
+        for key, combo in ((transcription_core.BACKEND_KEY, self.transcription_backend_combo),
+                           (transcription_core.DEVICE_KEY, self.transcription_device_combo)):
+            combo.setMinimumWidth(150)
+            self._apply_combobox_icon(combo)
+            self._disable_combobox_mousewheel(combo)
+            combo.currentIndexChanged.connect(lambda _index, k=key, c=combo: save(k, c))
+        return row
 
     def _create_dedicated_key_pool_list(self, parent_layout, pool_name: str):
         spec = self._dedicated_pool_spec(pool_name)
@@ -11751,19 +12182,14 @@ class MultiAPIKeyDialog(QDialog):
         tree = QTreeWidget()
         tree.setUniformRowHeights(True)
         self._tighten_api_key_tree_first_column(tree)
-        tree.setHeaderLabels(['API Key', 'Model', 'Output Limit', 'Temperature', 'Delay (s)', 'Status', '\u2705', '\u274c', 'Requests'])
-        for col, width in enumerate((self.API_KEY_TREE_FIRST_COLUMN_WIDTH, 220, 105, 100, 90, 170, 42, 42, 80)):
-            tree.setColumnWidth(col, width)
+        self._setup_pool_key_tree_columns(tree)
         header = tree.header()
         header_font = QFont()
         header_font.setBold(True)
         header_font.setPointSize(11)
         header.setFont(header_font)
         self._enable_api_key_tree_font_zoom(tree)
-        self._enable_api_key_tree_responsive_columns(
-            tree,
-            (self.API_KEY_TREE_FIRST_COLUMN_WIDTH, 220, 105, 100, 90, 170, 42, 42, 80),
-        )
+        self._enable_api_key_tree_responsive_columns(tree, self._pool_key_tree_widths())
         tree.setContextMenuPolicy(Qt.CustomContextMenu)
         tree.customContextMenuRequested.connect(lambda pos, p=pool_name: self._dedicated_show_context_menu(p, pos))
         tree.setMinimumHeight(150)
@@ -11837,7 +12263,7 @@ class MultiAPIKeyDialog(QDialog):
             else:
                 status, color = "Enabled", Qt.gray
             item = QTreeWidgetItem([
-                masked_key, model, output_limit_str, temp_str, delay_str, status,
+                masked_key, model, str(key_instance(key_data)), output_limit_str, temp_str, delay_str, status,
                 str(int(key_data.get('success_count', 0))),
                 str(int(key_data.get('error_count', 0))),
                 str(int(key_data.get('times_used', 0))),
@@ -11845,6 +12271,7 @@ class MultiAPIKeyDialog(QDialog):
             self._center_api_key_tree_item_text(item)
             for col in range(item.columnCount()):
                 item.setForeground(col, color)
+            item.setToolTip(self.POOL_KEY_TREE_COLUMNS['instance'], self._key_instance_tooltip(key_data))
             item.setFlags(item.flags() & ~Qt.ItemIsDropEnabled)
             self._decorate_key_context_status(item, key_data, pool_name)
             tree_items.append(item)
@@ -11878,6 +12305,14 @@ class MultiAPIKeyDialog(QDialog):
         azure_endpoint = self._dedicated_widget(pool_name, 'azure_endpoint_entry').text().strip() if use_endpoint else None
         azure_api_version = self._dedicated_widget(pool_name, 'azure_api_version_combo').currentText().strip() if use_endpoint else None
         keys = self._dedicated_keys(pool_name)
+        tts_provider = tts_voice = ''
+        if pool_name == 'tts':
+            provider_combo = getattr(self, self._dedicated_attr(pool_name, 'tts_provider_combo'), None)
+            voice_entry = getattr(self, self._dedicated_attr(pool_name, 'tts_voice_entry'), None)
+            if provider_combo is not None:
+                tts_provider = key_pool_service.tts_provider_from_label(provider_combo.currentText())
+            if voice_entry is not None:
+                tts_voice = voice_entry.text().strip()
         keys.append(key_pool_service.new_key_entry(
             api_key,
             model,
@@ -11886,6 +12321,8 @@ class MultiAPIKeyDialog(QDialog):
             google_region=google_region,
             azure_api_version=azure_api_version,
             use_individual_endpoint=use_endpoint,
+            tts_provider=tts_provider,
+            tts_voice=tts_voice,
         ))
         self._dedicated_set_keys(pool_name, keys, save_config=False, broadcast=False)
         key_entry.clear()
@@ -11895,6 +12332,10 @@ class MultiAPIKeyDialog(QDialog):
         self._dedicated_widget(pool_name, 'google_region_entry').setText("us-east5")
         self._dedicated_widget(pool_name, 'azure_api_version_combo').setCurrentText('2025-01-01-preview')
         self._dedicated_widget(pool_name, 'individual_endpoint_toggle').setChecked(False)
+        if pool_name == 'tts':
+            voice_entry = getattr(self, self._dedicated_attr(pool_name, 'tts_voice_entry'), None)
+            if voice_entry is not None:
+                voice_entry.clear()
         self._dedicated_load_keys(pool_name)
         self._dedicated_status(pool_name, f"Added {spec['label']} key for model: {model}")
         self._schedule_key_pool_config_flush(
@@ -11935,7 +12376,17 @@ class MultiAPIKeyDialog(QDialog):
         tree = self._dedicated_widget(pool_name, 'tree')
         return [tree.indexOfTopLevelItem(item) for item in tree.selectedItems()]
 
+    def _dedicated_untestable(self, pool_name: str) -> bool:
+        """The chat key test can't check Transcription keys (a koboldpull/ entry would be downloaded and started as a
+        chat model): say so, send nothing and keep no result."""
+        if pool_name != 'transcription':
+            return False
+        QMessageBox.information(self, "Not testable", key_pool_service.UNTESTABLE_POOLS[pool_name])
+        return True
+
     def _dedicated_test_selected(self, pool_name: str):
+        if self._dedicated_untestable(pool_name):
+            return
         spec = self._dedicated_pool_spec(pool_name)
         indices = self._dedicated_selected_indices(pool_name)
         if not indices:
@@ -11948,6 +12399,8 @@ class MultiAPIKeyDialog(QDialog):
             QTimer.singleShot(100, lambda p=pool_name, kd=keys[index], i=index: self._dedicated_test_single_key(p, kd, i))
 
     def _dedicated_test_all(self, pool_name: str):
+        if self._dedicated_untestable(pool_name):
+            return
         spec = self._dedicated_pool_spec(pool_name)
         keys = self._dedicated_keys(pool_name)
         if not keys:
@@ -12008,7 +12461,7 @@ class MultiAPIKeyDialog(QDialog):
         tree = self._dedicated_widget(pool_name, 'tree')
         if tree is not None and 0 <= index < tree.topLevelItemCount():
             item = tree.topLevelItem(index)
-            item.setText(5, status)
+            item.setText(self.POOL_KEY_TREE_STATUS_COLUMN, status)
             for col in range(item.columnCount()):
                 item.setForeground(col, color)
 
@@ -12103,6 +12556,8 @@ class MultiAPIKeyDialog(QDialog):
         setattr(self.translator_gui, f"use_{pool_name}_keys_var", enabled)
         self._on_pool_enabled_changed(pool_name)
         live_updates = self._can_emit_live_key_pool_updates()
+        if live_updates and enabled and self._add_local_transcription_entry(pool_name):
+            self._dedicated_load_keys(pool_name)
         if live_updates:
             self._broadcast_key_pool_config_changed(pool_name, refresh_keys=False)
             self._dedicated_set_env(pool_name, enabled)
@@ -12158,6 +12613,7 @@ class MultiAPIKeyDialog(QDialog):
                 lambda: (self._dedicated_set_keys(pool_name, keys), self._dedicated_load_keys(pool_name)),
             ),
             disable_endpoint_callback=lambda i: self._dedicated_toggle_individual_endpoint(pool_name, i, False),
+            set_instance_callback=lambda: self._set_instance_for_selected(pool_name),
             set_cooldown_callback=lambda: self._dedicated_set_cooldown_for_selected(pool_name),
             set_limit_callback=lambda: self._dedicated_set_output_token_limit_for_selected(pool_name),
             clear_limit_callback=lambda: self._dedicated_clear_output_token_limit_for_selected(pool_name),
@@ -12171,8 +12627,48 @@ class MultiAPIKeyDialog(QDialog):
             disable_callback=lambda: self._dedicated_disable_selected(pool_name),
             remove_callback=lambda: self._dedicated_remove_selected(pool_name),
             clear_all_callback=lambda: self._dedicated_clear_all(pool_name),
+            edit_tts_callback=(lambda i: self._dedicated_edit_tts_voice(pool_name, i)) if pool_name == 'tts' else None,
             **anchor,
         )
+
+    def _dedicated_edit_tts_voice(self, pool_name: str, key_index: int, ask=None):
+        """Edit an existing Audio / TTS entry's provider and voice in place (the Add form's two fields; the Flet key
+        editor edits the same ones). ``ask(kind, title, label, choices_or_text, current_index)`` replaces the
+        input dialogs in tests."""
+        keys = self._dedicated_keys(pool_name)
+        if not (0 <= key_index < len(keys)):
+            return False
+        entry = keys[key_index]
+        current = str(entry.get('tts_provider') or '').strip().lower()
+        choices = key_pool_service.tts_provider_labels(current)
+        labels = [label for label, _value in choices]
+        values = [value for _label, value in choices]
+        index = values.index(current) if current in values else 0
+
+        def default_ask(kind, title, label, data, current_index=0):
+            if kind == 'item':
+                return QInputDialog.getItem(self, title, label, data, current_index, False)
+            return QInputDialog.getText(self, title, label, QLineEdit.Normal, data)
+
+        ask = ask or default_ask
+        label, ok = ask('item', "TTS Provider", "Provider of this key:", labels, index)
+        if not ok:
+            return False
+        voice, ok = ask('text', "TTS Voice", "Voice id (blank = the TTS voice setting):",
+                        str(entry.get('tts_voice') or ''), 0)
+        if not ok:
+            return False
+        provider = key_pool_service.tts_provider_from_label(label)
+        voice = str(voice or '').strip()
+        for name, value in (('tts_provider', provider), ('tts_voice', voice)):
+            if value:
+                entry[name] = value
+            else:
+                entry.pop(name, None)   # written only when set, like the Add form
+        self._dedicated_set_keys(pool_name, keys)
+        self._dedicated_load_keys(pool_name)
+        self._dedicated_status(pool_name, f"TTS provider / voice updated for key #{key_index + 1}")
+        return True
 
     def _dedicated_change_model_for_selected(self, pool_name: str):
         spec = self._dedicated_pool_spec(pool_name)
@@ -12222,13 +12718,16 @@ class MultiAPIKeyDialog(QDialog):
         label.setText(f"#{tree.indexOfTopLevelItem(selected[0]) + 1}/{tree.topLevelItemCount()}" if selected else "")
 
     def _dedicated_on_click(self, pool_name: str, item, column: int):
-        if column == 1:
+        columns = self.POOL_KEY_TREE_COLUMNS
+        if column == columns['model']:
             self._dedicated_change_model_for_selected(pool_name)
-        elif column == 2:
+        elif column == columns['instance']:
+            self._set_instance_for_selected(pool_name)
+        elif column == columns['output_limit']:
             self._dedicated_set_output_token_limit_for_selected(pool_name)
-        elif column == 3:
+        elif column == columns['temperature']:
             self._dedicated_set_temperature_for_selected(pool_name)
-        elif column == 4:
+        elif column == columns['api_call_delay']:
             self._dedicated_set_api_call_delay_for_selected(pool_name)
 
     def _dedicated_configure_endpoint(self, pool_name: str, key_index: int):
@@ -12410,6 +12909,9 @@ class MultiAPIKeyDialog(QDialog):
 
     def _create_tts_section(self, parent_layout):
         self._create_dedicated_key_pool_section(parent_layout, 'tts')
+
+    def _create_transcription_section(self, parent_layout):
+        self._create_dedicated_key_pool_section(parent_layout, 'transcription')
 
     def _save_and_close(self):
         """Save configuration"""

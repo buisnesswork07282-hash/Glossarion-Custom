@@ -204,13 +204,12 @@ def test_reader_accepts_translated_pdf_html_workspace(qapp, tmp_path, monkeypatc
     assert dialog._workspace_manifest["entries"][0]["title"] == "Opening"
     assert dialog._workspace_manifest["entries"][0]["filename"] == \
         "response_pdf_section_1.html"
+    # Translate, then the reader settings (Aa, where the layout selector was; the layout lives in its panel), then Raw
     toolbar = dialog._toolbar_widget.layout()
-    assert toolbar.indexOf(dialog._translate_btn) < toolbar.indexOf(
-        dialog._layout_combo
-    )
-    assert toolbar.indexOf(dialog._layout_combo) < toolbar.indexOf(
-        dialog._raw_btn
-    )
+    assert toolbar.indexOf(dialog._translate_btn) < toolbar.indexOf(dialog._settings_btn) < toolbar.indexOf(
+        dialog._raw_btn)
+    assert toolbar.indexOf(dialog._layout_combo) == -1
+    assert dialog._layout_combo.window() is dialog._settings_panel
     assert dialog._reader_startup_pending is True
     assert dialog._loading_widget.isHidden() is False
     assert dialog._toolbar_widget.isHidden() is True
@@ -766,6 +765,10 @@ def test_reader_html_reserves_extra_space_below_page_content():
         def _get_embedded_css():
             return ""
 
+        @staticmethod
+        def _get_interactive_css():  # no Interactive Images style for this book
+            return ""
+
     paginated = EpubReaderDialog._wrap_html(
         ReaderStub(), "<p>Page text</p>", paginated=True
     )
@@ -805,6 +808,14 @@ def test_translated_pdf_workspace_normalizes_legacy_h3_body_weight():
         @staticmethod
         def _get_embedded_css():
             return "h3 { font-weight: bold; }"
+
+        @staticmethod
+        def _get_interactive_css():  # no Interactive Images style for this book
+            return ""
+
+        @staticmethod
+        def _forced_interactive_css():  # no Interactive style preset forced over the book's own
+            return ""
 
     expected = (
         "body h3 { font-size: 1em; font-weight: normal !important; margin: 0.6em 0; "
@@ -2618,6 +2629,10 @@ def test_leading_workspace_pdf_image_does_not_start_on_blank_column(tmp_path):
 
         @staticmethod
         def _get_embedded_css():
+            return ""
+
+        @staticmethod
+        def _get_interactive_css():  # no Interactive Images style for this book
             return ""
 
     wrapped = EpubReaderDialog._wrap_html(

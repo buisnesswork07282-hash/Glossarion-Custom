@@ -17,13 +17,16 @@ import csv
 import time
 import threading
 import unicodedata
+from bisect import bisect_left
 from contextvars import ContextVar
 from io import StringIO
 from gender_tracking import (
     BINARY_GENDERS,
     automatic_chapter_gender as _shared_automatic_chapter_gender,
     display_gender,
+    automatic_storage_gender as _shared_automatic_storage_gender,
     effective_gender as _shared_effective_gender,
+    gender_excluded as _shared_gender_excluded,
     normalize_bias as _shared_normalize_bias,
     normalize_gender as _shared_normalize_gender,
     normalized_decision as _shared_normalized_decision,
@@ -34,6 +37,10 @@ from gender_tracking import (
     tracker_path_for_glossary as _shared_tracker_path_for_glossary,
 )
 from glossary_matching import (
+    _CJK_SCRIPTS,
+    _DESPACE_RE,
+    TIER_DESPACED,
+    TIER_EXACT,
     TIER_HONORIFIC,
     TIER_WEAK,
     MatchConfig,
@@ -41,17 +48,28 @@ from glossary_matching import (
     NO_STRICT_SCOPE,
     ScopedMatcher,
     allowlist_path_for,
+    build_term_pattern,
     is_gender_entry_type,
     legacy_text_contains_term,
     match_term,
     normalize_override_terms,
     parse_strict_scope,
     prepare_source_text,
+    term_script,
+    term_variants,
 )
 from glossary_usage import (
+    description_colon,
+    split_head_desc,
     _output_contains_term_prepared,
     prepare_translated_output_text,
 )
+
+#: ``settings`` for compress_glossary() when the source text was read by OCR
+#: (manga pages): OCR drops most Korean word spaces, so the matcher's
+#: Hangul word-edge rule must not read a glued neighbour as "same word"
+#: (MatchConfig.hangul_spaced). Other settings still come from the env.
+OCR_SOURCE_MATCH_SETTINGS = {"GLOSSARY_MATCH_HANGUL_SPACED": "0"}
 
 # Serialize glossary compression across translation worker threads.
 # Compression is pure-Python (terms x chapter-text substring scans); when
@@ -678,6 +696,11 @@ def _gender_variant_allowed(tracker, raw_name, gender, chapter_ref=None, availab
         return True
     if decision in BINARY_GENDERS:
         return actual == decision
+    if _shared_gender_excluded(entry):
+        # "Exclude Gender Column": one row survives (the most observed gender's), emitted
+        # without a gender (``_gender_excluded_for``)
+        carrier = _shared_automatic_storage_gender(entry, "")
+        return carrier not in available or actual == carrier
     if _gender_noise_threshold() >= 1.0 and bias == "none":
         return True
     if _gender_is_rare_noise(entry, actual, raw_name):
@@ -690,6 +713,27 @@ def _gender_variant_allowed(tracker, raw_name, gender, chapter_ref=None, availab
     if wanted not in available:
         return True
     return actual == wanted
+
+
+def _tracker_by_type(tracker):
+    """``entry type -> tracker``: None for a type without a gender, whose rows are sent as they are
+    (the tracker knows raw names only, and a name can move from character to ability)."""
+    if not tracker:
+        return lambda entry_type: None
+    from glossary_document import entry_type_has_gender
+    try:
+        types = _get_custom_entry_types() if _get_custom_entry_types else None
+    except Exception:
+        types = None
+    known = {}
+
+    def tracker_for(entry_type):
+        key = str(entry_type or "").strip().lower()
+        if key not in known:
+            known[key] = entry_type_has_gender(key, types or None)
+        return tracker if known[key] else None
+
+    return tracker_for
 
 
 def _emitted_gender(tracker, raw_name, stored_gender, chapter_ref=None, available_genders=None):
@@ -712,29 +756,26 @@ def _emitted_gender(tracker, raw_name, stored_gender, chapter_ref=None, availabl
     )
 
 
-def _replace_token_gender(line, gender):
-    """Replace or insert a token-efficient entry's bracketed gender."""
+def _gender_excluded_for(tracker, raw_name):
+    """The tracker's decision for this name is "Exclude Gender Column": the emitted row has no gender."""
+    return _shared_gender_excluded(_tracker_entry_for_raw(tracker, raw_name))
+
+
+def _replace_token_gender(line, gender, clear=False):
+    """Replace or insert a token-efficient entry's bracketed gender; ``clear`` removes it."""
     gender = _normal_gender(gender)
+    bracket = re.search(r"\s*\[[^\]]*\](?=\s*(?::|$))", line)
+    if clear:
+        return f"{line[:bracket.start()]}{line[bracket.end():]}" if bracket else line
     if gender not in BINARY_GENDERS:
         return line
-    bracket = re.search(r"\s*\[[^\]]*\](?=\s*(?::|$))", line)
     if bracket:
         return f"{line[:bracket.start()]} [{display_gender(gender)}]{line[bracket.end():]}"
 
-    # Insert immediately before the first top-level description colon.
-    paren_depth = 0
-    bracket_depth = 0
-    for index, char in enumerate(line):
-        if char == "(" and bracket_depth == 0:
-            paren_depth += 1
-        elif char == ")" and bracket_depth == 0 and paren_depth:
-            paren_depth -= 1
-        elif char == "[" and paren_depth == 0:
-            bracket_depth += 1
-        elif char == "]" and paren_depth == 0 and bracket_depth:
-            bracket_depth -= 1
-        elif char == ":" and paren_depth == 0 and bracket_depth == 0:
-            return f"{line[:index].rstrip()} [{display_gender(gender)}]{line[index:]}"
+    # Insert immediately before the colon that starts the description.
+    index = description_colon(line)
+    if index >= 0:
+        return f"{line[:index].rstrip()} [{display_gender(gender)}]{line[index:]}"
     return f"{line.rstrip()} [{display_gender(gender)}]"
 
 
@@ -774,13 +815,21 @@ def compress_glossary(
     )
     match_token = _ACTIVE_MATCH_CONTEXT.set(ctx)
     try:
-        return _compress_glossary_impl(
+        result = _compress_glossary_impl(
             glossary_content,
             source_text,
             glossary_format=glossary_format,
             glossary_path=glossary_path,
             chapter_ref=chapter_ref,
         )
+        if source_text and not ctx.keep_all:
+            result = drop_covered_names(
+                [result], source_text, glossary_paths=[glossary_path], settings=settings,
+            )[0]
+        if isinstance(glossary_content, str) and isinstance(result, (dict, list)):
+            # Text in, text out: the callers put the result straight into a prompt.
+            return json.dumps(result, ensure_ascii=False, indent=2) if _compressed_rows(result) else ""
+        return result
     except GlossaryCompressionCancelled:
         # The request this was for is being aborted. "" is what compression
         # returns for "no matching entries", which every caller already
@@ -924,23 +973,7 @@ def _compress_csv_glossary(csv_content, source_text, glossary_path=None, chapter
 def _token_entry_identity(line):
     body = line.strip()[2:].strip()
 
-    def _split_head_desc(text):
-        paren_depth = 0
-        bracket_depth = 0
-        for idx, ch in enumerate(text):
-            if ch == '(' and bracket_depth == 0:
-                paren_depth += 1
-            elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                paren_depth -= 1
-            elif ch == '[' and paren_depth == 0:
-                bracket_depth += 1
-            elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                bracket_depth -= 1
-            elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                return text[:idx].rstrip(), text[idx + 1:].strip()
-        return text, ""
-
-    head, _desc = _split_head_desc(body)
+    head, _desc = split_head_desc(body)
 
     def _strip_custom_tails(text):
         while True:
@@ -1018,19 +1051,22 @@ def _compress_token_efficient_format(lines, source_text, glossary_path=None, cha
     current_section_name = ''
     current_section_has_gender = False
     _gender_types = _get_gender_types()
-    gender_tracker = _load_gender_tracker(glossary_path)
+    tracker_for = _tracker_by_type(_load_gender_tracker(glossary_path))
     available_genders = {}
     scan_section_has_gender = False
+    scan_section_name = ''
     for scan_line in lines:
         scan_stripped = scan_line.strip()
         if scan_stripped.startswith('==='):
             header_upper = scan_stripped.upper()
             scan_section_has_gender = any(t.upper() in header_upper for t in _gender_types)
+            scan_section_name = scan_stripped.strip('= ').strip().lower()
             continue
         if scan_stripped.startswith('* '):
             raw_name, _translated_name, gender = _token_entry_identity(scan_stripped)
             _note_glossary_name(source_text, raw_name)
-            if scan_section_has_gender or _has_explicit_gender_value(gender):
+            if tracker_for(scan_section_name) and (
+                    scan_section_has_gender or _has_explicit_gender_value(gender)):
                 _remember_available_gender(available_genders, raw_name, gender)
     
     for _yield_idx, line in enumerate(lines):
@@ -1059,6 +1095,7 @@ def _compress_token_efficient_format(lines, source_text, glossary_path=None, cha
         if stripped.startswith('* '):
             raw_name, translated_name, gender = _token_entry_identity(stripped)
             is_gender_entry = current_section_has_gender or _has_explicit_gender_value(gender)
+            gender_tracker = tracker_for(current_section_name)
             if _entry_matches_source(source_text, raw_name, translated_name,
                                      is_character=is_gender_entry,
                                      entry_type=current_section_name):
@@ -1075,7 +1112,10 @@ def _compress_token_efficient_format(lines, source_text, glossary_path=None, cha
                     chapter_ref,
                     available_genders,
                 )
-                filtered_lines.append(_replace_token_gender(line, emitted_gender) if is_gender_entry else line)
+                filtered_lines.append(
+                    _replace_token_gender(line, emitted_gender,
+                                          clear=_gender_excluded_for(gender_tracker, raw_name))
+                    if is_gender_entry else line)
         elif not stripped:
             # Keep blank lines
             filtered_lines.append(line)
@@ -1093,7 +1133,7 @@ def _compress_legacy_csv_format(lines, source_text, glossary_path=None, chapter_
     has_header = _is_glossary_header(lines[0]) or first_line.startswith('type,') or 'raw_name' in first_line
     
     filtered_lines = []
-    gender_tracker = _load_gender_tracker(glossary_path)
+    tracker_for = _tracker_by_type(_load_gender_tracker(glossary_path))
     
     # Keep header if present
     if has_header:
@@ -1103,6 +1143,7 @@ def _compress_legacy_csv_format(lines, source_text, glossary_path=None, chapter_
     else:
         header_parts = []
         data_lines = lines
+    has_type_column = not header_parts or "type" in header_parts
     
     # Auto-detect separator from content
     sample = '\n'.join(lines[:5])
@@ -1122,7 +1163,8 @@ def _compress_legacy_csv_format(lines, source_text, glossary_path=None, chapter_
                 raw_name = parts[raw_idx].strip() if len(parts) > raw_idx else ""
                 gender = parts[gender_idx].strip() if len(parts) > gender_idx else ""
                 _note_glossary_name(source_text, raw_name)
-                if is_gender_entry_type(entry_type, gender, _get_gender_types()):
+                if tracker_for(entry_type if has_type_column else "") \
+                        and is_gender_entry_type(entry_type, gender, _get_gender_types()):
                     _remember_available_gender(available_genders, raw_name, gender)
         except Exception:
             pass
@@ -1153,6 +1195,7 @@ def _compress_legacy_csv_format(lines, source_text, glossary_path=None, chapter_
                 gender = parts[gender_idx].strip() if len(parts) > gender_idx else ""
                 
                 is_char = is_gender_entry_type(entry_type, gender, _get_gender_types())
+                gender_tracker = tracker_for(entry_type if has_type_column else "")
                 if _entry_matches_source(source_text, raw_name, translated_name,
                                          is_character=is_char, entry_type=entry_type) \
                         and _gender_variant_allowed(gender_tracker, raw_name, gender, chapter_ref, available_genders):
@@ -1163,8 +1206,10 @@ def _compress_legacy_csv_format(lines, source_text, glossary_path=None, chapter_
                         chapter_ref,
                         available_genders,
                     )
-                    if is_char and emitted_gender in BINARY_GENDERS and gender_idx < len(parts):
-                        parts[gender_idx] = display_gender(emitted_gender)
+                    if is_char and gender_idx < len(parts) and (
+                            emitted_gender in BINARY_GENDERS
+                            or (parts[gender_idx] and _gender_excluded_for(gender_tracker, raw_name))):
+                        parts[gender_idx] = display_gender(emitted_gender)  # '' when excluded
                         filtered_lines.append(sep.join(parts))
                     else:
                         filtered_lines.append(line)
@@ -1191,7 +1236,17 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
             else:
                 print("⚠️ Glossary compression: JSON parsing failed (no fallback in auto mode)")
                 return json_data
-    gender_tracker = _load_gender_tracker(glossary_path)
+    if isinstance(json_data, dict):
+        for wrapper in ("entries", "glossary"):
+            if isinstance(json_data.get(wrapper), list):
+                # {"glossary": [...]}: a list of entries inside an object
+                return _compress_json_glossary(
+                    json_data[wrapper], source_text, glossary_path=glossary_path, chapter_ref=chapter_ref
+                )
+    tracker_for = _tracker_by_type(_load_gender_tracker(glossary_path))
+
+    def _tracker_of(val):
+        return tracker_for(val.get('type') if isinstance(val, dict) else '')
     
     def _is_char_entry(val):
         """Check if a JSON entry value represents a gender-enabled type."""
@@ -1224,7 +1279,7 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
                     (value.get('raw_name') or value.get('original_name') or value.get('original') or key)
                     if isinstance(value, dict) else key,
                 )
-                if isinstance(value, dict) and _is_char_entry(value):
+                if isinstance(value, dict) and _is_char_entry(value) and _tracker_of(value):
                     raw_name = value.get('raw_name') or value.get('original_name') or value.get('original') or key
                     _remember_available_gender(available_genders, raw_name, value.get("gender", ""))
         elif isinstance(container, list):
@@ -1234,7 +1289,7 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
                         source_text,
                         entry.get('raw_name') or entry.get('original_name') or entry.get('original') or '',
                     )
-                if isinstance(entry, dict) and _is_char_entry(entry):
+                if isinstance(entry, dict) and _is_char_entry(entry) and _tracker_of(entry):
                     raw_name = entry.get('raw_name') or entry.get('original_name') or entry.get('original') or ''
                     _remember_available_gender(available_genders, raw_name, entry.get("gender", ""))
         return available_genders
@@ -1244,6 +1299,7 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
     def _resolved_json_value(value, raw_name, gender):
         if not isinstance(value, dict):
             return value
+        gender_tracker = _tracker_of(value)
         emitted = _emitted_gender(
             gender_tracker,
             raw_name,
@@ -1251,6 +1307,10 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
             chapter_ref,
             available_genders,
         )
+        if value.get("gender") and _gender_excluded_for(gender_tracker, raw_name):
+            resolved = value.copy()
+            resolved["gender"] = ""
+            return resolved
         if emitted not in BINARY_GENDERS or _normal_gender(value.get("gender", "")) == emitted:
             return value
         resolved = value.copy()
@@ -1271,7 +1331,7 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
                 if _entry_matches_source(source_text, raw_name, translated_name,
                                          is_character=is_char,
                                          entry_type=(value.get('type') if isinstance(value, dict) else '') or '') \
-                        and _gender_variant_allowed(gender_tracker, raw_name, gender, chapter_ref, available_genders):
+                        and _gender_variant_allowed(_tracker_of(value), raw_name, gender, chapter_ref, available_genders):
                     filtered_entries[key] = _resolved_json_value(value, raw_name, gender)
             
             result = json_data.copy()
@@ -1293,7 +1353,7 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
                     if _entry_matches_source(source_text, raw_name, translated_name,
                                          is_character=is_char,
                                          entry_type=(value.get('type') if isinstance(value, dict) else '') or '') \
-                        and _gender_variant_allowed(gender_tracker, raw_name, gender, chapter_ref, available_genders):
+                        and _gender_variant_allowed(_tracker_of(value), raw_name, gender, chapter_ref, available_genders):
                         filtered_dict[key] = _resolved_json_value(value, raw_name, gender)
             return filtered_dict
     
@@ -1311,11 +1371,219 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
                 if _entry_matches_source(source_text, raw_term, translated_name,
                                          is_character=is_char,
                                          entry_type=entry.get('type') or '') \
-                        and _gender_variant_allowed(gender_tracker, raw_term, gender, chapter_ref, available_genders):
+                        and _gender_variant_allowed(_tracker_of(entry), raw_term, gender, chapter_ref, available_genders):
                     filtered_list.append(_resolved_json_value(entry, raw_term, gender))
         return filtered_list
     
     return json_data
+
+
+# ─── Names that only appear inside longer names ──────────────────────────────
+
+_NO_GENDER_HINT = frozenset({"", "unknown", "n/a", "na", "none", "-"})
+
+
+def _json_glossary(text):
+    """A JSON glossary's text as its object or list; anything else as it is."""
+    if isinstance(text, str) and text.lstrip()[:1] in ("{", "["):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return text
+        if isinstance(data, (dict, list)):
+            return data
+    return text
+
+
+def _compressed_rows(text):
+    """``(key, raw_name, translated_name, gender)`` of every entry of one compressed glossary.
+
+    The key is the line number, or the JSON key / list index. Free text has no
+    known raw-name column and yields nothing.
+    """
+    text = _json_glossary(text)
+    if isinstance(text, (dict, list)):
+        container = text.get("entries", text) if isinstance(text, dict) else text
+        items = container.items() if isinstance(container, dict) else enumerate(container)
+        rows = []
+        for key, value in items:
+            if key == "metadata" or not isinstance(value, (dict, str)):
+                continue
+            if isinstance(value, str):
+                if isinstance(container, dict):
+                    rows.append((key, str(key), value, ""))
+                continue
+            raw = value.get("raw_name") or value.get("original_name") or value.get("original") or (
+                key if isinstance(container, dict) else "")
+            translated = (value.get("translated_name") or value.get("translation")
+                          or value.get("translated") or value.get("name") or "")
+            rows.append((key, str(raw), str(translated), str(value.get("gender") or "")))
+        return rows
+    if not isinstance(text, str) or not text.strip():
+        return []
+    lines = text.split("\n")
+    if any(line.strip().startswith("===") or line.strip().lower().startswith("glossary columns:")
+           for line in lines):
+        rows = []
+        for index, line in enumerate(lines):
+            if line.strip().startswith("* "):
+                raw, translated, gender = _token_entry_identity(line)
+                rows.append((index, raw, translated, gender))
+        return rows
+    header = [part.strip().lower() for part in lines[0].split(_gsep(lines[0]))]
+    if "raw_name" not in header and GLOSSARY_SEP not in text:
+        return []
+    raw_idx = header.index("raw_name") if "raw_name" in header else 1
+    translated_idx = header.index("translated_name") if "translated_name" in header else 2
+    gender_idx = header.index("gender") if "gender" in header else 3
+    sep = _gsep("\n".join(lines[:5]))
+    rows = []
+    for index, line in enumerate(lines):
+        parts = [part.strip() for part in line.split(sep)]
+        if len(parts) < 3 or (index == 0 and "raw_name" in header):
+            continue
+        rows.append((index, parts[raw_idx] if len(parts) > raw_idx else "",
+                     parts[translated_idx] if len(parts) > translated_idx else "",
+                     parts[gender_idx] if len(parts) > gender_idx else ""))
+    return rows
+
+
+def _without_rows(text, dropped):
+    """One compressed glossary without the rows whose keys are in `dropped`."""
+    data = _json_glossary(text)
+    if data is not text:
+        data = _without_rows(data, dropped)
+        return json.dumps(data, ensure_ascii=False, indent=2) if _compressed_rows(data) else ""
+    if isinstance(text, list):
+        return [entry for index, entry in enumerate(text) if index not in dropped]
+    if isinstance(text, dict):
+        if "entries" in text:
+            result = text.copy()
+            result["entries"] = {k: v for k, v in text["entries"].items() if k not in dropped}
+            return result
+        return {k: v for k, v in text.items() if k not in dropped}
+    kept = [line for index, line in enumerate(text.split("\n")) if index not in dropped]
+    result = []
+    for index, line in enumerate(kept):
+        if line.strip().startswith("==="):
+            # a section that lost its last entry loses its header too
+            following = next((l.strip() for l in kept[index + 1:] if l.strip()), "")
+            if not following.startswith("* "):
+                continue
+        result.append(line)
+    return "\n".join(result)
+
+
+def _name_spans(name, norm, despaced, offsets, cfg):
+    """``(start, end)`` in the normalized text of every appearance of the whole name.
+
+    The forms are the matcher's own whole-term forms (width / case, spacing,
+    minus an honorific); a part of a name is not an appearance of it.
+    """
+    spans = set()
+
+    def find_all(hay, variant, mapping=None):
+        if not variant or variant not in hay:
+            return
+        plain = term_script(variant) in _CJK_SCRIPTS
+        pattern = None if plain else build_term_pattern(variant)
+        start = 0
+        while True:
+            if plain:
+                index = hay.find(variant, start)
+            else:
+                found = pattern.search(hay, start)
+                index = found.start() if found else -1
+            if index < 0:
+                return
+            end = index + len(variant)
+            spans.add((index, end) if mapping is None else (mapping[index], mapping[end - 1] + 1))
+            start = index + 1
+
+    for variant, tier in term_variants(name, cfg):
+        if tier < TIER_HONORIFIC or (tier == TIER_EXACT and cfg.nfkc):
+            continue
+        find_all(norm, variant)
+        if tier == TIER_DESPACED:
+            find_all(despaced, variant, offsets)
+    return spans
+
+
+def drop_covered_names(texts, source_text, glossary_paths=None, settings=None):
+    """Leave out a short name that this chapter only has as a piece of longer sent names.
+
+    ``texts`` are the compressed glossaries of ONE request (book glossary,
+    extension, unified glossary), so the longer name may come from any of
+    them. 利奥 = Leo is dropped when every 利奥 in the text lies inside
+    埃利奥特 = Elliot and that row is being sent; one 利奥 standing on its own
+    keeps it. Overlapping longer names all count. A row whose gender would be
+    lost (no longer row around it carries one) stays, and so does a name on
+    the glossary's always-keep list.
+
+    Part of Precise Term Matching: with it off, or while only logging the
+    differences, the texts are returned as they are.
+    """
+    texts = list(texts)
+    paths = list(glossary_paths or ())
+    token = _ACTIVE_GLOSSARY_SETTINGS.set(settings)
+    try:
+        if not source_text or _match_engine() != "new":
+            return texts
+        cfg = MatchConfig.from_getter(_setting)
+        consider_translated = _consider_translated_column_enabled()
+        rows = []
+        for piece, text in enumerate(texts):
+            always_keep = _load_match_allowlist(paths[piece])[0] if piece < len(paths) else frozenset()
+            for key, raw, translated, gender in _compressed_rows(text):
+                rows.append((piece, key, raw, translated, _normal_gender(gender) not in _NO_GENDER_HINT,
+                             raw.strip().casefold() in always_keep))
+        if len(rows) < 2:
+            return texts
+        prepared = prepare_source_text(source_text, cfg)
+        norm = prepared["norm"]
+        offsets = [i for i, ch in enumerate(norm) if not _DESPACE_RE.match(ch)]
+        row_spans = []
+        for _yield_idx, (_piece, _key, raw, translated, _gendered, _pinned) in enumerate(rows):
+            _gil_yield(_yield_idx)
+            spans = _name_spans(raw, norm, prepared["despaced"], offsets, cfg)
+            if consider_translated and translated and translated != raw:
+                spans |= _name_spans(translated, norm, prepared["despaced"], offsets, cfg)
+            row_spans.append(spans)
+
+        def cover_test(indexes):
+            """``covered(span)``: does a strictly longer span of these rows contain it?"""
+            longest = {}
+            for index in indexes:
+                for start, end in row_spans[index]:
+                    if end > longest.get(start, 0):
+                        longest[start] = end
+            starts = sorted(longest)
+            reach, best = [], 0
+            for start in starts:
+                best = max(best, longest[start])
+                reach.append(best)
+
+            def covered(span):
+                start, end = span
+                before = bisect_left(starts, start)
+                return (before > 0 and reach[before - 1] >= end) or longest.get(start, 0) > end
+            return covered
+
+        covered = cover_test(range(len(rows)))
+        covered_by_gender = cover_test([i for i, row in enumerate(rows) if row[4]])
+        dropped = {}
+        for index, (piece, key, _raw, _translated, gendered, pinned) in enumerate(rows):
+            spans = row_spans[index]
+            if pinned or not spans or not all(covered(span) for span in spans):
+                continue
+            if gendered and not any(covered_by_gender(span) for span in spans):
+                continue
+            dropped.setdefault(piece, set()).add(key)
+        for piece, keys in dropped.items():
+            texts[piece] = _without_rows(texts[piece], keys)
+        return texts
+    finally:
+        _ACTIVE_GLOSSARY_SETTINGS.reset(token)
 
 
 # ─── Format-agnostic fallback ────────────────────────────────────────────────
@@ -1646,14 +1914,27 @@ def _is_glossary_header_line(stripped):
     return lowered.startswith('glossary columns:') or lowered.startswith('glossary:')
 
 
-def merge_glossary_texts(texts):
+def _glossary_header_base(stripped, extra_columns):
+    """A ``Glossary Columns:`` header without ``extra_columns``, for comparing headers."""
+    label, _sep, columns = stripped.partition(':')
+    kept = tuple(c.strip() for c in columns.split(',')
+                 if c.strip() and c.strip().casefold() not in extra_columns)
+    return label.strip().casefold(), kept
+
+
+def merge_glossary_texts(texts, extra_header_columns=()):
     """The glossaries one request carries (book glossary, extension, unified glossary) as one block.
 
     Token-efficient glossaries (a ``Glossary Columns:`` header, ``=== SECTION ===`` headers and
     ``* `` entries) are merged: one header, each section once (in first-seen order) holding the
     entries of every glossary, one blank line between sections - so sections that matched nothing
     leave no blank runs and a section shared by two glossaries is not repeated. Anything else
-    (CSV, JSON, free text) is joined as it was, with blank-line runs collapsed."""
+    (CSV, JSON, free text) is joined as it was, with blank-line runs collapsed.
+
+    ``extra_header_columns`` names columns only some glossaries add (the Relations Tracker's
+    column on the book glossary): headers that differ only by them still merge, under the
+    header that has them."""
+    extra_columns = {str(c).strip().casefold() for c in extra_header_columns or () if str(c or '').strip()}
     texts = [t for t in texts if t and t.strip()]
     if not texts:
         return ""
@@ -1670,7 +1951,13 @@ def merge_glossary_texts(texts):
                 if header is None:
                     header = stripped
                 elif stripped != header:
-                    return _join_glossary_texts(texts)  # different columns: keep them apart
+                    if not extra_columns or (
+                        _glossary_header_base(stripped, extra_columns)
+                        != _glossary_header_base(header, extra_columns)
+                    ):
+                        return _join_glossary_texts(texts)  # different columns: keep them apart
+                    if len(stripped.split(',')) > len(header.split(',')):
+                        header = stripped
                 continue
             if stripped.startswith('==='):
                 current = stripped.strip('= ').strip().upper()

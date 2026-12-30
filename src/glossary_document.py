@@ -47,12 +47,16 @@ import os
 import re
 import shutil as _shutil
 import time
+import types as _types
 
 from gender_tracking import (
     BINARY_GENDERS,
+    EXCLUDE_DECISION,
+    VALID_DECISIONS,
     collapse_tracked_gender_variants,
     display_gender,
     editor_gender_status,
+    gender_excluded,
     normalize_bias,
     normalize_entries_gender,
     normalize_gender,
@@ -62,7 +66,11 @@ from gender_tracking import (
     tracker_entry_for_raw,
     tracker_path_for_glossary,
 )
+from glossary_files import (
+    AUTO_BACKUP, BACKUP_KINDS, MANUAL_BACKUP, backup_kind, create_glossary_backup, parse_backup_name,
+)
 from glossary_usage import (
+    split_head_desc,
     build_prepared_output_index,
     entry_matches_output_index,
     html_to_text,
@@ -242,6 +250,44 @@ def configured_entry_types(config, custom_entry_types=None):
 BUILTIN_ENTRY_TYPES = ('character', 'terms')
 
 
+#: The entry types a config without ``custom_entry_types`` has (the Glossary Manager's Entry Type Configuration
+#: defaults): "Include gender field" is on for character, titles and nicknames only.
+DEFAULT_ENTRY_TYPES = {
+    'character': {'enabled': True, 'has_gender': True},
+    'terms': {'enabled': True, 'has_gender': False},
+    'surnames': {'enabled': True, 'has_gender': False},
+    'titles': {'enabled': True, 'has_gender': True},
+    'locations': {'enabled': True, 'has_gender': False},
+    'nicknames': {'enabled': True, 'has_gender': True},
+}
+
+
+def entry_type_key(kind, entry_types):
+    """The key of ``entry_types`` that glossary type ``kind`` names (case-insensitive; ``terms`` also matches the
+    entry type ``term`` and the other way round), or None."""
+    folded = {str(k).strip().lower(): k for k in entry_types or ()}
+    kind = str(kind or '').strip().lower()
+    for candidate in (kind, kind[:-1] if kind.endswith('s') else kind + 's'):
+        if candidate in folded:
+            return folded[candidate]
+    return None
+
+
+def entry_type_has_gender(kind, entry_types=None):
+    """True when glossary entry type ``kind`` has "Include gender field" on in the glossary's entry-type
+    configuration (``entry_types``; None = :data:`DEFAULT_ENTRY_TYPES`: character, titles and nicknames; terms,
+    surnames and locations are not; a type you added counts as you set it). A type the configuration does not list
+    is a character only when it is ``character``; no type at all is ``character``. The "Characters" choice of the
+    Auto Expand Profiles and Description tracker entry-type filters."""
+    if entry_types is None:
+        entry_types = DEFAULT_ENTRY_TYPES
+    kind = str(kind or '').strip().lower() or 'character'
+    key = entry_type_key(kind, entry_types)
+    if key is None:
+        key = 'character' if kind.rstrip('s') == 'character' else kind
+    return editor_entry_has_gender({'type': key}, entry_types)
+
+
 def normalize_legacy_entry_types(custom_entry_types):
     """Legacy ``term`` -> ``terms`` in *custom_entry_types* (in place; returned).
 
@@ -326,6 +372,9 @@ class EditorOwner:
 
     def __init__(self, config=None):
         config = dict(config or {})
+        # a config carrying the fresh-config mark (_init_config_state: the Relations Tracker toggles on)
+        import relations_tracking
+        relations_tracking.apply_fresh_defaults(config)
         if (
             not config.get('custom_glossary_fields', [])
             and not config.get('custom_field_description_removed', False)
@@ -725,23 +774,7 @@ def parse_token_glossary(lines, custom_glossary_fields=(), custom_entry_types=No
     def _parse_token_entry_line(line):
         body = line[2:].strip()
 
-        def _split_head_desc(text):
-            paren_depth = 0
-            bracket_depth = 0
-            for idx, ch in enumerate(text):
-                if ch == '(' and bracket_depth == 0:
-                    paren_depth += 1
-                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                    paren_depth -= 1
-                elif ch == '[' and paren_depth == 0:
-                    bracket_depth += 1
-                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                    bracket_depth -= 1
-                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                    return text[:idx].rstrip(), text[idx + 1:].strip()
-            return text, ""
-
-        head, desc = _split_head_desc(body)
+        head, desc = split_head_desc(body)
 
         extra_values = {}
 
@@ -1419,9 +1452,11 @@ def tracker_entry_for_entry(entry, tracker_data):
     )
 
 
-def entry_gender_status(entry, tracker_data, settings):
+def entry_gender_status(entry, tracker_data, settings, entry_types=None):
+    """The row's gender tracker status, or None: the name is not tracked, or the row's entry type
+    has no gender (a name moved from character to ability keeps its tracker entry, not its gender)."""
     tracker_entry = tracker_entry_for_entry(entry, tracker_data)
-    if not tracker_entry:
+    if not tracker_entry or not entry_type_has_gender(entry.get('type'), entry_types or None):
         return None
     threshold, bias = settings()
     return editor_gender_status(
@@ -1433,8 +1468,9 @@ def entry_gender_status(entry, tracker_data, settings):
 
 
 def can_resolve_gender(status):
-    """Whether a row's gender status offers "Resolve Gender…" (a tracked conflict)."""
-    return isinstance(status, dict) and bool(status.get('conflict'))
+    """Whether a row's gender status offers "Resolve Gender…" (a tracked conflict, or a name whose
+    gender column is excluded, so the decision can be changed back)."""
+    return isinstance(status, dict) and bool(status.get('conflict') or status.get('excluded'))
 
 
 def format_tracker_location(occurrence):
@@ -1451,9 +1487,9 @@ def format_tracker_location(occurrence):
 
 
 def current_gender_decision(tracker_entry):
-    """The stored decision for the resolution dialog: 'auto', 'male' or 'female'."""
+    """The stored decision for the resolution dialog: 'auto', 'male', 'female' or 'exclude'."""
     current_decision = normalize_gender(tracker_entry.get('decision', 'auto'))
-    if current_decision not in {'auto', *BINARY_GENDERS}:
+    if current_decision not in VALID_DECISIONS:
         current_decision = 'auto'
     return current_decision
 
@@ -1494,6 +1530,56 @@ def apply_gender_decision(doc, tracker_entry, data_entry, raw_name, selected):
         tracker_entry,
         data_entry.get('gender', ''),
     ))
+
+
+def apply_gender_edit(doc, data_entry, previous_gender=None):
+    """A Male / Female typed into the Gender cell of a tracked character wins over the tracker.
+
+    Owner 2026-12-13: "i just went to my glossary editor and changed the gender from Male to
+    Female, but it got forcibly auto updated back [...] our editor has to be updated accordingly
+    to update all entries." The editor shows, saves and translates a tracked raw name with the
+    gender tracker's result, so the edit is recorded as that name's tracker decision (written on
+    Save, as Resolve Gender does: :func:`apply_gender_decision`) and copied to every other
+    gendered row of the same raw name. Emptying the cell is a decision too, "Exclude Gender
+    Column": the tracker would show and send its own gender again otherwise. A row without a
+    tracker entry, one whose entry type has no gender, or another value, is left as typed.
+    Returns the indices of the rows whose gender it set.
+
+    ``previous_gender`` is the cell's value before the edit: confirming an unchanged gender of a
+    name the tracker still resolves automatically records no decision, so automatic tracking
+    keeps running for it.
+    """
+    tracker_data = getattr(doc, 'current_gender_tracker_data', None)
+    tracker_entry = tracker_entry_for_entry(data_entry, tracker_data)
+    entry_types = (getattr(doc, 'config', None) or {}).get('custom_entry_types') or None
+    if not tracker_entry or not entry_type_has_gender(data_entry.get('type'), entry_types):
+        return []
+    wanted = normalize_gender(data_entry.get('gender', ''))
+    if not str(data_entry.get('gender', '') or '').strip():
+        if gender_excluded(tracker_entry) or not resolved_storage_gender(tracker_entry):
+            return []  # the tracker gives it no gender either
+        wanted = EXCLUDE_DECISION
+    elif wanted not in BINARY_GENDERS:
+        return []
+    if (previous_gender is not None
+            and current_gender_decision(tracker_entry) == 'auto'
+            and normalize_gender(previous_gender) == wanted
+            and resolved_storage_gender(tracker_entry, previous_gender) == wanted):
+        return []
+    if not isinstance(getattr(doc, '_pending_gender_decisions', None), dict):
+        doc._pending_gender_decisions = {}
+    raw_name = str(data_entry.get('raw_name', '') or '').strip()
+    apply_gender_decision(doc, tracker_entry, data_entry, raw_name, wanted)
+    updated = []
+    for index, entry in enumerate(doc.current_glossary_data or []):
+        if entry is data_entry:
+            updated.append(index)
+        elif (tracker_entry_for_entry(entry, tracker_data) is tracker_entry
+                and entry_type_has_gender(entry.get('type'), entry_types)
+                and normalize_gender(entry.get('gender', '')) in BINARY_GENDERS):
+            entry['gender'] = data_entry['gender']
+            updated.append(index)
+    return updated
 
 
 def reload_flash_rows(old_rows, new_row_keys):
@@ -1571,6 +1657,50 @@ def reload_flash_rows(old_rows, new_row_keys):
 # ---------------------------------------------------------------------------
 # Save, Save As, Export selection, Convert format
 # ---------------------------------------------------------------------------
+
+def relations_free_save_config(doc, config):
+    """The config to save with: with the Relations Tracker on, the relations column is never written.
+
+    Removes the relations field from the document's list entries and returns a copy of
+    ``config`` whose ``custom_glossary_fields`` lacks it. With the tracker off ``config``
+    is returned unchanged and nothing is touched.
+    """
+    try:
+        import relations_tracking
+    except ImportError:
+        return config
+    if not isinstance(config, dict) or not relations_tracking.tracking_enabled(config):
+        return config
+    data = getattr(doc, 'current_glossary_data', None)
+    if getattr(doc, 'current_glossary_format', '') in ['list', 'token_csv'] and isinstance(data, list):
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            for key in [k for k in entry if isinstance(k, str) and relations_tracking.is_relations_field(k, config)]:
+                entry.pop(key, None)
+    fields = config.get('custom_glossary_fields', [])
+    if not isinstance(fields, (list, tuple)):
+        return config
+    persisted = relations_tracking.persisted_custom_fields(fields, config)
+    if persisted == list(fields):
+        return config
+    saved = dict(config)
+    saved['custom_glossary_fields'] = persisted
+    return saved
+
+
+def _sync_relations_tracker(entries, path, config):
+    """Re-key the relations tracker after an editor save (merged or renamed raw names)."""
+    try:
+        import relations_tracking
+        if not relations_tracking.tracking_enabled(config if isinstance(config, dict) else None):
+            return None
+        from extract_glossary_from_epub import sync_relations_tracker_with_glossary
+        return sync_relations_tracker_with_glossary(entries, path, enabled=True)
+    except Exception as exc:
+        print(f"⚠️ Could not update the relations tracker: {exc}")
+        return None
+
 
 def write_token_csv(entries, path_out, sections, custom_glossary_fields):
     """Write ``entries`` in the token-efficient format (``save_current_glossary.save_token_csv``).
@@ -1654,8 +1784,22 @@ def save_document(doc, path, config):
 
     List / token CSV glossaries first apply pending gender decisions and fold tracked gender
     variants (extract_glossary_from_epub), then sync the tracker with the saved glossary.
+    With the Relations Tracker on, the relations column is never written and the relations
+    tracker is re-keyed after the save.
     Returns False when there is nothing to save; raises on I/O errors (the editor shows them).
     """
+    config = relations_free_save_config(doc, config)
+    saved = _write_document(doc, path, config)
+    if saved and doc.current_glossary_format in ['list', 'token_csv']:
+        _sync_relations_tracker(doc.current_glossary_data, path, config)
+    if saved:
+        import glossary_history
+        glossary_history.record(path, "editor_save", config)
+    return saved
+
+
+def _write_document(doc, path, config):
+    """The save itself (the desktop editor's ``save_current_glossary`` body)."""
     if not path or doc.current_glossary_data is None:
         return False
     if doc.current_glossary_format in ['list', 'token_csv']:
@@ -1815,6 +1959,7 @@ def convert_to_csv(doc, csv_path, config):
     Old JSON shapes are normalised to typed entries first. Returns the format label
     ("token-efficient" / "legacy CSV"), or None when there are no entries.
     """
+    config = relations_free_save_config(doc, config)
     # Check whether to use legacy CSV or token-efficient format
     use_legacy = config.get('glossary_use_legacy_csv', False)
 
@@ -2008,12 +2153,15 @@ def apply_entry_edit(doc, ref, col_key, new_value):
             # Standard fields must be kept as empty strings, not removed,
             # to avoid losing columns (e.g. gender) when saved.
             _standard_fields = {'type', 'raw_name', 'translated_name', 'gender', 'description'}
+            previous_value = data_entry.get(col_key, '')
             if new_value:
                 data_entry[col_key] = new_value
             elif col_key in _standard_fields:
                 data_entry[col_key] = ''
             else:
                 data_entry.pop(col_key, None)
+            if col_key == 'gender':
+                apply_gender_edit(doc, data_entry, previous_value)
 
     elif doc.current_glossary_format == 'dict':
         key = ref
@@ -2092,12 +2240,31 @@ def clean_empty_fields_message(total_cleaned, fields_cleaned):
     return msg
 
 
-def remove_duplicate_entries(data, glossary_path, gender_tracker, disable_honorifics_filter):
+def _records_dedup_pass(remove):
+    """Remove Duplicates as a deduplication pass in the glossary's diff history (glossary_history,
+    when tracking is on): the entries before and after it, so its diff is what it removed."""
+    import functools
+
+    @functools.wraps(remove)
+    def wrapper(data, glossary_path, gender_tracker, disable_honorifics_filter, settings=None):
+        import glossary_history
+        before = glossary_history.dedup_snapshot(glossary_path, data)
+        result = remove(data, glossary_path, gender_tracker, disable_honorifics_filter, settings=settings)
+        if before is not None:
+            glossary_history.record_dedup(glossary_path, before, result, operation="dedup_editor",
+                                          context="Glossary Editor – Remove Duplicates")
+        return result
+    return wrapper
+
+
+@_records_dedup_pass
+def remove_duplicate_entries(data, glossary_path, gender_tracker, disable_honorifics_filter, settings=None):
     """Remove Duplicates with the Balanced/Full extractor's dedup engine (skip_duplicate_entries).
 
     Sets GLOSSARY_DISABLE_HONORIFICS_FILTER like the desktop editor. Raises ImportError when
     the extractor is unavailable (callers fall back to
-    :func:`remove_duplicate_entries_fallback`).
+    :func:`remove_duplicate_entries_fallback`). ``settings``: the config the Description tracker reads (its
+    toggle and entry types; None = os.environ), so the descriptions it drops are kept.
     """
     from extract_glossary_from_epub import skip_duplicate_entries, remove_honorifics
 
@@ -2108,6 +2275,7 @@ def remove_duplicate_entries(data, glossary_path, gender_tracker, disable_honori
         data,
         glossary_path=glossary_path,
         gender_tracker=gender_tracker,
+        description_settings=settings,
     )
 
 
@@ -3068,6 +3236,136 @@ def load_editor_backup(backup_path):
         return json.load(f)
 
 
+#: What the restore list calls each kind of backup (glossary_files.backup_kind; ``other``: a
+#: file in the Backups folder that starts with the glossary's name but is not named like a backup).
+BACKUP_KIND_LABELS = {MANUAL_BACKUP: "Manual", AUTO_BACKUP: "Automatic", "other": "Other file"}
+
+_BACKUP_OPERATION_LABELS = (
+    (re.compile(r"^manual$"), "Backup Now"),
+    (re.compile(r"^before_save$"), "Before Save"),
+    (re.compile(r"^before_export$"), "Before Convert Format"),
+    (re.compile(r"^before_clean$"), "Before Clean Empty Fields"),
+    (re.compile(r"^before_restore$"), "Before Restore Backup"),
+    (re.compile(r"^before_delete_(\d+)$"), "Before deleting {} entries"),
+    (re.compile(r"^before_remove_(\d+)_dupes$"), "Before removing {} duplicates"),
+    (re.compile(r"^before_trim_(\d+)$"), "Before trimming {} entries"),
+    (re.compile(r"^before_filter_remove_(\d+)$"), "Before filtering out {} entries"),
+    (re.compile(r"^after_extraction$"), "After glossary extraction"),
+    (re.compile(r"^after_extraction_stopped$"), "After stopped glossary extraction"),
+    (re.compile(r"^after_extraction_partial$"), "After incomplete glossary extraction"),
+)
+
+
+def backup_operation_label(operation):
+    """A backup's operation (the middle of its file name) in words; an unknown one as it is."""
+    for pattern, label in _BACKUP_OPERATION_LABELS:
+        match = pattern.match(operation or "")
+        if match:
+            return label.format(*match.groups())
+    return str(operation or "")
+
+
+def editor_backup_rows(glossary_path):
+    """This glossary's backups for a restore list, newest first.
+
+    One ``{'path', 'name', 'kind', 'operation', 'time', 'size'}`` per file of
+    :func:`list_editor_backups`: ``kind`` is ``manual`` / ``auto`` (read from the name, so the
+    backups of every older version are told apart without a migration) or ``other``; ``time``
+    is the moment in the name (seconds), else the file's own time.
+    """
+    rows = []
+    for path in list_editor_backups(glossary_path):
+        name = os.path.basename(path)
+        try:
+            stat = os.stat(path)
+            when, size = stat.st_mtime, stat.st_size
+        except OSError:
+            when, size = 0.0, 0
+        parsed = parse_backup_name(glossary_path, name)
+        kind, operation = "other", ""
+        if parsed is not None:
+            operation = parsed[0]
+            kind = backup_kind(operation)
+            try:
+                when = time.mktime(time.strptime(parsed[1], "%Y%m%d_%H%M%S"))
+            except (ValueError, OverflowError):
+                pass
+        rows.append({'path': path, 'name': name, 'kind': kind, 'operation': operation,
+                     'time': when, 'size': size})
+    rows.sort(key=lambda row: (row['time'], row['name']), reverse=True)
+    return rows
+
+
+def editor_backup_counts(glossary_path):
+    """``{'manual': n, 'auto': n}``: this glossary's backups of each kind."""
+    counts = {kind: 0 for kind in BACKUP_KINDS}
+    for row in editor_backup_rows(glossary_path):
+        if row['kind'] in counts:
+            counts[row['kind']] += 1
+    return counts
+
+
+def backup_extracted_glossary(output_path, *, complete, stopped=False, config, append_log=print):
+    """An automatic backup of the glossary an extraction run just saved; its file name, or None.
+
+    ``output_path`` is the run's ``<book>_glossary.json``; the ``.csv`` the run wrote next to it
+    is backed up, else the JSON. The backup holds what the Glossary Editor loads from that file,
+    so Restore Backup takes it like one of the editor's own, and it follows the automatic backup
+    setting and limit (glossary_files.create_glossary_backup). When the newest backup already
+    holds these entries (a run that added nothing), that backup is named and none is written.
+    The glossary's change history (glossary_history) records the run either way.
+    """
+    glossary_path = next((path for path in (os.path.splitext(output_path)[0] + '.csv', output_path)
+                          if os.path.isfile(path)), None)
+    if glossary_path is not None:
+        import glossary_history
+        glossary_history.record(glossary_path, "extraction", config)
+    if not config.get('glossary_auto_backup', True):
+        return None
+    if glossary_path is None:
+        return None
+    operation = "after_extraction" if complete else (
+        "after_extraction_stopped" if stopped else "after_extraction_partial")
+    try:
+        doc = _types.SimpleNamespace()
+        reparse_glossary_file(doc, glossary_path, config)
+        data = doc.current_glossary_data
+        if not data:
+            return None
+        rows = editor_backup_rows(glossary_path)
+        for newest in rows:
+            if newest['time'] != rows[0]['time']:
+                break
+            if newest['kind'] != "other" and load_editor_backup(newest['path']) == data:
+                return newest['name']
+    except Exception as e:
+        append_log(f"⚠️ Backup failed: {str(e)}")
+        return None
+    if not create_glossary_backup(glossary_path, data, operation, config=config, append_log=append_log):
+        return None
+    return next((row['name'] for row in editor_backup_rows(glossary_path)
+                 if row['operation'] == operation), None)
+
+
+def extraction_backup_note(output_path, **backup):
+    """The line a glossary extraction summary adds under a saved glossary: the automatic backup
+    :func:`backup_extracted_glossary` made of it (``""`` without one)."""
+    name = backup_extracted_glossary(output_path, **backup)
+    return f"\n        💾 Backup: Backups/{name}" if name else ""
+
+
+def load_restorable_backup(backup_path, glossary_format):
+    """A backup's data, when it can replace a glossary of ``glossary_format`` (a list of entries
+    for the list formats, a mapping for the dict one); :class:`GlossaryEditorError` otherwise."""
+    try:
+        data = load_editor_backup(backup_path)
+    except (OSError, ValueError) as e:
+        raise GlossaryEditorError(f"Failed to read the backup: {e}") from e
+    if not isinstance(data, (list, dict)) or isinstance(data, list) != (glossary_format in LIST_FORMATS):
+        raise GlossaryEditorError("The backup does not match this glossary's format")
+    return data
+
+
 def backup_settings_message(enabled, max_backups):
     status = "enabled" if enabled else "disabled"
     if enabled:
@@ -3704,7 +4002,8 @@ class GlossaryDocument:
 
     def gender_status(self, entry):
         """The row's tracker status (label, conflict, unresolved) or None."""
-        return entry_gender_status(entry, self.current_gender_tracker_data, self.gender_settings)
+        return entry_gender_status(entry, self.current_gender_tracker_data, self.gender_settings,
+                                   self.config.get('custom_entry_types'))
 
     def is_changed(self, ref, col_key, value):
         """Whether a translated cell differs from the last saved value (the orange highlight)."""
@@ -3855,7 +4154,8 @@ class GlossaryDocument:
         return new_value, new_ref
 
     def resolve_gender(self, ref, decision):
-        """Resolve Gender for a conflicted row: 'auto', 'male' or 'female' (saved on Save)."""
+        """Resolve Gender for a conflicted (or excluded) row: 'auto', 'male', 'female' or 'exclude'
+        (saved on Save)."""
         data_entry = self.entry(ref)
         if not can_resolve_gender(self.gender_status(data_entry)):
             return False
@@ -3913,6 +4213,7 @@ class GlossaryDocument:
                 self.path,
                 getattr(self, 'current_gender_tracker_data', None),
                 self.config.get('glossary_disable_honorifics_filter', False),
+                settings=self.config,
             )
             duplicates_removed = original_count - len(self.current_glossary_data)
             if duplicates_removed > 0:
@@ -4084,14 +4385,11 @@ class GlossaryDocument:
     def restore_backup(self, backup_path):
         """Replace the entries with a backup's and save them in this file's format.
 
-        The desktop has no restore button for editor backups (users copy them out of the
-        Backups folder); this saves the backup's entries like an edit, after a backup of the
-        current state.
+        Like the desktop editor's Restore Backup button: the backup's entries are saved like an
+        edit, after a backup of the current state.
         """
         self._require_data()
-        data = load_editor_backup(backup_path)
-        if isinstance(data, list) != (self.current_glossary_format in LIST_FORMATS):
-            raise GlossaryEditorError("The backup does not match this glossary's format")
+        data = load_restorable_backup(backup_path, self.current_glossary_format)
         if not self._create_backup("before_restore"):
             return None
         self.current_glossary_data = data

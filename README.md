@@ -7,6 +7,11 @@
 **Glossarion** is a comprehensive AI-powered translation suite for light novels, web novels, manga, subtitles, synchronized lyrics, and documents in virtually any language, with preconfigured profiles for Korean, Japanese, and Chinese via its profile system. Built to transform EPUB, TXT, PDF, SRT, ASS, and LRC files into high-quality, context-aware translations, it also includes a dedicated **manga translator** panel that combines multiple AI models to translate .cbz archives and direct image files, plus a **translation-editing tool** for .sdlxliff files. It works with **40+ AI providers** — including OpenAI, Google Gemini, Anthropic Claude, DeepSeek, xAI Grok, Mistral, and local LLMs via Ollama — and, beyond those, **any OpenAI-compatible model or endpoint**, all through a modern PySide6 GUI that gives you total control over every step of the translation process.
 
 <p align="center">
+  <a href="https://github.com/Shirochi-stack/Glossarion/releases"><strong>⬇️ Download Glossarion →</strong></a><br/>
+  <em>Windows, Android and iOS builds are on the Releases page.</em>
+</p>
+
+<p align="center">
   <a href="docs/Glossarion_User_Guide_Sep-23-2026.md"><strong>📖 Read the Complete User Guide →</strong></a><br/>
   <em>Every button and setting explained in plain language — including how to translate for free.</em>
 </p>
@@ -17,7 +22,7 @@
 
 ![Build](https://img.shields.io/github/actions/workflow/status/Shirochi-stack/Glossarion/python-app.yml?branch=main)
 ![License](https://img.shields.io/github/license/Shirochi-stack/Glossarion)
-![Python](https://img.shields.io/badge/Python-3.10+-blue)
+![Python](https://img.shields.io/badge/Python-3.11+-blue)
 ![Python application](https://github.com/Shirochi-stack/Glossarion/workflows/Python%20application/badge.svg)
 [![GitHub release](https://img.shields.io/github/release/Shirochi-stack/Glossarion.svg)](https://GitHub.com/Shirochi-stack/Glossarion/releases/)
 [![Discord](https://img.shields.io/badge/Discord-Join%20Community-7289da?style=flat&logo=discord&logoColor=white)](https://discord.gg/n7WXRXn533)
@@ -193,11 +198,12 @@ Custom endpoints can use either a base URL or a user-defined prefix route for se
 |----------|------------|-------|
 | **Books and documents** | `.epub`, `.txt`, `.pdf`, `.md`, `.json`, `.csv` | Supported by the main translation and batch workflows. |
 | **Translation editing** | `.sdlxliff` | Extract, translate, review, and rebuild SDLXLIFF translation units. |
-| **Subtitles and synchronized lyrics** | `.srt`, `.ass`, `.lrc` | Preserves subtitle timing and structure. Files can be selected directly or stored inside a ZIP, including within nested subfolders. |
+| **Subtitles and synchronized lyrics** | `.srt`, `.ass`, `.ssa`, `.vtt`, `.sbv`, `.lrc` | Preserves subtitle timing and structure. Files can be selected directly or stored inside a ZIP, including within nested subfolders. |
 | **Archives and comics** | `.zip`, `.cbz` | ZIP handling depends on its contents; subtitle ZIPs are processed as one bundle, while CBZ archives are handled by the manga workflow. |
 | **Images** | `.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.webp` | Supported by the image and manga translation workflows. |
-| **Video and game integration** | `.mp4`, `.exe` | MP4 video input and RPG Maker game translation through the GTool integration. |
-| **Additional Direct Text attachments** | `.markdown`, `.html`, `.htm`, `.xhtml`, `.xml`, `.tsv`, `.vtt`, `.log`, `.tif`, `.tiff`, `.svg`, `.ico`, `.heic`, `.heif`, `.avif`, `.jxl` | Available when attaching a file in Direct Text. |
+| **Videos and audio** | `.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.ts`, `.mp3`, `.m4a` and more | Translates the subtitles in the file, reads picture subtitles with OCR, or transcribes the speech (Whisper on the device, or an API key). Writes a copy with the translated tracks added, or subtitle files. |
+| **Game integration** | `.exe` | RPG Maker game translation through the GTool integration. |
+| **Additional Direct Text attachments** | `.markdown`, `.html`, `.htm`, `.xhtml`, `.xml`, `.tsv`, `.log`, `.tif`, `.tiff`, `.svg`, `.ico`, `.heic`, `.heif`, `.avif`, `.jxl` | Available when attaching a file in Direct Text. |
 
 Extension matching is case-insensitive. Output formats depend on the selected workflow and its output settings.
 
@@ -206,7 +212,7 @@ Extension matching is case-insensitive. Output formats depend on the selected wo
 ## 📦 Installation
 
 ### Prerequisites
-- Python 3.10 or higher
+- Python 3.11 or higher (3.12 recommended; google-genai 3 and httpx2 need 3.11+)
 - Windows 10/11 or macOS (for full feature support)
 
 ### Quick Start

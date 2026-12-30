@@ -242,9 +242,34 @@ def test_priority_keeps_original_order_when_everything_fits(monkeypatch):
     assert [row[0] for row in _priority_chunk_rows(plan)[0]] == [e['type'] for e in entries]
 
 
-def test_priority_rejects_individual_row_larger_than_budget(monkeypatch):
-    with pytest.raises(ValueError, match='entry exceeds the refinement chunk budget'):
-        _priority_plan(_priority_entries('character', 'surnames'), 5, monkeypatch)
+def test_priority_sends_a_row_larger_than_the_budget_alone(monkeypatch, capsys):
+    """Owner 2026-10-31: a row cannot be split, and that is no reason to fail the run."""
+    entries = _priority_entries('character', 'surnames')
+    plan = _priority_plan(entries, 5, monkeypatch)
+    rows = _priority_chunk_rows(plan)
+    assert plan.total_chunks == len(entries) and all(len(chunk) == 1 for chunk in rows)
+    assert 'as its own request' in capsys.readouterr().out
+
+
+def test_refinement_budget_follows_the_refinement_key_pool(monkeypatch):
+    """Owner 2026-10-31: 300,000 on the refinement key, yet the chunk budget came from the 8,192 global limit."""
+    from extract_glossary_from_epub import _refinement_pool_output_limit as limit
+
+    keys = [{"api_key": "x", "individual_output_token_limit": 300000}]
+    monkeypatch.setenv("USE_GLOSSARY_REFINEMENT_KEYS", "1")
+    monkeypatch.setenv("GLOSSARY_REFINEMENT_API_KEYS", json.dumps(keys))
+    assert limit({}, 8192) == 300000
+    # rotating keys: the smallest, and a key without its own limit counts as the global one
+    monkeypatch.setenv("GLOSSARY_REFINEMENT_API_KEYS", json.dumps(keys + [{"api_key": "y"}]))
+    assert limit({}, 8192) == 8192
+    # a disabled key does not count; the pool switched off does not count
+    monkeypatch.setenv("GLOSSARY_REFINEMENT_API_KEYS", json.dumps(keys + [{"api_key": "y", "enabled": False}]))
+    assert limit({}, 8192) == 300000
+    monkeypatch.setenv("USE_GLOSSARY_REFINEMENT_KEYS", "0")
+    assert limit({}, 8192) == 8192
+    monkeypatch.delenv("USE_GLOSSARY_REFINEMENT_KEYS")
+    monkeypatch.setenv("GLOSSARY_REFINEMENT_API_KEYS", "[]")
+    assert limit({"use_glossary_refinement_keys": True, "glossary_refinement_keys": keys}, 8192) == 300000
 
 
 def test_priority_preserves_quoted_csv_and_unit_separator_rows(monkeypatch):
@@ -1925,3 +1950,45 @@ def test_on_device_prompts_format_like_the_extractors(monkeypatch, bucket):
     assert "type" not in system_prompt and "description" not in system_prompt
     # the Minimal pass replaces its placeholders with str.replace, never str.format
     assert prompt.replace("{language}", "English") == system_prompt
+
+
+def test_dedup_applies_skip_identical_entries_to_old_entries(monkeypatch):
+    """Owner 2026-10-30: entries saved while "Skip identical entries" was off go at the next deduplication."""
+    entries = [
+        {"type": "character", "raw_name": "노인", "translated_name": "노인", "gender": "Male"},
+        {"type": "character", "raw_name": "이벨", "translated_name": "Ibel", "gender": "Male"},
+        {"type": "term", "raw_name": "명인 ", "translated_name": " 명인", "gender": ""},
+        {"type": "book", "raw_name": "Title", "translated_name": "Title", "gender": ""},
+    ]
+    monkeypatch.setenv("GLOSSARY_SKIP_IDENTICAL_ENTRIES", "1")
+    assert [e["raw_name"] for e in skip_duplicate_entries([dict(e) for e in entries])] == ["이벨", "Title"]
+    original, log = skip_duplicate_entries([dict(e) for e in entries], dry_run=True)
+    assert len(original) == 4  # a dry run leaves the list alone and reports the decision
+    assert [row["dropped"] for row in log if row["action"] == "removed_identical"] == ["노인", "명인"]
+    monkeypatch.setenv("GLOSSARY_SKIP_IDENTICAL_ENTRIES", "0")
+    assert len(skip_duplicate_entries([dict(e) for e in entries])) == 4
+
+
+def test_dedup_applies_the_cjk_filter_to_old_entries(monkeypatch):
+    """Owner 2026-10-31: entries saved while "Filter CJK script entries" was off go at the next deduplication."""
+    entries = [
+        {"type": "character", "raw_name": "'\u2026\ub124", "translated_name": "\ubb50.'", "gender": ""},
+        {"type": "character", "raw_name": "\uc774\ubca8", "translated_name": "Ibel", "gender": "Male"},
+        {"type": "character", "raw_name": "\uce7c\ub860", "translated_name": "Calon", "gender": "Male"},
+        {"type": "term", "raw_name": "\ub9c8\ub825\uc11d", "translated_name": "Mana stone", "gender": ""},
+        {"type": "character", "raw_name": "Latin Name", "translated_name": "Latin Name X", "gender": ""},
+        {"type": "book", "raw_name": "\ud788\uc5b4\ub85c", "translated_name": "\ud788\uc5b4\ub85c 2", "gender": ""},
+    ]
+    monkeypatch.setenv("GLOSSARY_SKIP_IDENTICAL_ENTRIES", "0")
+    monkeypatch.setenv("GLOSSARY_TARGET_LANGUAGE", "English")
+    monkeypatch.setenv("GLOSSARY_CJK_SCRIPT_FILTER", "1")
+    kept = [e["translated_name"] for e in skip_duplicate_entries([dict(e) for e in entries])]
+    assert kept == ["Ibel", "Calon", "Mana stone", "\ud788\uc5b4\ub85c 2"]
+    original, log = skip_duplicate_entries([dict(e) for e in entries], dry_run=True)
+    assert len(original) == 6  # a dry run leaves the list alone and reports the decision
+    assert {row["dropped"] for row in log if row["action"] == "removed_cjk_filter"} == {"'\u2026\ub124", "Latin Name"}
+    monkeypatch.setenv("GLOSSARY_TARGET_LANGUAGE", "Japanese")  # a CJK output language keeps them
+    assert len(skip_duplicate_entries([dict(e) for e in entries])) == 6
+    monkeypatch.setenv("GLOSSARY_TARGET_LANGUAGE", "English")
+    monkeypatch.setenv("GLOSSARY_CJK_SCRIPT_FILTER", "0")
+    assert len(skip_duplicate_entries([dict(e) for e in entries])) == 6

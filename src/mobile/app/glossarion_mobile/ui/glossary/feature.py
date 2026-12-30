@@ -375,12 +375,13 @@ class GlossaryFeature:
     def open_plan_glossary_sheet(self, *, book: Optional[Mapping[str, Any]] = None, effective: str = "",
                                  on_changed: Optional[Callable[[], Any]] = None,
                                  inputs: Optional[Sequence[str]] = None, glossary_override_mode: str = "none",
-                                 chat_overrides: Optional[Mapping[str, Any]] = None) -> Any:
+                                 chat_overrides: Optional[Mapping[str, Any]] = None, preview: bool = False) -> Any:
         """PlanGlossarySheet for the chat Plan card / BatchPlanCard / the Library TranslateSheet glossary
         chip. ``inputs``: the run's input files; with more than one EPUB the sheet offers "Map
         glossaries…" (desktop ``load_glossary`` opens the mapping dialog for several EPUBs).
         ``glossary_override_mode`` / ``chat_overrides``: the chat's glossary policy and overrides (its own
-        glossary prompt profiles); the Library runs on the main settings."""
+        glossary prompt profiles); the Library runs on the main settings. ``preview`` (the chat cards): on the
+        phone app the sheet opens short on its title and Glossary mode tile, the rest under a swipe up."""
         from glossarion_mobile.state.chat_store_adapter import GLOSSARY_PROFILE_OVERRIDE_KEYS
         from glossarion_mobile.ui.chat.direct_text_rules import glossary_prompt_bucket
         from glossarion_mobile.ui.glossary.sheets import PlanGlossarySheet
@@ -442,7 +443,7 @@ class GlossaryFeature:
                                   on_settings=on_settings, prompt_bucket=bucket, chat_profile=chat_profile,
                                   on_profile_changed=done)
         self.sheets.append(sheet)
-        return sheet.show()
+        return sheet.show(preview=preview)
 
     def open_map_glossaries(self, epubs: Sequence[str], *, on_saved: Optional[Callable[[dict], Any]] = None) -> Any:
         """Map glossaries (desktop "Map Glossaries to EPUBs") for several EPUBs of one run."""
@@ -776,18 +777,25 @@ class GlossaryFeature:
             await asyncio.sleep(0.05)
         return None
 
-    def open_progress_for(self, row: Any) -> Optional[str]:
+    def open_progress_for(self, row: Any) -> Any:
+        """The Glossary Progress manager of ``row``'s book: the Library's row when the shelf has it, else (a book
+        that only has a glossary so far) a row over its glossary folder (``ChatFeature.open_progress``, the Job
+        screen's route). The route id, or the task that opens it; the SourcePicker without a Library."""
         book = self.service.book_for_glossary(row)
         library = getattr(self.app, "library", None)
         ctx = self.context()
-        if book is None or library is None:
+        if library is not None and book is not None:
+            bid = library.bid_for(book)
+            ctx.go("tools.progress.glossary", None, {"out": bid})
+            return bid
+        opener = getattr(getattr(self.app, "chat_feature", None), "open_progress", None)
+        folder = str(row.folder or os.path.dirname(row.path) or "")
+        if library is None or not folder or not callable(opener):
             ctx.go("tools.progress.glossary")
             return None
-        bid = library.bid_for(book)
-        ctx.go("tools.progress.glossary", None, {"out": bid})
-        return bid
+        return self.spawn(opener(folder, glossary=True))
 
-    def open_progress_for_path(self, path: Optional[str]) -> Optional[str]:
+    def open_progress_for_path(self, path: Optional[str]) -> Any:
         from glossarion_mobile.services.glossary import GlossaryFile
 
         if not path:

@@ -60,6 +60,8 @@ __all__ = [
 log = logging.getLogger("glossarion.config")
 
 DEFAULT_DEBOUNCE = 0.6  # seconds (UI_SPEC §4.15: "Editing auto-saves with a 600 ms debounce")
+QA_SDLXLIFF_CHECK = ("qa_scanner_settings", "check_missing_beautifulsoup_tags")
+QA_SDLXLIFF_DEFAULT = True
 
 
 class _Missing:
@@ -340,16 +342,15 @@ class MobileConfigStore:
             return self._reader(path, decrypt=decrypt)
         import config_store
 
-        return config_store.load_config(path, decrypt=decrypt)
+        return config_store.load_config_retrying(path, decrypt=decrypt)
 
     def load(self) -> dict:
         """Read and decrypt config.json (blocking; call it off the UI loop). Returns a snapshot.
 
         A missing file is an empty config (fresh install). A file that is not a
-        JSON object is copied into ``config_backups`` first (so it can be
-        restored from Backup & restore) and then treated as empty, like the
-        desktop's ``except: config = {}``. A file that cannot be read at all
-        makes the store read-only.
+        JSON object is kept aside and the newest valid backup restored, like the
+        desktop (``config_store.recover_unreadable_config``); without one it starts
+        empty. A file that cannot be read at all makes the store read-only.
         """
         path = self.path
         raw: dict = {}
@@ -367,10 +368,17 @@ class MobileConfigStore:
         except FileNotFoundError:
             raw, data = {}, {}
         except (ValueError, UnicodeDecodeError) as exc:  # json.JSONDecodeError is a ValueError
-            exists = True
             raw, data = {}, {}
-            error = f"config.json could not be parsed ({type(exc).__name__}: {exc}); starting from defaults"
-            corrupt_backup = self._backup_corrupt(path)
+            recovery = self._recover(path, exc)
+            corrupt_backup = recovery["corrupt_copy"]
+            read_only = recovery["state"] == "protected"
+            outcome = "starting from defaults"
+            if recovery["state"] == "restored":
+                raw = self._read(path, decrypt=False)
+                data = self._read(path, decrypt=True)
+                outcome = f"restored settings from backup {recovery['backup']}"
+            error = f"config.json could not be parsed ({type(exc).__name__}: {exc}); {outcome}"
+            exists = os.path.exists(path)
         except OSError as exc:
             exists = os.path.exists(path)
             raw, data = {}, {}
@@ -400,14 +408,10 @@ class MobileConfigStore:
         """Re-read config.json (after a restore/import); unsaved edits are dropped."""
         return self.load()
 
-    def _backup_corrupt(self, path: str) -> Optional[str]:
-        try:
-            import config_store
+    def _recover(self, path: str, load_error: Exception) -> dict:
+        import config_store
 
-            return config_store.backup_config_file(path)
-        except Exception as exc:
-            log.warning("could not back up the unreadable config.json: %s", exc)
-            return None
+        return config_store.recover_unreadable_config(path, load_error, decrypt=False)
 
     @staticmethod
     def _changed_keys(old: Mapping[str, Any], new: Mapping[str, Any]) -> list[str]:
@@ -448,11 +452,14 @@ class MobileConfigStore:
 
         Nested settings use their dotted schema key (``qa_scanner_settings.min_file_length``).
         """
+        dotted = ".".join(_as_path(key))
+        if dotted == ".".join(QA_SDLXLIFF_CHECK):
+            return QA_SDLXLIFF_DEFAULT
         provider = self._defaults
         if provider is None:  # no schema wired in: no display defaults
             return None
         try:
-            return provider(".".join(_as_path(key)))
+            return provider(dotted)
         except Exception:
             return None
 
@@ -556,6 +563,22 @@ class MobileConfigStore:
             self._notify_path(_as_path(key), values[key])
         if changed:
             self._saver.schedule()
+        return changed
+
+    def seed(self, values: Mapping[str, Any]) -> list[str]:
+        """Top-level values a fresh config starts with (``setting_writes.apply_relations_fresh_defaults``):
+        held like loaded ones, so they are no change on their own (nothing is written for them) and go to
+        disk with the next real save. Observers are told."""
+        changed: list[str] = []
+        with self._lock:
+            for key, value in values.items():
+                if same_value(self._data.get(key, MISSING), value):
+                    continue
+                self._data[key] = copy.deepcopy(value)
+                self._baseline[key] = copy.deepcopy(value)
+                changed.append(key)
+        for key in changed:
+            self._notify(key, values[key])
         return changed
 
     def unset(self, key: KeyPath) -> bool:

@@ -78,12 +78,18 @@ no Android builds of either (and no iOS cryptography 50.0.2), so CI builds them 
 `check_mobile_wheels.py --wheelhouse-plan` checks the index side plus the planned wheels, and
 the build jobs verify the built wheels (`--verify-installed`: OpenSSL version, undefined
 symbols). The first all-green Build Mobile with these wheels was run 37728461336 (96da1ec6).
+iOS Pillow is not built: the wheelhouse promises PyPI's official 13.0.0 iOS wheels (`[wheel.retag]`
+in `ci/wheels/wheelhouse.toml`: url + sha256), which `wheels.py retag` downloads and retags with
+build tag 1000 (only the file name, WHEEL `Build:` and RECORD's WHEEL row change; verify-native
+proves it), so pypi.flet.dev's reduced `pillow-13.0.0-1` (no AVIF, no ImageCms) cannot win.
 Do not downgrade these pins or bypass the wheel check to make a release.
 
 An index wheel can be held at an older build (`ci/wheels/index_holds.toml`, added to the
-wheelhouse by `ci/wheels/index_holds.py` under build tag 1000). This holds `flet-libxslt`
-1.1.45 build 11 because its build 12 requires `flet-libxml2==2.15.4`, while the pinned
-lxml 6.1.1 wheels require 2.15.3. Remove the hold after the index publishes matching wheels.
+wheelhouse by `ci/wheels/index_holds.py` under build tag 1000). Today it holds `flet-libxslt`
+1.1.45 build 11: the index's build 12 requires `flet-libxml2==2.15.4`, while the lxml 6.1.1
+wheels require 2.15.3 and lxml 6.1.3 has no iOS build yet. The wheel holds only headers and
+static libraries (lxml links libxslt statically), so nothing in the app changes. Drop the hold
+with the lxml bump; the file is not a wheel cache key.
 
 The wheel check reads a pypi.flet.dev wheel's dependencies from the wheel's own METADATA (HTTP
 range reads of the zip's tail; the index serves no PEP 658 metadata), because flet's builds can
@@ -120,7 +126,7 @@ client (no window), including an Android simulation with the real
 
 ### On-device engine (llama.cpp)
 
-Model manager › On-device runs GGUF models inside the app through **llama-cpp-python 0.3.32**
+Model manager › On-device runs GGUF models inside the app through **llama-cpp-python 0.3.37**
 (`[tool.flet.android]` / `[tool.flet.ios]` dependencies; device-only, so the host `uv sync` never
 builds its sdist). pypi.flet.dev has cp313 wheels of that version for all five targets (flet-dev/
 mobile-forge `recipes/llama-cpp-python`, build tag 2), but they are built without llava/mtmd, so no
@@ -162,11 +168,13 @@ libmtmd (the image encoder of vision models).
   and generate without SIGILL.
 
 * **GPU (optional, experimental; Android arm64 OpenCL, iOS Metal).** Model manager › On-device › engine
-  card › "Use GPU (experimental)", off by default and shown only where the build has a GPU backend. With
-  it on, a load offloads every layer to the GPU and runs a short check (a prompt and one more token,
-  finite logits); when the backend finds no usable GPU, the model does not load on it, that check fails,
-  or a later answer fails on the GPU, the reason is logged, the model reloads on the CPU and the card
-  says "GPU unavailable for <model>: <reason> — using CPU" until the setting or the model changes. The
+  card › "Run on" (Auto by default; NPU section below): "CPU + GPU" puts the GPU layers setting's layers on
+  the GPU (8 by default, the rest on the CPU; the slider shows under this mode only, or for a model whose
+  preset Backend is "GPU"), "GPU only" every layer.
+  These modes show only where the build has a GPU backend. A GPU load runs a short check (a prompt and one
+  more token, finite logits); when the backend finds no usable GPU, the model does not load on it, that check
+  fails, or a later answer fails on the GPU, the reason is logged, the model reloads on the CPU and the card
+  says "GPU unavailable for <model>: <reason> — using CPU" until a new "Run on" choice or the model changes. The
   card also says what runs the model ("Runs on GPU: QUALCOMM Adreno(TM) 830 (OpenCL)", "Runs on CPU
   (android_armv8.6_1)"). A driver crash cannot be caught in Python, so a GPU load leaves a marker in
   Prefs until the model's first answer ends; when the app died in between, the next start keeps that
@@ -185,9 +193,9 @@ libmtmd (the image encoder of vision models).
     (verified upstream on Adreno 830 / Snapdragon 8 Elite, Adreno 7xx too; A6xx and older are likely
     refused or slow): Mali, Xclipse (Exynos) and Tensor GPUs are dropped by the backend and the card says
     "no supported GPU". Its fast kernels are for Q4_0 (Q6_K runs unoptimized, other K-quants can be
-    slower than the CPU), so switching the GPU on appends
-    `presets.GPU_PRESETS` (unsloth's `Qwen3.5-{0.8B,2B,4B,9B}-Q4_0.gguf`: 507 MB / 1215 MB / 2583 MB /
-    5379 MB; "Add GPU-friendly presets (Q4_0)" re-adds any that are missing). Those files keep a few tensors (e.g. the output) in higher quants, which run unoptimized.
+    slower than the CPU), so the Custom menu (`presets.CUSTOM_FAMILIES`: Qwen 3.5, Llama, Gemma, LFM2)
+    marks the Q4_0 file of each size "GPU-friendly" with the Halgakos mascot on these builds.
+    Unsloth's Q4_0 files keep a few tensors (e.g. the output) in higher quants, which run unoptimized.
     Vulkan is not built (often slower than the CPU on Adreno). x86_64 has no GPU backend. Size:
     `libggml-opencl.so` is 2.0 MB (stripped, kernels embedded), so the arm64 APK grows by about 2 MB.
   - iOS: `GGML_METAL=ON` + `GGML_METAL_EMBED_LIBRARY=ON` (the shader source is embedded and compiled on
@@ -208,6 +216,167 @@ libmtmd (the image encoder of vision models).
     OpenCL driver and with pocl (OpenCL, no Adreno): the backend loads only on demand, reports why, and
     the app's engine falls back to the CPU and generates. Real GPU execution is only tested on a phone.
 
+#### NPU (Snapdragon)
+
+Experimental, Android arm64 only: llama.cpp's Hexagon backend (`ggml-hexagon`, registry name `HTP`) runs
+the model on the phone's Qualcomm Hexagon NPU (the cDSP's HTP), reached through the vendor's FastRPC
+library `libcdsprpc.so`. x86_64 builds exactly as before (no backend); iOS has its own NPU backend, see
+"NPU (Apple Neural Engine)" below.
+
+* What the APK carries: `libggml-hexagon.so`, an ordinary arm64 `GGML_BACKEND_DL` module next to
+  `libggml-opencl.so` (`llama_cpp/lib`, the APK's jniLibs), and the small marker file
+  `llama_cpp/npu-backend.txt`. It never NEEDs `libcdsprpc.so` (it dlopens it), so phones without it lose
+  nothing. The native extension's manifest declares
+  `<uses-native-library android:name="libcdsprpc.so" android:required="false"/>`.
+* What the APK does not carry: the HTP skeletons `libggml-htp-v73/v75/v79/v81/v85.so`. They are Hexagon
+  DSP files that contain Hexagon SDK runtime code, and the SDK licence does not allow us to ship them.
+  `patches/mobile.patch` (10.) does not build them at all.
+* What the app downloads, and when: at the first NPU use, the one skeleton for the phone's HTP arch.
+  It comes from llama.cpp's own GitHub release `b12387`, which is built from the same llama.cpp commit
+  (`a956a852`) that llama-cpp-python 0.3.37 vendors: the archive
+  `llama-b12387-bin-linux-arm64-snapdragon.tar.gz`, member `llama-b12387/lib/libggml-htp-vNN.so`. The
+  pins below give the app the size and sha256 of the archive and of each file to check the download.
+* The checksum pins: `ci/wheels/wheelhouse.toml` `[hexagon]` holds `skeleton_release`,
+  `skeleton_commit`, `skeleton_archive` (url, size, sha256) and `[hexagon.skeleton_files]` (per arch:
+  member, size, sha256). The patched loader carries the same values (`npu_skeleton_source()`), and
+  `tests_host/test_engine_npu_build.py` fails when the two differ. They belong to the vendored llama.cpp
+  commit. To bump llama-cpp-python: find the llama.cpp release whose tag points at the new vendored
+  commit, download its `bin-linux-arm64-snapdragon` archive, hash the archive and the five members, and
+  update both places in the same change.
+* At run time (the patched loader, only when the app asks): `npu_precheck()` runs the cheap steps
+  (shipped, libcdsprpc, arch) and says which arch to download; it loads no backend.
+  `register_npu_backend(skel_dir, options)` repeats them, checks that `skel_dir` holds the downloaded
+  `libggml-htp-v<arch>.so` with the pinned size ("NPU files not downloaded" otherwise; nothing is
+  registered then, so a later call can succeed), sets `GGML_HEXAGON_ARCH`, the app's `GGML_HEXAGON_*`
+  options and `GGML_HEXAGON_LIBHTP_DIR` before the only load (the backend reads them once), loads
+  `libggml-hexagon.so` by soname (never through `ggml_backend_load_all()`) and opens a real session
+  through `glossarion_hexagon_session_check()`. It reports each step: shipped, libcdsprpc, arch,
+  skeletons, registry, session. `device_index("HTP")` / `device_index("OpenCL")` give the `main_gpu` of
+  each registered backend in llama.cpp's own device order.
+* Native aborts: llama.cpp ends the process through `ggml_abort` (GGML_ABORT, GGML_ASSERT) and Android
+  keeps no stderr. Before its first native work (the NPU check, the NPU start, every model load) the
+  engine registers `ggml_set_abort_callback` once per process through the loader's libggml (the handle
+  `_device_handles` uses; no patch change). The callback writes ggml's `file:line: message`, the time,
+  the process id and the run (process id + start time) to `native_abort.txt` in the app's data folder,
+  flushes it and returns. At the next start the NPU, GPU and NPU + GPU crash markers and the timing's
+  per-mode marker carry the same run: the recorded reason then ends with the message, e.g. "Glossarion
+  closed while the NPU was running this model: ggml-backend-meta.cpp:635: ...". A note of another run is
+  never attached. The device checks card shows the last one ("Last native abort (time): ...").
+* "Run on" (owner 2026-11-19; one dropdown in the engine card, also on the Welcome page, replaces "Use GPU
+  (experimental)" and "Use NPU"; Prefs `local_llm_run_mode`). Everyone starts on Auto, also after the update:
+  the two old switches are not carried over and their keys are cleared. Modes, each listed only where the
+  phone has it: Auto ("Auto (NPU only)" where the NPU check passed, else "Auto (CPU only)"), NPU only, NPU +
+  GPU (layer split), NPU + GPU, tensor split, CPU + GPU, GPU only, CPU only. The dropdown is hidden where only
+  Auto and CPU only exist (x86_64, iOS 13 / 14). A choice is saved with no native work; the next request loads
+  the model that way. Fallbacks, each step tried once and recorded before the next, ending on a working
+  backend: NPU only → CPU only; NPU + GPU (either split) → NPU only → CPU + GPU → CPU only; CPU + GPU and GPU
+  only → CPU only (a GPU record keeps off only loads with as many GPU layers or more, so GPU only failing
+  leaves CPU + GPU on the GPU). A preset's Backend "Auto" follows the dropdown, "GPU" is CPU + GPU.
+* NPU + GPU (experimental): the model on the NPU and the Adreno GPU at once, every layer offloaded (the GPU
+  layers setting is for CPU + GPU). "NPU + GPU" is llama.cpp's layer split (`LLAMA_SPLIT_MODE_LAYER`, a slice
+  of the layers on each device, 1:1); "NPU + GPU, tensor split" is `LLAMA_SPLIT_MODE_TENSOR` (every layer
+  divided between the two; it needs flash attention and an f16 KV cache, both set for it, and refuses some
+  architectures; it aborted at model load on a Galaxy Z Fold 8 and its engine fix is separate, so the app is
+  safe either way). Both are NPU loads in every other respect: the attempt and in-flight crash markers (marked
+  with the split) and the first-load watchdog. A refusal, not enough RAM for both, a failing first token or
+  answer, or a crash recorded at the next start keeps that model on the NPU alone (then the NPU only chain);
+  each split has its own record (Prefs `local_llm_split_fallback` for the layer split,
+  `local_llm_split_tensor_fallback` for the tensor split), so dropping the tensor split leaves the layer split
+  alone. The record stays until its file, its backend choice or the app version changes, a new
+  "Run on" choice or "Try the NPU again"; the option keeps its label and the NPU status line and the device
+  checks card say why ("NPU + GPU dropped: ...", "NPU + GPU, tensor split dropped: ..."). The automatic NPU + GPU rule of the same day
+  (`AUTO_SPLIT_ENABLED`) is gone.
+* Device checks › NPU (Snapdragon) › "Time every mode": every "Run on" mode this phone has, plus two that are
+  timed only: "NPU + CPU, layer split" (half the layers on the NPU) and "NPU + CPU, NPU reads, CPU writes" (the
+  NPU model reads all but the last prompt token, its sequence state moves to a CPU model that writes the
+  answer; two copies of the model in memory); "NPU + GPU, tensor split" is timed last. The last line names
+  the fastest of the modes that ran on their own device.
+* What CI still builds with the Hexagon SDK: the ARM side. `ggml-hexagon` compiles against the SDK's
+  headers and its qaic stub generator (`htp_iface`). `[hexagon]` pins the Hexagon SDK 6.7.0.0 (the
+  tarball llama.cpp's own Android toolchain image installs, a public GitHub release of
+  `snapdragon-toolchain/hexagon-sdk`, sha256-checked; no Qualcomm account). `wheels.py fetch` downloads
+  it, and `wheels.py stage-hexagon` unpacks it once and writes the CMake initial cache
+  `<NDK>/glossarion/hexagon-init.cmake` that the arm64 branch of `recipes/llama-cpp-python/meta.yaml`
+  loads with `-C` (`GGML_HEXAGON=ON`, the SDK paths, tools 21.0.04, `PREBUILT_LIB_DIR=android_aarch64`).
+  The SDK download (742 MB) is cached under its sha256 (`mobile-hexagon-sdk-<sha256>`).
+* Checks: `wheels.py verify-native` / `verify-site-packages` expect `libggml-hexagon` in the arm64 set
+  (no library may need it) and the marker. They fail on any `libggml-htp*` file, any `*.so.dsp` file and
+  any Hexagon ELF (e_machine 164) in the wheel or the installed site-packages. `ci/verify_apk.py` reads
+  `[hexagon]`: when it is on, an arm64 APK must carry `lib/arm64-v8a/libggml-hexagon.so` and the
+  `libcdsprpc.so` manifest entry (required="false"), and must not bundle `libcdsprpc`. On or off, it fails
+  when the APK or its packaged `sitepackages.zip` holds a skeleton file.
+* Licence: llama.cpp (ggml-hexagon included) is MIT. With no Qualcomm DSP file in the APK, the earlier
+  rule "test builds only, delete the CI artifacts" no longer applies to the APK. The app fetches the
+  skeletons from llama.cpp's public release on the phone itself.
+* The switch: `[hexagon] enabled = false` builds the engine without the backend: no SDK download,
+  `GGML_HEXAGON=OFF`, no `libggml-hexagon`, no marker, and the verify rules expect none (the app then
+  does not offer the NPU). It is on on this branch. It stays off on main until a phone test has passed.
+* Changing `wheelhouse.toml`, `wheels.py`, `build_wheels.sh` or anything under
+  `recipes/llama-cpp-python/` (the patch included) rebuilds the engine wheel once: the wheel cache keys
+  hash them.
+
+#### NPU (Apple Neural Engine)
+
+Experimental, iPhone and iPad, **test builds only**. The iOS engine can run part of a model on the Apple
+Neural Engine through `ggml-ane`, a backend from llama.cpp pull request 31969 ("ggml: (research) add ANE
+(Apple Neural Engine) backend", commit `a45d7d2e`, MIT). That pull request is a draft and is not merged
+into llama.cpp.
+
+* **It uses a private Apple interface.** The backend loads Apple's private `AppleNeuralEngine.framework` at
+  run time (dlopen, classes looked up by name). Nothing private is linked into the app, but the interface
+  is undocumented: an iOS update can change it, and App Store / TestFlight review refuses apps that use
+  it. Ship it only in test builds (the unsigned or AltStore IPA), never in a signed App Store build.
+* What it needs on the phone: iOS 18 or later (its programs use the iOS 18 format). Simulators have no
+  Neural Engine; the app checks the device before it touches the framework, so a simulator never loads
+  it.
+* Phone storage: the first time a model loads on the NPU, iOS compiles it (about a minute for a small
+  model, longer for 2B and up) and keeps the compiled copy in its own cache, roughly 2.5 times the model's
+  int8 weights (an estimate). **Glossarion cannot remove these copies**, and the backend's own purge does
+  not free the space on iOS. The engine therefore compiles each model once (it collects the shapes it
+  uses, compiles them together and then freezes: a new shape runs on the CPU instead of compiling
+  another copy), uses int8 weights, and the app checks free storage before the first compile (the copy
+  plus about twice the int8 weights of temporary files while the model is loaded, plus 2 GB). Each
+  context below 8192 tokens is its own copy; every context from 8192 up shares one (attention reads at
+  most 8192 cache rows on the Neural Engine; longer runs on the CPU). Any NPU load on iOS (Auto, "Run on"
+  NPU only, a model set to NPU, the diagnostics timing) needs a GGUF of at most 1.5 GB; a larger one runs
+  on the CPU. "Run on" offers no NPU + GPU split on iOS (the splits are Hexagon + OpenCL loads), and the
+  device checks time NPU only there. The engine card lists the copies
+  made so far (an estimate, also from loads that failed half way), even when the NPU is no longer
+  offered. Later loads should reuse the cached copy (to be confirmed on a phone).
+* What the IPA carries: `libggml-ane.dylib` in `llama_cpp/lib` of every iOS slice, linked into
+  `libggml` like `libggml-metal` (the patched loader loads it before `libggml`; loading it does nothing),
+  and the marker `llama_cpp/npu-backend.txt` with the text `libggml-ane.dylib`. Nothing is downloaded.
+* The build: `recipes/llama-cpp-python/patches/ane-backend.patch` (applied after `mobile.patch`) holds the
+  pull request's backend, adapted to the vendored llama.cpp (its header lists every change: the registry
+  does not register it at start, the marker, counters, the freeze, the test program and the functions the
+  loader calls). `wheels.py stage-ane` writes `glossarion/ane-init.cmake` (`GGML_ANE` ON or OFF) into
+  both slices of the support tree's `Python.xcframework`, and the iOS branch of `meta.yaml` loads it with
+  `-C{HOST_PYTHON_HOME}/glossarion/ane-init.cmake`. The deployment target stays 13.0.
+* At run time (the patched loader, `mobile.patch` 14., only when the app asks): `npu_precheck()` runs
+  shipped, device (`platform.ios_ver()`: not a simulator, iOS 18 or later) and framework (the framework
+  and its classes load; nothing is compiled or registered). `register_npu_backend()` repeats them, sets
+  `GGML_ANE_WEIGHTS=int8` (unless the app passes another value) and removes the backend's development
+  switches (`GGML_ANE_PURGE_CACHE`, `GGML_ANE_DUMP_DIR`, `GGML_ANE_PROFILE`), registers the backend
+  (registry name `ANE`) and compiles and runs one small test program. `npu_model_begin`, `npu_collect`,
+  `npu_freeze` and `npu_stats` drive the per-model compile pass. `device_index("ANE")` gives its
+  `main_gpu` (its device type is GPU).
+* Checks: `wheels.py verify-native` / `verify-site-packages` expect `libggml-ane` in each iOS slice and
+  the marker, check that `libggml` links it, that it links only `libggml-base` / `libggml-cpu`, `/usr/lib`,
+  Foundation, IOSurface and CoreFoundation, that it exports the functions the loader calls, and that no
+  library links a private framework. `ci/verify_ipa.py` checks the IPA carries the backend and the marker
+  and no copy of the private framework, and fails an App Store / TestFlight build that carries it
+  (`--export-method` app-store / app-store-connect, or a provisioning profile without a device list).
+  `assert-selftest` checks the simulator smoke run: the engine loads, the NPU functions are there, the
+  NPU check stops at the device step, and no NPU backend is registered (`registered` is empty).
+  `wheels.py stage-ane --forge` first checks that forge still points `{HOST_PYTHON_HOME}` at those slices.
+* The switch: `[ane] enabled = false` in `ci/wheels/wheelhouse.toml` builds the engine without it
+  (`GGML_ANE=OFF`, no `libggml-ane`, no marker, no installed header; the checks then expect none). It is
+  on on this branch.
+* Not known yet (needs a real iPhone): where iOS keeps the compiled copies, whether deleting the app
+  frees them, the real size, whether a second launch reuses them, the speed against Metal for the default
+  Qwen3.5 models (only some of their operations run on the Neural Engine; the rest stays on the CPU) and
+  the translation quality with int8 weights.
+
 * Size: about 4 MB of native libraries per ABI, plus jinja2, MarkupSafe and diskcache (about 1 MB
   of Python, resolved by pip). Android also installs `flet-libcpp-shared` (`libc++_shared.so`,
   which must exist exactly once in the APK: Gradle merges jniLibs).
@@ -215,7 +384,7 @@ libmtmd (the image encoder of vision models).
   verify-site-packages --platform <p> --package llama-cpp-python build/site-packages` checks what
   pip installed, both against the same profile: the pinned version and build >= 1000, exactly the
   profile's libraries (the five; arm64: the CPU variants instead of libggml-cpu, plus libggml-opencl;
-  iOS: plus libggml-metal), then per arch the ELF machine, 16 KB LOAD alignment, NEEDED (siblings,
+  iOS: plus libggml-metal, and libggml-ane while `[ane]` is on), then per arch the ELF machine, 16 KB LOAD alignment, NEEDED (siblings,
   libc++_shared, libc/libm/libdl/liblog) and every strong import resolved by a sibling,
   libc++_shared or the NDK API-24 stubs (Android); the slice's CPU and platform, minos <= 13.0
   (14.0 on the arm64 simulator), only sibling and `/usr/lib` dylibs and no DYNAMIC_LOOKUP binds (iOS).
@@ -239,6 +408,28 @@ libmtmd (the image encoder of vision models).
   loads with the first image only and the RAM gate checks again with it added. Text-only models keep
   the 400 "no vision support". The chat's Vision mode and image jobs reach it through
   `UnifiedClient.send_image` and the `local/` route like any other vision model.
+
+### Subtitles for videos (PyAV, whisper.cpp)
+
+A phone cannot start the ffmpeg program or KoboldCpp, so the app carries both as libraries. Three `[[wheel]]`s of
+`ci/wheels/wheelhouse.toml`, phones only (Flet Mini on a computer uses the ffmpeg package and KoboldCpp):
+
+* `flet-libffmpeg` 8.1.3 (`recipes/flet-libffmpeg`): FFmpeg's seven shared libraries, LGPL 2.1 or later. Every
+  demuxer, muxer, parser and decoder; of the encoders the subtitle formats and PCM only (tracks are copied, never
+  encoded again); no network. `wheels.py verify-native` reads the licence and the configure line out of each library.
+* `av` 19.0.2 (`recipes/av`): PyAV, built after and against it. `patches/glossarion.patch` is ours: a copied track keeps
+  its aspect ratio and frame rates, the codecs FFmpeg calls experimental can be copied (WMV), and a picture subtitle
+  gives its palette. Without it `tests/test_video_media.py` skips the tests that need it.
+* `pywhispercpp` 1.5.1 (`recipes/pywhispercpp`): one module with whisper.cpp 1.8.5 inside, on arm64 a second time built
+  for dotprod + fp16. No library is shared with llama-cpp-python, which has another ggml.
+
+`video_media.AvBackend` does what the ffmpeg program does on a computer, from the same `MuxPlan`; the tests run on both.
+`whisper_on_device` answers like KoboldCpp, and a `koboldpull/whisper-*` entry of Transcription Keys uses it on a phone
+with no KoboldCpp address (Settings › Local AI). It loads the model for a file's audio parts and frees it before the
+translation. Models are the files KoboldCpp uses, in `<data>/models/detector/koboldcpp`.
+
+The smoke suite's `video_engines` check loads both on the emulator and the iOS simulator, writes a file with sound and a
+subtitle track, lists its tracks and reads both back.
 
 ## Building
 
@@ -399,6 +590,131 @@ handles; shared *text* goes through the clipboard. Manga page images arrive the 
 "Image" document type (`public.image`, role Viewer, rank Alternate) offers Glossarion for
 pictures, and the IntentRouter shows "Manga translator" for them (Android "Open with" lists the
 app for `image/*` too).
+
+## Flet Mini (Windows, macOS, Linux)
+
+Flet Mini is this app built for the desktop with `flet build windows|macos|linux`. The window title reads
+"Glossarion Mobile for Windows / macOS / Linux". It is an alternate, minimalist desktop build. The PySide6
+GUI stays Glossarion's main desktop app, and Flet Mini never shares its config: its data lives in the
+per-user app data folder that Flet's build template provides.
+
+Build and release: `.github/workflows/build-flet-mini.yml` ("Build Flet Mini"), a separate workflow that
+triggers like build-mobile.yml: a `v*` tag push, a manual dispatch (`rebuild` 0-99, `targets` all / windows /
+macos / linux, `require_python_ci`, plus `fresh_wheels`), or `workflow_call` (`targets`). It shares
+build-mobile.yml's steps through composite actions in `.github/actions`: `mobile-version`,
+`mobile-prepare-bundle`, `mobile-bundle`, `mobile-wheelhouse`, `require-python-ci` (waits for python-app.yml
+on the commit before packaging), `update-tag-release` (the release upload), and `flet-mini-build` for the
+desktop steps. A dispatch with `rebuild` N > 0 names the files `X_Glossarion_Flet_Mini_v<ver>_hotfixN_<platform>`,
+the hotfix convention of the mobile files.
+
+| Platform | Runner | Release file (artifact) |
+|---|---|---|
+| Windows x64 | windows-latest | `X_Glossarion_Flet_Mini_v<ver>_Windows_x64.zip` (`X_Glossarion-Flet-Mini-Windows`), one `Glossarion_Flet_Mini` folder |
+| macOS (Apple silicon) | macos-26 | `X_Glossarion_Flet_Mini_v<ver>_MAC.dmg` (`X_Glossarion-Flet-Mini-MAC`): `Glossarion.app` + an Applications link |
+| Linux x64 | ubuntu-24.04 | `X_Glossarion_Flet_Mini_v<ver>_Linux.zip` (`X_Glossarion-Flet-Mini-Linux`), one folder, symlinks and modes kept |
+
+Each build job runs these steps:
+
+1. Fetch the engine wheel. `mobile-wheels.yml` job `desktop` builds llama-cpp-python 0.3.37 from the phones'
+   sdist with the same `mobile.patch`, using `ci/wheels/desktop_wheels.py`.
+2. Run `flet build <platform>`.
+3. Check the bundle with `desktop_wheels.py verify-bundle`. Every pin of `[project]` plus
+   `[tool.flet.<platform>]` must be installed at its version, the engine's five libraries must be present,
+   there must be no NPU file, and the WebView2 extension may appear only on Windows.
+4. Smoke-run the app with `ci/flet_mini.py smoke`. The app starts with `GLOSSARION_CI_SELFTEST=smoke` and
+   `GLOSSARION_SELFTEST_STRICT=1`, so it runs the strict self-test smoke suite once the backend is warm
+   (packages, the engine's libraries, Library / Reader, glossary + QA, scan interpreters, encryption keys).
+   The run must show "UI ready", `GLOSSARION_BACKEND_READY` and `GLOSSARION_SELFTEST PASS {"suite":"smoke"`,
+   with no Traceback, "Fatal Python error" or FAIL marker in the output or logs, and the app must still be
+   running a few seconds later. On Linux this runs under `xvfb-run` inside `dbus-run-session` with an
+   unlocked gnome-keyring, which flutter_secure_storage needs.
+5. Package the release file.
+
+On a tag, `update-release` attaches the files to that tag's existing release with `--clobber`, the same
+`update-tag-release` step as build-mobile.yml. It never creates a release; without one it uploads nothing.
+
+Local build (needs Flutter's desktop toolchain: Visual Studio with C++ on Windows, Xcode on macOS, or the GTK
+packages listed in the workflow's Linux job):
+
+```
+cd src/mobile
+python tools/collect_backend.py --out app/backend && python tools/prepare_assets.py
+flet build windows        # or macos / linux; the outputs land in build/<platform>
+python ci/flet_mini.py locate --platform windows
+```
+
+Under `flet run` the window stays phone-sized (412x860), so the phone layout is easy to check. A built app
+opens resizable at the size it had last time (`desktop_window.json`) or at 1180x820, and its minimum size is
+380x560. See `glossarion_mobile/desktop_window.py`.
+
+What each platform includes:
+
+- **Every package of the phone builds**: flet-secure-storage, flet-permission-handler, flet-audio,
+  flet-video, flet-glossarion-native (on the desktop it posts the app's notifications as real OS
+  notifications: Windows toasts with the app's name and icon, macOS notifications after the same permission
+  prompt as iOS, Linux freedesktop notifications; the job notification shows a progress bar with Stop and
+  Open, and a click brings the window forward and opens what the phone's tap opens. Every other phone service
+  keeps `services/native.py`'s stand-in, so background work just runs and there is no share sheet or camera),
+  psutil, RapidOCR, and the built-in engine.
+- **Not included anywhere: the Qualcomm NPU / Hexagon files.** They are Android hardware, and the SDK
+  licence forbids shipping them. Desktop builds pass `GGML_HEXAGON=OFF`, and both the wheel check and the
+  bundle check fail on any `ggml-hexagon` / `ggml-htp` / `.so.dsp` file.
+- **Engine**: a CPU build with `GGML_NATIVE=OFF`. On Windows and Linux it targets the x86-64 AVX2 / FMA /
+  F16C baseline (Intel Haswell 2013+, AMD Excavator 2015+). The patched CPU-variant loader knows only
+  Linux `.so` names, so desktop builds link one CPU backend. macOS adds Metal. There is no Vulkan or CUDA.
+- **WebView**: on Windows, `extensions/flet_glossarion_webview_windows` (Microsoft Edge WebView2 through
+  `webview_windows`; flet-webview 1.0.3 draws nothing on Windows). On macOS, flet-webview (WKWebView).
+  Linux has none: no maintained Flutter plugin embeds WebKitGTK in a Flutter 3.44 window
+  (flutter_inappwebview's Linux port is a WPE WebKit pre-release, and webview_cef downloads CEF). The
+  Reader therefore uses its lightweight view on Linux, and the QA report and SDLXLIFF Notepad use their
+  native views. The Windows control keeps its WebView2 profile (the in-app browser's logins) in
+  `<app data>/webview2`, never beside the exe, so updates keep it. `prevent_links` cancels link clicks and
+  `window.open`; a script navigation or form post to a prevented URL is undone as soon as WebView2 reports it
+  (webview_windows does not expose NavigationStarting, so that page can show for a moment).
+- **Sign-ins and browser routes: no phone gate on a desktop.** `services/platform_caps.py` is the one place that
+  knows the client is a desktop, and the screens ask it instead of branching on the OS. The OAuth providers
+  (ChatGPT, Claude, Grok, Vertex, NanoGPT) open the system browser and listen on the loopback
+  (`authgem_auth.begin_oauth` / `complete_from_redirect` through `OAuthBridge`). The Gemini subscription
+  (`authgem/`) signs in with `gemini_free.login` and DeepSeek (`authds/`) with `authds_auth.login`: the PySide
+  app's own Chrome / Edge profile logins over `cdp_browser` (`services/desktop_login.py`), and
+  `platform_caps.configure_desktop_routes` points `AUTHDS_MODE` / `AUTHGEM_WEB_MODE` (and `AUTHCHATGPT_MODE` where
+  no WebView driver runs) at those same browsers, so a sign-in and its requests share one session. `authnd/` and
+  `search/gemini` need an embedded page (QtWebEngine in the PySide app, which Flet Mini does not ship): they run on
+  the Windows / macOS WebView driver, and on Linux and a `flet run` window on `services/desktop_browser.py`, the
+  same `browser_driver` contract over a headless Chrome / Edge tab. Any Chromium-based browser counts (Chrome,
+  Edge, Brave, Vivaldi, Chromium; on Windows also through the registry's App Paths). Where none is installed,
+  DeepSeek signs in in the Windows / macOS WebView (`platform_caps.deepseek_signin_route`), and every other route
+  offers Glossarion's own Chrome for Testing download (`chrome_for_testing`, asked first with its size, into
+  `<models>/chrome_for_testing`). Only a computer with no download for it (Linux ARM) says "Needs a browser". The desktop bundle adds `websocket-client` (`cdp_browser`); the Android / iOS bundles
+  are unchanged.
+- **macOS** is Apple silicon only (`target_arch = ["arm64"]`). The engine wheel and some index wheels
+  exist only for arm64. The app is not notarized, so the first start needs right-click › Open. Flutter's
+  .app also starts on an Intel Mac; the app then says that its native parts cannot load there.
+- **Linux** is built on ubuntu-24.04, so it needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13,
+  Fedora 40 or later) and GTK 3. Video playback needs libmpv.
+
+Updates (About › Updates): on a built Flet Mini app (`FLET_PLATFORM` set by the build template), the
+updater works like this:
+
+1. It picks only this platform's `X_Glossarion_Flet_Mini_*` file (`services/updates.py`
+   `select_downloads`).
+   Windows on Arm takes the x64 file. Like the phones, it offers a newer `_hotfixN` file of the running
+   release: the updater records the file it installed (`flet_mini_installed.json` in the app data folder).
+2. It downloads the file with progress and checks it against the release's size and SHA-256 digest. A
+   download (also from the startup "Update" snackbar) stops at "Downloaded and verified".
+3. "Install and restart" asks first while a job runs. It refuses a macOS app run from the dmg or under App
+   Translocation ("Move Glossarion to the Applications folder first") and a folder the user cannot write.
+   It unpacks the file beside the installed app (`.glossarion-update`; a dmg is mounted read-only and
+   copied with `ditto`).
+4. It writes `update_core`'s hand-off script (a batch file on Windows, sh elsewhere), starts it detached,
+   saves the settings, preferences, window size and logs, and quits.
+5. Once the app has exited, the script moves the old app aside, puts the new one in place (putting the old
+   one back if that fails), removes the leftovers, and starts the new version.
+
+The phones' updater and the PySide updater never offer Flet Mini files. The PySide updater uses the same
+hand-off for its frozen Linux builds (`Z_Glossarion*_v<ver>_Linux.zip`, same variant), started without
+the onefile's `LD_LIBRARY_PATH`. Each version's binary carries its number, so the hand-off removes the old
+binary: a desktop shortcut that points at it must be updated to the new name.
 
 ## Signing
 

@@ -57,6 +57,18 @@ configured through process-global state (``os.environ``, ``sys.argv``, stdout,
   answers are idempotent (the first one counts) and refused while ``refine_at_gate``
   refines its glossary: the job waits until the refinement ended, so the translation never
   starts before it.
+* Multi-instance (design §6, §6b): a job submitted with ``instance=N`` (``JobSpec.params["instance"]``, kept for
+  Resume) runs on instance N's keys only, in every key pool (``instance_plan.config_for_instance``; the main
+  API key is instance 1's), and its API client is kept to them (``instance_worker.restrict_keys``). Instance 1 is the
+  queue and ``gl-job`` worker above, unchanged; each instance N >= 2 has its own queue and ``gl-job-iN``
+  worker, so one job per instance runs at a time and the instances run side by side. An instance N job runs
+  inside its isolated in-process runtime (``services.instance_runtime``: its own environment, stdout, argv,
+  module copies, stop flags, key pools and watchdog), set up when it starts - a job whose runtime cannot be
+  set up fails, it never runs shared. The Stop protocol, the ``ProgressWatcher`` and the request stream of
+  that job use the instance's own modules. The old no-argument forms (``snapshot()``, ``busy``,
+  ``request_stop()``, ``stream_tail()``) still mean instance 1's job; ``running_snapshots``,
+  ``request_stop_all`` and ``JobsView.running`` cover every instance. ``set_job_running`` stays true while
+  any job runs, and ``active.state`` keeps every instance's running and queued jobs.
 
 Threading: internal state is guarded by one lock and is safe to call from any
 thread. Listeners (``subscribe``, ``on_transition``, ``on_question``,
@@ -75,6 +87,7 @@ import collections
 import contextlib
 import copy
 import enum
+import importlib
 import json
 import logging
 import os
@@ -87,6 +100,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
+from glossarion_mobile.job_kinds import INDEXING, result_fields
 from glossarion_mobile.services.dispatcher import LogBuffer
 
 __all__ = [
@@ -101,6 +115,7 @@ __all__ = [
     "GLOSSARY_QUESTION_KINDS",
     "HISTORY_LIMIT",
     "HISTORY_STATE_FILE",
+    "INSTANCE_PARAM",
     "INTERRUPTED_STATE_FILE",
     "JOB_FAMILIES",
     "JOB_TARGET_PARAM",
@@ -116,6 +131,8 @@ __all__ = [
     "JobTarget",
     "JobsView",
     "Progress",
+    "RESUMED_EVENT",
+    "pending_jobs",
     "STATE_LABELS",
     "SubmitResult",
     "TERMINAL_STATES",
@@ -124,11 +141,18 @@ __all__ = [
     "already_active_text",
     "classify_issue",
     "client_log_handlers",
+    "coerce_instance",
     "format_duration",
+    "instance_label",
     "is_glossary_question",
     "issue_label",
+    "job_instance",
     "job_target",
+    "notification_lines",
+    "notification_summary",
     "notification_text",
+    "position_line",
+    "short_title",
     "progress_line",
     "spec_key",
     "status_key",
@@ -148,7 +172,41 @@ JOB_LOG_MAXLEN = 5000  # lines held in a job's LogBuffer (the per-job file keeps
 JOB_BUFFERS_KEPT = 4  # finished jobs whose LogBuffer stays in memory
 JOB_MESSAGES_KEPT = 4000  # whole log messages a job keeps for listeners that attach late
 LAST_LINE_CHARS = 240
+#: what a job keeps of its current request's streamed text (``JobService.stream_tail``, hotfix 3)
+STREAM_TAIL_KEEP = 2000
+#: log lines that start a new request: the streamed text of the last one is dropped
+STREAM_TAIL_RESETS = ("SDK stream start", "Sending API call")
+#: hotfix 4: lowercased phrases that open / close a request's stream. The OpenAI-compatible routes (on-device
+#: ``local/`` among them) log no "Text streaming" banner, so the request stream never marked their text as
+#: streamed and the notification showed none; messages between these that are not status lines are the text
+STREAM_OPEN_PHRASES = ("stream start (model=", "stream opened in ")
+STREAM_CLOSE_PHRASES = ("received response", "stream finished", "stream complete", "sdk call finished",
+                        "received translation", "sending api call")
+#: lowercased phrases that end a request's thinking: what streams next is the answer (``_note_stream_phase``)
+STREAM_TEXT_PHRASES = ("thinking complete", "text streaming", "first text token")
+#: how a status line starts besides an emoji / symbol (``stream_status_line``), never streamed text
+STREAM_STATUS_PREFIXES = ("[DEBUG]", "[INFO]", "[WARN", "[ERROR")
+
+
+def stream_status_line(raw: str, stream: Any = None) -> bool:
+    """Whether a log message is a status line, not streamed text: it starts with an emoji or other symbol
+    (Unicode "So": the client's and the routes' status lines, "⏳ AuthND: …", "📤 …", "✓ …"; not "<" of
+    the HTML text), a log tag, or the request stream calls it a pipeline status. Blank: not status."""
+    import unicodedata
+
+    stripped = str(raw or "").strip()
+    if not stripped:
+        return False
+    if stripped.startswith(STREAM_STATUS_PREFIXES) or unicodedata.category(stripped[0]) == "So":
+        return True
+    status = getattr(stream, "_looks_like_pipeline_status", None)
+    try:
+        return bool(callable(status) and status(stripped))
+    except Exception:
+        return False
 STREAM_DRAIN_INTERVAL = 0.1  # seconds between the job-side budgeted drains of the request stream
+#: Lines written for the request stream's parser, not for people: neither Logs nor the log file keeps them
+STREAM_MACHINE_MARKERS = ("[DIRECT_TEXT_RESPONSE_PAYLOAD]", "[DIRECT_TEXT_GLOSSARY_STREAM_START]")
 ANSWERS_KEPT = 64  # answered questions remembered, so a repeated tap of the same answer stays a no-op
 
 #: Lines the auth modules print when a job has no usable login and falls back to the interactive
@@ -156,7 +214,13 @@ ANSWERS_KEPT = 64  # answered questions remembered, so a repeated tap of the sam
 #: headless refusal) or, on mobile, sends the user to the Accounts screen (AuthGrok / the AuthCD CLI
 #: fallback): marker -> provider. The first one in a job sends a ``sign_in_required`` event with the
 #: provider and the slot the job's model uses (UI_SPEC §1.9 "Sign-in required for Claude #2").
+#: "<label>: sign-in needed" is ``oauth_session.SharedSignIn``'s line: a run waits for that sign-in.
 SIGN_IN_PROVIDER_MARKERS = (
+    ("AuthGPT: sign-in needed", "authgpt"),
+    ("AuthCD: sign-in needed", "authcd"),
+    ("AuthGem: sign-in needed", "authgem"),
+    ("AuthGrok: sign-in needed", "authgrok"),
+    ("NanoGPT: sign-in needed", "authnan"),
     ("AuthGPT: No valid token found", "authgpt"),
     ("AuthGPT: Session expired", "authgpt"),
     ("AuthGPT: Browser-based OAuth login is not available", "authgpt"),
@@ -215,6 +279,48 @@ def local_context_scope() -> Iterator[None]:
 
     with _env_scope(CONTEXT_ENV, value):
         yield
+
+
+def _without_key_env(env: Mapping[str, str]) -> dict:
+    """``env`` (instance 1's environment) without its API keys, key-pool lists and switches and its key scope
+    (``instance_plan.KEY_ENV``, ``GLOSSARION_KEY_INSTANCE``): an instance >= 2 exports its own from its config
+    snapshot, never instance 1's leftovers (the desktop instance process: ``instance_worker.child_environment``)."""
+    import instance_plan
+
+    dropped = {name.upper() for name in instance_plan.KEY_ENV + (instance_plan.ENV_KEY_INSTANCE,)}
+    return {key: value for key, value in env.items() if str(key).upper() not in dropped}
+
+
+def _http_logger_levels() -> dict:
+    """The levels of the HTTP client loggers a graceful stop silences (``stop_control.HTTP_LOGGER_NAMES``): they
+    are the process's, every instance's job logs its requests through them."""
+    try:
+        names = importlib.import_module("stop_control").HTTP_LOGGER_NAMES
+    except Exception:
+        return {}
+    return {name: logging.getLogger(name).level for name in names}
+
+
+def _restore_http_logger_levels(levels: Mapping[str, int]) -> None:
+    for name, level in levels.items():
+        logging.getLogger(name).setLevel(level)
+
+
+def _release_base_stop_flags() -> None:
+    """Instance 1's stopped job has ended while another instance's job still runs: instance 1's immediate-stop
+    flags (the base client's ``global_stop_flag`` / ``UnifiedClient._global_cancelled``) and ``GRACEFUL_STOP``
+    must not stay set, since the app's on-device endpoint reads them for every instance's request
+    (``local_llm.service.process_stop_state``) and would refuse the other instance's ``local/`` requests until
+    instance 1 runs again (its next run resets them anyway). On the base thread: the base modules and env."""
+    client = sys.modules.get("unified_api_client")
+    if client is not None:
+        try:
+            client.global_stop_flag = False
+            client.UnifiedClient._global_cancelled = False
+        except Exception:
+            log.debug("the base client's stop flags could not be cleared", exc_info=True)
+    if os.environ.get("GRACEFUL_STOP") == "1":
+        os.environ["GRACEFUL_STOP"] = "0"
 
 
 @contextlib.contextmanager
@@ -276,6 +382,9 @@ GLOSSARY_REFINING_TEXT = "Refining the glossary…"
 #: Job event while the gate's glossary is refined: the "Glossary ready" notification is withdrawn (the
 #: question is delivered again when the refinement ends and the question still waits).
 QUESTION_SUSPENDED_EVENT = "question_suspended"
+#: Job event of a stopped / failed / interrupted job that Resume carried on in another job (``{"job": its id}``):
+#: its "Stopped: … Tap to resume" / "Paused" notifications have nothing left to resume.
+RESUMED_EVENT = "resumed"
 
 
 def is_glossary_question(kind: Any) -> bool:
@@ -302,6 +411,7 @@ class JobKind(str, enum.Enum):
     SINGLE_CHAPTER = "single_chapter"
     # U6 tools
     QA_SCAN = "qa_scan"
+    GLOSSARY_NAMES = "glossary_names"
     VALIDATE_EPUB = "validate_epub"
     RENAME_OUTPUTS = "rename_outputs"
     TRANSLATE_HEADERS = "translate_headers"
@@ -320,6 +430,8 @@ class JobKind(str, enum.Enum):
     # U9
     MD_TXT_SIDECARS = "md_txt_sidecars"
     BR_TO_PARAGRAPHS = "br_to_paragraphs"
+    # Interactive Images (the step after translation)
+    INTERACTIVE_IMAGES = "interactive_images"
 
 
 class JobState(str, enum.Enum):
@@ -364,6 +476,9 @@ _STATUS_KEYS = {
     JobState.CANCELLED: "stopped",
     JobState.INTERRUPTED: "interrupted",
 }
+
+#: ``JobSnapshot.resolution`` of an ended entry a newer job of its book replaced
+RESOLUTION_CARRIED_ON = "carried_on"
 
 STOP_GRACEFUL = "graceful"
 STOP_IMMEDIATE = "immediate"
@@ -413,6 +528,60 @@ def _norm(path: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Multi-instance (design §6): which instance a job runs in
+# ---------------------------------------------------------------------------
+
+#: ``JobSpec.params`` key of a job of a multi-instance run: its instance (``submit_job(spec, instance=N)``; kept in
+#: the spec, so a Resume runs on the same instance). Absent: instance 1 exactly as before, on the whole Translation
+#: key pool. Present (1 included): the job's config snapshot keeps only that instance's Translation keys.
+INSTANCE_PARAM = "instance"
+#: the instance runtime module, once something imported it (``_installed_runtime``)
+_RUNTIME_MODULE = "glossarion_mobile.services.instance_runtime"
+
+
+def coerce_instance(value: Any) -> int:
+    """An instance number from a stored value (``instance_plan.coerce_instance``: integers >= 1, else 1); 1 in a
+    build without the shared backend, where no other instance can run."""
+    try:
+        import instance_plan
+    except ImportError:
+        return 1
+    return instance_plan.coerce_instance(value)
+
+
+def job_instance(spec: Any) -> int:
+    """The instance a job (a ``JobSpec``, a snapshot's spec or its dict) runs in: ``params["instance"]``, else 1."""
+    params = _spec_field(spec, "params") if spec is not None else None
+    if isinstance(params, Mapping) and params.get(INSTANCE_PARAM) is not None:
+        return coerce_instance(params.get(INSTANCE_PARAM))
+    return 1
+
+
+def instance_label(snap: Any) -> str:
+    """"Instance 2" (the Jobs page row, the notification's rows of a multi-instance run)."""
+    return f"Instance {job_instance(getattr(snap, 'spec', None))}"
+
+
+def _installed_runtime() -> Any:
+    """``services.instance_runtime`` once an instance >= 2 job installed it, else None (never imports it, so a
+    session without one runs exactly as before)."""
+    module = sys.modules.get(_RUNTIME_MODULE)
+    return module if module is not None and module.installed() else None
+
+
+def _loaded(name: str) -> Any:
+    """``sys.modules.get(name)`` as the calling thread's instance sees it (its own copy inside an instance)."""
+    runtime = _installed_runtime()
+    return runtime.loaded_module(name) if runtime is not None else sys.modules.get(name)
+
+
+def _instance_key() -> int:
+    """The calling thread's instance (1 outside every instance runtime)."""
+    runtime = _installed_runtime()
+    return (runtime.current() or 1) if runtime is not None else 1
+
+
+# ---------------------------------------------------------------------------
 # Job safety (hotfix 1 issue 5): what a job works on, for the duplicate check
 # ---------------------------------------------------------------------------
 
@@ -426,6 +595,9 @@ FAMILY_GLOSSARY = "glossary"
 FAMILY_QA = "qa"
 FAMILY_CHAPTER = "chapter"
 
+#: ``params`` key of a translation run a chat started for a Library book (its origin is the Library): the chat whose
+#: model a later Resume on the Jobs page follows (``ChatRuns._resume_params``)
+MODEL_CHAT_PARAM = "model_chat"
 #: kind -> job family. An active job of the same family whose target covers a submission's target already
 #: does its work (``JobService.submit`` reuses it): the translation family is a book's translation run, its
 #: glossary phase included (Library / Progress Manager / QA card "Run translation", the chat's "Save to:
@@ -504,6 +676,61 @@ def job_target(spec: Any) -> Optional[JobTarget]:
     return JobTarget(family, frozenset(keys)) if keys else None
 
 
+#: Kinds whose job works on books (``job_books``): one of them queued or running replaces its books' ended entries.
+BOOK_JOB_KINDS = frozenset(JOB_FAMILIES) | {
+    "retranslate", "resolve_qa", "compile_epub", "compile_pdf", "metadata", "translate_headers", "validate_epub",
+    "rename_outputs", "md_txt_sidecars", "br_to_paragraphs", "interactive_images",
+}
+
+
+def job_books(spec: Any, output_dirs: Optional[Mapping[str, str]] = None, output_dir: Any = None) -> tuple:
+    """The books a job works on, each as the set of keys that name that book: its source file (``job_target``, a QA
+    scan's ``targets``), its workspace folder (the params, the output folders once known) and, for a job of one
+    book, its Library id. Never the title: two books can share one, and one book has several (owner 2026-11-01:
+    Library, QA card and Reader jobs of one book). () for a job on no book. Pure: no disk access beyond resolving
+    the paths."""
+    kind = _spec_kind(spec)
+    if kind not in BOOK_JOB_KINDS:
+        return ()
+    params = _spec_field(spec, "params") or {}
+    params = params if isinstance(params, Mapping) else {}
+    targets = params.get("targets")
+    books: list = []
+    if targets and isinstance(targets, (list, tuple)):
+        books = [{target_key(t[name]) for name in ("folder", "source") if t.get(name)}
+                 for t in targets if isinstance(t, Mapping)]
+    else:
+        target = job_target(spec)
+        if target is not None:
+            paths = {key.split("::", 1)[0] for key in target.keys}
+        elif kind == "direct_text":
+            return ()  # a typed-text chat: its input is a file of its own run root
+        else:
+            paths = {target_key(p) for p in (_spec_field(spec, "inputs") or ()) if p and str(p).strip()}
+        books = [{path} for path in sorted(paths)]
+    dirs = dict(output_dirs or {})
+    if len(books) > 1:  # each output folder to its own book; the params and the origin do not say which
+        for source, folder in dirs.items():
+            key = target_key(source)
+            for book in books:
+                if key in book:
+                    book.add(target_key(folder))
+        return tuple(frozenset(book) for book in books)
+    keys = set(books[0]) if books else set()
+    keys.update(target_key(params[name]) for name in ("folder", "output_dir", "source_path") if params.get(name))
+    keys.update(target_key(folder) for folder in (*dirs.values(), output_dir) if folder)
+    origin = _spec_field(spec, "origin") or {}
+    if isinstance(origin, Mapping) and origin.get("bid"):
+        keys.add(f"bid:{origin['bid']}")
+    return (frozenset(keys),) if keys else ()
+
+
+def same_books(ended: Sequence[frozenset], live: Sequence[frozenset]) -> bool:
+    """Every book of ``ended`` is one of ``live``'s (a key in common): a job over two books is not replaced by a
+    job over one of them."""
+    return bool(ended) and all(any(book & other for other in live) for book in ended)
+
+
 def spec_key(spec: Any) -> str:
     """What makes two submissions the very same request, for any kind: the kind, the inputs and the params
     (not the title or the origin, which only say where it was tapped). '' when it cannot be told."""
@@ -520,6 +747,38 @@ def spec_key(spec: Any) -> str:
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
+
+
+#: a job title with one of these endings is still its source file's name (``_take_translated_title``)
+FILE_TITLE_EXTENSIONS = (".epub", ".txt", ".pdf", ".md", ".html", ".xhtml", ".htm", ".docx", ".odt", ".rtf")
+
+#: job kinds that work on one chapter of a book, and what its file is called (``book_job_title``)
+CHAPTER_JOB_KINDS = frozenset({"single_chapter", "resolve_qa"})
+CHAPTER_FILE_EXTENSIONS = (".xhtml", ".html", ".htm", ".txt")  # .txt: a TXT book's response_section_N.txt
+
+
+def book_job_title(kind: str, title: str, inputs: Sequence[str]) -> str:
+    """Owner 2026-11-01 ("using the title of the html file instead of the book title"): a chapter's job is labelled
+    with its book. "Book · chapter0004.xhtml" (the Reader, the Book page's rows, Resolve QA, entries an older build
+    stored) is "Book"; with no book name, the source file's name."""
+    if kind not in CHAPTER_JOB_KINDS:
+        return title
+    head, _separator, name = str(title or "").rpartition("·")
+    if os.path.splitext(name.strip())[1].lower() not in CHAPTER_FILE_EXTENSIONS:
+        return title
+    return head.strip() or (os.path.splitext(os.path.basename(str(inputs[0])))[0] if inputs else "") or title
+
+
+def translated_book_title(path: str) -> str:
+    """The translated ``title`` of a book's ``metadata.json`` (``title_translated`` set), else ''."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict) or not data.get("title_translated"):
+        return ""
+    return " ".join(str(data.get("title") or "").split())
 
 
 @dataclass(frozen=True)
@@ -539,6 +798,7 @@ class JobSpec:
         kind = self.kind.value if isinstance(self.kind, enum.Enum) else str(self.kind)
         object.__setattr__(self, "kind", kind)
         object.__setattr__(self, "inputs", tuple(os.fspath(p) for p in (self.inputs or ())))
+        object.__setattr__(self, "title", book_job_title(kind, self.title, self.inputs))
         object.__setattr__(self, "params", dict(self.params or {}))
         object.__setattr__(self, "origin", dict(self.origin or {}))
 
@@ -626,7 +886,7 @@ class JobSnapshot:
     log_path: Optional[str] = None
     question: Optional[Mapping[str, Any]] = None
     recovered: bool = False
-    resolution: Optional[str] = None  # interrupted jobs: "resumed" | "discarded"
+    resolution: Optional[str] = None  # interrupted jobs: "resumed" | "discarded"; RESOLUTION_CARRIED_ON
     restore_pending: bool = False  # recovered; its progress rows are not restored yet
     result: Mapping[str, Any] = field(default_factory=dict)  # what the kind adapter recorded (JobContext.set_result)
     # U9: the request wait the API client last logged (rate limit / key cooldown / network):
@@ -635,6 +895,8 @@ class JobSnapshot:
     # Issue 12: the pending glossary question is being refined (``JobService.refine_at_gate``): its "action
     # required" alerts (notification, JobStrip warning, Book page review) stay hidden until it ends
     refining: bool = False
+    # hotfix 8: where the job is, "[5] Ch. 3 (1/4)" (``request_position``); transient (never persisted)
+    position: str = ""
 
     def active_issue(self, now: Optional[float] = None) -> Optional[dict]:
         """The issue chip state while the job runs and the wait has not expired, else None."""
@@ -655,6 +917,11 @@ class JobSnapshot:
     @property
     def title(self) -> str:
         return self.spec.title
+
+    @property
+    def instance(self) -> int:
+        """The instance the job runs in (``JobSpec.params["instance"]``; 1 for a job of no multi-instance run)."""
+        return job_instance(self.spec)
 
     @property
     def is_terminal(self) -> bool:
@@ -743,29 +1010,54 @@ class JobSnapshot:
 
 @dataclass(frozen=True)
 class JobsView:
-    """Everything the Jobs page shows (UI_SPEC §1.8), built fresh at delivery time."""
+    """Everything the Jobs page shows (UI_SPEC §1.8), built fresh at delivery time.
+
+    ``active`` is instance 1's running job, else the first running job of another instance (what the job strip
+    and the old single-job callers show); ``running`` lists every instance's running job, instance 1 first, then
+    by instance number; ``queue`` holds every instance's queued jobs (instance 1's in order first; a snapshot's
+    ``instance`` says whose)."""
 
     active: Optional[JobSnapshot] = None
     queue: tuple = ()
     interrupted: tuple = ()
     history: tuple = ()
     paused: bool = False
+    # ended entries a newer job of their book replaced (``JobService._drop_superseded``): not listed; what refers to
+    # them by id (a chat's Result and QA cards, an open-job link, a notification) still reads them
+    carried_on: tuple = ()
+    running: tuple = ()
 
     @property
     def running_count(self) -> int:
-        return 1 if self.active is not None else 0
+        return len(self.running) if self.running else (1 if self.active is not None else 0)
 
     @property
     def queued_count(self) -> int:
         return len(self.queue)
 
+    def instance_job(self, number: int) -> Optional[JobSnapshot]:
+        """The running job of instance ``number`` (None when that instance is idle)."""
+        wanted = coerce_instance(number)
+        return next((snap for snap in (self.running or ((self.active,) if self.active is not None else ()))
+                     if snap.instance == wanted), None)
+
     def find(self, job_id: str) -> Optional[JobSnapshot]:
-        for snap in ((self.active,) if self.active is not None else ()) + tuple(self.queue) + tuple(
-            self.interrupted
-        ) + tuple(self.history):
+        for snap in ((self.active,) if self.active is not None else ()) + tuple(self.running) + tuple(self.queue) + \
+                tuple(self.interrupted) + tuple(self.history) + tuple(self.carried_on):
             if snap is not None and snap.id == job_id:
                 return snap
         return None
+
+
+def pending_jobs(view: Any) -> list:
+    """Every job of ``view`` that runs or waits: each instance's running job (``running``; a view without it: its
+    ``active`` job), then the queue. What a "does a job write this folder?" guard checks: with several instances
+    running, ``active`` is only one of them."""
+    running = [snap for snap in (getattr(view, "running", ()) or ()) if snap is not None]
+    if not running:
+        active = getattr(view, "active", None)
+        running = [active] if active is not None else []
+    return running + list(getattr(view, "queue", ()) or ())
 
 
 @dataclass(frozen=True)
@@ -801,8 +1093,12 @@ class _Job:
     error: Optional[str] = None
     stop_mode: Optional[str] = None
     stop_requested_at: Optional[float] = None
+    metadata_mtime: float = 0.0  # the output folder's metadata.json last read for its translated title
     issued_stop: Optional[str] = None  # the last stop mode whose protocol ran for this job
     sign_in_flagged: bool = False  # a "sign_in_required" event was sent for this job
+    stream_tail: str = ""  # the end of the text the current request streams (the notification's rows)
+    stream_open: bool = False  # between a request's stream start and its end (``_streamed_text``)
+    stream_thinking: bool = False  # the streamed text is thinking (``_note_stream_phase``)
     announced: threading.Event = field(default_factory=threading.Event)  # its QUEUED transition was posted
     run_id: Any = None
     log_path: Optional[str] = None
@@ -821,9 +1117,16 @@ class _Job:
     message_lock: threading.RLock = field(default_factory=threading.RLock)
     issue: Optional[dict] = None  # U9: the last request wait (direct_text_stream.classify_request_issue)
     refining: bool = False  # issue 12: the gate's glossary is being refined (``refine_at_gate``)
+    position: str = ""  # hotfix 8: the newest in-flight request, "[5] Ch. 3 (1/4)" (``request_position``)
+    spine: dict = field(default_factory=dict)  # source file basename -> its 1-based spine position (or 0)
+    spine_files: Optional[list] = None  # the book's spine basenames (``_spine_position``), read once
+    chapter_spine: Optional[dict] = None  # chapter number -> its 1-based spine position (``_chapter_spine_position``)
     # hotfix 1 issue 5: what the job works on (``job_target``) and its request (``spec_key``), set at submit
     target: Optional[JobTarget] = None
     spec_key: str = ""
+    instance: int = 1  # multi-instance: the instance whose queue and worker run it (``job_instance``)
+    isolated: bool = False  # an instance >= 2 job: its instance runtime is set up (``_prepare_instance``)
+    key_owners: Optional[dict] = None  # a multi-instance job: whose key is whose (``instance_plan.key_owners``)
 
     def snapshot(self) -> JobSnapshot:
         return JobSnapshot(
@@ -852,6 +1155,7 @@ class _Job:
             result=dict(self.result),
             issue=dict(self.issue) if self.issue else None,
             refining=self.refining,
+            position=self.position,
         )
 
 
@@ -948,9 +1252,28 @@ def _kind_info(kind: str) -> Any:
         return None
 
 
+def _only_output_dir(snap: Any) -> Optional[str]:
+    """The one workspace of a finished job; None for a job over several books, whose saved counts are one book's."""
+    dirs = list((getattr(snap, "output_dirs", None) or {}).values())
+    if len(dirs) > 1:
+        return None
+    return dirs[0] if dirs else getattr(snap, "output_dir", None)
+
+
 def kind_verb(kind: str) -> str:
     info = _kind_info(kind)
     return getattr(info, "verb", None) or str(kind).replace("_", " ").capitalize()
+
+
+def job_verb(snap: Any) -> str:
+    """The word a job's lines start with: its kind's verb, "Indexing" while a book job is in its glossary stage
+    (``job_kinds.translate.indexing_phase``)."""
+    phase = getattr(snap, "phase", "")
+    if phase in (INDEXING, "Multipass QA scan", "Multipass refinement"):
+        return phase
+    if phase and getattr(snap, "kind", "") == "glossary_names":
+        return phase
+    return kind_verb(getattr(snap, "kind", "") or "")
 
 
 def kind_icon(kind: str) -> str:
@@ -968,8 +1291,82 @@ def _request_queue_note(snap: Any, now: Optional[float] = None) -> str:
     return f"⏳ waiting until {starts}" if starts else "⏳ waiting (Request Queue)"
 
 
-def progress_line(snap: JobSnapshot, now: Optional[float] = None) -> str:
-    """"Ch 12/80 · 3 in flight · 12:41" (UI_SPEC §1.7 subtitle); the phase while the total is unknown."""
+_POSITION_CHAPTER = re.compile(r"\b(chapter|section|merged)\s+(-?\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?)", re.IGNORECASE)
+_POSITION_CHUNK = re.compile(r"\bchunk\s+(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+_POSITION_FILE = re.compile(r"([\w.-]+\.(?:x?html?|txt))\b", re.IGNORECASE)
+
+
+def _same_chapter(segment: Mapping, chapter: Any) -> bool:
+    """The request card ``segment`` names the chapter of the ``_POSITION_CHAPTER`` match ``chapter``."""
+    match = _POSITION_CHAPTER.search(str(segment.get("label") or ""))
+    return bool(match) and match.group(1).lower() == chapter.group(1).lower() and match.group(2) == chapter.group(2)
+
+
+def request_position(segments: Sequence[Any], spine_of: Callable[[str], int] = lambda name: 0,
+                     spine_total: Any = 0, chapter_spine: Callable[[str], int] = lambda number: 0) -> str:
+    """The newest in-flight request card of a job (``direct_text_stream`` segments, spine order) as
+    "[17/182] Ch. 13 (1/2)": its spine position (``spine_of(file)``) out of ``spine_total`` (an int, or a
+    callable asked after ``spine_of``, which may read the spine; the position alone without a total, both
+    left out when unknown), chapter number and chunk; "Sec. 2" for text sources. Between two requests, or
+    while only a request that names no chapter runs, the newest finished card's: a sequential run (the
+    glossary stage, an on-device model) would blink back to no chapter after every answer. A card that names
+    no file (the client's own "Chapter 2 ... API call in progress" line) takes the file of a card of the same
+    chapter, else ``chapter_spine(number)``. '' when no request names a chapter."""
+    cards = [s for s in reversed(list(segments or ())) if isinstance(s, Mapping)]
+    cards = [s for s in cards if not s.get("complete")] + [s for s in cards if s.get("complete")]
+    for segment in cards:
+        label = str(segment.get("label") or "")
+        chapter = _POSITION_CHAPTER.search(label)
+        if not chapter:
+            continue
+        word = {"chapter": "Ch.", "section": "Sec.", "merged": "Merged"}[chapter.group(1).lower()]
+        text = f"{word} {chapter.group(2)}"
+        chunk = _POSITION_CHUNK.search(label)
+        if chunk and int(chunk.group(2)) > 1:  # a chapter that is not split has no chunk to name
+            text += f" ({chunk.group(1)}/{chunk.group(2)})"
+        found = next(filter(None, (_POSITION_FILE.search(str(s.get("label") or "")) for s in cards
+                                   if _same_chapter(s, chapter))), None)
+        spine = spine_of(found.group(1)) if found else chapter_spine(chapter.group(2))
+        if not spine:
+            return text
+        total = int((spine_total() if callable(spine_total) else spine_total) or 0)
+        return f"[{spine}/{total}] {text}" if total >= spine else f"[{spine}] {text}"
+    return ""
+
+
+def progress_view(snap: Any) -> str:
+    """Which view of the Progress window a job's Progress button opens, "glossary" or "chapters": a glossary
+    job's glossary, and a book job still in its glossary stage (its requests name chapters and no translation
+    progress exists yet); the chapters otherwise."""
+    if _spec_kind(getattr(snap, "spec", None)) in ("extract_glossary", "glossary_refine"):
+        return "glossary"
+    if getattr(snap, "is_active", False) and str(getattr(snap, "phase", "") or "") == INDEXING:
+        return "glossary"
+    progress = getattr(snap, "progress", None)
+    staged = getattr(snap, "is_active", False) and getattr(snap, "position", "") and not getattr(progress, "total", 0)
+    return "glossary" if staged else "chapters"
+
+
+def position_line(snap: Any) -> str:
+    """The job's one-line status (owner 2026-10-30), for the Jobs page, the job page, the Book page and the
+    notification: "Translating • [17/182] Ch. 13 (1/2)" from the newest in-flight request
+    (``request_position``); before the first request names a chapter, "Translating • 14/15"."""
+    verb = job_verb(snap)
+    position = str(getattr(snap, "position", "") or "")
+    if position and getattr(snap, "is_active", False):
+        return f"{verb} • {position}"
+    progress = getattr(snap, "progress", None)
+    total = int(getattr(progress, "total", 0) or 0)
+    if total:
+        return f"{verb} • {int(getattr(progress, 'completed', 0) or 0)}/{total}"
+    return verb
+
+
+def progress_line(snap: JobSnapshot, now: Optional[float] = None, *, verb: bool = False, elapsed: bool = True) -> str:
+    """"[17/182] Ch. 13 (1/2) · 3 in flight · 12:41" (UI_SPEC §1.7 subtitle; "Ch 12/80" before a request names
+    a chapter); the phase while the total is unknown. ``verb``: it starts "Translating • …" (``position_line``),
+    for the places that do not name the job's kind already (the Jobs page row, the job page). ``elapsed`` False:
+    no time, for a place that only redraws when the job changes (the Reader's live panel)."""
     parts: list[str] = []
     if snap.question:
         question = snap.question if isinstance(snap.question, Mapping) else {}
@@ -984,7 +1381,11 @@ def progress_line(snap: JobSnapshot, now: Optional[float] = None) -> str:
     elif snap.state is JobState.FORCE_STOPPING:
         parts.append("Force stopping…")
     progress = snap.progress
-    if progress.total:
+    if verb and ((snap.position and snap.is_active) or progress.total):
+        parts.append(position_line(snap))
+    elif snap.position and snap.is_active:
+        parts.append(snap.position)
+    elif progress.total:
         parts.append(f"Ch {progress.completed}/{progress.total}")
     elif snap.phase and not parts:
         parts.append(snap.phase)
@@ -995,23 +1396,30 @@ def progress_line(snap: JobSnapshot, now: Optional[float] = None) -> str:
         parts.append(queue_note)
     if progress.failed:
         parts.append(f"{progress.failed} failed")
-    elapsed = snap.elapsed(now)
-    if elapsed is not None and snap.is_active:
-        parts.append(format_duration(elapsed))
+    seconds = snap.elapsed(now) if elapsed else None
+    if seconds is not None and snap.is_active:
+        parts.append(format_duration(seconds))
     if not parts and snap.state is JobState.QUEUED:
         parts.append("Queued")
     return " · ".join(parts)
 
 
-def notification_text(snap: JobSnapshot) -> str:
-    """Ongoing FGS text: "Translating *Book*: 12/80 chapters · 3 in flight" (UI_SPEC §1.9); while the job
-    asks, "waiting for your glossary decision" (glossary gates) or "waiting for your answer" (other kinds,
-    e.g. Tools › Async batch)."""
-    text = f"{kind_verb(snap.kind)} {snap.title}"
-    progress = snap.progress
-    details: list[str] = []
-    if progress.total:
-        details.append(f"{progress.completed}/{progress.total} chapters")
+#: the notification's second line, the book's title, is cut to this many characters (owner 2026-10-30)
+NOTIFICATION_TITLE_CHARS = 40
+
+
+def short_title(title: str, limit: int = NOTIFICATION_TITLE_CHARS) -> str:
+    """``title`` on one line, cut to ``limit`` characters with "…"."""
+    text = " ".join(str(title or "").split())
+    return text if len(text) <= limit else text[:max(1, limit - 1)].rstrip() + "…"
+
+
+def notification_lines(snap: JobSnapshot) -> tuple:
+    """The ongoing FGS notification as (headline, book): "Translating • [17/182] Ch. 13 (1/2)" in the
+    notification's large title line (``position_line``, then in flight / Request Queue / stopping), and the
+    book's title cut to one short line in the smaller text under it (owner 2026-10-30). While the job asks,
+    the headline is "Waiting for your glossary decision" (glossary gates) or "Waiting for your answer"."""
+    details: list[str] = [position_line(snap)]
     if snap.in_flight:
         details.append(f"{snap.in_flight} in flight")
     queue_note = _request_queue_note(snap)
@@ -1022,9 +1430,136 @@ def notification_text(snap: JobSnapshot) -> str:
     elif snap.state is JobState.FORCE_STOPPING:
         details.append("force stopping")
     if snap.question:
-        details = [("refining the glossary" if getattr(snap, "refining", False) else "waiting for your glossary decision")
-                   if is_glossary_question(_question_kind(snap.question)) else "waiting for your answer"]
-    return f"{text}: {' · '.join(details)}" if details else text
+        details = [("Refining the glossary" if getattr(snap, "refining", False) else "Waiting for your glossary decision")
+                   if is_glossary_question(_question_kind(snap.question)) else "Waiting for your answer"]
+    return " · ".join(details), short_title(snap.title)
+
+
+#: the streamed text the job notification shows (about three rows on a phone, Android wraps it)
+NOTIFICATION_STREAM_CHARS = 120
+#: what leads the streamed text's rows in the notification (``live_rows``)
+STREAM_ROW_MARK = "✍️ "
+THINKING_ROW_MARK = "🧠 "
+_TAG_RE = re.compile(r"<[^>]*>")
+
+
+def stream_row(text: str, limit: int = NOTIFICATION_STREAM_CHARS) -> str:
+    """The end of streamed text as one paragraph for the notification: tags and runs of spaces and new lines
+    removed, the last ``limit`` characters (from a word start) behind "…"; '' for no text."""
+    import html
+
+    plain = " ".join(html.unescape(_TAG_RE.sub(" ", str(text or ""))).split())
+    if len(plain) <= limit:
+        return plain
+    tail = plain[-limit:]
+    space = tail.find(" ")
+    if 0 <= space < limit // 4:
+        tail = tail[space + 1:]
+    return "…" + tail
+
+
+def on_device_row(threads: bool = False) -> str:
+    """The running on-device request's row ("📱 412 tokens written · 6.5 tok/s"; ``threads``: " · 4 threads"
+    after it, the job screen's status), '' when none runs."""
+    try:
+        from glossarion_mobile.services.local_llm.service import default_service
+    except Exception:
+        return ""
+    service = default_service()
+    live = getattr(getattr(service, "engine", None), "live", None) if service is not None else None
+    try:
+        return str(live.notification_row(threads=threads)) if live is not None else ""
+    except Exception:
+        log.debug("the on-device notification row failed", exc_info=True)
+        return ""
+
+
+#: how many in-flight requests the job notification shows streamed text for; the rest is one "+N more" row
+#: (owner 2026-11-17: "It should be at least 5, with a +N when there is more not shown")
+NOTIFICATION_STREAM_ROWS = 5
+#: each request's streamed text while several requests stream (about one row each on a phone)
+NOTIFICATION_MULTI_STREAM_CHARS = 44
+MORE_STREAMS_ROW = "+{n} more"
+
+
+def request_streams(segments: Any) -> list:
+    """``[(text, thinking)]``: the text each in-flight request streams, in the order of the request cards
+    (``DirectTextStream.segments``): its thinking while it thinks, then its answer. Finished requests,
+    status-only cards and requests that have streamed nothing yet give no entry."""
+    streams: list = []
+    for segment in segments or ():
+        if not isinstance(segment, Mapping) or segment.get("complete") or segment.get("status_only"):
+            continue
+        answer = str(segment.get("content") or "")
+        thought = str(segment.get("thinking") or "")
+        if thought.strip() and (segment.get("phase") == "thinking" or not answer.strip()):
+            streams.append((thought[-STREAM_TAIL_KEEP:], True))
+        elif answer.strip():
+            streams.append((answer[-STREAM_TAIL_KEEP:], False))
+    return streams
+
+
+def live_rows(snap: Optional[JobSnapshot], stream_tail: str = "", thinking: bool = False, *,
+              device: Optional[str] = None, limit: int = NOTIFICATION_STREAM_CHARS,
+              streams: Optional[Sequence[tuple]] = None, max_rows: int = NOTIFICATION_STREAM_ROWS) -> list:
+    """Hotfix 3: rows under the job notification's book line while a request runs: the on-device model's
+    prompt reading / speed (one row) and, with Streaming on, the end of the text it streams (about three
+    rows). None while the job waits for an answer or is not running. ``device``: the on-device row to show
+    (``JobService.device_row``: '' for a job of a multi-instance run that does not use the on-device model);
+    None reads it here.
+
+    ``streams`` (``request_streams``): while two or more in-flight requests stream, each gets its own short
+    row, up to ``max_rows``, and the others are counted in a last "+N more" row. One request (or none known
+    by request) keeps the single longer row of ``stream_tail``."""
+    if snap is None or snap.question or not snap.is_active:
+        return []
+    # hotfix 4 (owner: "why is there no visual styling for that log area"): the notification is plain text
+    # (flutter_foreground_task's BigTextStyle takes a string), so the streamed text gets its own marker: 🧠 for
+    # the request's thinking, ✍️ for its answer
+    several = [(text, bool(thinks)) for text, thinks in (streams or ()) if stream_row(text, limit)]
+    if len(several) >= 2:
+        short = min(int(limit), NOTIFICATION_MULTI_STREAM_CHARS)
+        shown = several[:max(1, int(max_rows))]
+        stream_rows = [f"{THINKING_ROW_MARK if thinks else STREAM_ROW_MARK}{stream_row(text, short)}"
+                       for text, thinks in shown]
+        if len(several) > len(shown):
+            stream_rows.append(MORE_STREAMS_ROW.format(n=len(several) - len(shown)))
+    else:
+        streamed = stream_row(stream_tail, limit)
+        mark = THINKING_ROW_MARK if thinking else STREAM_ROW_MARK
+        stream_rows = [f"{mark}{streamed}"] if streamed else []
+    return [row for row in (on_device_row() if device is None else device, *stream_rows) if row]
+
+
+#: the streamed text each job's rows show in a multi-instance notification (one job's rows stay short)
+NOTIFICATION_SUMMARY_STREAM_CHARS = 80
+
+
+def notification_summary(snaps: Sequence[JobSnapshot],
+                         rows_for: Optional[Callable[[JobSnapshot], Sequence[str]]] = None) -> tuple:
+    """The ongoing notification while jobs of several instances run (design §6): (headline, lines) with one row
+    per running job, "[2] Translating • [3/12] Ch. 3 · 2 in flight · Book", each followed by its own live rows
+    (``rows_for(snap)``: its 🧠 / ✍️ stream row, its on-device row). One job: ``notification_lines`` as before."""
+    snaps = [snap for snap in snaps if snap is not None]
+    if len(snaps) == 1:
+        headline, book = notification_lines(snaps[0])
+        return headline, [book, *(rows_for(snaps[0]) if rows_for is not None else ())]
+    lines: list = []
+    for snap in snaps:
+        headline, book = notification_lines(snap)
+        lines.append(f"[{snap.instance}] {headline} · {book}" if book else f"[{snap.instance}] {headline}")
+        if rows_for is not None:
+            lines.extend(f"    {row}" for row in rows_for(snap) if row)
+    stopping = all(snap.state in (JobState.STOPPING, JobState.FORCE_STOPPING) for snap in snaps) and snaps
+    headline = f"{len(snaps)} jobs running" + (" · stopping" if stopping else "")
+    return headline, lines
+
+
+def notification_text(snap: JobSnapshot) -> str:
+    """``notification_lines`` on one line ("Translating • [17/182] Ch. 13 (1/2) — Book"), where only one fits
+    (the iOS continued-processing task, diagnostics)."""
+    headline, book = notification_lines(snap)
+    return f"{headline} — {book}" if book else headline
 
 
 def already_active_text(snap: Any) -> str:
@@ -1075,7 +1610,7 @@ def strip_model_for(snap: Optional[JobSnapshot], queued: int = 0, now: Optional[
     else:
         state = "running"
     return JobStripModel(
-        title=f"{kind_verb(snap.kind)} · {snap.title}",
+        title=f"{job_verb(snap)} · {snap.title}",
         subtitle=progress_line(snap, now),
         progress=snap.progress.fraction,
         kind_icon=kind_icon(snap.kind),
@@ -1128,7 +1663,7 @@ def client_log_handlers(outer: Any) -> Iterator[None]:
     ours, so a record is never written twice)."""
     attached = False
     try:
-        import translate_headers_standalone as headers_core
+        headers_core = importlib.import_module("translate_headers_standalone")  # an instance's own copy there
 
         headers_core._attach_logging_handlers(outer)
         attached = True
@@ -1156,14 +1691,24 @@ class JobBackend:
 
     def __init__(self) -> None:
         self._fallback_lock = threading.RLock()
-        #: the last immediate stop's ``translation-stop-cleanup`` thread (desktop:
-        #: ``TranslatorGUI._translation_stop_cleanup_thread``); the next job waits for it
-        self.stop_cleanup_thread: Optional[threading.Thread] = None
+        #: instance -> the last immediate stop's ``translation-stop-cleanup`` thread of that instance (desktop:
+        #: ``TranslatorGUI._translation_stop_cleanup_thread``); that instance's next job waits for it
+        self._stop_cleanup_threads: dict = {}
+
+    @property
+    def stop_cleanup_thread(self) -> Optional[threading.Thread]:
+        """The calling thread's instance's last stop cleanup thread (instance 1 outside every instance)."""
+        return self._stop_cleanup_threads.get(_instance_key())
+
+    @stop_cleanup_thread.setter
+    def stop_cleanup_thread(self, thread: Optional[threading.Thread]) -> None:
+        if thread is None:
+            self._stop_cleanup_threads.pop(_instance_key(), None)
+        else:
+            self._stop_cleanup_threads[_instance_key()] = thread
 
     @staticmethod
     def _module(name: str) -> Any:
-        import importlib
-
         try:
             return importlib.import_module(name)
         except ImportError as exc:
@@ -1172,9 +1717,8 @@ class JobBackend:
     @property
     def job_lock(self) -> Any:
         try:
-            import job_runner  # shared (U3)
-
-            return job_runner.JOB_LOCK
+            # shared (U3); importlib, so an instance's thread gets its own copy (``services.instance_runtime``)
+            return importlib.import_module("job_runner").JOB_LOCK
         except Exception:
             return self._fallback_lock
 
@@ -1232,6 +1776,7 @@ class JobBackend:
         kind: str = "translation",
         job_kind: str = "",
         owner: Any = None,
+        stop_engine: bool = True,
     ) -> None:
         """The desktop ``stop_translation`` sequence without its widgets.
 
@@ -1258,7 +1803,16 @@ class JobBackend:
         a forced stop is the desktop's double-click (graceful False). A build without it falls
         back to the translation protocol above (it latches the owner's ``stop_requested``,
         which the glossary extractor's stop callback polls).
+
+        Multi-instance: it runs as the job's instance (``JobService._in_instance``), so every module it reaches
+        is that instance's own; ``stop_engine`` False (a job of one instance that does not use the on-device
+        model while another instance runs) leaves the shared on-device engine's generation alone.
         """
+        if (force or not graceful) and stop_engine:  # the on-device generation ends even if the flags clear soon
+            engine = sys.modules.get("glossarion_mobile.services.local_llm.service")
+            engine = engine.default_service() if engine is not None else None
+            if engine is not None:
+                engine.stop_generation()
         stop_control = self._module("stop_control")
         glossary_stop = getattr(stop_control, "request_glossary_stop", None) if kind == "glossary" else None
         if callable(glossary_stop):
@@ -1275,7 +1829,7 @@ class JobBackend:
             def glossary_stop_flag(value: bool) -> None:
                 # Desktop: the lazily loaded ``glossary_stop_flag`` global
                 # (extract_glossary_from_epub.set_stop_flag), set once the extractor is loaded.
-                module = sys.modules.get("extract_glossary_from_epub")
+                module = _loaded("extract_glossary_from_epub")
                 set_flag = getattr(module, "set_stop_flag", None) if module is not None else None
                 if callable(set_flag):
                     set_flag(value)
@@ -1311,7 +1865,7 @@ class JobBackend:
         def translation_stop_flag_hook() -> None:
             # Desktop: the lazily loaded ``translation_stop_flag`` (TransateKRtoEN.set_stop_flag)
             # once the backend is loaded.
-            module = sys.modules.get("TransateKRtoEN")
+            module = _loaded("TransateKRtoEN")
             set_flag = getattr(module, "set_stop_flag", None) if module is not None else None
             if callable(set_flag):
                 set_flag(True)
@@ -1337,11 +1891,21 @@ class JobBackend:
 
     def progress_watcher(self, resolver: Callable[..., Any], host: Any, interval: float) -> Any:
         try:
-            import job_runner
+            job_runner = importlib.import_module("job_runner")  # an instance's job: its own client's watchdog
         except ImportError:
             return None
         cls = getattr(job_runner, "ProgressWatcher", None)
         return cls(resolver, host, interval=interval) if cls is not None else None
+
+    def progress_summary(self, path: str) -> Optional[Mapping[str, Any]]:
+        """The counts ``ProgressWatcher`` reports for a progress file; None when it cannot be read."""
+        try:
+            job_runner = importlib.import_module("job_runner")
+
+            return job_runner._default_summary_reader(path)
+        except Exception:
+            log.debug("reading the progress summary of %s failed", path, exc_info=True)
+            return None
 
     def restore_in_progress(self, *, input_files: Sequence[str], output_dirs: Mapping[str, str], config: dict,
                             app_dir: Optional[str]) -> None:
@@ -1412,6 +1976,10 @@ class _OutputDirResolver:
                 except Exception:
                     return None
             return None
+        if job.output_dir and os.path.isfile(os.path.join(job.output_dir, "video_job.json")):
+            from video_subtitle_job import progress_folder  # a video: the language being translated
+
+            return progress_folder(job.output_dir)
         return job.output_dir
 
 
@@ -1495,7 +2063,7 @@ def _make_request_stream(spec: JobSpec) -> Any:
     ``_start_translation``; other kinds get a plain stream for the job detail cards.
     """
     try:
-        import direct_text_stream  # shared (U3)
+        direct_text_stream = importlib.import_module("direct_text_stream")  # shared (U3); an instance's own copy
     except Exception:
         log.warning("direct_text_stream is not in this build; jobs show no request cards", exc_info=True)
         return None
@@ -1506,8 +2074,11 @@ def _make_request_stream(spec: JobSpec) -> Any:
     except (TypeError, ValueError):
         request_number = None
     model = params.get("model") or (params.get("config_overrides") or {}).get("model") or None
+    # a book's translation from the Library / Jobs page / Reader is a file run too: its request cards name the
+    # chapter and file ("Chapter 13 (chunk 1/2) · ch13.xhtml"), which the job line reads (``request_position``)
+    book_run = spec.kind in ("translate", "single_chapter", "extract_glossary")
     return direct_text_stream.make_stream(
-        source_is_attachment=bool(params.get("is_attachment")),
+        source_is_attachment=bool(params.get("is_attachment")) or book_run,
         request_number=request_number,
         model=str(model) if model else None,
     )
@@ -1524,7 +2095,22 @@ QuestionListener = Callable[[JobSnapshot, Mapping[str, Any]], Any]
 EventListener = Callable[[str, str, Mapping[str, Any]], Any]
 
 
+def _job_epub(job: Any) -> str:
+    """The EPUB a job works on (the file a chat attachment send names, else its inputs), '' without one."""
+    spec = getattr(job, "spec", None)
+    params = _spec_field(spec, "params") if spec is not None else None
+    explicit = params.get(JOB_TARGET_PARAM) if isinstance(params, Mapping) else None
+    if explicit:
+        paths = [explicit] if isinstance(explicit, (str, os.PathLike)) else list(explicit)
+    else:
+        paths = list(_spec_field(spec, "inputs") or ()) if spec is not None else []
+    return next((os.fspath(p) for p in paths if str(p).lower().endswith(".epub")), "")
+
+
 class JobService:
+    #: seconds between the repaints that keep a running job's elapsed time moving
+    elapsed_tick_interval = 1.0
+
     def __init__(
         self,
         *,
@@ -1560,10 +2146,29 @@ class JobService:
         self._active: Optional[_Job] = None
         self._recent: list[_Job] = []  # finished jobs whose buffers are kept
         self._history: list[JobSnapshot] = []
+        self._carried_on: list[JobSnapshot] = []  # ended entries a newer job of their book replaced (``carried_on``)
+        self._carried_by: dict = {}  # such an entry's id -> {"job": what replaced it, "covers": it does that work}
+        self._folder_keys: dict = {}  # a workspace path -> its ``target_key`` (``_folder_key``)
+        self._counts_unsaved = False  # ``_follow_progress`` changed counts the state file does not have yet
+        self._counts_saved_at = 0.0
+        self._summaries_seen: dict = {}  # progress file -> (mtime, size) the Jobs page's refresh last read
         self._interrupted: list[JobSnapshot] = []
         self._paused = False
         self._closed = False
         self._thread: Optional[threading.Thread] = None
+        # Multi-instance: instance N >= 2's queue, running job and ``gl-job-iN`` worker (instance 1 is the above)
+        self._iqueues: dict[int, list[_Job]] = {}
+        self._iactive: dict[int, _Job] = {}
+        self._ithreads: dict[int, threading.Thread] = {}
+        self._jobs_running = 0  # jobs between their config snapshot and their end (``_note_job_running``)
+        # instance 1's environment / argv / streams as they were before its running job's scope changed them: an
+        # instance N job starts from it (``_pristine_process_state``), never from instance 1's job state
+        self._pristine: Optional[tuple] = None
+        self._pristine_lock = threading.Lock()
+        # owner rule: while a job of an instance >= 2 runs, instance 1's plain jobs (chat, Book page, Chapters) use
+        # instance 1's API keys only: [the running plain job, its scope's undo or None, its config] (``_instance_keys``)
+        self._base_plain: Optional[list] = None
+        self._base_scope_lock = threading.RLock()
         # question id -> (answered event, [value], the asking job); the last answers the jobs took (repeats)
         self._answers: dict[str, tuple[threading.Event, list, Optional[_Job]]] = {}
         self._answered: "collections.OrderedDict[str, Any]" = collections.OrderedDict()
@@ -1571,6 +2176,9 @@ class JobService:
         # (a second Resume returns that job while it is active)
         self._resume_lock = threading.RLock()
         self._resumed_into: dict[str, str] = {}
+        self._ended_targets: dict = {}  # ended job id -> its ``job_target`` (``_ended_target``)
+        self._ended_books: dict = {}  # ended job id -> its ``job_books``
+        self._resumed_interrupted: set = set()  # Interrupted jobs resumed this session (a second Resume is refused)
         self.adopted_ids: list[str] = []  # interrupted jobs found at this launch (launch banner)
         #: ``spec -> params | None``: the params a Resume without its own runs with (the chat sets it:
         #: a chat job resumed from the Jobs page / banner uses the chat's model now, ``ChatRuns.with_current_model``)
@@ -1582,6 +2190,8 @@ class JobService:
         self._stop_tasks: list[tuple[_Job, str]] = []
         self._stop_thread: Optional[threading.Thread] = None
         self._stop_lock = threading.RLock()
+        # one such lock per instance (instance 1's is ``_stop_lock``): instances never wait for each other's starts
+        self._stop_locks: dict[int, Any] = {1: self._stop_lock}
         self.stream_drain_interval = STREAM_DRAIN_INTERVAL
 
         self._listeners: list[Listener] = []
@@ -1596,6 +2206,8 @@ class JobService:
         os.makedirs(self.jobs_dir, exist_ok=True)
         self._load_history()
         self._adopt_leftovers()
+        with self._lock:
+            self._bring_back_locked()  # the jobs that replaced them died with the last launch
 
     # ---- paths ----------------------------------------------------------------------------
 
@@ -1654,8 +2266,8 @@ class JobService:
 
     def on_event(self, callback: EventListener) -> Callable[[], None]:
         """``callback(job_id, kind, data)`` for job events the service does not consume itself, plus its own
-        ``sign_in_required`` and ``question_resolved`` (``{"id", "kind"}``: a delivered question was
-        answered or given up)."""
+        ``sign_in_required``, ``question_resolved`` (``{"id", "kind"}``: a delivered question was
+        answered or given up) and ``RESUMED_EVENT`` (``{"job"}``: Resume carried the job on in that job)."""
         self._event_listeners.append(callback)
         return self._remover(self._event_listeners, callback)
 
@@ -1709,28 +2321,138 @@ class JobService:
 
     def view(self) -> JobsView:
         with self._lock:
+            running = tuple(job.snapshot() for job in self._running_jobs_locked())
             return JobsView(
-                active=self._active.snapshot() if self._active is not None else None,
-                queue=tuple(job.snapshot() for job in self._queue),
+                active=running[0] if running else None,
+                queue=tuple(job.snapshot() for job in self._queued_jobs_locked()),
                 interrupted=tuple(self._interrupted),
                 history=tuple(self._history),
                 paused=self._paused,
+                carried_on=tuple(self._carried_on),
+                running=running,
             )
+
+    def _running_jobs_locked(self) -> list:
+        """Every instance's running job (``_active`` / ``_iactive``): instance 1 first, then by instance number."""
+        jobs = [self._active] if self._active is not None else []
+        jobs.extend(self._iactive[number] for number in sorted(self._iactive))
+        return jobs
+
+    def _queued_jobs_locked(self) -> list:
+        jobs = list(self._queue)
+        for number in sorted(self._iqueues):
+            jobs.extend(self._iqueues[number])
+        return jobs
+
+    def _queue_of_locked(self, job: _Job) -> list:
+        """The queue ``job`` waits in (its instance's)."""
+        return self._queue if job.instance < 2 else self._iqueues.setdefault(job.instance, [])
+
+    def _is_running_locked(self, job: _Job) -> bool:
+        """``job`` is its instance's running job."""
+        return job is self._active if job.instance < 2 else self._iactive.get(job.instance) is job
+
+    def running_snapshots(self) -> list:
+        """Every instance's running job (also while it starts, waits at a gate or stops), instance 1 first."""
+        with self._lock:
+            return [job.snapshot() for job in self._running_jobs_locked()]
+
+    def instance_busy(self, number: int) -> bool:
+        """Instance ``number`` runs a job now."""
+        wanted = coerce_instance(number)
+        with self._lock:
+            return (self._active is not None) if wanted < 2 else wanted in self._iactive
+
+    @property
+    def any_busy(self) -> bool:
+        """A job of any instance runs (``busy`` is instance 1's)."""
+        with self._lock:
+            return self._active is not None or bool(self._iactive)
+
+    def instance_of(self, job_id: str) -> int:
+        """The instance job ``job_id`` runs (or ran) in."""
+        snap = self.snapshot(job_id)
+        return snap.instance if snap is not None else 1
 
     def snapshot(self, job_id: Optional[str] = None) -> Optional[JobSnapshot]:
         """The active job (``job_id=None``) or any known job."""
         with self._lock:
             if job_id is None:
                 return self._active.snapshot() if self._active is not None else None
+            carried = next((s for s in self._carried_on if s.id == job_id), None)
+            if carried is not None:
+                return carried
             job = self._find_live(job_id)
             if job is not None:
                 return job.snapshot()
         return self.view().find(job_id)
 
+    def stream_tail(self, job_id: Optional[str] = None) -> str:
+        """The end of the text the active job's (or ``job_id``'s) current request streams; '' when nothing
+        streams (Streaming off, between requests)."""
+        with self._lock:
+            job = self._active if job_id is None else self._find_live(job_id)
+            return job.stream_tail if job is not None else ""
+
+    def stream_thinking(self, job_id: Optional[str] = None) -> bool:
+        """Whether ``stream_tail`` is the request's thinking (hotfix 4: the notification marks it 🧠)."""
+        with self._lock:
+            job = self._active if job_id is None else self._find_live(job_id)
+            return bool(job.stream_thinking) if job is not None else False
+
+    def request_streams(self, job_id: Optional[str] = None) -> list:
+        """``[(text, thinking)]`` of every in-flight request of the active job (or ``job_id``) that streams
+        (``request_streams`` over the job's request cards as classified so far): the notification's rows
+        while several requests run at once. [] without a request stream."""
+        with self._lock:
+            job = self._active if job_id is None else self._find_live(job_id)
+            stream = job.stream if job is not None else None
+        segments = getattr(stream, "segments", None)
+        if not callable(segments):
+            return []
+        try:
+            return request_streams(segments(drain=False))
+        except Exception:
+            log.debug("the request streams of job %s are unavailable", job_id, exc_info=True)
+            return []
+
+    def device_row(self, job_id: Optional[str] = None, *, threads: bool = False) -> str:
+        """The on-device model's status row for job ``job_id`` (instance 1's job when None; ``on_device_row``)
+        while it runs and asks nothing. The on-device engine is the app's, one for every instance: while jobs of
+        several instances run, only a job whose model is ``local/`` shows it ('' for the others)."""
+        with self._lock:
+            job = self._active if job_id is None else self._find_live(job_id)
+            if job is None or job.question or job.state not in ACTIVE_STATES:
+                return ""
+            shared = any(other is not job for other in self._running_jobs_locked())
+        if shared and not str(self._job_model(job) or "").startswith("local/"):
+            return ""
+        return on_device_row(threads=threads)
+
+    def watchdog_state(self, job_id: Optional[str] = None) -> Optional[dict]:
+        """``unified_api_client.get_api_watchdog_state()`` of job ``job_id``'s own instance (its in-flight
+        requests; instance 1's job when None); None while that instance has not loaded the client."""
+        with self._lock:
+            job = self._active if job_id is None else self._find_live(job_id)
+        if job is None:
+            return None
+        with self._in_instance(job):
+            module = _loaded("unified_api_client")
+            getter = getattr(module, "get_api_watchdog_state", None) if module is not None else None
+            try:
+                state = getter() if callable(getter) else None
+            except Exception:
+                log.debug("the watchdog state of job %s is unavailable", job.id, exc_info=True)
+                state = None
+        return dict(state) if isinstance(state, Mapping) else None
+
     def _find_live(self, job_id: str) -> Optional[_Job]:
         if self._active is not None and self._active.id == job_id:
             return self._active
-        for job in self._queue:
+        for job in self._iactive.values():
+            if job.id == job_id:
+                return job
+        for job in self._queued_jobs_locked():
             if job.id == job_id:
                 return job
         for job in self._recent:
@@ -1740,6 +2462,7 @@ class JobService:
 
     @property
     def busy(self) -> bool:
+        """Instance 1 runs a job (``any_busy``: any instance)."""
         with self._lock:
             return self._active is not None
 
@@ -1750,25 +2473,35 @@ class JobService:
 
     # ---- submit / queue -------------------------------------------------------------------------------
 
-    def submit(self, spec: JobSpec, *, front: bool = False) -> str:
+    def submit(self, spec: JobSpec, *, front: bool = False, instance: Optional[int] = None) -> str:
         """Queue ``spec`` (starts at once when idle); returns the job id: the id of the active job that already
         does this work when there is one (``submit_job``, hotfix 1 issue 5), so the caller binds to it."""
-        return self.submit_job(spec, front=front).job_id
+        if instance is None:  # a plain job: the call of before (a wrapped ``submit_job`` sees no new argument)
+            return self.submit_job(spec, front=front).job_id
+        return self.submit_job(spec, front=front, instance=instance).job_id
 
-    def submit_job(self, spec: JobSpec, *, front: bool = False) -> SubmitResult:
+    def submit_job(self, spec: JobSpec, *, front: bool = False, instance: Optional[int] = None) -> SubmitResult:
         """``submit`` that says whether it queued a job (``SubmitResult``; ``reused``: nothing new was queued).
 
         An ACTIVE job (queued, starting, running, waiting at the glossary gate, refining, stopping) that does
         the same request (``spec_key``) or, in the same family, a target that covers this one's
         (``job_target``) is reused: two surfaces, a double tap, two chats with the same file, a Resume of a
-        book that is running never queue the same work twice. The check and the insert run under the service
-        lock, so concurrent submits from any thread give one job. Jobs still run one at a time."""
+        book that is running never queue the same work twice - whichever instance runs it. The check and the
+        insert run under the service lock, so concurrent submits from any thread give one job.
+
+        ``instance``: the job of a multi-instance run for instance N (1 included) - it goes into that
+        instance's queue and runs on that instance's Translation keys; recorded as ``params["instance"]``, so
+        a Resume runs on the same instance. None (the default): the spec's own ``params["instance"]`` (a
+        Resume), else instance 1 exactly as before. Each instance runs one job at a time."""
         if not isinstance(spec, JobSpec):
             raise TypeError("submit() takes a JobSpec")
         if not self.has_kind(spec.kind):
             raise JobError(f"Unknown job kind: {spec.kind}")
+        if instance is not None:
+            spec = replace(spec, params={**dict(spec.params), INSTANCE_PARAM: coerce_instance(instance)})
         target, key = job_target(spec), spec_key(spec)  # paths are resolved outside the lock
-        job = _Job(id=uuid.uuid4().hex[:12], spec=spec, created=self.clock(), target=target, spec_key=key)
+        job = _Job(id=uuid.uuid4().hex[:12], spec=spec, created=self.clock(), target=target, spec_key=key,
+                   instance=job_instance(spec))
         job.log_path = self.job_log_path(job.id)
         with self._cond:
             if self._closed:
@@ -1777,30 +2510,169 @@ class JobService:
             if existing is not None:
                 snap = existing.snapshot()
             else:
+                queue = self._queue_of_locked(job)
                 if front:
-                    self._queue.insert(0, job)
+                    queue.insert(0, job)
                 else:
-                    self._queue.append(job)
+                    queue.append(job)
                 self._write_active_locked()
                 snap = job.snapshot()
-                self._ensure_worker_locked()
+                self._ensure_worker_for_locked(job.instance)
                 self._cond.notify_all()
         if existing is not None:
             log.info("job %s reused for %s %s (it is %s)", existing.id, spec.kind, spec.title, snap.state.value)
             return SubmitResult(existing.id, True, snap)
+        self._drop_superseded(target, job.id)
         log.info("job %s queued: %s %s", job.id, spec.kind, spec.title)
         self._post(self._deliver_transition, snap, None)
         job.announced.set()  # the worker starts it only now: listeners see QUEUED before STARTING
         return SubmitResult(job.id, False, snap)
 
+    def _ended_target(self, snap: JobSnapshot) -> Optional[JobTarget]:
+        """``job_target`` of an ended job's spec, resolved once per job."""
+        if snap.id not in self._ended_targets:
+            self._ended_targets[snap.id] = job_target(snap.spec)
+        return self._ended_targets[snap.id]
+
+    def _books_of_ended(self, snap: JobSnapshot) -> tuple:
+        """``job_books`` of an ended job, resolved once per job."""
+        if snap.id not in self._ended_books:
+            self._ended_books[snap.id] = job_books(snap.spec, snap.output_dirs, snap.output_dir)
+        return self._ended_books[snap.id]
+
+    def _drop_superseded(self, target: Optional[JobTarget] = None, new_id: str = "") -> None:
+        """Owner 2026-10-30 ("the chat and the jobs menu in sync") and 2026-11-01 ("I somehow have 3 separate finished
+        jobs"): a book has one job on the Jobs page, wherever it was started (the chat, the Library, the Reader, the
+        Jobs page). While a job for a book is queued or running none of the book's ended entries is under Finished
+        (``job_books``; ``_carry_on_locked`` keeps them readable by id). A new job (``target``, ``new_id``) also
+        carries on the Interrupted entries its target covers. Blocking only on resolving the paths."""
+        with self._lock:
+            interrupted = list(self._interrupted)
+            history = list(self._history)
+            live = [(job.id, job.spec, dict(job.output_dirs), job.output_dir) for job in self._live_jobs_locked()]
+            # carried-on entries held by a job that does not do their work (a QA scan, a compile of the book)
+            uncovered = [s for s in self._carried_on if not (self._carried_by.get(s.id) or {}).get("covers", True)]
+        resumed = {snap.id for snap in interrupted
+                   if snap.id != new_id and target is not None and target.covers(self._ended_target(snap))}
+        carried: dict = {}
+        relinked: dict = {}
+        for job_id, spec, dirs, folder in live:
+            books = job_books(spec, dirs, folder)
+            target_now = job_target(spec)
+            for snap in history:
+                if snap.id != job_id and snap.id not in carried and same_books(self._books_of_ended(snap), books):
+                    carried[snap.id] = (job_id, target_now is not None and target_now.covers(self._ended_target(snap)))
+            for snap in uncovered:  # a live job that does the work takes such an entry over (carried_into follows it)
+                if (snap.id != job_id and snap.id not in relinked and target_now is not None
+                        and same_books(self._books_of_ended(snap), books)
+                        and target_now.covers(self._ended_target(snap))):
+                    relinked[snap.id] = job_id
+        if not resumed and not carried and not relinked:
+            return
+        with self._lock:
+            if resumed:
+                self._interrupted = [s for s in self._interrupted if s.id not in resumed]
+                self._write_interrupted_locked()
+            for job_id, into in relinked.items():
+                who = self._carried_by.get(job_id)
+                if who is not None and not who.get("covers") and job_id not in carried:
+                    self._carried_by[job_id] = {"job": into, "covers": True}
+            if carried:
+                self._carry_on_locked(carried)
+            elif relinked:
+                self._write_history_locked()
+        log.info("%d earlier job(s) of the running books left the Jobs page", len(resumed) + len(carried))
+        self._changed()
+
+    def _carry_on_locked(self, carried: Mapping[str, str]) -> None:
+        """``carried``: ended entry id -> (the job that replaces it, whether that job does the entry's work). The
+        entries leave Finished, persisted (``_bring_back_locked`` says when one returns)."""
+        moved = [s for s in self._history if s.id in carried]
+        self._history = [s for s in self._history if s.id not in carried]
+        self._carried_on[:0] = [replace(s, resolution=s.resolution or RESOLUTION_CARRIED_ON) for s in moved]
+        del self._carried_on[self.history_limit:]
+        for job_id, (into, covers) in carried.items():
+            self._carried_by[job_id] = {"job": into, "covers": bool(covers)}
+        kept = {s.id for s in self._carried_on}
+        self._carried_by = {job_id: who for job_id, who in self._carried_by.items() if job_id in kept}
+        self._write_history_locked()
+
+    def _bring_back_locked(self, job_id: Optional[str] = None, *, never_ran: bool = False) -> None:
+        """Job ``job_id`` ended (None: every job, at launch nothing is running any more). What it replaced stays out
+        of Finished when it carried that work on. Two kinds of entry return: all of them when it never ran (cancelled
+        while queued: the book's real result is still its result), and the unfinished entries of work it did not take
+        over (a QA scan or a compile of a half-done book): their Resume row. ``_drop_superseded`` then takes out
+        whatever another live job of the book replaces."""
+        back = []
+        for snap in self._carried_on:
+            who = self._carried_by.get(snap.id)
+            if not who or (job_id is not None and who.get("job") != job_id):
+                continue
+            unfinished = snap.state is not JobState.DONE and snap.resolution == RESOLUTION_CARRIED_ON
+            if never_ran or (unfinished and not who.get("covers")):
+                back.append(snap)
+        if not back:
+            return
+        ids = {snap.id for snap in back}
+        self._carried_on = [s for s in self._carried_on if s.id not in ids]
+        for snap in back:
+            self._carried_by.pop(snap.id, None)
+            snap = replace(snap, resolution=None if snap.resolution == RESOLUTION_CARRIED_ON else snap.resolution)
+            at = next((i for i, s in enumerate(self._history) if (s.finished or 0) <= (snap.finished or 0)),
+                      len(self._history))
+            self._history.insert(at, snap)
+        del self._history[self.history_limit:]
+        self._write_history_locked()
+
+    def _carrier_live_locked(self, job_id: str) -> bool:
+        """The job that replaced ended entry ``job_id`` has not ended."""
+        who = self._carried_by.get(job_id)
+        into = who.get("job") if who else None
+        return any(job.id == into for job in self._live_jobs_locked())
+
+    def carried_into(self, job_id: str) -> Optional[str]:
+        """The newest job, not ended yet, that carries job ``job_id``'s work on: the links a newer run of its book
+        left (``_carried_by`` of a job that does that work, never a QA scan or a compile of the book) or a Resume
+        (``_resumed_into``), followed old -> new -> newer. None when no such job is queued or running."""
+        with self._lock:
+            current, newest, seen = job_id, None, {job_id}
+            while True:
+                who = self._carried_by.get(current)
+                into = who.get("job") if who and who.get("covers") else None
+                into = into or self._resumed_into.get(current)
+                if not into or into in seen:
+                    return newest
+                seen.add(into)
+                current = into
+                job = self._find_live(into)
+                if job is not None and job.state not in TERMINAL_STATES:
+                    newest = into
+
+    def latest_job_for(self, path: Any, family: str = FAMILY_TRANSLATION) -> Optional[JobSnapshot]:
+        """The job that stands for ``path``'s work now: the active one, else the newest ended or Interrupted
+        job whose target names it (of ``family``); None when no job worked on it. The chat's Result card of a
+        book shows it, so the chat and the Jobs page say the same thing."""
+        active = self.active_job_for(path, family)
+        if active is not None or not path:
+            return active
+        wanted = target_key(path)
+        with self._lock:
+            # the entries out of Finished too: a QA scan of the book does not make its last translation not have run
+            ended = list(self._interrupted) + list(self._history) + list(self._carried_on)
+        best = None
+        for snap in ended:
+            found = self._ended_target(snap)
+            if found is None or found.family != family or not found.names(wanted):
+                continue
+            if best is None or (snap.created or 0) > (best.created or 0):
+                best = snap
+        return best
+
     def _live_jobs_locked(self) -> list:
-        """The jobs that have not ended: the running one (also while it starts, waits at a gate or stops),
-        then the queue in order."""
-        jobs = []
-        active = self._active
-        if active is not None and active.state not in TERMINAL_STATES:
-            jobs.append(active)
-        jobs.extend(job for job in self._queue if job.state not in TERMINAL_STATES)
+        """The jobs that have not ended: the running ones (also while they start, wait at a gate or stop; every
+        instance's), then the queues in order."""
+        jobs = [job for job in self._running_jobs_locked() if job.state not in TERMINAL_STATES]
+        jobs.extend(job for job in self._queued_jobs_locked() if job.state not in TERMINAL_STATES)
         return jobs
 
     def _covering_job_locked(self, target: Optional[JobTarget], key: str) -> Optional[_Job]:
@@ -1838,38 +2710,41 @@ class JobService:
 
     def cancel_queued(self, job_id: str) -> bool:
         with self._cond:
-            job = next((j for j in self._queue if j.id == job_id), None)
+            job = next((j for j in self._queued_jobs_locked() if j.id == job_id), None)
             if job is None:
                 return False
-            self._queue.remove(job)
+            self._queue_of_locked(job).remove(job)
             job.state = JobState.CANCELLED
             job.finished = self.clock()
             snap = job.snapshot()
+            self._bring_back_locked(job.id, never_ran=True)
             self._append_history_locked(snap)
             self._write_active_locked()
         self._post(self._deliver_transition, snap, JobState.QUEUED)
+        self._drop_superseded()
         return True
 
     def cancel_all_queued(self) -> int:
         with self._lock:
-            ids = [job.id for job in self._queue]
+            ids = [job.id for job in self._queued_jobs_locked()]
         return sum(1 for job_id in ids if self.cancel_queued(job_id))
 
     def move_queued(self, job_id: str, index: int) -> bool:
-        """Reorder the queue (Jobs page drag handles)."""
+        """Reorder the queue (Jobs page drag handles); a job moves within its own instance's queue."""
         with self._lock:
-            job = next((j for j in self._queue if j.id == job_id), None)
+            job = next((j for j in self._queued_jobs_locked() if j.id == job_id), None)
             if job is None:
                 return False
-            self._queue.remove(job)
-            index = max(0, min(int(index), len(self._queue)))
-            self._queue.insert(index, job)
+            queue = self._queue_of_locked(job)
+            queue.remove(job)
+            index = max(0, min(int(index), len(queue)))
+            queue.insert(index, job)
             self._write_active_locked()
         self._changed()
         return True
 
     def pause_queue(self) -> None:
-        """Stop starting the next queued job (the running one continues)."""
+        """Stop starting the next queued job of every instance (the running ones continue)."""
         with self._cond:
             self._paused = True
         self._changed()
@@ -1879,12 +2754,17 @@ class JobService:
             self._paused = False
             if self._queue:
                 self._ensure_worker_locked()
+            for number, queue in self._iqueues.items():
+                if queue:
+                    self._ensure_worker_for_locked(number)
             self._cond.notify_all()
         self._changed()
 
     def clear_finished(self) -> None:
         with self._lock:
             self._history = []
+            self._carried_on = []
+            self._carried_by = {}
             self._write_history_locked()
         self._changed()
 
@@ -1916,12 +2796,18 @@ class JobService:
                 live = self._find_live(job_id)
                 if live is not None and live.state not in TERMINAL_STATES:
                     return SubmitResult(live.id, True, live.snapshot())  # it is still active itself
+                if job_id in self._resumed_interrupted:
+                    return None  # an Interrupted entry resumed already: refused, as before
                 snap = next((s for s in self._interrupted if s.id == job_id), None)
                 from_interrupted = snap is not None
                 if snap is None:
                     snap = next((s for s in self._history if s.id == job_id), None)
                     if snap is not None and snap.resolution == "resumed":
                         return None  # an Interrupted entry resumed already: refused, as before
+                if snap is None and self._carrier_live_locked(job_id):
+                    # out of Finished for a job still at work: submitting reuses it when it does this work, and
+                    # queues the Resume behind it when it does not (a QA scan of the half-done book)
+                    snap = next((s for s in self._carried_on if s.id == job_id), None)
                 into = self._resumed_into.get(job_id)
                 current = self._find_live(into) if into else None
                 if current is not None and current.state not in TERMINAL_STATES:
@@ -1936,10 +2822,27 @@ class JobService:
                     log.exception("resume params hook failed")
                     params = None
             result = self.submit_job(snap.spec if params is None else replace(snap.spec, params=dict(params)))
+            left_finished = False
             with self._lock:
                 self._resumed_into[job_id] = result.job_id
+                if from_interrupted:
+                    self._resumed_interrupted.add(job_id)
+                if not from_interrupted and result.job_id != job_id:
+                    # owner 2026-10-29: a resumed Stopped / Failed job carries on under Running; its old entry
+                    # leaves Finished (it was the same job shown twice). Its new run lands there when it ends.
+                    if any(s.id == job_id for s in self._history):
+                        self._carry_on_locked({job_id: (result.job_id, True)})
+                        left_finished = True
+                    elif job_id in self._carried_by:
+                        self._carried_by[job_id] = {"job": result.job_id, "covers": True}
+                        self._write_history_locked()
             if from_interrupted:
                 self._resolve_interrupted(job_id, "resumed")
+            if left_finished:
+                self._changed()
+            if result.job_id != job_id:
+                # its "Stopped: … Tap to resume" notification goes (JobsFeature), whichever Resume button it was
+                self._post(self._deliver_event, job_id, RESUMED_EVENT, {"job": result.job_id})
             return result
 
     def discard(self, job_id: str) -> bool:
@@ -1951,7 +2854,11 @@ class JobService:
             if snap is None:
                 return False
             self._interrupted.remove(snap)
-            self._append_history_locked(replace(snap, resolution=resolution))
+            if resolution != "resumed":
+                # a resumed one carries on as its new job (owner 2026-10-30: the same job was listed twice,
+                # Interrupted under Finished next to the run that resumed it)
+                self._bring_back_locked(job_id, never_ran=snap.started is None)
+                self._append_history_locked(replace(snap, resolution=resolution))
             self._write_interrupted_locked()
         self._changed()
         return True
@@ -2005,11 +2912,17 @@ class JobService:
         (``JobBackend.request_stop``: env flags, backend imports, watchdog reset) runs on the
         ``gl-job-stop`` thread when called on the UI loop (UI_SPEC §2.4: the button never
         touches ``os.environ``), inline from any other thread.
+
+        ``job_id`` None: instance 1's running job (``request_stop_all`` stops every instance's); a job id: that
+        job, whichever instance runs it - the protocol then runs as its instance, on its own modules.
         """
         with self._lock:
-            active = self._active
-            if job_id is not None and (active is None or active.id != job_id):
-                if any(j.id == job_id for j in self._queue):
+            if job_id is None:
+                active = self._active
+            else:
+                active = next((j for j in self._running_jobs_locked() if j.id == job_id), None)
+            if job_id is not None and active is None:
+                if any(j.id == job_id for j in self._queued_jobs_locked()):
                     queued_id: Optional[str] = job_id
                 else:
                     queued_id = None
@@ -2049,13 +2962,45 @@ class JobService:
         if self._on_ui_loop():
             self._issue_stop_soon(job, mode)
         else:
-            with self._stop_lock:
+            with self._stop_lock_for(job):
                 self._issue_stop(job, mode)
         if snap.state is not previous:
             self._post(self._deliver_transition, snap, previous)
         else:
             self._changed()
         return mode
+
+    def request_stop_all(self, *, force: bool = False, escalate: bool = True, reason: str = "") -> dict:
+        """Stop every instance's running job (the notification's Stop, a system time limit): ``{job id: the stop
+        mode used}``. Queued jobs stay queued (``cancel_all_queued``)."""
+        with self._lock:
+            ids = [job.id for job in self._running_jobs_locked() if job.state not in TERMINAL_STATES]
+        return {job_id: self.request_stop(job_id, force=force, escalate=escalate, reason=reason) for job_id in ids}
+
+    def _in_instance(self, job: Any) -> Any:
+        """A context that runs as ``job``'s instance (its runtime's modules, environment and streams); instance 1,
+        or an instance whose runtime was never made: nothing changes."""
+        number = getattr(job, "instance", 1) or 1
+        if number < 2:
+            return contextlib.nullcontext()
+        runtime = _installed_runtime()
+        if runtime is None or runtime.get(number) is None:
+            return contextlib.nullcontext()
+        return runtime.activated(number)
+
+    def _others_running(self, job: Any) -> bool:
+        """A job of another instance runs besides ``job``."""
+        with self._lock:
+            return any(other is not job for other in self._running_jobs_locked())
+
+    def _stop_lock_for(self, job: Any) -> Any:
+        """The lock ``job``'s instance holds around a stop protocol and its jobs' run resets (``_stop_lock``)."""
+        number = getattr(job, "instance", 1) or 1
+        with self._lock:
+            lock = self._stop_locks.get(number)
+            if lock is None:
+                lock = self._stop_locks[number] = threading.RLock()
+            return lock
 
     def _on_ui_loop(self) -> bool:
         dispatcher = self.dispatcher
@@ -2084,10 +3029,10 @@ class JobService:
                     return
                 job, mode = self._stop_tasks.pop(0)
             try:
-                with self._stop_lock:
+                with self._stop_lock_for(job):
                     with self._lock:
                         # a protocol for a job that already ended must not reach the next one
-                        current = job is self._active and job.state not in TERMINAL_STATES
+                        current = self._is_running_locked(job) and job.state not in TERMINAL_STATES
                         repeat = job.issued_stop == mode
                     if current and not repeat:
                         self._issue_stop(job, mode)
@@ -2127,26 +3072,50 @@ class JobService:
                 except Exception:
                     pass
 
+        if job.instance >= 2 and not job.isolated:
+            # just picked, its instance runtime not set up yet: nothing of it runs, and the stop protocol would run
+            # on instance 1's modules and environment (stopping instance 1's job); the latch alone ends it
+            set_stop_requested()
+            return
         _graceful, wait = self._graceful_setting(job)
         try:
             stop_kind = getattr(self._kind(job.spec.kind), "stop_kind", "translation") or "translation"
         except Exception:
             stop_kind = "translation"
+        extra: dict = {}
+        shared = job.instance >= 2 or self._others_running(job)
+        if shared:
+            # the on-device engine is the app's, not this job's: its generation belongs to whichever job uses it
+            if not str(self._job_model(job) or "").startswith("local/"):
+                extra["stop_engine"] = False
+        # a graceful stop silences the HTTP loggers, which are the process's: not while another instance's job
+        # writes its own log with them
+        http_levels = _http_logger_levels() if shared else None
         try:
-            self.backend.request_stop(
-                graceful=graceful,
-                wait_for_chunks=bool(wait),
-                force=mode == STOP_FORCE,
-                set_stop_requested=set_stop_requested,
-                log=lambda text="", *a, **k: self._job_log(job, text, {}),
-                kind=stop_kind,
-                job_kind=job.spec.kind,
-                owner=job.owner,
-            )
+            with self._in_instance(job):  # an instance's job stops through its own stop_control / client
+                self.backend.request_stop(
+                    graceful=graceful,
+                    wait_for_chunks=bool(wait),
+                    force=mode == STOP_FORCE,
+                    set_stop_requested=set_stop_requested,
+                    log=lambda text="", *a, **k: self._job_log(job, text, {}),
+                    kind=stop_kind,
+                    job_kind=job.spec.kind,
+                    owner=job.owner,
+                    **extra,
+                )
         except Exception as exc:
             log.warning("stop_control.request_stop failed (%s); latching the stop flag only", exc)
+        finally:
+            if http_levels is not None and self._others_running(job):
+                _restore_http_logger_levels(http_levels)
         if not latched:  # the latch must always end up set
             set_stop_requested()
+        if job.instance < 2 and self._others_running(job):
+            with self._lock:
+                ended = job.state in TERMINAL_STATES or not self._is_running_locked(job)
+            if ended:  # the job saw the latch and ended before the protocol raised its module flags
+                _release_base_stop_flags()
 
     # ---- questions ----------------------------------------------------------------------------------------------
 
@@ -2211,12 +3180,13 @@ class JobService:
     def _refine_at_gate(self, job: _Job, glossary_path: str, selected_types: Optional[Sequence[str]]) -> dict:
         question = self._suspend_question(job)  # the card and the alerts go away at once
         try:
-            return self._run_gate_refinement(job, glossary_path, selected_types)
+            with self._in_instance(job):  # the paused job's own instance: its modules, environment and keys
+                return self._run_gate_refinement(job, glossary_path, selected_types)
         finally:
             self._resume_question(job, question)
 
     def _run_gate_refinement(self, job: _Job, glossary_path: str, selected_types: Optional[Sequence[str]]) -> dict:
-        import glossary_progress_core as gpc
+        gpc = importlib.import_module("glossary_progress_core")  # the job's instance's own (``_in_instance``)
 
         from glossarion_mobile.services.library import bind_call
 
@@ -2371,6 +3341,196 @@ class JobService:
                         self._active = None
                     self._cond.notify_all()
 
+    def _ensure_worker_for_locked(self, number: int) -> None:
+        """The worker of instance ``number``: instance 1's ``gl-job``, else that instance's ``gl-job-iN``."""
+        if number < 2:
+            self._ensure_worker_locked()
+            return
+        thread = self._ithreads.get(number)
+        if thread is not None and thread.is_alive():
+            return
+        thread = threading.Thread(target=self._instance_worker, args=(number,), name=f"gl-job-i{number}", daemon=True)
+        thread._gl_instance = number  # every thread it starts belongs to the instance too (instance_runtime)
+        self._ithreads[number] = thread
+        thread.start()
+
+    def _instance_worker(self, number: int) -> None:
+        """``_worker`` for instance ``number`` >= 2: its own queue, one job at a time, beside every other instance."""
+        while True:
+            with self._cond:
+                while not self._closed and (self._paused or not self._iqueues.get(number)):
+                    self._cond.wait()
+                if self._closed:
+                    return
+                job = self._iqueues[number].pop(0)
+                self._iactive[number] = job
+            job.announced.wait(5.0)  # submit() posts QUEUED right after queueing; keep the order
+            try:
+                self._execute(job)
+            except BaseException:  # noqa: BLE001 - the worker must survive anything
+                log.exception("job worker of instance %d crashed on %s", number, job.id)
+            finally:
+                with self._cond:
+                    if self._iactive.get(number) is job:
+                        del self._iactive[number]
+                    self._cond.notify_all()
+
+    def _prepare_instance(self, job: _Job) -> Any:
+        """Instance N's runtime for ``job`` (N >= 2), set up on its worker: installed on first use, its process
+        state reset to instance 1's outside any job (``_pristine_process_state``) and its essential modules copied.
+        ``JobError`` when it cannot be isolated: the job fails, it never runs on shared modules."""
+        number = job.instance
+        try:
+            from glossarion_mobile.services import instance_runtime
+
+            runtime = instance_runtime.ensure(number)
+            env, argv, stdout, stderr = self._pristine_process_state()
+            runtime.prepare(env=_without_key_env(env), argv=argv, stdout=stdout, stderr=stderr)
+            runtime.warm(instance_runtime.ESSENTIAL_MODULES)
+        except Exception as exc:
+            log.exception("instance %d could not be set up for job %s", number, job.id)
+            raise JobError(f"Instance {number} could not be isolated, so this job did not start: {exc}") from exc
+        return runtime
+
+    def _pristine_process_state(self) -> tuple:
+        """(environment, argv, stdout, stderr) of instance 1 outside any job: what instance 1's running job saw
+        before its scope changed them (``_capture_pristine``), else the process state now - read while instance
+        1's job lock is free, so no owner built outside a job (the settings env preview) is caught halfway."""
+        from glossarion_mobile.services import instance_runtime
+
+        with self._pristine_lock:
+            saved = self._pristine
+        if saved is not None:
+            return saved
+        with instance_runtime.activated(None):
+            lock = self.backend.job_lock
+        acquired = False
+        try:
+            acquired = bool(lock.acquire(timeout=2.0)) if hasattr(lock, "acquire") else False
+        except Exception:
+            acquired = False
+        try:
+            with self._pristine_lock:
+                saved = self._pristine  # instance 1's job may have started meanwhile
+                if saved is None:
+                    saved = (dict(instance_runtime.base_environ()), list(instance_runtime.base_argv()),
+                             instance_runtime.base_stream("stdout"), instance_runtime.base_stream("stderr"))
+        finally:
+            if acquired:
+                lock.release()
+        return saved
+
+    def _capture_pristine(self, job: _Job) -> None:
+        """Instance 1's job is about to enter its scope: what an instance N job starts from meanwhile."""
+        if job.instance >= 2:
+            return
+        with self._pristine_lock:
+            self._pristine = (dict(os.environ), list(sys.argv), sys.stdout, sys.stderr)
+
+    def _release_pristine(self, job: _Job) -> None:
+        if job.instance >= 2:
+            return
+        with self._pristine_lock:
+            self._pristine = None
+
+    @contextlib.contextmanager
+    def _instance_keys(self, job: _Job, config: Mapping[str, Any]) -> Iterator[None]:
+        """A job of a multi-instance run (``params["instance"]``, instance 1 too): while it runs, the API client
+        uses only its instance's keys, in every key pool - every key list it is given or reads (the glossary
+        extractor loads the pools from config.json itself), the main-key retry and the fallback paths - and a pool
+        without an enabled key of the instance is off for it, so its tasks use the instance's own Translation keys.
+        The desktop instances' own guard (``instance_worker.restrict_keys``: ``GLOSSARION_KEY_INSTANCE`` in the
+        job's environment, the client's pools detached and rebuilt from ``config``, the job's
+        ``config_for_instance`` snapshot) on the job's instance's client, entered before the owner is built; its
+        request guard knows whose key is whose (``job.key_owners``) and refuses another instance's key outright.
+
+        A job of no multi-instance run (a chat translation, the Book page, Chapters) is left as it always was,
+        except while a job of an instance >= 2 runs (owner rule: instance 2's keys are never instance 1's): then it
+        uses instance 1's keys only, from its start, or from the moment such a job starts (``_scope_plain_job``)."""
+        if job.spec.params.get(INSTANCE_PARAM) is None:
+            with self._base_scope_lock:
+                undo = None
+                if self._instance_jobs_alive():
+                    try:
+                        undo = self._plain_scope(config)
+                    except Exception as exc:
+                        raise JobError(f"Instance 1's API keys could not be kept to it while another instance runs: "
+                                       f"{exc}") from exc
+                self._base_plain = [job, undo, config]
+            try:
+                yield
+            finally:
+                with self._base_scope_lock:  # inside the job's own process-state scope: undone before it restores
+                    entry, self._base_plain = self._base_plain, None
+                    if entry is not None and entry[1] is not None:
+                        entry[1]()
+            return
+        if job.instance >= 2:
+            self._scope_plain_job()
+        try:
+            restore = importlib.import_module("instance_worker").restrict_keys(
+                job.instance, config, key_owners=job.key_owners)
+        except Exception as exc:
+            raise JobError(f"Instance {job.instance}'s API keys could not be kept to it: {exc}") from exc
+        try:
+            yield
+        finally:
+            restore()
+
+    def _instance_jobs_alive(self) -> bool:
+        """A job of an instance >= 2 is picked or running."""
+        with self._lock:
+            return any(number >= 2 for number in self._iactive)
+
+    def _plain_scope(self, config: Mapping[str, Any]) -> Callable[[], None]:
+        """Instance 1's keys only for instance 1's side (``restrict_keys(1, config_for_instance(config, 1))``, the
+        request guard told every instance's keys); returns the undo. Runs on instance 1's modules and env."""
+        instance_plan = importlib.import_module("instance_plan")
+        try:
+            scoped = instance_plan.config_for_instance(config, 1)
+        except ValueError:
+            scoped = dict(config)  # no Translation key of its own: the client's scope still narrows every list
+        return importlib.import_module("instance_worker").restrict_keys(
+            1, scoped, key_owners=instance_plan.key_owners(config))
+
+    def _scope_plain_job(self) -> None:
+        """A job of an instance >= 2 starts while a plain job of instance 1 runs unscoped: from now on that job
+        uses instance 1's keys only (its own scope undoes it, ``_instance_keys``)."""
+        with self._base_scope_lock:
+            entry = self._base_plain
+            if entry is None or entry[1] is not None:
+                return
+            try:
+                from glossarion_mobile.services import instance_runtime
+
+                with instance_runtime.activated(None):  # instance 1's modules and environment
+                    entry[1] = self._plain_scope(entry[2])
+            except Exception:
+                log.exception("instance 1's running job could not be kept to instance 1's keys")
+
+    def _kind_of(self, job: _Job) -> Any:
+        """``job``'s ``KindInfo``: an instance's job runs the adapter of the instance's own copy of the job kinds."""
+        if job.instance < 2 or self._kinds is not None:
+            return self._kind(job.spec.kind)
+        from glossarion_mobile.services import instance_runtime
+
+        runtime = instance_runtime.get(job.instance)
+        if runtime is None:
+            raise JobError(f"Instance {job.instance} is not set up")
+        return runtime.module("glossarion_mobile.job_kinds").get_kind(job.spec.kind)
+
+    def _note_job_running(self, running: bool) -> None:
+        """``set_job_running`` for the Settings banner: True when a job takes its snapshot, False once the last
+        running job of every instance ended (one job: True then False, as before)."""
+        with self._lock:
+            self._jobs_running = max(0, self._jobs_running + (1 if running else -1))
+            last = self._jobs_running == 0
+        if running or last:
+            try:
+                self.config_store.set_job_running(bool(running))
+            except Exception:
+                log.debug("set_job_running(%s) failed", running, exc_info=True)
+
     def _transition(self, job: _Job, state: JobState, *, only_from: Optional[Iterable[JobState]] = None) -> None:
         with self._lock:
             previous = job.state
@@ -2391,20 +3551,35 @@ class JobService:
             except Exception:
                 log.exception("config flush at job start failed")
             config = store.snapshot()
-            try:
-                store.set_job_running(True)
-            except Exception:
-                log.debug("set_job_running failed", exc_info=True)
+            self._note_job_running(True)
         elif self._config_loader is not None:
             config = dict(self._config_loader() or {})
         config = copy.deepcopy(config if isinstance(config, dict) else {})
         overrides = job.spec.params.get("config_overrides")
         if isinstance(overrides, Mapping):
             config.update(copy.deepcopy(dict(overrides)))
-        # the mobile Streaming default (absent toggles ON) and the thoughts lock; config.json is untouched
-        from glossarion_mobile.state.setting_writes import with_mobile_streaming_defaults
+        if job.spec.params.get(INSTANCE_PARAM) is not None:
+            # a job of a multi-instance run uses only its instance's keys, in every pool (a pool without one is off
+            # for it); an instance >= 2 runs on its own Translation key in place of the main API key (instance 1's)
+            import instance_plan
 
-        return with_mobile_streaming_defaults(config)
+            # whose key is whose (fingerprints of the whole config): the request guard of the job's client
+            job.key_owners = instance_plan.key_owners(config)
+            try:
+                config = instance_plan.config_for_instance(config, job.instance)
+            except ValueError as exc:
+                if store is not None:
+                    self._note_job_running(False)  # the job never took its snapshot
+                raise JobError(f"{exc}: assign a Translation key to instance {job.instance} in the Multi-Key Manager"
+                               ) from exc
+        # the mobile Streaming default (absent toggles ON) and the thoughts lock, then the Relations Tracker
+        # toggles the user never set for the run's own model (off for on-device); config.json is untouched
+        from glossarion_mobile.state.setting_writes import (
+            with_mobile_relations_defaults,
+            with_mobile_streaming_defaults,
+        )
+
+        return with_mobile_relations_defaults(with_mobile_streaming_defaults(config))
 
     @contextlib.contextmanager
     def _watching(self, job: _Job, host: _JobHost) -> Iterator[None]:
@@ -2436,6 +3611,72 @@ class JobService:
                 except Exception:
                     log.exception("ProgressWatcher.stop failed")
 
+    def _track_position(self, job: _Job) -> None:
+        """Hotfix 8 (owner 2026-10-30: the "Ch 8/9" tracker "is not tracking the actual remaining chapters"):
+        the newest in-flight request as "[spine] Ch. N (chunk/total)" for the job line and notification."""
+        stream = job.stream
+        try:
+            segments = list(stream.segments(drain=False)) if stream is not None else []
+        except Exception:
+            return
+        position = request_position(segments, lambda name: self._spine_position(job, name),
+                                    lambda: len(job.spine_files or ()),
+                                    lambda number: self._chapter_spine_position(job, number))
+        if position == job.position:
+            return
+        with self._lock:
+            job.position = position
+        self._changed()
+
+    @staticmethod
+    def _spine_position(job: _Job, name: str) -> int:
+        """``name``'s 1-based place in the book's spine (the workspace OPF, like the Progress manager's
+        "[005]", else the job's own EPUB: the glossary stage runs before the workspace exists); 0 when
+        unknown. The spine (``job.spine_files``, its length the "/182") is read once."""
+        key = os.path.basename(str(name or "")).lower()
+        if key not in job.spine:
+            if not JobService._read_spine(job):
+                return 0  # no OPF in the workspace yet: looked up again on the next request
+            stem = os.path.splitext(key)[0]
+            job.spine[key] = next((index + 1 for index, base in enumerate(job.spine_files)
+                                   if base == key or os.path.splitext(base)[0] == stem), 0)
+        return job.spine[key]
+
+    @staticmethod
+    def _read_spine(job: _Job) -> list:
+        """``job.spine_files``, read when it has none yet."""
+        if not job.spine_files:
+            try:
+                from TransateKRtoEN import _single_pass_spine_files
+
+                job.spine_files = [os.path.basename(str(f or "")).lower()
+                                   for f in _single_pass_spine_files(job.output_dir, _job_epub(job))]
+            except Exception:
+                log.debug("the book's spine is unavailable", exc_info=True)
+        return job.spine_files or []
+
+    @staticmethod
+    def _chapter_spine_position(job: _Job, number: str) -> int:
+        """The 1-based spine place of the file that the pipeline numbers as chapter ``number`` (a request card
+        that names no file; "1-99", a merged request's first), by the pipeline's own display numbering. 0 when
+        unknown, or when two spine files carry that number: no position beats a wrong one."""
+        if job.chapter_spine is None:
+            files = JobService._read_spine(job)
+            if not files:
+                return 0  # no OPF in the workspace yet: looked up again on the next request
+            try:
+                from TransateKRtoEN import _assign_translation_display_chapter_numbers, is_configured_special_filename
+
+                numbers = _assign_translation_display_chapter_numbers([{"filename": base} for base in files],
+                                                                      is_configured_special_filename)
+            except Exception:
+                log.debug("the book's chapter numbers are unavailable", exc_info=True)
+                return 0
+            job.chapter_spine = {value: index + 1 for index, value in enumerate(numbers)
+                                 if value > 0 and numbers.count(value) == 1}
+        first = re.match(r"\d+(?![\d.])", str(number or ""))
+        return job.chapter_spine.get(int(first.group(0)), 0) if first else 0
+
     @contextlib.contextmanager
     def _draining(self, job: _Job) -> Iterator[None]:
         """Keep the job's request stream classified on a ``gl-job-stream`` thread while it runs.
@@ -2451,6 +3692,7 @@ class JobService:
             return
         stop = threading.Event()
         interval = max(0.01, float(self.stream_drain_interval))
+        ticked = [self.clock()]
 
         def loop() -> None:
             while not stop.wait(interval):
@@ -2458,6 +3700,11 @@ class JobService:
                     drain(final=False)
                 except Exception:
                     log.debug("request stream drain failed", exc_info=True)
+                self._track_position(job)
+                # the job line's elapsed time: nothing else repaints while one long request runs
+                if self.clock() - ticked[0] >= self.elapsed_tick_interval:
+                    ticked[0] = self.clock()
+                    self._changed()
 
         thread = threading.Thread(target=loop, name="gl-job-stream", daemon=True)
         thread.start()
@@ -2472,8 +3719,21 @@ class JobService:
                 log.debug("the final request stream drain failed", exc_info=True)
 
     def _execute(self, job: _Job) -> None:
+        if job.instance >= 2:
+            try:
+                # on gl-job-iN: from here on the job's imports, environment and streams are its instance's own
+                self._prepare_instance(job)
+                job.isolated = True  # a Stop now runs in the instance (before: it only latches, ``_issue_stop``)
+            except JobError as exc:
+                with self._lock:
+                    job.started = self.clock()
+                    job.buffer = LogBuffer(JOB_LOG_MAXLEN, name=f"job:{job.id}")
+                self._transition(job, JobState.STARTING, only_from={JobState.QUEUED})
+                self._job_log(job, f"❌ {exc}", {})
+                self._finish(job, None, str(exc))
+                return
         try:
-            kind = self._kind(job.spec.kind)
+            kind = self._kind_of(job)
         except Exception as exc:
             job.started = self.clock()
             self._finish(job, None, f"Unknown job kind: {job.spec.kind} ({exc})")
@@ -2489,7 +3749,8 @@ class JobService:
                 job.stream = None
         self._transition(job, JobState.STARTING, only_from={JobState.QUEUED})
         self._checkpoint(job, force=True)
-        self._job_log(job, f"▶ {kind_verb(job.spec.kind)} {job.spec.title}", {})
+        where = f" · Instance {job.instance}" if job.spec.params.get(INSTANCE_PARAM) is not None else ""
+        self._job_log(job, f"▶ {kind_verb(job.spec.kind)} {job.spec.title}{where}", {})
         result: Any = None
         error: Optional[str] = None
         exit_ok = True
@@ -2499,12 +3760,14 @@ class JobService:
                 raise _Cancelled()
             config = self._config_snapshot(job)
             config_taken = True
-            lock = self.backend.job_lock
+            lock = self.backend.job_lock  # an instance's job: its own job_runner copy's JOB_LOCK
+            self._capture_pristine(job)
             with self.backend.scoped_process_state(capture_stdout=host.log, lock=lock), \
-                    no_sign_in_scope(job.spec.kind), local_context_scope():
+                    no_sign_in_scope(job.spec.kind), local_context_scope(), _env_scope("GLOSSARY_STREAM_CARDS", "1"), \
+                    self._instance_keys(job, config):
                 # Held from the run reset to the owner latch: a stop protocol still running on
                 # gl-job-stop (the previous job's, or this job's own) never interleaves with them.
-                with self._stop_lock:
+                with self._stop_lock_for(job):
                     # The previous immediate stop's cleanup closes HTTP transports on a helper
                     # thread; do not reset the cancellation state underneath it (desktop preflight).
                     wait_cleanup = getattr(self.backend, "wait_for_stop_cleanup", None)
@@ -2544,18 +3807,16 @@ class JobService:
             error = "".join(traceback.format_exception_only(type(exc), exc)).strip()
             self._job_log(job, "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)), {"kind": "error"})
         finally:
+            self._release_pristine(job)
+            if job.instance < 2 and job.stop_mode is not None and self._others_running(job):
+                _release_base_stop_flags()  # the on-device endpoint must not refuse the other instance's requests
             with self._lock:
                 job.owner = None
             if config_taken and self.config_store is not None:
-                try:
-                    self.config_store.set_job_running(False)
-                except Exception:
-                    log.debug("set_job_running(False) failed", exc_info=True)
+                self._note_job_running(False)
         self._finish(job, result, error)
 
     def _finish(self, job: _Job, result: Any, error: Optional[str]) -> None:
-        from glossarion_mobile.job_kinds import result_fields
-
         ok, outputs, result_error = result_fields(result)
         with self._lock:
             previous = job.state
@@ -2579,14 +3840,118 @@ class JobService:
             job.question = None
             job.warning = False
             snap = job.snapshot()
+            self._bring_back_locked(job.id)
             self._append_history_locked(snap)
             self._recent.insert(0, job)
             del self._recent[JOB_BUFFERS_KEPT:]
             self._active = None if self._active is job else self._active
+            if self._iactive.get(job.instance) is job:
+                del self._iactive[job.instance]
             self._write_active_locked()
         self._job_log(job, f"■ {snap.state_label}: {job.spec.title}" + (f" — {snap.error}" if snap.error else ""), {})
         self._close_log(job)
         self._post(self._deliver_transition, snap, previous)
+        self._drop_superseded()
+        # a job that only names its workspace (Retranslate Selected) changed the book's marks too
+        params = snap.spec.params if isinstance(snap.spec.params, Mapping) else {}
+        folder = _only_output_dir(snap) or params.get("output_dir")
+        if folder:
+            self.refresh_finished_progress(folder=str(folder))
+
+    def refresh_finished_progress(self, job_id: Optional[str] = None, *, folder: Optional[str] = None) -> bool:
+        """Blocking: finished jobs show how their book stands now. A QA scan, a retranslation or a Progress manager
+        edit changes the chapters' marks in the book's progress file, and the counts a job saved when it ended (its
+        page's "N QA failed", its progress line, its Jobs row) do not follow. ``job_id``: that job; ``folder``: the
+        jobs of that workspace; neither (the Jobs page shows): every job whose progress file changed since the last
+        such read. True when a count changed."""
+        reader = getattr(self.backend, "progress_summary", None)
+        if not callable(reader):
+            return False
+        wanted = self._folder_key(folder) if folder else None
+        targets: dict = {}
+        with self._lock:
+            for snap in self._history + self._carried_on:
+                own = _only_output_dir(snap)
+                if (own and snap.progress.total and (job_id is None or snap.id == job_id)
+                        and (wanted is None or self._folder_key(own) == wanted)):
+                    targets[snap.id] = os.path.join(own, "translation_progress.json")
+        paths = set(targets.values())
+        if job_id is None and wanted is None:
+            paths = {path for path in paths if self._summary_file_changed(path)}
+        summaries = {path: reader(path) for path in paths}
+
+        def counts_of(snap: JobSnapshot) -> Optional[Mapping[str, Any]]:
+            summary = summaries.get(targets.get(snap.id))
+            return summary if isinstance(summary, Mapping) and summary.get("total") else None
+
+        with self._lock:
+            changed = self._update_counts_locked(counts_of)
+            if changed or self._counts_unsaved:
+                self._write_counts_locked()
+        if changed:
+            self._changed()
+        return changed
+
+    def _folder_key(self, path: Any) -> str:
+        """``target_key``, once per path: Android names one folder /data/user/0/... and /data/data/..., and a progress
+        event compares it for every ended entry, under the lock."""
+        key = self._folder_keys.get(path)
+        if key is None:
+            key = self._folder_keys[path] = target_key(path)
+        return key
+
+    def _summary_file_changed(self, path: str) -> bool:
+        try:
+            stat = os.stat(path)
+            seen = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            seen = None
+        changed = self._summaries_seen.get(path) != seen
+        self._summaries_seen[path] = seen
+        return changed and seen is not None
+
+    def _update_counts_locked(self, counts_of: Callable[[JobSnapshot], Optional[Mapping[str, Any]]]) -> bool:
+        """The ended entries take the counts ``counts_of`` gives them; True when one changed."""
+        changed = False
+        for entries in (self._history, self._carried_on):
+            for index, snap in enumerate(entries):
+                counts = counts_of(snap)
+                if not counts:
+                    continue
+                progress = Progress.from_dict({**snap.progress.to_dict(), **{
+                    key: counts[key] for key in ("total", "completed", "in_progress", "failed") if key in counts}})
+                if progress != snap.progress:
+                    entries[index] = replace(snap, progress=progress)
+                    recent = next((job for job in self._recent if job.id == snap.id), None)
+                    if recent is not None:  # ``snapshot(job_id)`` answers from it
+                        recent.progress = progress
+                    changed = True
+        return changed
+
+    def _write_counts_locked(self) -> None:
+        self._counts_unsaved = False
+        self._counts_saved_at = self.clock()
+        self._write_history_locked()
+
+    def _follow_progress(self, data: Mapping[str, Any]) -> None:
+        """Owner 2026-11-01 ("The QA failed labels in jobs doesn't update when said failed chapters are in progress"):
+        a running job's progress event is the summary of its book's progress file, so the book's ended entries take
+        the same counts at once: a chapter the job took up is in progress, not QA failed. Saved at the checkpoint
+        rate; the job's end saves the last ones (``refresh_finished_progress``)."""
+        path = data.get("path")
+        if not path or not data.get("total"):
+            return  # not a progress file's summary (a manga run's image counts), or one with no chapters yet
+        wanted = self._folder_key(os.path.dirname(os.fspath(path)))
+
+        def counts_of(snap: JobSnapshot) -> Optional[Mapping[str, Any]]:
+            own = _only_output_dir(snap)
+            return data if own and snap.progress.total and self._folder_key(own) == wanted else None
+
+        with self._lock:
+            if self._update_counts_locked(counts_of):
+                self._counts_unsaved = True
+            if self._counts_unsaved and self.clock() - self._counts_saved_at >= self.checkpoint_interval:
+                self._write_counts_locked()
 
     # ---- events from the job (any thread) ------------------------------------------------------------------------
 
@@ -2598,21 +3963,31 @@ class JobService:
         # The request stream gets every message whole, blank ones included, like the desktop
         # Direct Text listener (``append_log`` -> ``_on_log_line(message)``): the classifier
         # splits it itself and keeps blank lines inside streamed text (paragraph breaks).
-        # Its "suppress-main-log" answer covers the whole message.
-        suppress = False
+        # Its "suppress-main-log" answer marks the whole message as streamed text. The desktop hides
+        # that from its log for the Direct Text dialog; here Logs shows it for every provider (owner),
+        # and only the job line and the issue chip skip it.
+        streamed_text = False
         stream = job.stream
         if stream is not None:
             try:
-                suppress = stream.feed(raw) == "suppress-main-log"
+                streamed_text = stream.feed(raw) == "suppress-main-log"
             except Exception:
                 log.debug("request stream rejected a message", exc_info=True)
+        # hotfix 3: the notification's streaming rows read the end of the streamed text (Streaming off: none)
+        self._note_stream_phase(job, raw)
+        # hotfix 4: the stream's own hint also marks some routes' status lines ("⏳ AuthND: NVIDIA queue /
+        # prefill …", owner: "the notification area just shows random logs"), so both paths skip status lines
+        if (streamed_text or self._streamed_text(job, raw)) and not stream_status_line(raw, job.stream):
+            job.stream_tail = (job.stream_tail + raw)[-STREAM_TAIL_KEEP:]
+        elif any(marker in raw for marker in STREAM_TAIL_RESETS):
+            job.stream_tail = ""
         if not raw.strip():
             return
         kind = kwargs.get("kind") if isinstance(kwargs, Mapping) else None
         if kind not in ("info", "error", "thinking", "api"):
             kind = None
         for line in raw.replace("\r\n", "\n").split("\n"):
-            if not line.strip():
+            if not line.strip() or line.lstrip().startswith(STREAM_MACHINE_MARKERS):
                 continue
             self._write_log_file(job, line)
             provider = (sign_in_provider(line)
@@ -2621,13 +3996,44 @@ class JobService:
                 job.sign_in_flagged = True
                 self._post(self._deliver_event, job.id, "sign_in_required",
                            sign_in_event(self._job_model(job), provider, line))
-            if suppress:
-                continue
             buffer = job.buffer
             if buffer is not None:
                 buffer.append(line, kind)
+            if streamed_text:
+                continue
             job.last_line = line[:LAST_LINE_CHARS]
             self._note_issue(job, line)
+
+    @staticmethod
+    def _note_stream_phase(job: _Job, raw: str) -> None:
+        """Hotfix 4 (owner: thinking should have a brain emoji in the notification): the client's markers
+        ("🧠 [x] Thinking...", then "Thinking complete" / "📡 Text streaming...") switch the streamed text
+        between thinking and answer; a switch starts the tail anew, so the two never share a row."""
+        low = raw.strip().lower()
+        if not low:
+            return
+        if raw.strip().startswith("🧠") and low.endswith("thinking..."):
+            thinking = True
+        elif any(phrase in low for phrase in STREAM_TEXT_PHRASES) or any(p in low for p in STREAM_OPEN_PHRASES):
+            thinking = False
+        else:
+            return
+        if thinking != job.stream_thinking:
+            job.stream_thinking = thinking
+            job.stream_tail = ""
+
+    @staticmethod
+    def _streamed_text(job: _Job, raw: str) -> bool:
+        """Hotfix 4: whether ``raw`` is text of an open request stream (``STREAM_OPEN_PHRASES`` ..
+        ``STREAM_CLOSE_PHRASES``) rather than a status line; opening / closing updates ``job.stream_open``."""
+        low = raw.strip().lower()
+        if any(phrase in low for phrase in STREAM_OPEN_PHRASES):
+            job.stream_open = True
+            return False
+        if any(phrase in low for phrase in STREAM_CLOSE_PHRASES):
+            job.stream_open = False
+            return False
+        return job.stream_open and not stream_status_line(raw, job.stream)
 
     @staticmethod
     def _job_model(job: _Job) -> Optional[str]:
@@ -2795,12 +4201,42 @@ class JobService:
                 consumed = False
             checkpoint_due = kind in ("progress", "output_dirs") and (
                 self.clock() - job.last_checkpoint >= self.checkpoint_interval or kind == "output_dirs")
+        if kind in ("progress", "output_dirs", "output_dir") and self._take_translated_title(job):
+            checkpoint_due = True
+        if kind == "progress":
+            self._follow_progress(data)
+        elif kind in ("output_dirs", "output_dir"):
+            self._drop_superseded()  # the job now names its workspace: entries known only by that folder
         if checkpoint_due:
             self._checkpoint(job)
         if not consumed:
             payload = dict(data)
             self._post(self._deliver_event, job.id, kind, payload)
         self._changed()
+
+    def _take_translated_title(self, job: _Job) -> bool:
+        """Owner 2026-10-29: a book job still named after its file ("[213524] 히어로….epub", a chat's
+        attachment) takes its translated title once the metadata translation wrote it (the output folder's
+        metadata.json: ``title`` with ``title_translated``). A Library book's job keeps the book's name.
+        True when renamed."""
+        folder = job.output_dir
+        if not folder or os.path.splitext(job.spec.title)[1].lower() not in FILE_TITLE_EXTENSIONS:
+            return False
+        path = os.path.join(folder, "metadata.json")
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return False
+        if mtime == job.metadata_mtime:
+            return False
+        job.metadata_mtime = mtime
+        title = translated_book_title(path)
+        if not title or title == job.spec.title:
+            return False
+        with self._lock:
+            job.spec = replace(job.spec, title=title)
+        log.info("job %s renamed after its metadata translation: %s", job.id, title)
+        return True
 
     def _deliver_event(self, job_id: str, kind: str, data: Mapping[str, Any]) -> None:
         for callback in list(self._event_listeners):
@@ -2818,14 +4254,15 @@ class JobService:
             return job.buffer if job is not None else None
 
     def read_log_tail(self, job_id: str, max_lines: int = 2000) -> list[str]:
-        """Last lines of ``<logs>/jobs/<id>.log`` (finished jobs whose buffer is gone)."""
+        """Last lines of ``<logs>/jobs/<id>.log`` (finished jobs whose buffer is gone). A file from before
+        2026-11-03 still holds the stream's machine lines, which are skipped here."""
         path = self.job_log_path(job_id)
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as handle:
                 lines = handle.read().splitlines()
         except OSError:
             return []
-        return lines[-max_lines:]
+        return [line for line in lines if not line.lstrip().startswith(STREAM_MACHINE_MARKERS)][-max_lines:]
 
     def request_stream(self, job_id: Optional[str]) -> Any:
         """The job's ``direct_text_stream.DirectTextStream`` (running and recently finished jobs)."""
@@ -2861,18 +4298,29 @@ class JobService:
 
     def _active_payload_locked(self) -> dict:
         active = self._active.snapshot().to_dict() if self._active is not None else None
-        return {
+        payload = {
             "version": STATE_VERSION,
             "saved_at": self.clock(),
             "active": active,
             "queue": [job.snapshot().to_dict() for job in self._queue],
         }
+        # multi-instance: instance N's running and queued jobs (only while it has some, so a session of one
+        # instance writes the file it always wrote)
+        instances = {}
+        for number in sorted(set(self._iactive) | set(self._iqueues)):
+            running, queued = self._iactive.get(number), self._iqueues.get(number) or []
+            if running is not None or queued:
+                instances[str(number)] = {"active": running.snapshot().to_dict() if running is not None else None,
+                                          "queue": [job.snapshot().to_dict() for job in queued]}
+        if instances:
+            payload["instances"] = instances
+        return payload
 
     def _write_active_locked(self) -> None:
         payload = self._active_payload_locked()
         path = self.active_state_path
         try:
-            if payload["active"] is None and not payload["queue"]:
+            if payload["active"] is None and not payload["queue"] and not payload.get("instances"):
                 if os.path.exists(path):
                     os.remove(path)
                 return
@@ -2902,7 +4350,9 @@ class JobService:
     def _write_history_locked(self) -> None:
         try:
             _write_json(self.history_state_path, {"version": STATE_VERSION,
-                                                   "jobs": [s.to_dict() for s in self._history]})
+                                                   "jobs": [s.to_dict() for s in self._history],
+                                                   "carried_on": [s.to_dict() for s in self._carried_on],
+                                                   "carried_by": self._carried_by})
         except Exception:
             log.exception("writing %s failed", self.history_state_path)
 
@@ -2918,9 +4368,9 @@ class JobService:
             log.exception("writing %s failed", path)
 
     def _load_history(self) -> None:
-        def load(path: str) -> list[JobSnapshot]:
+        def load(path: str, key: str = "jobs") -> list[JobSnapshot]:
             data = _read_json(path)
-            jobs = data.get("jobs") if isinstance(data, dict) else None
+            jobs = data.get(key) if isinstance(data, dict) else None
             out = []
             for entry in jobs or ():
                 if isinstance(entry, dict):
@@ -2932,6 +4382,11 @@ class JobService:
 
         with self._lock:
             self._history = load(self.history_state_path)[: self.history_limit]
+            self._carried_on = load(self.history_state_path, "carried_on")[: self.history_limit]
+            data = _read_json(self.history_state_path)
+            by = data.get("carried_by") if isinstance(data, dict) else None
+            self._carried_by = {job_id: who for job_id, who in by.items() if isinstance(who, dict)} if isinstance(
+                by, dict) else {}
             self._interrupted = load(self.interrupted_state_path)
 
     # ---- recovery -----------------------------------------------------------------------------------------------------
@@ -2950,6 +4405,12 @@ class JobService:
         if isinstance(data.get("active"), dict):
             entries.append(data["active"])
         entries.extend(e for e in data.get("queue") or () if isinstance(e, dict))
+        instances = data.get("instances")
+        for _number, part in sorted(instances.items()) if isinstance(instances, dict) else ():
+            if isinstance(part, dict):  # every instance's running job, then its queue (Resume keeps the instance)
+                if isinstance(part.get("active"), dict):
+                    entries.append(part["active"])
+                entries.extend(e for e in part.get("queue") or () if isinstance(e, dict))
         adopted: list[JobSnapshot] = []
         for entry in entries:
             try:
@@ -3021,10 +4482,10 @@ class JobService:
     # ---- lifecycle ------------------------------------------------------------------------------------------------------
 
     def wait_idle(self, timeout: Optional[float] = None) -> bool:
-        """Block until nothing runs and nothing (unpaused) is queued (tests, shutdown)."""
+        """Block until nothing runs and nothing (unpaused) is queued, in any instance (tests, shutdown)."""
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._cond:
-            while self._active is not None or (self._queue and not self._paused):
+            while self._active is not None or self._iactive or (self._queued_jobs_locked() and not self._paused):
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     return False
@@ -3035,6 +4496,7 @@ class JobService:
         with self._cond:
             self._closed = True
             self._cond.notify_all()
-            thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout)
+            threads = [self._thread, *self._ithreads.values()]
+        for thread in threads:
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout)

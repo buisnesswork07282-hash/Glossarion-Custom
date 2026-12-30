@@ -71,9 +71,14 @@ __all__ = [
     "seed_tiktoken_cache",
     "emit_marker",
     "set_url_opener",
+    "activate_packages",
     "warm_import",
     "start_warm_import",
     "backend_ready",
+    "start_startup_watchdog",
+    "startup_reached",
+    "startup_stage",
+    "thread_stacks",
     "app_version",
     "current_thread_stack_size",
     "flush_logs",
@@ -223,6 +228,17 @@ class AppPaths:
             "models": self.models,
         }
 
+    def process_home(self, sys_platform: Optional[str] = None) -> str:
+        """``HOME`` for this process: the app's own ``home`` folder, except on a macOS desktop (Flet Mini, ``flet
+        run``), which keeps the user's real one. HOME is the whole process's (the Flutter host's too), and macOS
+        Security resolves the login keychain under it: with the app folder there, every SecureStorage write got
+        "Keychain Not Found" and the keys fell back to a file. That matches Windows, where ``~`` is the real
+        profile anyway (Python reads USERPROFILE there); the token files stay in ``token_dir`` (``token_env``)."""
+        darwin = (sys_platform or sys.platform) == "darwin"
+        if darwin and self.platform == "desktop" and self.original_home:
+            return str(self.original_home)
+        return str(self.home)
+
     def env_contract(self, ca_bundle: Optional[str] = None) -> dict[str, str]:
         """The exact environment the backend must see (set before any backend import)."""
         env = {
@@ -232,7 +248,7 @@ class AppPaths:
             "GLOSSARION_APP_DIR": str(self.data),
             "GLOSSARION_DATA_DIR": str(self.data),
             "CONFIG_FILE": str(self.config_file),
-            "HOME": str(self.home),
+            "HOME": self.process_home(),
             "OUTPUT_DIRECTORY": str(self.output),
             "GLOSSARION_LIBRARY_DIR": str(self.library),
             "GLOSSARION_LOG_DIR": str(self.logs),
@@ -414,7 +430,10 @@ def _compact_json(payload: Any) -> str:
 
 
 def emit_marker(name: str, payload: Any = None) -> str:
-    """Print a device-log marker line and mirror it into run.log. Returns the line."""
+    """Print a device-log marker line and mirror it into run.log. Returns the line. GLOSSARION_READY (the first
+    page is up) also ends the start-up watchdog."""
+    if name == MARKER_READY:
+        startup_reached()
     if payload is None:
         line = name
     elif isinstance(payload, str):
@@ -1004,6 +1023,7 @@ def bootstrap(
             tiktoken_report = {"errors": [f"{type(exc).__name__}: {exc}"]}
 
         _install_webbrowser()
+        _skip_wmi_queries()
         _prime_platform_processor()
         _quiet_known_warnings()
 
@@ -1032,6 +1052,50 @@ def bootstrap(
         )
         emit_marker(MARKER_BOOT, _boot_payload(state))
         return paths
+
+
+def _skip_wmi_queries() -> None:
+    """Windows: ``platform`` answers without WMI (its pre-3.12 way: ``sys.getwindowsversion()``, the registry and
+    ``PROCESSOR_ARCHITECTURE``; the same values).
+
+    Since 3.12, ``platform.uname()`` / ``machine()`` / ``win32_ver()`` / ``platform()`` ask WMI through ``_wmi``,
+    whose C code reads the query thread's pipe with no time limit (``Modules/_wmimodule.cpp``:
+    ``enumerator->Next(WBEM_INFINITE, ...)`` and the ``ReadFile`` loop after the 1 s / 100 ms connect waits). A
+    busy or broken WMI service (a fresh login, a repository repair) then blocks the caller indefinitely; here
+    that is ``_prime_platform_processor`` and the boot marker, on the main thread before Flet starts (the window
+    stays on "Starting translation engine…"), and later every SDK that builds a user agent from
+    ``platform.platform()``. ``platform`` itself falls back on ``OSError``, so the query just raises one; its
+    fallback would then run ``cmd /c ver`` (``_syscmd_ver``: a process spawn and a console window from a GUI
+    app), so the version comes from ``sys.getwindowsversion()`` instead (its ``platform_version`` is the real
+    OS version, as ``ver`` prints it)."""
+    if os.name != "nt":
+        return
+    try:
+        import platform as _platform
+
+        if not hasattr(_platform, "_wmi_query"):
+            return
+
+        def _no_wmi_query(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("WMI not queried (runtime_bootstrap._skip_wmi_queries)")
+
+        def _no_ver_command(system: str = "", release: str = "", version: str = "", *_args: Any,
+                            **_kwargs: Any) -> tuple:
+            winver = sys.getwindowsversion()
+            major, minor, build = (getattr(winver, "platform_version", None) or tuple(winver[:3]))[:3]
+            try:  # the build "ver" prints (kernel32's file version lags behind after an enablement package)
+                import winreg
+
+                with winreg.OpenKeyEx(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
+                    build = int(winreg.QueryValueEx(key, "CurrentBuildNumber")[0])
+            except (OSError, ValueError):
+                pass
+            return system, release, version or f"{major}.{minor}.{build}"
+
+        _platform._wmi_query = _no_wmi_query
+        _platform._syscmd_ver = _no_ver_command
+    except Exception:
+        pass
 
 
 def _prime_platform_processor() -> None:
@@ -1162,6 +1226,26 @@ def _backend_module_count(backend_dir: Optional[Path]) -> int:
     return count
 
 
+def activate_packages(paths: Optional[AppPaths] = None) -> Any:
+    """Put the downloaded runtime packages (Settings > App updates > Packages) on the import path:
+    ``runtime_packages.activate()``. Call it once, right after :func:`bootstrap` and before anything probes a
+    feature (the manga modules, the QA truncation check). Computers only: phones cannot install packages, so
+    nothing is imported there. Returns the ``ActivationReport`` or None; never raises."""
+    paths = paths or get_paths()
+    if paths is None or paths.platform in ("android", "ios"):
+        return None
+    try:
+        import runtime_packages  # backend module (on sys.path after bootstrap)
+
+        report = runtime_packages.activate()
+    except Exception as exc:
+        log.warning("runtime packages not activated: %s: %s", type(exc).__name__, exc)
+        return None
+    if report.active or report.errors:
+        log.info("runtime packages: active=%s errors=%s folder=%s", report.active, report.errors, report.folder)
+    return report
+
+
 def warm_import(modules: tuple[str, ...] = WARM_IMPORT_MODULES, *, emit: bool = True) -> dict[str, Any]:
     """Import the heavy backend modules; print GLOSSARION_BACKEND_READY (or _FAIL)."""
     t0 = time.monotonic()
@@ -1240,3 +1324,98 @@ def backend_ready(timeout: Optional[float] = None) -> Optional[dict[str, Any]]:
     if state.backend_ready.wait(timeout):
         return state.backend_result
     return None
+
+
+# --------------------------------------------------------------------------
+# Start-up watchdog (Flet Mini): a start that hangs ends with a visible message
+# --------------------------------------------------------------------------
+
+#: Seconds from the bootstrap to the first page (GLOSSARION_READY) before the start counts as stuck. A cold first
+#: start on a slow disk with the antivirus scanning every new file stays well below; a stuck one never gets there.
+STARTUP_STALL_SECS = 90.0
+STARTUP_STALL_TITLE = "Glossarion is not starting"
+_STARTUP: dict = {"done": None, "stage": "", "since": 0.0, "thread": None}
+
+
+def thread_stacks() -> str:
+    """Every Python thread's stack (where a stuck start waits), as text for run.log."""
+    import traceback
+
+    names = {t.ident: t.name for t in threading.enumerate()}
+    parts = []
+    for ident, frame in sys._current_frames().items():
+        parts.append(f"--- thread {names.get(ident, '?')} ({ident})\n" + "".join(traceback.format_stack(frame)))
+    return "\n".join(parts)
+
+
+def startup_stage(name: str) -> None:
+    """Note how far the start got (run.log, and the stuck-start message names it)."""
+    _STARTUP["stage"] = name
+    since = _STARTUP["since"]
+    log.info("start-up stage: %s (%.1f s)", name, time.monotonic() - since if since else 0.0)
+
+
+def startup_reached() -> None:
+    """The first page is up (GLOSSARION_READY): the watchdog stops."""
+    done = _STARTUP["done"]
+    if done is not None:
+        done.set()
+
+
+def _stall_message(stage: str, secs: float, logs: Any) -> str:
+    return (f"Glossarion has been starting for {int(secs)} seconds and has not opened its window "
+            f"(it is waiting at: {stage or 'start'}).\n\n"
+            f"Where it waits was written to {logs}.\n\n"
+            "Retry: keep waiting. Cancel: close Glossarion, then start it again.")
+
+
+def _show_stall_box(text: str) -> bool:
+    """Windows: a system message box (the app's own window cannot draw yet); True to keep waiting."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        mb_retrycancel, mb_iconwarning, mb_topmost, mb_setforeground, idretry = 0x5, 0x30, 0x40000, 0x10000, 4
+        answer = ctypes.windll.user32.MessageBoxW(None, text, STARTUP_STALL_TITLE,
+                                                  mb_retrycancel | mb_iconwarning | mb_topmost | mb_setforeground)
+        return answer == idretry
+    except Exception:
+        return True
+
+
+def start_startup_watchdog(timeout: float = STARTUP_STALL_SECS, *, ask: Optional[Callable[[str], bool]] = None,
+                           quit_app: Optional[Callable[[], Any]] = None) -> Optional[threading.Thread]:
+    """Flet Mini (a built desktop app): when the first page is not up ``timeout`` seconds after the bootstrap,
+    log every thread's stack to run.log and say so in a message box (Retry waits another ``timeout``; Cancel
+    ends the process, so a stuck copy never stays behind to trouble the next start). ``ask`` / ``quit_app``:
+    tests. None (nothing started) on phones, under ``flet run`` and while one already watches."""
+    paths = get_paths()
+    built_desktop = (paths is not None and paths.platform == "desktop" and paths.backend_source == "bundle"
+                     and not paths.dev_storage)
+    if ask is None and not built_desktop:
+        return None
+    running = _STARTUP["thread"]
+    if running is not None and running.is_alive():
+        return None
+    done = threading.Event()
+    _STARTUP.update(done=done, since=time.monotonic(), stage=_STARTUP["stage"] or "bootstrap")
+    ask = ask or _show_stall_box
+
+    def watch() -> None:
+        while not done.wait(timeout):
+            secs = time.monotonic() - _STARTUP["since"]
+            stage = _STARTUP["stage"]
+            log.error("start-up stalled after %.0f s at %s; threads:\n%s", secs, stage, thread_stacks())
+            flush_logs()
+            logs = paths.logs / "run.log" if paths is not None else "run.log"
+            if not ask(_stall_message(stage, secs, logs)) and not done.is_set():
+                log.error("start-up stalled: closed from the message")
+                flush_logs()
+                (quit_app or (lambda: os._exit(3)))()
+                return
+
+    thread = threading.Thread(target=watch, name="gl-start-watchdog", daemon=True)
+    _STARTUP["thread"] = thread
+    thread.start()
+    return thread

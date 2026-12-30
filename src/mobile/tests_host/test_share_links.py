@@ -459,6 +459,48 @@ def gofile():
     fake.close()
 
 
+class LitterboxFake(_Server):
+    """``POST /resources/internals/api.php`` (multipart ``reqtype``, ``time``, ``fileToUpload``): the answer is
+    the link in plain text, like litterbox.catbox.moe."""
+
+    def __init__(self) -> None:
+        self.uploads: list = []  # (fields without the file, file name, content)
+        self.script: list = []  # queued (status, body) answers
+        super().__init__(self._handler())
+
+    def _handler(self):
+        fake = self
+
+        class Handler(_Quiet):
+            def do_POST(self):
+                body = self._body()
+                parts = _parse_multipart(body, self.headers["Content-Type"])
+                filename, content = parts.pop("fileToUpload")
+                with fake.lock:
+                    fake.requests.append(("POST", self.path))
+                    fake.uploads.append(({k: v[1].decode() for k, v in parts.items()}, filename, content))
+                    status, answer = fake.script.pop(0) if fake.script else (200, b"https://litter.catbox.moe/ab12cd.epub")
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+        return Handler
+
+    def provider(self):
+        import share_hosting_litterbox as lb
+
+        return lb.LitterboxProvider(sp.HttpClient(), api_url=self.base + "/resources/internals/api.php")
+
+
+@pytest.fixture
+def litterbox():
+    fake = LitterboxFake()
+    yield fake
+    fake.close()
+
+
 @pytest.fixture
 def pixeldrain():
     fake = PixeldrainFake()
@@ -608,7 +650,7 @@ def test_every_provider_is_off_by_default_and_nothing_is_sent(env, gofile):
     async def run():
         await svc.load()
         states = svc.provider_states()
-        assert [s.id for s in states] == ["transferit", "gofile", "send", "pixeldrain"]
+        assert [s.id for s in states] == ["litterbox", "gofile", "send", "transferit", "pixeldrain"]
         assert all(not s.enabled and not s.consented and not s.ready for s in states)
         with pytest.raises(sp.ShareError) as info:
             await svc.upload("gofile", path, book=workspace)
@@ -622,9 +664,9 @@ def test_every_provider_is_off_by_default_and_nothing_is_sent(env, gofile):
         with pytest.raises(sp.ShareError) as info:
             await svc.upload("gofile", path, book=workspace)
         assert info.value.code == "consent"
+        off = "Turn it on in Settings › Cloud sync & sharing"
         assert [r for (_, r) in svc.menu(path)] == [
-            "Turn it on in Settings › Cloud sync & sharing", "Read and accept what this service can see first",
-            "Turn it on in Settings › Cloud sync & sharing", "Turn it on in Settings › Cloud sync & sharing"]
+            off, "Read and accept what this service can see first", off, off, off]
 
     asyncio.run(run())
     assert gofile.requests == []
@@ -667,6 +709,93 @@ def test_consent_texts_are_neutral_and_say_who_can_read_the_file():
             assert word not in joined.lower()
     assert "sends nothing to transfer.it" in " ".join(sp.consent_text("transferit").lines)
     assert "your own pixeldrain account" in " ".join(sp.consent_text("pixeldrain").lines)
+
+
+def test_drive_upload_refreshes_token_and_shares_resumable_file(tmp_path, monkeypatch):
+    from glossarion_mobile.services.share_providers import google_drive as drive
+
+    monkeypatch.setattr(drive, "CHUNK_SIZE", 3)
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"abcdef")
+    session = "https://www.googleapis.com/upload/drive/v3/files?upload_id=fixture"
+    responses = iter([
+        sp.HttpResponse(401, {}, b"{}"),
+        sp.HttpResponse(200, {"location": session}, b""),
+        sp.HttpResponse(308, {"range": "bytes=0-2"}, b""),
+        sp.HttpResponse(200, {}, b'{"id":"file-1"}'),
+        sp.HttpResponse(200, {}, b"{}"),
+        sp.HttpResponse(200, {}, b'{"trashed":true}'),
+    ])
+    calls = []
+
+    class Http:
+        def request(self, method, url, **kwargs):
+            calls.append((method, url, kwargs))
+            return next(responses)
+
+    current = "old"
+
+    def token(rejected):
+        nonlocal current
+        if rejected:
+            assert rejected == "old"
+            current = "fresh"
+        return current
+
+    provider = drive.GoogleDriveProvider(Http())
+    progress = []
+    credentials = {"access_token": token}
+    result = provider.upload(path, name=path.name, mime="application/epub+zip", size=6, credentials=credentials,
+                             options={}, progress=lambda *p: progress.append(p), cancel=sp.CancelToken())
+    assert result.url == "https://drive.google.com/file/d/file-1/view"
+    assert [c[2]["headers"]["Authorization"] for c in calls] == ["Bearer old"] + ["Bearer fresh"] * 4
+    assert [c[2]["headers"]["Content-Range"] for c in calls if c[0] == "PUT"] == ["bytes 0-2/6", "bytes 3-5/6"]
+    assert [c[2]["body"] for c in calls if c[0] == "PUT"] == [b"abc", b"def"]
+    assert json.loads(calls[-1][2]["body"]) == {"type": "anyone", "role": "reader", "allowFileDiscovery": False}
+    assert progress == [(3, 6), (6, 6)]
+    assert provider.delete(result.delete_handle, credentials)
+    assert json.loads(calls[-1][2]["body"]) == {"trashed": True}
+
+
+def test_drive_ios_oauth_validates_redirect_and_pkce():
+    from urllib.parse import parse_qs, urlsplit
+
+    from glossarion_mobile.services.share_providers import google_drive as drive
+
+    args, state, verifier = drive.authorization_request()
+    params = parse_qs(urlsplit(args["url"]).query)
+    assert params["scope"] == [drive.SCOPE] and params["code_challenge_method"] == ["S256"]
+    assert params["state"] == [state] and verifier not in args["url"]
+    callback = f"{drive.REDIRECT_URI}?code=fixture&state={state}"
+    assert drive.callback_code(callback, state) == "fixture"
+    with pytest.raises(sp.ShareError, match="could not be verified"):
+        drive.callback_code(callback, "wrong-state")
+
+
+def test_drive_android_consent_connect_and_disconnect(env):
+    class Native:
+        async def call(self, method, arguments, **kwargs):
+            assert method == "drive_authorize" and arguments["interactive"]
+            return {"token": "google-access-token-for-test"}
+
+    async def scenario():
+        svc = _service(env, platform="android", native=Native())
+        # Google Drive leads the list: a sync account, not a hosting site (owner, 2026-11-16)
+        assert [state.id for state in svc.provider_states()] == ["gdrive", "litterbox", "gofile", "send", "transferit",
+                                                                 "pixeldrain"]
+        with pytest.raises(sp.ShareError, match="Turn on Google Drive"):
+            await svc.connect_drive()
+        await svc.set_enabled("gdrive", True, consent=True)
+        assert not svc.provider_state("gdrive").ready
+        assert (await svc.connect_drive()).ready
+        assert "google-access-token-for-test" not in (env["data"] / sl.STORE_FILE).read_text(encoding="utf-8")
+        await svc.disconnect_drive()
+        assert not svc.provider_state("gdrive").signed_in
+        assert "gdrive_grant" not in svc.store.read().get("secrets", {})
+        injected = _service(env, platform="android", providers={})
+        assert "gdrive" not in [state.id for state in injected.provider_states()]
+
+    asyncio.run(scenario())
 
 
 def test_only_book_outputs_inside_the_library_or_output_qualify(env, tmp_path):
@@ -725,6 +854,40 @@ def test_size_checks_refuse_before_any_request(env, send, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def test_migrate_job_uploads_the_workspace_and_raw_file(env, gofile):
+    import io
+    import zipfile
+
+    svc = _service(env, providers={"gofile": gofile.provider()})
+    workspace, _ = _book(env, data=b"compiled")
+    folder = Path(workspace)
+    (folder / "translation_progress.json").write_bytes(b'{"chapters":{}}')
+    (folder / "nested").mkdir()
+    (folder / "nested" / "response.html").write_bytes(b"translated")
+    raw = env["Library"] / "Raw.epub"
+    raw.write_bytes(b"source")
+    assert not svc.eligible(folder / "arbitrary.zip")
+
+    async def run():
+        await _enable(svc, "gofile")
+        path = await svc.prepare_migration(workspace, str(raw))
+        assert svc.eligible(path)
+        result = await svc.upload("gofile", path, book=workspace)
+        assert result.name == "Novel.zip"
+        assert [link.id for link in await svc.links_for(book=workspace)] == [result.id]
+
+    asyncio.run(run())
+    remote = next(iter(gofile.folders.values()))["content"]
+    with zipfile.ZipFile(io.BytesIO(remote)) as archive:
+        assert archive.testzip() is None
+        assert {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")} == {
+            "Output/Novel/Novel.epub": b"compiled",
+            "Output/Novel/translation_progress.json": b'{"chapters":{}}',
+            "Output/Novel/nested/response.html": b"translated",
+            "Raw/Raw.epub": b"source",
+        }
+
+
 def test_gofile_upload_reuses_one_guest_account_and_deletes_the_folder(env, gofile, caplog):
     caplog.set_level(logging.DEBUG)
     svc = _service(env, providers={"gofile": gofile.provider()})
@@ -776,6 +939,41 @@ def test_gofile_upload_reuses_one_guest_account_and_deletes_the_folder(env, gofi
     assert len(gofile.folders) == 1
     method, route, auth, body = gofile.requests[-1]
     assert (method, route) == ("DELETE", "/contents") and auth == auth2 and set(body) == {"contentsId"}
+
+
+def test_litterbox_upload_sends_the_chosen_expiry_and_cannot_be_deleted(env, litterbox):
+    svc = _service(env, providers={"litterbox": litterbox.provider()})
+    workspace, path = _book(env)
+
+    async def run():
+        await _enable(svc, "litterbox")
+        assert svc.litterbox_options() == {"time": "72h"}  # 3 days unless changed
+        first = await svc.upload("litterbox", path, book=workspace)
+        assert await svc.set_litterbox_options(time="12h") == {"time": "12h"}
+        assert await svc.set_litterbox_options(time="5y") == {"time": "72h"}  # not an API value: the default
+        await svc.set_litterbox_options(time="1h")
+        second = await svc.upload("litterbox", path, book=workspace)
+        litterbox.script.append((200, b"<html>File type not allowed</html>"))
+        with pytest.raises(sp.ShareError) as refused:
+            await svc.upload("litterbox", path, book=workspace)
+        with pytest.raises(sp.ShareError) as undeletable:
+            await svc.delete_link(first.id)
+        return first, second, refused.value, undeletable.value
+
+    started = time.time()
+    first, second, refused, undeletable = asyncio.run(run())
+    assert [fields for fields, _name, _content in litterbox.uploads] == [
+        {"reqtype": "fileupload", "time": "72h"}, {"reqtype": "fileupload", "time": "1h"},
+        {"reqtype": "fileupload", "time": "1h"}]
+    assert litterbox.uploads[0][1] == "Novel.epub" and litterbox.uploads[0][2] == Path(path).read_bytes()
+    assert first.url == "https://litter.catbox.moe/ab12cd.epub" and not first.can_delete and not first.e2ee
+    assert started + 3 * 86400 - 5 <= first.expires <= time.time() + 3 * 86400
+    assert second.expires <= time.time() + 3600 and "expires in 1 h" in second.summary
+    assert refused.code == "server" and "<html>" not in refused.message
+    assert undeletable.code == "unsupported"
+    assert sp.provider_info("litterbox").max_bytes == 1000 ** 3
+    store = json.loads((env["data"] / sl.STORE_FILE).read_text("utf-8"))
+    assert store["litterbox"] == {"time": "1h"} and len(store["links"]) == 2
 
 
 def test_multipart_body_escapes_the_file_name_like_browsers(tmp_path):

@@ -67,6 +67,8 @@ log = logging.getLogger("glossarion.chat")
 FLUSH_LIFECYCLE_STATES = ("inactive", "hide", "pause", "detach")
 SCREEN_ROUTES = ("settings.accounts", "welcome", "chat.message.edit", "chat.attachments", "chat.compose")
 WELCOME_PREF = "welcome_completed"
+#: seconds after the Welcome closes before the launch permission dialogs it held back (the chat settles first)
+WELCOME_PERMISSIONS_DELAY = 0.8
 
 #: ``auto_migrate`` outcomes: moved into the Library; left where it is for good (not a book, a run that
 #: can still be resumed, ...); left for the next idle sweep (a job is running or writing it); left
@@ -198,7 +200,9 @@ def _reader_workspace(folder: str, source: str = "") -> str:
     """
     if not folder or not os.path.isdir(folder):
         return ""
-    if os.path.isfile(os.path.join(folder, "translation_progress.json")):
+    from glossarion_mobile.services.workspace_sync import PROGRESS_FILE, VIDEO_RECORD, has_progress, is_video_folder
+
+    if has_progress(folder):
         return folder
     stem = os.path.splitext(os.path.basename(str(source or "")))[0].lower()
     candidates = []
@@ -207,7 +211,7 @@ def _reader_workspace(folder: str, source: str = "") -> str:
     except OSError:
         return ""
     for entry in entries:
-        progress = os.path.join(entry.path, "translation_progress.json")
+        progress = os.path.join(entry.path, VIDEO_RECORD if is_video_folder(entry.path) else PROGRESS_FILE)
         if entry.is_dir() and os.path.isfile(progress):
             if stem and entry.name.lower() == stem:
                 return entry.path
@@ -221,6 +225,10 @@ def _reader_workspace(folder: str, source: str = "") -> str:
 def _has_translation_progress(workspace: str) -> bool:
     """``translation_progress.json`` of ``workspace`` lists at least one chapter (blocking). The pipeline
     writes the file before its glossary pass, so an existing but empty one is no translation progress."""
+    from glossarion_mobile.services.workspace_sync import is_video_folder
+
+    if is_video_folder(workspace):
+        return True
     path = os.path.join(workspace, "translation_progress.json")
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -234,10 +242,14 @@ def _has_translation_progress(workspace: str) -> bool:
 
 
 def _glossary_workspace(folder: str, source: str = "") -> str:
-    """The workspace folder of a chat run that has no ``translation_progress.json`` yet (blocking): the
-    run's ``<stem>`` folder under ``folder`` (its run root / output folder), else ``folder`` itself."""
-    if not folder or not os.path.isdir(folder):
+    """The workspace folder of a run that has no ``translation_progress.json`` yet (blocking): the run's
+    ``<stem>`` folder under ``folder`` (its run root / output folder), else ``folder`` itself. It need not
+    exist: the pipeline creates it after its glossary pass, and the glossary lookup only needs its name and
+    place. A book's glossary folder itself (a refinement job's output folder) names its workspace too."""
+    if not folder:
         return ""
+    if not os.path.isdir(folder):
+        return folder if os.path.isdir(os.path.dirname(os.path.abspath(folder))) else ""
     stem = os.path.splitext(os.path.basename(str(source or "")))[0]
     if stem:
         child = os.path.join(folder, stem)
@@ -245,7 +257,31 @@ def _glossary_workspace(folder: str, source: str = "") -> str:
             return child
         if os.path.basename(os.path.normpath(folder)).casefold() == stem.casefold():
             return folder
-    return folder
+        from glossarion_mobile.services.workspace_sync import book_glossary_dir
+
+        if os.path.isdir(book_glossary_dir(folder, stem)):
+            return child
+    return _workspace_of_glossary_folder(folder) or folder
+
+
+def _workspace_of_glossary_folder(folder: str) -> str:
+    """The workspace of a book's glossary folder: ``<root>/<book>`` for ``<root>/Glossary/<book>``, and
+    ``<workspace>`` for ``<workspace>/Glossary`` (``workspace_sync.stash_run_glossary``); '' for any other
+    folder (blocking)."""
+    suffix = "_glossary_progress.json"
+    try:
+        books = [name[:-len(suffix)] for name in os.listdir(folder) if name.lower().endswith(suffix)]
+    except OSError:
+        return ""
+    path = os.path.abspath(folder)
+    parent = os.path.dirname(path)
+    if not books:
+        return ""
+    if os.path.basename(path).casefold() == "glossary":
+        return parent
+    if os.path.basename(parent).casefold() == "glossary":
+        return os.path.join(os.path.dirname(parent), books[0])
+    return ""
 
 
 def _book_glossary_progress(library: Any, book: dict) -> str:
@@ -291,7 +327,8 @@ class ChatFeature:
         data_dir = getattr(paths, "data", None)
         temp_dir = os.path.join(str(data_dir), "direct_text_runs") if data_dir else None
         self.runs = ChatRuns(self.chats, self.jobs, run_io=self._run_io, temp_dir=temp_dir,
-                             model_name=lambda: self.env.config_get("model", None) if self.env else None)
+                             model_name=lambda: self.env.config_get("model", None) if self.env else None,
+                             shown_model=self._shown_model)
         self.env: Optional[ChatEnv] = None
         self._fallback_factory: Optional[Callable[[RouteMatch], Any]] = None
         self._file_picker: Any = None
@@ -336,6 +373,11 @@ class ChatFeature:
             dispatcher.post(fn, *args)
         else:
             fn(*args)
+
+    def _shown_model(self) -> Optional[str]:
+        """The model the drawer's chip shows (the open chat's, else the global one)."""
+        state = getattr(getattr(self, "app", None), "state", None)
+        return state.chat_context.value.model if state is not None else None
 
     async def _run_io(self, fn: Callable[..., Any], *args: Any) -> Any:
         dispatcher = self.dispatcher
@@ -416,6 +458,7 @@ class ChatFeature:
         env.reconcile_profiles = self.reconcile_profile_overrides
         # U10: ChatView hands every Result card to this (Send to cloud / Share file via link, cloud status, links)
         env.bind_u10_card = self.bind_u10_card
+        env.migrate_job = self.migrate_job
         return env
 
     def attach(self) -> None:
@@ -744,6 +787,10 @@ class ChatFeature:
             navigate = getattr(self.app, "navigate_to", None)
             if navigate is not None:
                 navigate("home")
+            jobs = getattr(self.app, "jobs", None)
+            background = getattr(jobs, "background", None)
+            if background is not None:  # the launch dialogs held back while the Welcome was up (hotfix 5)
+                jobs.spawn(background.ask_permissions_on_launch(WELCOME_PERMISSIONS_DELAY))
 
         def try_action(try_id: str) -> None:
             chat_view = getattr(self.app, "chat_view", None)
@@ -760,6 +807,7 @@ class ChatFeature:
             write_setting(env.store, "model", model)
             chat_view = getattr(self.app, "chat_view", None)
             if chat_view is not None:
+                getattr(chat_view, "global_model_chosen", lambda: None)()  # the empty chat under the Welcome
                 chat_view.apply_settings_changed()
 
         def save_key(key: str) -> None:
@@ -812,6 +860,16 @@ class ChatFeature:
             pass
         env = self.env
         return not (env is not None and env.config_get("glossary_mode_dialog_shown", False))
+
+    def remember_welcome_done(self) -> None:
+        """The Welcome is not needed (finished, skipped, or chosen on the desktop): say so in the prefs, so the
+        next launch shows no first-run cover."""
+        prefs = getattr(self.app, "prefs", None)
+        try:
+            if prefs is not None and not self.needs_welcome() and not prefs.get(WELCOME_PREF):
+                prefs.set(WELCOME_PREF, True)
+        except Exception:
+            pass
 
     def maybe_show_welcome(self) -> bool:
         if self.welcome_shown or not self.needs_welcome():
@@ -997,10 +1055,11 @@ class ChatFeature:
             return reader.open_book(found["book"])
         return reader.open_book(path=found["path"])
 
-    async def run_translation_for(self, folder: str, source: str = "",
-                                  config_overrides: Optional[dict] = None) -> Optional[str]:
+    async def run_translation_for(self, folder: str, source: str = "", config_overrides: Optional[dict] = None,
+                                  chat_cid: Optional[str] = None) -> Optional[str]:
         """U13 item 3, a QA card's "Run translation": the desktop Run Translation over the scanned workspace
-        (its pending / failed / QA-failed chapters), with the card's options as this run's overrides."""
+        (its pending / failed / QA-failed chapters), with the card's options as this run's overrides. ``chat_cid``:
+        the chat it was started from, whose model a later Resume on the Jobs page follows."""
         app = self.app
         library = getattr(app, "library", None)
         notify = getattr(app, "notify", None) or (lambda *a, **k: None)
@@ -1026,7 +1085,8 @@ class ChatFeature:
             return None
         book, raw = found
         try:
-            spec = library.translate_spec([book], sources=[raw], config_overrides=dict(config_overrides or {}))
+            tied = {"chat_cid": str(chat_cid)} if chat_cid else {}
+            spec = library.translate_spec([book], sources=[raw], config_overrides=dict(config_overrides or {}), **tied)
             active = self._active_job_for(spec)
             job_id = await library.submit(spec)
         except Exception as exc:
@@ -1065,10 +1125,16 @@ class ChatFeature:
         else:
             notify(already_active_text(snapshot))
 
-    async def open_progress(self, folder: str, source: str = "", select: Optional[tuple] = None) -> Optional[str]:
+    async def open_progress(self, folder: str, source: str = "", select: Optional[tuple] = None, *,
+                            glossary: bool = False, chapters: bool = False, bid: str = "") -> Optional[str]:
         """A chat workspace in the Progress manager (``/tools/progress?out=<bid>``, Chapters tab): the
         Book page over that output folder, where Retranslate / Resolve QA run (U7). Returns the route id.
-        ``select`` (U9 ``/retranslate <range>``): ``(start, end)`` chapters selected when the list loads."""
+        ``select`` (U9 ``/retranslate <range>``): ``(start, end)`` chapters selected when the list loads.
+        ``glossary``: a glossary job's Progress, its Glossary Progress even when the book has chapters.
+        ``chapters``: the Chapters tab whatever exists yet (Sent to the Library card › Progress); before the
+        run's first chapter it lists the EPUB's own chapters. ``bid``: that book's Library row when the card has
+        one, which stands only while it still leads to the book's workspace: the id keeps the path it was made for
+        and an old card outlives moves (``library_target``)."""
         app = self.app
         library = getattr(app, "library", None)
         navigate = getattr(app, "navigate_to", None)
@@ -1077,6 +1143,12 @@ class ChatFeature:
             if notify is not None:
                 notify("The Progress manager is not available in this session")
             return None
+        # the card's quick jump: without the Tools hub below it, one Back returns to the chat
+        jump = {"alone": True} if chapters else {}
+
+        def moved(path: str) -> str:
+            finder = getattr(library, "moved_workspace", None)
+            return str(finder(path) or "") if path and callable(finder) else ""
 
         def make_book(workspace: str) -> dict:
             name = os.path.basename(os.path.normpath(workspace))
@@ -1090,7 +1162,7 @@ class ChatFeature:
 
         def target() -> Optional[tuple]:
             workspace = _reader_workspace(str(folder or ""), str(source or ""))
-            if workspace and _has_translation_progress(workspace):
+            if workspace and not glossary and _has_translation_progress(workspace):
                 return make_book(workspace), False
             # Issue 11: no translation progress yet (only the glossary was extracted): the Glossary
             # Progress manager of that book instead of an empty Progress manager
@@ -1099,12 +1171,64 @@ class ChatFeature:
                 book = make_book(candidate)
                 if _book_glossary_progress(library, book):
                     return book, True
+            if workspace:
+                return make_book(workspace), False
+            elsewhere = moved(str(folder or ""))  # the card's folder went in a move that did not rewrite the card
+            if not elsewhere:
+                return None
+            book = make_book(elsewhere)
+            return book, bool(glossary and _book_glossary_progress(library, book))
+
+        def chapters_target() -> Optional[tuple]:
+            workspace = (_reader_workspace(str(folder or ""), str(source or ""))
+                         or _glossary_workspace(str(folder or ""), str(source or "")))
+            stem = os.path.splitext(os.path.basename(str(source or "")))[0]
+            roots = library.output_roots() if stem and hasattr(library, "output_roots") else []
+            planned = os.path.join(str(roots[0]), stem) if roots else ""  # where the run puts this book
+            for path in (workspace, planned):
+                if path and os.path.isdir(path):
+                    return make_book(path), False
+            for path in (workspace, planned):  # not there: a job not started yet, or a move its record did not follow
+                elsewhere = moved(path)
+                if elsewhere:
+                    return make_book(elsewhere), False
+            workspace = workspace or planned
             return (make_book(workspace), False) if workspace else None
 
-        found = await self._run_io(target)
+        def library_target() -> tuple:
+            """``(the card's own id, None)`` while that opens the book, else ``("", chapters_target())``: a row with
+            a workspace, or nothing on disk to open instead (the book's EPUB before its run's first chapter; the
+            page says "Book not found" when even that is gone)."""
+            row = library.book_for_bid(bid)
+            if row and library.workspace_for(row):
+                return bid, None
+            elsewhere = chapters_target()
+            on_disk = elsewhere is not None and os.path.isdir(elsewhere[0]["output_folder"])
+            if not on_disk:
+                # this run's row still names the old path of a book moved since it was read
+                followed = moved(str(library.identity_for_bid(bid) or ""))
+                if followed:
+                    return "", (make_book(followed), False)
+            if not on_disk and (row or elsewhere is None or not elsewhere[0].get("raw_source_path")):
+                return bid, None
+            return "", elsewhere
+
+        if chapters and bid and hasattr(library, "book_for_bid"):
+            own, found = await self._run_io(library_target)
+            if own:
+                navigate("tools.progress", None, {"out": own}, **jump)
+                return own
+        else:
+            found = await self._run_io(chapters_target if chapters else target)
+        if found is None and not glossary and source and os.path.isfile(source):
+            # A running/queued response can already name its output directory before
+            # any progress file exists. Open its source chapters just like Jobs does.
+            found = await self._run_io(chapters_target)
+            if found is not None:
+                jump = {"alone": True}
         if found is None:
             if notify is not None:
-                notify("No translation progress in this chat's workspace yet")
+                notify("No progress to show yet: nothing has been translated or extracted for this book")
             return None
         book, glossary_only = found
         bid = library.bid_for(book)
@@ -1115,7 +1239,7 @@ class ChatFeature:
             from glossarion_mobile.ui.library.chapters_tab import request_range_selection
 
             request_range_selection(bid, *select)
-        navigate("tools.progress", None, {"out": bid})
+        navigate("tools.progress", None, {"out": bid}, **jump)
         return bid
 
     async def open_external(self, path: str) -> Any:
@@ -1160,8 +1284,34 @@ class ChatFeature:
     # ---- auto-migrate (UI_SPEC §2.17: finished chat books join the Library by themselves) -------
 
     def library_service(self) -> Any:
-        """The LibraryService (``app.library``; installed after the chat), or None."""
-        return getattr(self.app, "library", None)
+        """The LibraryService (``app.library``; installed after the chat), or None. The first time it is there,
+        the chat follows the workspaces it moves into its output folder (``LibraryService.workspace_moved``:
+        a stopped chat run's run-root workspace that a Library run adopted)."""
+        library = getattr(self.app, "library", None)
+        hooks = getattr(library, "workspace_moved", None) if library is not None else None
+        if isinstance(hooks, list) and self.relocate_book_blocking not in hooks:
+            hooks.append(self.relocate_book_blocking)
+        return library
+
+    def relocate_book_blocking(self, folder: str, target: str, merged: bool = False) -> None:
+        """Blocking: a book's workspace moved from ``folder`` to ``target`` outside the chat's own Migrate (the
+        startup join of a split spelling, a Library run adopting a stopped chat run's workspace): every saved
+        chat's paths, this session's chat runs, the cloud sync records and the share links follow, so the chat
+        cards' Resume / Progress open the book where it is now."""
+        self.chats.relocate_workspace(folder, target)
+        runs = getattr(self.runs, "runs", None)
+        for cid in list(runs or ()):
+            try:
+                self.runs.relocate_output(cid, folder, target)
+            except Exception:
+                log.debug("moving the chat run's folder failed", exc_info=True)
+        self._cloud_moved(folder, target, merged)
+        shares = getattr(self.app, "share_links", None)
+        if shares is not None:
+            try:
+                shares.relocate_blocking(folder, target)
+            except Exception:
+                log.exception("moving the share links of a moved workspace failed")
 
     def _hook_auto_migrate(self) -> None:
         if self._migrate_hooked:
@@ -1232,8 +1382,9 @@ class ChatFeature:
         return outcomes
 
     def sweep_blocking(self) -> list:
-        """Blocking: ``auto_migrate_blocking`` over every saved chat's attachment workspaces."""
-        outcomes: list = []
+        """Blocking: ``auto_migrate_blocking`` over every saved chat's attachment workspaces, after the Library
+        folders an earlier build moved under a chat's spelling (``join_split_books_blocking``)."""
+        outcomes: list = self.join_split_books_blocking()
         try:
             rows = list(self.chats.all() or [])
         except Exception:
@@ -1252,6 +1403,39 @@ class ChatFeature:
                 outcomes.append(outcome)
                 if outcome["status"] == MIGRATE_DEFERRED and outcome.get("jobs_running"):
                     return outcomes  # nothing else can move before the jobs end either
+        return outcomes
+
+    def join_split_books_blocking(self) -> list:
+        """Blocking: a Library folder an earlier build moved under a chat's spelling of its raw file's stem
+        becomes the folder the Library's runs of that book use (``workspace_sync.split_workspaces``), so one
+        book has one card, one Progress manager and one job again; nothing moves while a job runs (the sweep
+        when it ends does it). Outcomes as ``auto_migrate_blocking``."""
+        library = self.library_service()
+        roots = library.output_roots() if library is not None and hasattr(library, "output_roots") else []
+        if not roots:
+            return []
+        from glossarion_mobile.services.workspace_sync import join_workspace, split_workspaces
+
+        outcomes: list = []
+        with self._migrate_lock:
+            lock = self._job_lock()
+            if lock is not None and not lock.acquire(blocking=False):
+                return outcomes
+            try:
+                if self._active_job() is not None:
+                    return outcomes
+                for root in roots:
+                    for folder, target, raw in split_workspaces(root):
+                        status = join_workspace(folder, target)
+                        if not status:
+                            continue
+                        log.info("the book's workspace %s joined %s (%s)", folder, target, status)
+                        self.relocate_book_blocking(folder, target, status == "merged")
+                        outcomes.append({"cid": None, "folder": folder, "status": MIGRATE_MOVED, "reason": status,
+                                         "target": target, "source": raw})
+            finally:
+                if lock is not None:
+                    lock.release()
         return outcomes
 
     def _job_lock(self) -> Any:
@@ -1291,8 +1475,9 @@ class ChatFeature:
                 workspace = ""
         if workspace:
             return _norm(workspace) == _norm(folder)
-        stem = os.path.splitext(os.path.basename(source))[0]
-        return bool(stem) and stem.casefold() == os.path.basename(os.path.normpath(folder)).casefold()
+        from glossarion_mobile.services.workspace_sync import named_after
+
+        return named_after(os.path.basename(os.path.normpath(folder)), os.path.splitext(os.path.basename(source))[0])
 
     @staticmethod
     def _same_book(target: str, folder: str, source: str) -> bool:
@@ -1439,16 +1624,29 @@ class ChatFeature:
                 # an existing Library folder of the same name is reused quietly: the workspace merges into
                 # it (owner 2026-10-19: no "A Library book named … already exists" snackbar)
                 moving = folder
-                twin = "" if os.path.exists(target) else self._library_twin(os.path.dirname(target), folder, source)
+                from glossarion_mobile.services.workspace_sync import chat_spelling, prepare_merge
+
+                exact = os.path.splitext(os.path.basename(source))[0]
+                name = os.path.basename(os.path.normpath(folder))
+                if exact != name and chat_spelling(exact) == name:
+                    # the chat's spelling of the raw file's stem: the Library runs this book in <root>/<stem>
+                    # (the pipeline's name for it), so the workspace goes there and not beside it
+                    renamed = self.chats.rename_attachment_workspace(cid, folder, exact)
+                    if renamed:
+                        moving, target = renamed, self.chats.migration_target(cid, renamed)
+                        outcome["target"] = target
+                twin = "" if os.path.exists(target) else self._library_twin(os.path.dirname(target), moving, source)
                 if twin:
-                    # the same book under another folder name (the chat's copy got "X (2).epub" or a stem cut
-                    # to 120 characters): the workspace takes the Library folder's name and merges into it
-                    renamed = self.chats.rename_attachment_workspace(cid, folder, os.path.basename(twin))
+                    # the same book under another folder name (the chat's copy got "X (2).epub"): the workspace
+                    # takes the Library folder's name and merges into it
+                    renamed = self.chats.rename_attachment_workspace(cid, moving, os.path.basename(twin))
                     if renamed:
                         moving, target = renamed, twin
                         outcome["target"] = target
                 merge = os.path.exists(target)
                 library_raw = self._library_raw_twin(target, source) if merge else ""
+                # the shared Migrate replaces files of the same name, the Library's progress file too
+                book_state = prepare_merge(moving, target) if merge else None
                 result = self.chats.migrate_attachment(cid, moving, (lambda _target: True) if merge else None)
             finally:
                 if lock is not None:
@@ -1459,7 +1657,10 @@ class ChatFeature:
                 return done(MIGRATE_FAILED, text)
             from glossarion_mobile.ui.chat.attachments import migrated_target
 
+            from glossarion_mobile.services.workspace_sync import keep_book_state
+
             target = migrated_target(result) or target
+            keep_book_state(target, book_state)
             self._merge_approved.discard(_norm(folder))
             # merged into a Library book whose own raw is the same file: it keeps pointing at that raw, and
             # the chat's copy is not recorded as a second raw input
@@ -1467,6 +1668,12 @@ class ChatFeature:
                 self._record_raw_blocking(source)
             self.runs.relocate_output(cid, folder, target)
             self._cloud_moved(folder, target, merge)  # U10: records follow (a merge keeps the Library book's)
+            drive = getattr(self.app, "drive_sync", None)
+            if drive is not None:  # Google Drive sync: the book's compiled output now that it is a Library book
+                try:
+                    drive.on_workspace_moved(folder, target, merged=merge)
+                except Exception:
+                    log.exception("queueing the Drive sync of a migrated workspace failed")
             shares = getattr(self.app, "share_links", None)
             if shares is not None:  # U10: the book's saved share links follow it into the Library
                 try:
@@ -1598,10 +1805,14 @@ class ChatFeature:
         except Exception:
             log.debug("refreshing the Library failed", exc_info=True)
 
-    async def library_translate(self, folder: str, source: str = "", run_config: Optional[dict] = None) -> Any:
-        """Resume / Retry failed of a chat book that moved into the Library: the Library translate sheet
-        for it (the Library resumes from the moved workspace's progress file); ``run_config``: the Result
-        card's "Only for this run" values, which the sheet's Run options start with."""
+    async def library_translate(self, folder: str, source: str = "", run_config: Optional[dict] = None,
+                                chat_overrides: Optional[dict] = None, chat_cid: Optional[str] = None) -> Any:
+        """Resume / Retry failed of a chat book that moved into the Library: its translation run starts at
+        once (``translate_sheet.resume_translation``, no sheet: 9.15.7 batch issue 4) and continues from the
+        moved workspace's progress file. ``run_config``: the Result card's "Only for this run" values;
+        ``chat_overrides``: the chat's run overrides now (``ChatView.run_overrides``: model, profile, target
+        language, glossary prompts), which win over them as at a chat Resume (``run_request.with_chat_overrides``);
+        ``chat_cid``: that chat, whose model a later Resume on the Jobs page follows."""
         notify = getattr(self.app, "notify", None)
         library = self.library_service()
         feature = getattr(self.app, "library_feature", None)
@@ -1613,11 +1824,12 @@ class ChatFeature:
             return None
         if source and not book.get("raw_source_path") and os.path.isfile(str(source)):
             book = dict(book, raw_source_path=str(source))
-        from glossarion_mobile.ui.library.translate_sheet import open_translate_sheet
+        from glossarion_mobile.ui.chat.run_request import with_chat_overrides
+        from glossarion_mobile.ui.library.translate_sheet import resume_translation
 
-        if run_config:
-            return await open_translate_sheet(feature.context(), [book], run_config=run_config)
-        return await open_translate_sheet(feature.context(), [book])
+        overrides = with_chat_overrides(run_config or {}, chat_overrides or {})
+        tied = {"chat_cid": str(chat_cid)} if chat_cid else {}
+        return await resume_translation(feature.context(), book, config_overrides=overrides, **tied)
 
     def job_workspace(self, snap: Any) -> str:
         """A chat job's persisted ``Direct Text/<chat>/Attachments/<stem>`` workspace (Jobs › job › Files): the
@@ -1655,13 +1867,15 @@ class ChatFeature:
         if span:
             message = messages[user_index]
             if len(message) > 2 and str(message[0]) == "user_file":
-                stem = os.path.splitext(os.path.basename(str(message[2] or "")))[0].lower()
+                from glossarion_mobile.services.workspace_sync import named_after
+
+                stem = os.path.splitext(os.path.basename(str(message[2] or "")))[0]
                 try:
                     folders = list(chats.attachment_folders(cid) or [])
                 except Exception:
                     folders = []
                 for candidate in folders:
-                    if stem and os.path.basename(os.path.normpath(candidate)).lower() == stem:
+                    if named_after(os.path.basename(os.path.normpath(candidate)), stem):
                         return str(candidate)
         return ""
 
@@ -1804,6 +2018,12 @@ class ChatFeature:
                 tablet=tablet, platform="android" if self.is_android else ("ios" if self.is_ios else "desktop"))
         self._u10.tablet = tablet
         return self._u10
+
+    async def migrate_job(self, folder: str, raw: str) -> Any:
+        library = self.library_service()
+        if library is not None and folder and not os.path.isfile(raw):
+            raw = await self._run_io(library.raw_source, {"output_folder": folder, "raw_source_path": raw})
+        return await self.u10_actions().migrate_job(folder, raw, folder)
 
     def bind_u10_card(self, card: Any, resolve: Callable[[], Any], live: bool = False, *, force: bool = False) -> Any:
         """ChatView, for every Result card it renders: bind Send to cloud / Share file via link and the cloud

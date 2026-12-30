@@ -597,10 +597,22 @@ def test_library_core_is_moved_verbatim_and_reexported():
     # objects, mixins); every name that epub_library defined at BASE_SHA is a move and
     # must stay verbatim, except the documented U5 seams (tests/parity/DISCREPANCIES.md).
     adapted = {"_default_output_root"}  # LibraryEnv output-root seam (desktop never installs one)
+    # 2026-11-14: a book with only glossary progress gets a Not started card; the exact edits are
+    # pinned by tests/test_library_core.py (test_adapted_functions_carry_only_the_documented_edits)
+    adapted.add("scan_output_folders")
     # owner edits made after the move (in library_core, which desktop now uses): (old, new) fragments
     later_edits = {
         # 3646b1a3 "image reference": the image-reference sidecar is a progress sidecar too
         "_PROGRESS_SIDECAR_FILENAMES": ("'image_rename_map.json'})", "'image_rename_map.json', 'image_reference_map.json'})"),
+        # 2026-11-02: an OPF href is a URL, decoded when read
+        "_count_epub_spine_items": ("href = item.get('href', '')", "href = unquote(item.get('href', ''))"),
+        "_parse_epub_details": ("os.path.basename(href)", "os.path.basename(unquote(href))"),
+        # 2026-12-17: an ignored QA failure counts as completed in the Library summary
+        "_read_progress_summary": (
+            "status = 'qa_failed'\n        if status == 'completed' and output_folder_ok:",
+            "status = 'qa_failed'\n        if status == 'qa_failed' and str(ch.get('status') or '').lower() == 'qa_failed'"
+            " and ch.get('qa_ignored'):\n            status = 'completed'\n"
+            "        if status == 'completed' and output_folder_ok:"),
     }
     moved = {name: text for name, text in defined.items() if name in legacy_defs}
     assert set(moved) <= set(library_core.__all__)
@@ -745,6 +757,29 @@ def test_build_functions_leave_the_environment_unchanged(tmp_path, monkeypatch):
     assert startup["set"]  # initialize_environment_variables re-exports the startup env
     assert glossary.env_updates["MODEL"] == "gpt-4o" and glossary.env_updates["API_KEY"] == "sk-x"
     assert glossary.output_path.endswith("Book_glossary.json")
+
+
+def test_glossary_run_sends_the_saved_refinement_prompt_not_a_stale_environment(tmp_path, monkeypatch):
+    """A run that ends restores the environment it started with, which undoes a save made while it ran; the next
+    glossary run must still take the refinement settings from the saved config (Reset to default sent the old
+    prompt, 2026-12-17)."""
+    import app_paths
+    import run_env
+    from headless_owner import HeadlessOwner
+
+    monkeypatch.setattr(app_paths, "CONFIG_FILE", str(tmp_path / "config.json"))
+    monkeypatch.setattr(app_paths, "__file__", str(tmp_path / "app_paths.py"))
+    with _scrubbed_env(tmp_path):
+        owner = HeadlessOwner({"model": "gpt-4o", "glossary_refinement_system_prompt": "NEW prompt {fields}",
+                               "glossary_refinement_user_prompt": "new user", "glossary_refinement_enabled": True},
+                              host=types.SimpleNamespace(log=lambda _m: None))
+        os.environ["GLOSSARY_REFINEMENT_SYSTEM_PROMPT"] = "OLD prompt"
+        os.environ["GLOSSARY_REFINEMENT_USER_PROMPT"] = "old user"
+        os.environ["GLOSSARY_REFINEMENT_ENABLED"] = "0"
+        glossary = run_env.build_glossary_env(owner, str(tmp_path / "Book.epub"), "sk-x")
+    assert glossary.env_updates["GLOSSARY_REFINEMENT_SYSTEM_PROMPT"] == "NEW prompt {fields}"
+    assert glossary.env_updates["GLOSSARY_REFINEMENT_USER_PROMPT"] == "new user"
+    assert glossary.env_updates["GLOSSARY_REFINEMENT_ENABLED"] == "1"
 
 
 # ---------------------------------------------------------------------------
@@ -906,12 +941,14 @@ def parity(tmp_path_factory):
     def golden(name):
         if name not in goldens:
             from parity import scenarios
+            from parity.approved_changes import apply_epub_compiler_log_change
 
             try:
                 goldens[name] = cg.load_golden(BASE_SHA, name)
             except (FileNotFoundError, OSError):
                 legacy_factory = fakes.make_legacy_owner_factory(legacy_bundle)
-                goldens[name] = cg.roundtrip(cg.capture(legacy_factory, scenarios.get(name)))
+                goldens[name] = apply_epub_compiler_log_change(
+                    cg.roundtrip(cg.capture(legacy_factory, scenarios.get(name))))
         return goldens[name]
 
     return {"cg": cg, "fakes": fakes, "desktop": desktop_factory, "headless": headless_factory, "golden": golden,
@@ -990,8 +1027,6 @@ def test_headless_owner_reproduces_golden_env(parity, name):
         if entry == "boot":  # GUI attrs differ by design (shims vs Qt widgets); env + config must not
             got = {"env": got["final"]["env"], "config": got["final"]["config"]}
             exp = {"env": exp["final"]["env"], "config": exp["final"]["config"]}
-            got = _without_mobile_pass2_env(got)
-            exp = _without_mobile_pass2_env(exp)
         problems += [f"[{entry}] {p}" for p in cg.diff(exp, got)]
     assert not problems, "\n".join(problems)
     if name == "fresh_install":
@@ -1044,22 +1079,6 @@ def _env_keys(problems):
     return keys
 
 
-def _without_mobile_pass2_env(snapshot):
-    """Remove the Android-only Pass 2 variable wherever it appears in a captured env snapshot."""
-    def strip(value):
-        if isinstance(value, dict):
-            return {
-                key: strip(item)
-                for key, item in value.items()
-                if key != "GLOSSARY_DEDUPE_TRANSLATIONS"
-            }
-        if isinstance(value, list):
-            return [strip(item) for item in value]
-        return value
-
-    return strip(copy.deepcopy(snapshot))
-
-
 @pytest.mark.parametrize("name", _scenario_names())
 def test_roundtrip_headless_equals_desktop_after_save(parity, name):
     from parity import scenarios
@@ -1074,10 +1093,7 @@ def test_roundtrip_headless_equals_desktop_after_save(parity, name):
     headless = _boot_and_observe(
         lambda scen, ctx, override: parity["headless"](scen, ctx, override), scenario, config_override=saved)
     r1 = cg.diff(cg.roundtrip(restart["observed"]), cg.roundtrip(headless["observed"]))
-    r1 += [f"[boot env] {p}" for p in cg.diff(
-        cg.roundtrip(_without_mobile_pass2_env(restart["boot_env"])),
-        cg.roundtrip(_without_mobile_pass2_env(headless["boot_env"])),
-    )]
+    r1 += [f"[boot env] {p}" for p in cg.diff(cg.roundtrip(restart["boot_env"]), cg.roundtrip(headless["boot_env"]))]
     assert not r1, "\n".join(r1)
     # R2: the first-run desktop differs from the restart only by the recorded desktop quirks
     r2 = cg.diff(cg.roundtrip(live["observed"]), cg.roundtrip(restart["observed"]), limit=200)

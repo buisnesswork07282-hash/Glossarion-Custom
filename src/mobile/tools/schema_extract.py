@@ -115,6 +115,12 @@ OWNER_MODULES = (
     # U7: the image / generative and RPG Maker runners (TranslatorGUI mixins, moved verbatim)
     "image_job.py",
     "rpgmaker_job.py",
+    # speech to subtitles: the Transcription pool and its run settings
+    "transcription_core.py",
+    # video and audio inputs: what the questions of a run remember
+    "subtitle_settings.py",
+    # picture subtitles: what reads them
+    "subtitle_ocr.py",
     "translator_gui.py",
 )
 OWNER_CLASSES = ("TranslatorGUI",)          # plus every *Mixin class in OWNER_MODULES
@@ -142,6 +148,8 @@ DIALOG_MODULES = (                           # label / tooltip / UI-site priorit
     # Scanner's bulk scan loop and the main window's "Translate Headers Now" worker
     "qa_scan_runtime.py",
     "translate_headers_standalone.py",
+    # Interactive Images: the settings dialog and the Other Settings rows (EPUB section, under Attach CSS)
+    "interactive_images_gui.py",
 )
 EXTRA_MODULES = ("qa_scan_runtime.py", "ai_hunter_enhanced.py", "metadata_defaults.py",
                  "manga_settings_defaults.py")
@@ -169,6 +177,10 @@ SCAN_EXCLUDE = {
 # The label / tooltip texts still come from the dialog source.
 WIDGET_KEY_PINS = {
     ("translator_gui.py", "show_assistant_prompt_dialog", "profile_combo"): ("active_assistant_prompt_profile",),
+    # Relations Tracker "Earlier relations shown:" combo: its index is set through
+    # _RELATIONS_HISTORY_MODES.index(relations_tracking.history_mode(self.config)), which names no key.
+    ("GlossaryManager_GUI.py", "_setup_glossary_general_tab", "self.relations_history_mode_combo"):
+        ("glossary_relations_history_mode",),
 }
 # Shared widget-row builders a dialog calls (``row = glossary_entry_types_row(self, ...)``): the keys
 # the row edits. Group and tab come from the call site, as they did when the widgets were built there
@@ -181,8 +193,10 @@ HELPER_ROW_KEYS = {
     "glossary_name_plural_row": ("glossary_name_check_plural_exclusion",),
     "glossary_name_tense_row": ("glossary_name_check_tense_exclusion",),
     "glossary_name_inflection_types_row": ("glossary_name_check_inflection_skip_types",),
-    "glossary_name_ner_row": ("glossary_name_check_use_ner",),
 }
+# Shared widget-row builders called like a local helper row: ``f("Label:", value, '<config key>', on_change)``
+# (the label and the config key are read from the call's constant arguments).
+HELPER_ROW_CALLS = {"glossary_min_chars_slider_row"}
 # U9 P5b: the desktop builds its three settings tables from the schema
 # (``settings_map = desktop_settings_map(self)`` in settings_persistence, ``bool_vars =
 # desktop_bool_vars(self)`` / ``str_vars = desktop_str_vars(self)`` in owner_state). The literals
@@ -291,6 +305,9 @@ UI_SITE_ROOTS = (
     ("other_settings.py", "_create_processing_options_section", "other.processing"),
     ("other_settings.py", "_create_image_translation_section", "other.image"),
     ("other_settings.py", "_create_anti_duplicate_section", "other.anti_duplicate"),
+    ("other_settings.py", "_create_tts_reasoning_section", "other.tts_reasoning"),
+    ("other_settings.py", "_create_subtitles_section", "other.subtitles"),
+    ("other_settings.py", "_create_subtitle_ocr_group", "other.subtitles"),
     ("other_settings.py", "_create_custom_api_endpoints_section", "other.endpoints"),
     ("other_settings.py", "_create_debug_controls_section", "other.debug"),
     ("other_settings.py", "_create_output_settings_section", "other.output"),
@@ -353,18 +370,25 @@ UI_SITE_ROOTS = (
     ("multi_api_key_manager.py", "*", "keys"),
     # U7: other_settings' "Translate Headers Now" worker (prompt management section)
     ("translate_headers_standalone.py", "run_translate_headers_now", "other.meta_data"),
+    # Interactive Images settings dialog + the "Interactive styles" rows of the EPUB section
+    ("interactive_images_gui.py", "*", "other.meta_data"),
 )
 UI_REACH_DEPTH = 3
+#: Read the live values for the placeholder hover tooltips (qt_widget_helpers.link_placeholders): they show
+#: settings, edit none, so they are no UI site of them.
+HOVER_READERS = {"_live_glossary_prompt_settings", "_prompt_placeholder_value", "_glossary_refinement_placeholder_value",
+                 "_single_pass_header_placeholder_value", "_assistant_prompt_placeholder_value"}
 # Never walk into these from a UI root: they touch every setting and are not UI.
 UI_REACH_EXCLUDE = (INIT_FUNCS | SAVE_FUNCS | {n for names in ENV_SITES.values() for n in names}
-                    | {"_glossary_env_mappings", "initialize_environment_variables"})
+                    | {"_glossary_env_mappings", "initialize_environment_variables"} | HOVER_READERS)
 
 ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
 CONFIG_NAMES = {"config", "cfg", "_cfg", "conf", "_config", "live_config", "config_dict"}
 ENV_SETTER_FUNCS = {"_update_env", "set_env", "putenv", "setdefault", "_set_env", "update_env"}
-WIDGET_FACTORIES = {"_create_styled_checkbox", "_create_preview_pool_button"}
+# _plain_spinbox: relations_diagram_dialog's native spin box (the Glossary Editor's Backup Settings limits)
+WIDGET_FACTORIES = {"_create_styled_checkbox", "_create_preview_pool_button", "_plain_spinbox"}
 # Widgets whose text names the setting they edit (buttons and radios name actions / choices).
-INPUT_FACTORIES = {"_create_styled_checkbox"}
+INPUT_FACTORIES = {"_create_styled_checkbox", "_plain_spinbox"}
 INPUT_SUFFIXES = ("ComboBox", "LineEdit", "SpinBox", "CheckBox", "TextEdit", "Slider", "Combo")
 WIDGET_SUFFIXES = ("ComboBox", "LineEdit", "SpinBox", "CheckBox", "TextEdit", "Slider", "Combo",
                    "RadioButton", "Button", "Label")
@@ -393,6 +417,7 @@ class Module:
     consts: dict = field(default_factory=dict)    # NAME -> literal value
     imports: dict = field(default_factory=dict)   # local NAME -> "module:NAME"
     class_consts: dict = field(default_factory=dict)  # class-body NAME -> str (config key constants)
+    others: dict = field(default_factory=dict)    # every scanned module by file name (``module.NAME`` constants)
 
 
 def _table_call(node):
@@ -1385,6 +1410,7 @@ class Collector:
             mod = load_module(src, name)
             if mod is not None:
                 self.mods[name] = mod
+                mod.others = self.mods
         if "translator_gui.py" not in self.mods:
             raise SystemExit(f"schema_extract: {src / 'translator_gui.py'} not found")
         _REF_SRC["dir"] = str(src)
@@ -1822,6 +1848,10 @@ class Collector:
                             base = ctx.path_of(tgt.value)
                             if base:
                                 touched.add(".".join(base + (key,)))
+                # a pinned widget shows its keys, so the function's UI site is theirs too
+                for (pin_mod, pin_fn, _wid), pin_keys in WIDGET_KEY_PINS.items():
+                    if pin_mod == name and pin_fn == fn.name:
+                        touched.update(pin_keys)
                 for key in touched:
                     info = self.info(key)
                     if site_info:
@@ -2036,7 +2066,8 @@ def _reachability(mod: Module, funcs, roots):
     for qual, site in roots:
         if qual == "*":
             for fn in funcs:
-                result.setdefault(fn.qualname, (site, 9))
+                if fn.name not in HOVER_READERS:
+                    result.setdefault(fn.qualname, (site, 9))
     return result
 
 
@@ -2065,8 +2096,8 @@ def _local_literals(func_node):
 
 
 def _items_value(node, mod: Module, local_lits: dict):
-    """The literal list behind an addItems argument: a literal, a local / module constant,
-    or list(...) / tuple(...) of one."""
+    """The literal list behind an addItems argument: a literal, a local / module constant (also
+    ``module.NAME`` of a scanned module), or list(...) / tuple(...) of one."""
     if isinstance(node, ast.Call) and _call_name(node) in ("list", "tuple") and len(node.args) == 1:
         node = node.args[0]
     ok, value = literal(node)
@@ -2077,6 +2108,9 @@ def _items_value(node, mod: Module, local_lits: dict):
             return local_lits[node.id]
         if node.id in mod.consts:
             return mod.consts[node.id]
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        other = mod.others.get(f"{node.value.id}.py")
+        return other.consts.get(node.attr) if other else None
     return None
 
 
@@ -2278,10 +2312,15 @@ def widget_labels(mod: Module, fn: Func, ctx: RefContext, widget_key: dict):
                 continue
             if isinstance(func, ast.Name) and func.id in HELPER_ROW_KEYS:
                 keys = HELPER_ROW_KEYS[func.id]
+                # another feature's own keys: ``glossary_entry_types_row(owner, parent, '<mode key>', ...)``
+                own = const_str(call.args[2]) if len(call.args) > 2 else None
+                if own:
+                    keys = (own,)
                 for key in keys:
                     helper_labels.append((key, 0, len(keys), None, None, group, current_tab))
                 continue
-            if isinstance(func, ast.Name) and func.id in local_defs or is_self_attr(func):
+            if (isinstance(func, ast.Name) and (func.id in local_defs or func.id in HELPER_ROW_CALLS)) \
+                    or is_self_attr(func):
                 # helper rows: _create_slider_row(layout, "Top-P:", self, 'top_p_var', ...)
                 label_text, keys = None, set()
                 for arg in call.args:
@@ -2294,6 +2333,13 @@ def widget_labels(mod: Module, fn: Func, ctx: RefContext, widget_key: dict):
                         keys.add(text)
                     elif label_text is None and re.search(r"[A-Za-z]", text) and (" " in text or text.endswith(":")):
                         label_text = text.strip()
+                if isinstance(func, ast.Name) and func.id in HELPER_ROW_CALLS and const_str(call.args[2:3][0] if call.args[2:3] else None):
+                    keys.add(const_str(call.args[2]))   # the config key the row edits (a new key is not known yet)
+                if isinstance(func, ast.Name) and func.id in HELPER_ROW_CALLS and len(call.args) > 1:
+                    # the row shows the value the caller passes (the widget bind the row's slider had inline)
+                    for key, default in ctx.refs(call.args[1]):
+                        if default != NONE:
+                            bind_defaults.add((key, _hashable(default)))
                 if label_text and keys:
                     for key in sorted(keys):
                         helper_labels.append((key, 0, len(keys), label_text, None, group, current_tab))

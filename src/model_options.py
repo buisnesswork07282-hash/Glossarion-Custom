@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
@@ -44,6 +44,10 @@ LOCAL_CHAT_MODEL_TAGS: Tuple[str, ...] = (
     "ministral-3:3b", "ministral-3:8b", "ministral-3:14b",
     "translategemma:4b", "translategemma:12b",
     "cogito:3b", "cogito:8b", "olmo-3:7b", "dolphin3:8b",
+)
+#: Ollama's vision models (2026-12-22): what Vision Keys can use without an API key.
+LOCAL_VISION_MODEL_TAGS: Tuple[str, ...] = (
+    "qwen2.5vl", "llama3.2-vision", "minicpm-v", "llava", "granite3.2-vision",
 )
 
 
@@ -321,7 +325,7 @@ def _get_static_model_options() -> List[str]:
         # AuthGPT – ChatGPT subscription via OAuth (Codex Responses endpoint)
         # Only models supported by /backend-api/codex/responses are listed.
         # GPT-5.1 retiring March 11 2026, removed. GPT-5.4 released March 5 2026.
-        "authgpt/gpt-6-luna","authgpt/gpt-6-sol","authgpt/gpt-6-astra","authgpt/gpt-5.6-luna",
+        "authgpt/gpt-6.1-sol","authgpt/gpt-6-luna","authgpt/gpt-6-sol","authgpt/gpt-6-astra","authgpt/gpt-5.6-luna",
         "authgpt/gpt-5.6-sol","authgpt/gpt-5.6-terra","authgpt/gpt-5.5","authgpt/gpt-5.4", "authgpt/gpt-5.4-pro",
         "authgpt/gpt-5.3-codex", "authgpt/gpt-5.3-codex-spark",
         "authgpt/gpt-5.2", "authgpt/gpt-5.2-codex",
@@ -390,6 +394,9 @@ def _get_static_model_options() -> List[str]:
         "sam/Llama-4-Maverick-17B-128E-Instruct", "sam/Meta-Llama-3.3-70B-Instruct",
         "sam/MiniMax-M2.5",
 
+        # AuthGem – the Gemini app (gemini.google.com) with the Google Login's session cookies
+        "authgem/auto", "authgem/gemini-4-hydrogen", "authgem/gemini-4-neon", "authgem/gemini-4-carbon",
+
         # AuthGem – Gemini-cli via Google OAuth (Uses Vertex AI)
         "authgem-vertex/gemini-2.5-flash", "authgem-vertex/gemini-2.5-flash-lite",
         "authgem-vertex/gemini-2.5-pro",
@@ -405,11 +412,18 @@ def _get_static_model_options() -> List[str]:
         "ocagy/gemini-3-flash-low",
         "ocagy/gemini-3-flash-medium",
         "ocagy/gemini-3-flash-high",
+        "ocagy/gemini-3.8-flash-low",
+        "ocagy/gemini-3.8-flash-medium",
+        "ocagy/gemini-3.8-flash-high",
         "ocagy/claude-sonnet-4-6",
         "ocagy/claude-opus-4-6-thinking-low",
         "ocagy/claude-opus-4-6-thinking-max",
 
         # Antigravity Cloud Code proxy (Shirochi-stack/antigravity-proxy catalog)
+        "antigravity/gemini-4-argon",
+        "antigravity/gemini-4-argon-low",
+        "antigravity/gemini-4-argon-medium",
+        "antigravity/gemini-4-argon-high",
         "antigravity/gemini-3-flash",
         "antigravity/gemini-3-flash-agent",
         "antigravity/gemini-3.1-flash-image",
@@ -442,8 +456,13 @@ def _get_static_model_options() -> List[str]:
         "antigravity/claude-opus-5-5-high",
         "antigravity/gpt-oss-120b-medium",
 
-        # Google Search / Gemini browser-backed route (no API key needed)
+        # google.com AI Mode in a browser page (no API key needed). search/gemini is AI Mode's
+        # own choice ("Auto"); the others are entries of its model menu, offered to a signed-in
+        # Google account (Google Login button). Polling reads the menu itself.
         "search/gemini",
+        "search/gemini-3.8-flash",
+        "search/gemini-4-hydrogen",
+        "search/gemini-4-carbon",
 
         # Opera "Ask AI" (Aria) backend route (no API key; auto-mints token via installed Opera)
         "search/opera",
@@ -588,6 +607,7 @@ def _get_static_model_options() -> List[str]:
             for prefix in ("ollamapull/", "ollama/", "lmstudio/")
             for tag in LOCAL_CHAT_MODEL_TAGS
         ),
+        *(f"ollamapull/{tag}" for tag in LOCAL_VISION_MODEL_TAGS),
         
         # Last Resort
         "deepl",  # Will use DeepL API
@@ -611,6 +631,7 @@ class ProviderCatalogSpec:
     response_keys: Tuple[str, ...] = ("data", "models")
     id_fields: Tuple[str, ...] = ("id", "model", "name", "slug")
     allowed_types: Tuple[str, ...] = ()
+    fallback_urls: Tuple[str, ...] = ()  # custom routes: other catalog URLs tried when models_url is a 404 / unreachable / not JSON
 
 
 @dataclass(frozen=True)
@@ -622,6 +643,8 @@ class ModelCatalogRefreshResult:
     statuses: Dict[str, str]
     requested_provider: Optional[str] = None
     restore_removed_models: bool = False
+    #: Gemini thinking levels this poll found for the first time ({level: [models]}; logged by the poll's caller)
+    new_thinking_levels: Dict[str, List[str]] = field(default_factory=dict)
 
 
 _MODEL_CATALOG_CACHE_VERSION = 3
@@ -748,6 +771,8 @@ PROVIDER_CATALOG_SPECS: Tuple[ProviderCatalogSpec, ...] = (
     ProviderCatalogSpec("autharena", "autharena/", "http://127.0.0.1/v1/models", public=True),
     # chatgpt.com's picker, read in the authchatgpt/ browser page (Cloudflare blocks plain HTTP).
     ProviderCatalogSpec("authchatgpt", "authchatgpt/", "https://chatgpt.com/backend-api/models", public=True),
+    # google.com AI Mode's model menu, read in the search/gemini browser page.
+    ProviderCatalogSpec("search-gemini", "search/gemini", "https://www.google.com/search", public=True),
     ProviderCatalogSpec(
         "antigravity", "antigravity/", "http://localhost:3000/v1/models",
         public=True, base_url_env="ANTIGRAVITY_PROXY_URL", models_path="/v1/models",
@@ -756,9 +781,8 @@ PROVIDER_CATALOG_SPECS: Tuple[ProviderCatalogSpec, ...] = (
 
 
 STATIC_ONLY_PROVIDER_PREFIXES: Mapping[str, str] = {
-    "authgem-vertex*/": "Vertex publisher inference resources do not expose a list operation",
     "vertex/": "Vertex catalogs are project and region specific",
-    "search/": "Search route is a fixed service rather than a model catalog",
+    "search/opera": "Opera Aria is a fixed service rather than a model catalog",
     "perplexity/": "The provider catalog currently lists Agent API models, not this chat route",
 }
 
@@ -770,12 +794,12 @@ _PREFIX_PROVIDER_MAP: Tuple[Tuple[str, str], ...] = (
     ("local/", "local"),
     ("autharena/", "autharena"),
     ("authchatgpt/", "authchatgpt"),
-    ("authgem-vertex/", "static"),
     ("authgrok/", "authgrok"),
     ("authgem-key/", "static"),
     ("ocagy/", "ocagy"),
     ("antigravity/", "antigravity"),
     ("vertex/", "static"),
+    ("search/gemini", "search-gemini"),
     ("search/", "static"),
     ("chutes/", "chutes"),
     ("groq/", "groq"),
@@ -946,7 +970,7 @@ def _authenticated_catalog_target(
 ) -> Optional[Tuple[str, str, int, str]]:
     """Return (cache name, dropdown prefix, account id, route) for auth routes."""
     value = str(active_model or "").strip().lower()
-    match = re.match(r"^(authgpt|authnan|authcd|authgem|authnd|authza)(\d{0,4})/", value)
+    match = re.match(r"^(authgpt|authnan|authcd|authgem-vertex|authgem|authnd|authza)(\d{0,4})/", value)
     if not match:
         return None
     route = match.group(1)
@@ -971,6 +995,29 @@ def _model_catalog_cache_path() -> str:
     return os.path.join(root, "Glossarion", "model_catalog_cache.json")
 
 
+def gemini_thinking_cache_path() -> str:
+    """The Gemini thinking-levels table the catalog poll saves, next to model_catalog_cache.json."""
+    from gemini_policy import GEMINI_THINKING_CACHE_FILENAME
+    return os.path.join(os.path.dirname(_model_catalog_cache_path()), GEMINI_THINKING_CACHE_FILENAME)
+
+
+#: catalogs that serve Gemini models: polling one of them also refreshes the Gemini thinking-levels table
+_GEMINI_CATALOG_PREFIXES = ("gemini", "authgem", "search-gemini", "vertex")
+
+
+def _poll_gemini_thinking_levels(force: bool) -> Dict[str, List[str]]:
+    """Refresh the Gemini thinking-levels table from Google's docs as part of the catalog poll (which already runs on
+    its own worker thread; never during a request; a failure keeps the saved / built-in table). Returns the level
+    names seen for the first time ({level: [models]}). ``GLOSSARION_DISABLE_THINKING_DOC_FETCH=1`` turns it off."""
+    if os.getenv("GLOSSARION_DISABLE_THINKING_DOC_FETCH", "0") == "1":
+        return {}
+    try:
+        from gemini_policy import poll_gemini_thinking_levels
+        return dict(poll_gemini_thinking_levels(gemini_thinking_cache_path(), force=force).new_levels)
+    except Exception:
+        return {}
+
+
 def _empty_model_catalog_cache() -> dict:
     return {
         "version": _MODEL_CATALOG_CACHE_VERSION,
@@ -978,6 +1025,9 @@ def _empty_model_catalog_cache() -> dict:
         "last_successful": {},
         "attempts": {},
         "attempt_variants": {},
+        # provider -> {"at", "ok", "variant"} of its last AUTOMATIC poll: the 24-hour auto-poll wait
+        # counts from these only, so a manual poll never uses it up (owner 2026-12-15)
+        "auto_polls": {},
     }
 
 
@@ -1008,6 +1058,8 @@ def _load_model_catalog_cache(*, force_disk: bool = False) -> dict:
                 loaded["attempt_variants"] = {}
             if not isinstance(loaded.get("rejected_keys"), dict):
                 loaded["rejected_keys"] = {}
+            if not isinstance(loaded.get("auto_polls"), dict):
+                loaded["auto_polls"] = {}
         except (OSError, ValueError, TypeError):
             loaded = _empty_model_catalog_cache()
         _MODEL_CATALOG_MEMORY_CACHE = loaded
@@ -1302,15 +1354,57 @@ def _extract_catalog_entries(payload: object, spec: ProviderCatalogSpec) -> List
 
 def _normalize_catalog_model_id(spec: ProviderCatalogSpec, model_id: object) -> Optional[str]:
     value = str(model_id or "").strip()
-    if spec.name == "gemini" and value.startswith("models/"):
+    if (spec.name == "gemini" or spec.name.startswith("custom:")) and value.startswith("models/"):
         value = value[len("models/"):]
     if not value or len(value) > 300 or any(ch.isspace() for ch in value):
         return None
     if value.lower().startswith(("http://", "https://")):
         return None
+    if spec.name == "antigravity" and value.casefold().endswith("-disabled"):
+        # Google's placeholder for an untiered model (gemini-4-argon-disabled) is not servable.
+        return None
     if spec.prefix and not value.casefold().startswith(spec.prefix.casefold()):
         value = f"{spec.prefix}{value}"
     return value
+
+
+def _get_custom_catalog_payload(
+    spec: ProviderCatalogSpec,
+    url: str,
+    api_key: str,
+    headers: Mapping[str, str],
+    timeout: float,
+) -> object:
+    """Poll a custom route's own catalog URL, then its fallback URLs, until one returns models.
+
+    Only a 404/405, an unreachable host or a non-JSON answer from the route's own URL moves on to the
+    fallbacks (the same candidate bases custom_endpoint_discovery tries); any other HTTP status
+    (a rejected key, a server error) is raised as it is. The first error is raised when none works.
+    """
+    urls = [url]
+    for fallback in spec.fallback_urls:
+        if api_key and spec.auth_style == "query":
+            fallback = _append_query_parameter(fallback, "key", api_key)
+        urls.append(fallback)
+    first_error: Optional[BaseException] = None
+    first_payload: object = None
+    for index, candidate in enumerate(urls):
+        try:
+            payload = _http_get_json(candidate, headers, timeout)
+        except urllib.error.HTTPError as error:
+            if index == 0 and error.code not in (404, 405):
+                raise
+            first_error = first_error or error
+            continue
+        except (OSError, ValueError) as error:  # unreachable host, timeout, not JSON
+            first_error = first_error or error
+            continue
+        if _extract_catalog_entries(payload, spec):
+            return payload
+        first_payload = payload if first_payload is None else first_payload
+    if first_error is not None:
+        raise first_error
+    return first_payload
 
 
 def _fetch_provider_catalog(
@@ -1326,6 +1420,9 @@ def _fetch_provider_catalog(
         return ["autharena/" + m["id"] for m in list_models(timeout=max(timeout, 120))]
     if spec.name == "authchatgpt":
         from authchatgpt_auth import list_models
+        return list_models(timeout=max(timeout, 90), log_fn=lambda _message: None)
+    if spec.name == "search-gemini":
+        from gemini_free import list_models
         return list_models(timeout=max(timeout, 90), log_fn=lambda _message: None)
     url = _provider_models_url(spec)
     headers = {
@@ -1349,7 +1446,10 @@ def _fetch_provider_catalog(
     elif spec.name in ("opencode", "opencode-zen"):
         headers["Authorization"] = "Bearer public"
 
-    payload = _http_get_json(url, headers, timeout)
+    if spec.fallback_urls:
+        payload = _get_custom_catalog_payload(spec, url, api_key, headers, timeout)
+    else:
+        payload = _http_get_json(url, headers, timeout)
     if spec.name == "ollamapull" and (
         not isinstance(payload, dict) or not isinstance(payload.get("models"), list)
     ):
@@ -1482,11 +1582,16 @@ def _authenticated_catalog_has_session(active_model: str) -> bool:
         # NVIDIA's advertised model list is public; WebEngine/hCaptcha is only
         # needed when the user actually sends a request.
         return True
+    if route == "authgem":
+        # The Gemini app's own picker, read with the Google Login's cookies.
+        import authgem_auth
+        return authgem_auth.has_web_session()
     module_name = {
         "authnan": "authnan_auth",
         "authgpt": "authgpt_auth",
         "authcd": "authcd_auth",
         "authgem": "authgem_auth",
+        "authgem-vertex": "authgem_auth",
         "authza": "glm_proxy",
     }[route]
     module = __import__(module_name)
@@ -1529,12 +1634,16 @@ def _fetch_authenticated_catalog(
             account_id=account_id,
             timeout=max(1, int(round(timeout))),
         )
+    elif route == "authgem":
+        import authgem_auth
+
+        raw_models = authgem_auth.fetch_web_models(timeout=max(1, int(round(timeout))))
     else:
         module_name = {
             "authnan": "authnan_auth",
             "authgpt": "authgpt_auth",
             "authcd": "authcd_auth",
-            "authgem": "authgem_auth",
+            "authgem-vertex": "authgem_auth",
         }[route]
         module = __import__(module_name)
         store = module.get_store(account_id)
@@ -1545,9 +1654,10 @@ def _fetch_authenticated_catalog(
             store = pool[0][1]
         access_token = store.get_valid_access_token(auto_login=False)
         kwargs = {"timeout": max(1, int(round(timeout)))}
-        if route == "authgem":
+        if route == "authgem-vertex":
             kwargs["account_id"] = account_id
-        raw_models = module.fetch_available_models(access_token, **kwargs)
+        fetch_models = module.fetch_vertex_models if route == "authgem-vertex" else module.fetch_available_models
+        raw_models = fetch_models(access_token, **kwargs)
 
     models = _deduplicate_models(
         model if str(model).casefold().startswith(prefix.casefold()) else f"{prefix}{model}"
@@ -1612,6 +1722,42 @@ def _provider_key(
     return ""
 
 
+def _custom_endpoint_type(endpoint_type: object) -> str:
+    """The route's endpoint path (legacy names such as ``openai_chat`` resolved) via run_env."""
+    try:
+        from run_env import RunEnvMixin
+        return RunEnvMixin._normalize_custom_prefix_endpoint_type(endpoint_type)
+    except Exception:
+        raw = str(endpoint_type or "").strip()
+        return raw if raw.startswith("/") else "/chat/completions"
+
+
+def _custom_models_url(base: str, endpoint_type: str) -> Optional[str]:
+    """The catalog URL of a custom route base for its endpoint type; None when it has no catalog.
+
+    OpenAI style (``/chat/completions``, ``/images/generations``): ``<base>/models``. Versioned
+    endpoint paths (``/v1/messages`` Anthropic style, ``/v1/ocr`` Mistral): ``<base>/v1/models``, the
+    version added only when the base does not end with one. ``/{model_id}`` (fal) has none.
+    """
+    if "{" in endpoint_type:
+        return None
+    base = base.rstrip("/")
+    if endpoint_type.startswith("/v1/") and not re.search(r"/v\d+$", base, re.IGNORECASE):
+        base += "/v1"
+    url = f"{base}/models"
+    if endpoint_type == "/v1/messages":
+        url += "?limit=1000"
+    return url
+
+
+def _custom_catalog_auth_style(routing: str, endpoint_type: str) -> str:
+    if endpoint_type == "/v1/messages":
+        return "anthropic"
+    if urllib.parse.urlsplit(routing).hostname == "generativelanguage.googleapis.com":
+        return "query"
+    return "bearer"
+
+
 def _custom_catalog_specs(custom_routes: object, active_model: str) -> List[ProviderCatalogSpec]:
     if not isinstance(custom_routes, list):
         return []
@@ -1622,19 +1768,34 @@ def _custom_catalog_specs(custom_routes: object, active_model: str) -> List[Prov
             continue
         prefix = str(entry.get("prefix", "") or "").strip().replace("\\", "/").lstrip("/")
         routing = str(entry.get("routing", entry.get("base_url", "")) or "").strip().rstrip("/")
-        endpoint_type = str(entry.get("endpoint_type", "/chat/completions") or "").strip()
+        endpoint_type = _custom_endpoint_type(entry.get("endpoint_type", "/chat/completions"))
         if prefix and not prefix.endswith("/"):
             prefix += "/"
         if (
             not prefix or not routing.startswith(("http://", "https://"))
-            or endpoint_type not in ("/chat/completions", "chat/completions", "openai_chat")
             or not model_value.startswith(prefix.casefold())
         ):
             continue
+        models_url = _custom_models_url(routing, endpoint_type)
+        if models_url is None:
+            continue
+        fallbacks: List[str] = []
+        if endpoint_type.startswith("/v1/") and f"{routing}/models" != models_url.split("?", 1)[0]:
+            fallbacks.append(f"{routing}/models")  # a versioned-type route whose server lists models unversioned
+        try:
+            from custom_endpoint_discovery import candidate_bases
+            for candidate in candidate_bases(routing, endpoint_type):
+                fallback = _custom_models_url(candidate, endpoint_type)
+                if fallback and fallback != models_url and fallback not in fallbacks:
+                    fallbacks.append(fallback)
+        except Exception:
+            fallbacks = []
         result.append(ProviderCatalogSpec(
             name=f"custom:{prefix.casefold()}",
             prefix=prefix,
-            models_url=f"{routing}/models",
+            models_url=models_url,
+            auth_style=_custom_catalog_auth_style(routing, endpoint_type),
+            fallback_urls=tuple(fallbacks),
         ))
     return result
 
@@ -1695,47 +1856,32 @@ def provider_model_catalog_refresh_due(
 ) -> bool:
     """Return whether an automatic provider poll is due under the persisted TTL.
 
+    Only automatic polls count (``auto_polls``): a manual Refresh / Poll never uses up the
+    24-hour wait (owner 2026-12-15: "manual poll shouldn't consume the auto poll cache").
+
     ``successful_only`` is used when a previously unavailable local service has
     just become ready. In that case, an earlier failed attempt must not suppress
-    the first usable poll, while a successful catalog from the last 24 hours
+    the first usable poll, while a successful automatic poll from the last 24 hours
     should still be reused. Failed local-server polls have a shorter retry window.
     """
     provider = str(provider or "").strip()
     if not provider:
         return False
     cache = _load_model_catalog_cache()
-    attempts = cache.get("attempts", {})
-    attempt_variants = cache.get("attempt_variants", {})
-    providers = cache.get("providers", {})
-    last_successful = cache.get("last_successful", {})
-    expected_variant = _provider_catalog_variant(provider)
-    timestamps: List[float] = []
-    if not successful_only:
-        try:
-            if expected_variant is None or attempt_variants.get(provider) == expected_variant:
-                attempted_at = float(attempts.get(provider, 0) or 0)
-                if provider not in {"ollamapull", "ollama", "lmstudio", "local"} or (
-                    time.time() - attempted_at
-                    < min(max(0, int(max_age)), _OLLAMAPULL_OFFLINE_RETRY_SECONDS)
-                ):
-                    timestamps.append(attempted_at)
-        except (AttributeError, TypeError, ValueError):
-            pass
+    record = (cache.get("auto_polls", {}) or {}).get(provider) or {}
     try:
-        provider_record = providers.get(provider, {}) or {}
-        if _catalog_record_matches_variant(provider, provider_record):
-            timestamps.append(float(provider_record.get("fetched_at", 0) or 0))
+        if not isinstance(record, dict) or not _catalog_record_matches_variant(provider, record):
+            return True
+        polled_at = float(record.get("at", 0) or 0)
+        ok = bool(record.get("ok"))
     except (AttributeError, TypeError, ValueError):
-        pass
-    if successful_only:
-        try:
-            successful_record = last_successful.get(provider, {}) or {}
-            if _catalog_record_matches_variant(provider, successful_record):
-                timestamps.append(float(successful_record.get("fetched_at", 0) or 0))
-        except (AttributeError, TypeError, ValueError):
-            pass
-    last_attempt = max(timestamps or [0.0])
-    return (time.time() - last_attempt) >= max(0, int(max_age))
+        return True
+    if successful_only and not ok:
+        return True
+    window = max(0, int(max_age))
+    if not ok and provider in {"ollamapull", "ollama", "lmstudio", "local"}:
+        window = min(window, _OLLAMAPULL_OFFLINE_RETRY_SECONDS)
+    return (time.time() - polled_at) >= window
 
 
 def ollamapull_installed() -> bool:
@@ -1781,12 +1927,19 @@ def due_provider_catalog_for_model(
     custom_routes: object = None,
     *,
     max_age: int = _MODEL_CATALOG_CACHE_TTL_SECONDS,
+    starts_antigravity_proxy: bool = False,
 ) -> Optional[str]:
-    """Return the selected provider when it is credentialed and due for auto-polling."""
+    """Return the selected provider when it is credentialed and due for auto-polling.
+
+    ``starts_antigravity_proxy``: the caller starts or checks the local
+    Antigravity proxy before polling (the desktop app), so ``antigravity`` is
+    returned when it is due.
+    """
     provider = catalog_provider_for_model(active_model, custom_routes)
     # The Antigravity catalog lives behind a local proxy. Typing/selecting its
-    # prefix must not spend the 24-hour attempt TTL while that proxy is offline;
-    # its dedicated proxy-start hook polls once the service is healthy instead.
+    # prefix must not spend the 24-hour attempt TTL while that proxy is offline,
+    # so only a successful poll counts here; the caller starts the proxy first
+    # and polls through its proxy-start hook once the service is healthy.
     if provider == "autharena":
         try:
             from autharena_proxy import list_accounts
@@ -1796,7 +1949,10 @@ def due_provider_catalog_for_model(
         if not list_accounts():
             return None
     if provider == "antigravity":
-        return None
+        if not starts_antigravity_proxy:
+            return None
+        due = provider_model_catalog_refresh_due(provider, max_age=max_age, successful_only=True)
+        return provider if due else None
     if not provider:
         return None
     if (not provider_model_catalog_refresh_due(provider, max_age=max_age)
@@ -1851,12 +2007,14 @@ def refresh_provider_model_catalogs(
     timeout: float = 8.0,
     max_workers: int = 6,
     only_provider: Optional[str] = None,
+    automatic: bool = False,
 ) -> ModelCatalogRefreshResult:
     """Fetch eligible provider catalogs and atomically update the local cache.
 
     The generic active key is sent only to the provider resolved from
     ``active_model``. Other providers are queried only when they are public or
-    have a provider-specific credential.
+    have a provider-specific credential. ``automatic``: an auto-poll, the only kind
+    that starts the 24-hour auto-poll wait (``auto_polls``).
     """
     active_provider = catalog_provider_for_model(active_model, custom_routes)
     only_provider = str(only_provider or "").strip() or None
@@ -1886,6 +2044,10 @@ def refresh_provider_model_catalogs(
         if spec.name == "authchatgpt" and only_provider != "authchatgpt" and active_provider != "authchatgpt":
             # its poll opens a browser page: only when asked for, or when an authchatgpt/ model is selected
             statuses[spec.name] = "polled when an authchatgpt/ model is selected"
+            continue
+        if spec.name == "search-gemini" and only_provider != "search-gemini" and active_provider != "search-gemini":
+            # the same: AI Mode's model menu is read in a browser page
+            statuses[spec.name] = "polled when a search/gemini model is selected"
             continue
         key = _provider_key(spec, active_provider, active_api_key, provider_keys)
         if spec.name.startswith("custom:") and active_api_key:
@@ -2004,11 +2166,11 @@ def refresh_provider_model_catalogs(
         built_in_names.update(name for name in failed if name.startswith("authgrok"))
         built_in_names.update(
             name for name in successful
-            if name.split(":", 1)[0] in {"authgpt", "authnan", "authcd", "authgem", "authnd", "authza"}
+            if name.split(":", 1)[0] in {"authgpt", "authnan", "authcd", "authgem", "authgem-vertex", "authnd", "authza"}
         )
         built_in_names.update(
             name for name in failed
-            if name.split(":", 1)[0] in {"authgpt", "authnan", "authcd", "authgem", "authnd", "authza"}
+            if name.split(":", 1)[0] in {"authgpt", "authnan", "authcd", "authgem", "authgem-vertex", "authnd", "authza"}
         )
         for name in failed:
             if name in built_in_names:
@@ -2032,6 +2194,14 @@ def refresh_provider_model_catalogs(
             variant = _provider_catalog_variant(name)
             if variant is not None:
                 attempt_variants[name] = variant
+        if automatic:
+            auto_polls = cache.setdefault("auto_polls", {})
+            for name in attempted:
+                auto_record = {"at": now, "ok": name in successful}
+                variant = _provider_catalog_variant(name)
+                if variant is not None:
+                    auto_record["variant"] = variant
+                auto_polls[name] = auto_record
         cache["version"] = _MODEL_CATALOG_CACHE_VERSION
         cache["updated_at"] = now
         _write_model_catalog_cache(cache)
@@ -2039,6 +2209,12 @@ def refresh_provider_model_catalogs(
         # A read-only or unavailable cache directory must not discard a
         # catalog that was fetched successfully for the current session.
         statuses["cache"] = f"memory only ({type(error).__name__})"
+
+    # A Gemini catalog came back: refresh the thinking levels per model too (Google's models list does not carry
+    # them; its thinking docs do). A full refresh fetches them again; a provider poll only once a day.
+    new_thinking_levels: Dict[str, List[str]] = {}
+    if any(name.startswith(_GEMINI_CATALOG_PREFIXES) for name in successful):
+        new_thinking_levels = _poll_gemini_thinking_levels(force=only_provider is None)
 
     # A full refresh uses only catalogs fetched successfully in this run. A
     # provider-scoped automatic refresh preserves other still-fresh cached
@@ -2050,7 +2226,8 @@ def refresh_provider_model_catalogs(
     else:
         runtime_models = dict(successful)
     options = _merge_dynamic_model_options(_get_static_model_options(), runtime_models)
-    return ModelCatalogRefreshResult(options, successful, statuses, only_provider)
+    return ModelCatalogRefreshResult(options, successful, statuses, only_provider,
+                                     new_thinking_levels=new_thinking_levels)
 
 
 def refresh_ollamapull_model_catalog(*, timeout: float = 8.0) -> ModelCatalogRefreshResult:
@@ -2063,6 +2240,7 @@ def refresh_ollamapull_model_catalog(*, timeout: float = 8.0) -> ModelCatalogRef
         active_model="ollamapull/",
         only_provider="ollamapull",
         timeout=timeout,
+        automatic=True,  # the app's own refresh, not a user's Poll
     )
 
 

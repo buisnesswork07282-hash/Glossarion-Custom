@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import importlib.util
+import itertools
 import json
 import os
 import sys
@@ -456,7 +457,7 @@ def test_dialog_inline_rules_the_chat_mirrors_match_the_dialog():
     for snippet in ("translator.config.get('direct_text_force_simple_mode', True)",
                     "'direct_text_force_multipass_off', legacy_simple_mode",
                     "'direct_text_skip_system_prompt_profile', False",
-                    "translator.config.get('direct_text_attachment_prompt_role', 'user')"):
+                    "translator.config.get('direct_text_attachment_prompt_role', 'system')"):
         assert snippet in init, snippet
     text = _desktop_source()["text"]
     for message in ("*No translated output was produced for this message.*",
@@ -558,7 +559,7 @@ def test_manual_glossary_source_and_settings_migrations(tmp_path):
 
     fresh = DirectTextSettings.from_config(getter({}))
     assert (fresh.glossary_override_mode, fresh.attachment_prompt_role,
-            fresh.skip_prompt_profile, fresh.rendered_card_limit, fresh.output_mode) == ("attachments_only", "user", False, 20, "text")
+            fresh.skip_prompt_profile, fresh.rendered_card_limit, fresh.output_mode) == ("attachments_only", "system", False, 20, "text")
     legacy = DirectTextSettings.from_config(getter({
         "direct_text_force_simple_mode": False, "direct_text_skip_user_prompt_profile": True,
         "direct_text_glossary_override_mode": "bogus", "direct_text_attachment_prompt_role": "ROBOT",
@@ -568,11 +569,11 @@ def test_manual_glossary_source_and_settings_migrations(tmp_path):
     assert not hasattr(legacy, "force_multipass_off")
     assert (legacy.skip_prompt_profile, legacy.glossary_override_mode,
             legacy.attachment_prompt_role, legacy.rendered_card_limit, legacy.output_mode) == (
-        True, "attachments_only", "user", 200, "refinement")
+        True, "attachments_only", "system", 200, "refinement")
     chat = fresh.with_overrides({"glossary_override_mode": "manual", "disable_thinking": True, "skip_plan": True,
-                                 "attachment_prompt_role": "system", "model": "ignored-here"})
+                                 "attachment_prompt_role": "assistant", "model": "ignored-here"})
     assert (chat.glossary_override_mode, chat.disable_thinking, chat.skip_plan, chat.attachment_prompt_role) == (
-        "manual", True, True, "system")
+        "manual", True, True, "assistant")
     assert rules.glossary_override_updates("no_glossary") == {
         "direct_text_glossary_override_mode": "no_glossary", "direct_text_force_no_glossary": True,
         "direct_text_manual_glossary": False}
@@ -1585,10 +1586,107 @@ def test_resume_runs_with_the_chats_model_now(desktop_store_cls, tmp_path):
     assert sent["config_overrides"]["model"] == "gpt-welcome"  # the stored spec is not changed
     spec = JobSpec(DIRECT_TEXT_JOB_KIND, "Chat", (), sent, {"type": "chat", "cid": "5"})
     assert jobs.resume_params(spec)["config_overrides"]["model"] == "gpt-chat"
-    assert jobs.resume_params(JobSpec("translate", "Book", (), sent, {"type": "library"})) is None
+    # a translation run: the model it was queued with is not kept (owner: Run translation still used GLM 4.6)
+    book = jobs.resume_params(JobSpec("translate", "Book", (), sent, {"type": "library"}))
+    assert "model" not in book and book["config_overrides"] == {"active_profile": "P"}  # the global model
+    assert sent["config_overrides"]["model"] == "gpt-welcome"
+    own = jobs.resume_params(JobSpec("translate", "Book", (), sent, {"type": "chat", "cid": "5"}))
+    assert own["config_overrides"]["model"] == "gpt-chat"
+    tied = jobs.resume_params(JobSpec("translate", "Book", (), {**sent, "model_chat": "5"}, {"type": "library"}))
+    assert tied["config_overrides"]["model"] == "gpt-chat"  # started from the chat, for a Library book
+    gone = jobs.resume_params(JobSpec("translate", "Book", (), {**sent, "model_chat": "nope"}, {"type": "library"}))
+    assert "model" not in gone["config_overrides"]  # its chat was deleted: the global model
+    assert jobs.resume_params(JobSpec("translate", "Book", (), {"review_glossary": True}, {"type": "library"})) is None
+    # the model picked last counts for a book with no chat, while the All-chats model has not changed since
+    adapter.new_chat_seed = lambda last_used: {"model": (last_used.get("model") or {}).get("value", "")}
+    adapter.remember_last_used("model", "gpt-picked", "gpt-drawer")
+    book = jobs.resume_params(JobSpec("translate", "Book", (), {"review_glossary": True}, {"type": "library"}))
+    assert book["config_overrides"]["model"] == "gpt-picked" and book["model"] == "gpt-picked"
+    book = jobs.resume_params(JobSpec("translate", "Book", (), sent, {"type": "library"}))
+    assert book["config_overrides"]["model"] == "gpt-picked"
+    adapter.new_chat_seed = lambda last_used: {}  # the All-chats model changed after that pick: it wins
+    book = jobs.resume_params(JobSpec("translate", "Book", (), sent, {"type": "library"}))
+    assert "model" not in book["config_overrides"]
+    # Owner: Resume on the Jobs page kept authnan/ after the drawer moved to authgpt/: the drawer's model wins,
+    # also over a chat's own model and for every translating job; a chat's own Resume keeps the chat's (resubmit).
+    runs.shown_model = lambda: "authgpt/gpt-6-luna"
+    for kind, origin in ((DIRECT_TEXT_JOB_KIND, {"type": "chat", "cid": "5"}), ("translate", {"type": "chat", "cid": "5"}),
+                         ("translate", {"type": "library"}), ("single_chapter", {"type": "library"}),
+                         ("retranslate", {"type": "library"}), ("extract_glossary", {"type": "library"})):
+        out = jobs.resume_params(JobSpec(kind, "Book", (), sent, origin))
+        assert out["model"] == "authgpt/gpt-6-luna" and out["config_overrides"]["model"] == "authgpt/gpt-6-luna", kind
+        assert out["config_overrides"]["active_profile"] == "P", kind
+    assert sent["config_overrides"]["model"] == "gpt-welcome"  # the stored spec is not changed
+    assert runs.with_current_model("5", sent)["config_overrides"]["model"] == "gpt-chat"
+    assert jobs.resume_params(JobSpec("manga", "Pages", (), sent, {"type": "library"})) is None  # chose its own
+    runs.shown_model = lambda: None
+    assert jobs.resume_params(JobSpec("manga", "Pages", (), sent, {"type": "library"})) is None  # chose its own model
     runs.detach()
     assert jobs.resume_params is None
     adapter.close()
+
+
+def test_last_picked_model_follows_the_new_chat_rule(desktop_store_cls, tmp_path):
+    """``ChatStoreAdapter.last_picked_model`` (a Library translation): what a new chat would start on, through the real
+    ``new_chat_seed``: the model of the chat used last unless the All-chats model was chosen after it. An All-chats
+    change the view never saw (config written behind its back) counts from when it is noticed, so using the chat again
+    brings its model back instead of the All-chats model winning for good."""
+    from glossarion_mobile.ui.chat.chat_view import ChatView
+
+    jobs = FakeJobService()
+    adapter, runs = _runs(desktop_store_cls, tmp_path, jobs)
+    _ticking(adapter)
+    config = {"model": "authnan/GLM-4.6-Derestricted-v5"}
+    env = types.SimpleNamespace(config_get=lambda key, default="": config.get(key, default), chats=adapter)
+    view = types.SimpleNamespace(env=env, cid="2", _profile_listing=lambda: None, _profiles=lambda: [])
+    view._last_chat_model = lambda last_used, new_cid: ChatView._last_chat_model(view, last_used, new_cid)
+    assert adapter.last_picked_model() == ""  # no seed installed yet
+    adapter.new_chat_seed = lambda last_used, new_cid=None: ChatView.new_chat_seed(view, last_used, new_cid)
+    assert adapter.last_picked_model() == ""  # no chat has a model of its own
+    adapter.remember_last_used("model", config["model"], config["model"])  # an All-chats pick, recorded
+    adapter.set_override("2", "model", "authnan/z-ai/glm-5.3")  # then chat 2's own model
+    assert adapter.last_picked_model() == "authnan/z-ai/glm-5.3"
+    config["model"] = "authnan/z-ai/glm-5.3"
+    assert adapter.last_picked_model() == ""  # the All-chats model is that model: nothing to add
+    config["model"] = "authgpt/gpt-6-luna"  # written by something the view never observed
+    assert adapter.last_picked_model() == ""  # a later All-chats change wins
+    assert adapter.last_used()["global_model"]["value"] == "authgpt/gpt-6-luna"  # recorded when noticed
+    adapter.record_user_turn("2", ("user", "next chapter"), "next chapter")
+    assert adapter.last_picked_model() == "authnan/z-ai/glm-5.3"  # the chat used after it wins again
+    runs.detach()
+    adapter.close()
+
+
+def test_qa_card_run_translation_uses_the_chats_model():
+    """QA card › Run translation (owner: the drawer said GLM 5.3, the run used 4.6): the drawer's chip shows the open
+    chat's model, so the run takes it with the chat's other choices, not only the global model."""
+    from glossarion_mobile.ui.chat.chat_view import ChatView
+
+    calls = []
+
+    async def runner(folder, source, overrides, chat_cid=None):
+        calls.append((folder, source, overrides, chat_cid))
+        return "job1"
+
+    chat_overrides = {"model": "authnan/z-ai/glm-5.3", "target_language": "Korean"}
+    meta = {"qa_multipass": True, "qa_multipass_mode": "fast"}
+    env = types.SimpleNamespace(run_translation=runner, chats=types.SimpleNamespace(meta=lambda cid: meta))
+
+    async def wait(result):
+        return await result
+
+    view = types.SimpleNamespace(env=env, bound=True, cid="7", run_overrides=lambda cid: chat_overrides,
+                                 notify=lambda *a, **k: None, _await=wait)
+    assert asyncio.run(ChatView._qa_run_translation(view, "/w", "/w.epub")) == "job1"
+    folder, source, overrides, cid = calls[-1]
+    assert (folder, source, cid) == ("/w", "/w.epub", "7")
+    assert overrides["model"] == "authnan/z-ai/glm-5.3" and overrides["multipass_mode"] is True
+    assert overrides["output_language"] == "Korean"
+
+    chat_overrides = {}  # the chat has no model of its own: the run inherits the global one
+    view.run_overrides = lambda cid: chat_overrides
+    asyncio.run(ChatView._qa_run_translation(view, "/w", "/w.epub"))
+    assert "model" not in calls[-1][2]
 
 
 def test_resume_rechecks_a_send_time_profile_that_no_longer_exists(desktop_store_cls, tmp_path):
@@ -1802,12 +1900,12 @@ def isolated_env(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _config_store(tmp_path):
+def _config_store(tmp_path, config=None):
     from glossarion_mobile.state.config_store import MobileConfigStore
     from glossarion_mobile.ui.settings.schema_access import SchemaAccess
 
     path = tmp_path / "config.json"
-    path.write_text("{}", encoding="utf-8")
+    path.write_text(json.dumps(config or {}), encoding="utf-8")
     schema = SchemaAccess()
     store = MobileConfigStore(path, debounce=10, defaults=schema.effective_default,
                               reader=lambda p, decrypt=True: json.loads(Path(p).read_text(encoding="utf-8")),
@@ -1817,16 +1915,21 @@ def _config_store(tmp_path):
     return store, schema
 
 
-def _chat_view(desktop_store_cls, tmp_path, *, cid="2", prefs=None, jobs=None, **env_fields):
-    """A real ChatView (call inside a running loop) on ``_desktop_history``; ``calls`` records
-    navigation, snackbars, sheets and the spawned tasks (``_settle`` waits for them)."""
+def _chat_view(desktop_store_cls, tmp_path, *, cid="2", prefs=None, jobs=None, adapter=None, config=None,
+               **env_fields):
+    """A real ChatView (call inside a running loop) on ``_desktop_history`` (or on ``adapter``, a reloaded one, with
+    the saved ``config``); ``calls`` records navigation, snackbars, sheets and the spawned tasks (``_settle`` waits)."""
     from glossarion_mobile.state.app_state import AppState
     from glossarion_mobile.ui.chat.chat_view import ChatView
     from glossarion_mobile.ui.chat.context import ChatEnv
 
     jobs = jobs or FakeJobService()
-    adapter, runs = _runs(desktop_store_cls, tmp_path, jobs)
-    store, schema = _config_store(tmp_path)
+    if adapter is None:
+        adapter, runs = _runs(desktop_store_cls, tmp_path, jobs)
+    else:
+        runs = ChatRuns(adapter, JobsAdapter(jobs), temp_dir=str(tmp_path))
+        runs.attach()
+    store, schema = _config_store(tmp_path, config)
     calls = types.SimpleNamespace(nav=[], notes=[], dialogs=[], tasks=[])
     page = types.SimpleNamespace(width=412, height=900, show_dialog=calls.dialogs.append, update=lambda *a: None)
     env = ChatEnv(page=page, store=store, schema=schema, prefs=prefs, chats=adapter, runs=runs,
@@ -2040,7 +2143,7 @@ def test_plus_sheet_and_slash_qa_scan_the_chats_latest_workspace(desktop_store_c
 def test_open_in_library_action_and_moved_workspace_retry(desktop_store_cls, isolated_env):
     """No Migrate on mobile (owner #4): the Result card's "Open in Library" waits (ReasonChip) while
     the workspace is in Attachments/, then opens the Library book it became; Retry failed of a moved
-    workspace goes to the Library's translate sheet (``ChatEnv.library_translate``)."""
+    workspace resumes the Library book's run (``ChatEnv.library_translate``)."""
     import flet as ft
 
     from glossarion_mobile.ui.chat.cards import ATTACHMENT_ACTIONS, LIBRARY_WAIT_REASON, JobCard
@@ -2060,6 +2163,9 @@ def test_open_in_library_action_and_moved_workspace_retry(desktop_store_cls, iso
 
     assert [a[0] for a in ATTACHMENT_ACTIONS if a[0] in ("migrate", "library")] == ["library"]
     assert dict((a[0], a[1:3]) for a in ATTACHMENT_ACTIONS)["library"] == ("Open in Library", "LOCAL_LIBRARY")
+    # Owner 2026-11-17: no "Open output" on the card (redundant), and Open in Library sits beside Read
+    assert [a[0] for a in ATTACHMENT_ACTIONS] == ["read", "library", "export", "compile", "qa", "progress",
+                                                  "retry", "cloud", "share_link"]
 
     async def scenario():
         chat = _chat_view(desktop_store_cls, tmp_path, library_book=library_book,
@@ -2086,6 +2192,9 @@ def test_open_in_library_action_and_moved_workspace_retry(desktop_store_cls, iso
             result = next(c for c in _cards(view, JobCard) if c.title_text.value == "book.epub")
             button = result.action_buttons["library"]
             assert isinstance(button, ft.FilledTonalButton) and not button.disabled
+            shown = list(result.buttons.controls)  # the row as drawn: Read, then Open in Library
+            assert shown.index(button) == shown.index(result.action_buttons["read"]) + 1
+            assert "open_output" not in result.action_buttons
             assert await view.env.run_io(view._job_workspace_state, item) == (str(target), False)
             button.on_click(None)
             await _settle(calls)
@@ -2209,6 +2318,188 @@ def test_new_chat_starts_on_the_last_used_model_and_profile(desktop_store_cls, t
         assert reloaded.data["last_used"]["model"] == {"value": "gpt-mine", "global": "gpt-7"}
 
     asyncio.run(scenario())
+
+
+def _ticking(adapter, start=2_000_000_000.0):
+    """The adapter's clock as a counter past the history's own dates (``last_use_time`` orders chats by it)."""
+    tick = itertools.count()
+    adapter._clock = lambda: start + next(tick)
+
+
+def _new_chat(view):
+    """The drawer's "New chat", then the chat shown (the app's navigation loads it)."""
+    view._on_new_chat()
+    cid = view.env.chats.current_cid()
+    if view.cid != cid:
+        view.load_chat(cid)
+    return cid
+
+
+def test_new_chat_starts_on_the_model_of_the_chat_used_last(desktop_store_cls, tmp_path):
+    """Owner: "Creating a new chat did not reuse the same model as the last chat. It stayed using the welcome screen
+    default." A new chat starts on the model of the chat open when it was made (its Welcome / composer chip show it and
+    the first send uses it), not the All-chats model; an All-chats choice made after that chat was used wins (the
+    drawer's chip also moves the open chat, Chat settings › All chats does not), and a model picked in a chat after
+    that wins again."""
+
+    async def scenario():
+        chat = _chat_view(desktop_store_cls, tmp_path, cid="2")
+        view, adapter, store, jobs, calls = chat.view, chat.adapter, chat.store, chat.jobs, chat.calls
+        _ticking(adapter)
+        try:
+            await _settle(calls)
+            store.set_many({"model": "gpt-6"})
+            view.open_model_sheet("model").select("model", "gpt-x")  # chat A's own model, the global stays
+            assert store.get("model") == "gpt-6" and adapter.own_overrides("2")["model"] == "gpt-x"
+            # a model picked later in another chat is not the open chat's (the old rule took the last pick)
+            view.load_chat("5")
+            view.open_model_sheet("model").select("model", "gpt-b")
+            view.load_chat("2")
+            # the All-chats model written by another writer (the Welcome's model check…), then chat A used again:
+            # the chat is the later one (the old rule dropped the pick for any later All-chats write)
+            store.set_many({"model": "gpt-6b"})
+            adapter.record_user_turn("2", ("user", "more"), "more")
+            _new_chat(view)
+            new = adapter.current_cid()
+            assert new != "2" and view.cid == new
+            assert adapter.own_overrides(new).get("model") == "gpt-x"
+            assert view.state.chat_context.value.model == "gpt-x"  # the Welcome's / composer's model chip
+            view.composer.set_text("안녕")
+            submitted = len(jobs.submitted)
+            view.begin_send()
+            for _ in range(500):  # the run's task lives on until the job ends: wait for the submit alone
+                if len(jobs.submitted) > submitted:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(jobs.submitted) == submitted + 1
+            spec = jobs.submitted[-1]
+            assert spec.params["chat_id"] == int(new) and spec.params["config_overrides"]["model"] == "gpt-x"
+            # the drawer's chip afterwards: the global model, the open chat follows, so new chats start on it
+            view.open_model_sheet("model", global_scope=True, follow_open_chat=True).select("model", "gpt-7")
+            assert store.get("model") == "gpt-7" and adapter.overrides(new)["model"] == "gpt-7"
+            _new_chat(view)
+            second = adapter.current_cid()
+            assert second not in ("2", new) and "model" not in adapter.own_overrides(second)
+            assert view.state.chat_context.value.model == "gpt-7"
+            # back in chat A (used before that choice): the All-chats choice is the later one
+            view.load_chat("2")
+            assert adapter.overrides("2")["model"] == "gpt-x"  # existing chats keep their model (U13)
+            third = _new_chat(view)
+            assert third not in ("2", new, second) and "model" not in adapter.own_overrides(third)
+            assert view.state.chat_context.value.model == "gpt-7"
+            # a model picked in chat A after it: the next new chat starts on it again
+            view.load_chat("2")
+            view.open_model_sheet("model").select("model", "gpt-y")
+            fourth = _new_chat(view)
+            assert fourth not in ("2", third) and adapter.own_overrides(fourth)["model"] == "gpt-y"
+            assert view.state.chat_context.value.model == "gpt-y"
+            # Chat settings › All chats (no follow) while chat A is open: the later choice wins as well
+            view.load_chat("2")
+            view.open_model_sheet("model", global_scope=True).select("model", "gpt-8")
+            assert adapter.overrides("2")["model"] == "gpt-y"
+            fifth = _new_chat(view)
+            assert fifth not in ("2", fourth) and "model" not in adapter.own_overrides(fifth)
+            assert view.state.chat_context.value.model == "gpt-8"
+            # another writer (Model manager, the Welcome…) changing the All-chats model also counts as later
+            view.load_chat("2")
+            view.open_model_sheet("model").select("model", "gpt-z")
+            store.set_many({"model": "gpt-9"})
+            sixth = _new_chat(view)
+            assert sixth not in ("2", fifth) and "model" not in adapter.own_overrides(sixth)
+            assert view.state.chat_context.value.model == "gpt-9"
+        finally:
+            _close(chat)
+
+    asyncio.run(scenario())
+
+
+def test_new_chat_model_without_chats_and_after_a_restart(desktop_store_cls, tmp_path):
+    """No chat with content yet: a new chat starts on the All-chats model. After a restart (store reloaded) the empty
+    chat shown at launch, and the next new chat, start on the model of the chat used last; an All-chats choice after
+    that wins until a chat is used again."""
+
+    async def scenario():
+        chat = _chat_view(desktop_store_cls, tmp_path, cid="2")
+        view, adapter, store, calls = chat.view, chat.adapter, chat.store, chat.calls
+        _ticking(adapter)
+        try:
+            await _settle(calls)
+            store.set_many({"model": "gpt-6"})
+            view.load_chat("5")
+            view.open_model_sheet("model").select("model", "gpt-old")  # chat 5, used first
+            view.load_chat("2")
+            view.open_model_sheet("model").select("model", "gpt-x")  # chat 2, used last
+            _new_chat(view)
+            empty = adapter.current_cid()
+            adapter.set_override(empty, "model", None)  # an empty chat an older build made: no model of its own
+            history = adapter.history_path
+        finally:
+            _close(chat)
+        # restart: the history and the sidecar are read again; launch on the empty chat
+        restarted = ChatStoreAdapter(ChatStoreBinding(desktop_store_cls(history, str(tmp_path / "Output")),
+                                                      history_path=history), history_path=history, save_delay=0.01)
+        assert restarted.load(), restarted.load_error
+        _ticking(restarted, start=2_100_000_000.0)
+        assert restarted.current_cid() == empty and "model" not in restarted.own_overrides(empty)
+        chat = _chat_view(desktop_store_cls, tmp_path, cid=empty, adapter=restarted, config={"model": "gpt-6"})
+        view, store, calls = chat.view, chat.store, chat.calls
+        try:
+            await _settle(calls)
+            assert restarted.own_overrides(empty).get("model") == "gpt-x"  # seeded at launch: the Welcome shows it
+            assert restarted.recent_chat(exclude=empty) == "2"
+            assert view.state.chat_context.value.model == "gpt-x"
+            # a Library translation (Translate sheet, Jobs › Resume) runs on what the drawer shows: the same model
+            assert restarted.last_picked_model() == view.state.chat_context.value.model  # ChatFeature._shown_model
+            # the All-chats model chosen after that (Chat settings › All chats or the Welcome, no follow): the empty
+            # launch chat drops its seeded model, and new chats start on it
+            view.open_model_sheet("model", global_scope=True).select("model", "gpt-9")
+            assert restarted.last_used()["global_model"]["value"] == "gpt-9"  # GLOBAL_MODEL_KEY
+            assert "model" not in restarted.own_overrides(empty)
+            assert view.state.chat_context.value.model == "gpt-9"
+            assert restarted.last_picked_model() == ""
+            _new_chat(view)
+            assert restarted.current_cid() == empty and "model" not in restarted.own_overrides(empty)
+            assert view.state.chat_context.value.model == "gpt-9"
+            # a run's progress landing in chat 2, a finished reply and a rename are not the user using it
+            restarted.append_messages("2", [("assistant", "progress")])
+            restarted.replace_message("2", 0, ("user", "edited by a run"))
+            restarted.rename("2", "Renamed")
+            _new_chat(view)
+            assert "model" not in restarted.own_overrides(empty)
+            # chat 2 used again (a turn sent): it is the chat used last, after that choice
+            restarted.record_user_turn("2", ("user", "again"), "again")
+            _new_chat(view)
+            assert restarted.own_overrides(empty)["model"] == "gpt-x"
+            assert restarted.last_picked_model() == "gpt-x"
+        finally:
+            _close(chat)
+
+    asyncio.run(scenario())
+
+
+def test_new_chat_without_any_chat_starts_on_the_global_model(desktop_store_cls, tmp_path):
+    """Nothing to inherit (only the empty chat): the All-chats model; a model left on a chat that no longer has content
+    is not a chat "used last"."""
+    from glossarion_mobile.ui.chat.chat_view import ChatView
+
+    history = tmp_path / "direct_text_chats.json"
+    history.write_text(json.dumps({"version": 2, "current_chat_id": 1,
+                                   "sessions": [{"id": 1, "title": "New chat", "messages": []}]}), encoding="utf-8")
+    adapter = _adapter(desktop_store_cls, tmp_path, save_delay=0.01)
+    _ticking(adapter)
+    config = {"model": "gpt-6"}
+    env = types.SimpleNamespace(config_get=lambda key, default="": config.get(key, default), chats=adapter)
+    view = types.SimpleNamespace(env=env, cid="1", _profile_listing=lambda: None, _profiles=lambda: [])
+    view._last_chat_model = lambda last_used, new_cid: ChatView._last_chat_model(view, last_used, new_cid)
+    adapter.new_chat_seed = lambda last_used, new_cid=None: ChatView.new_chat_seed(view, last_used, new_cid)
+    try:
+        assert adapter.recent_chat() is None
+        assert adapter.new_chat() == "1" and adapter.own_overrides("1") == {}
+        assert not adapter.seed_empty_chat("1")
+        adapter.remember_last_used("model", "gpt-x", "gpt-6")  # a pick alone is no chat used last
+        assert adapter.new_chat() == "1" and adapter.own_overrides("1") == {}
+    finally:
+        adapter.close()
 
 
 def _library_book(tmp_path, name="Novel"):

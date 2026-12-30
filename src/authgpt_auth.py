@@ -499,7 +499,7 @@ class OAuthSession:
 
     def _serve(self, server: HTTPServer) -> None:
         try:
-            server.serve_forever()
+            server.serve_forever(poll_interval=oauth_session.LISTENER_POLL_SECONDS)
         finally:
             with self._lock:
                 self._serving -= 1
@@ -727,8 +727,8 @@ def run_oauth_flow(timeout: int = 300) -> Dict:
         print(f"   If the browser doesn't open, visit:\n   {auth_url}")
         webbrowser.open(auth_url)
 
-        # Serve until callback is received or timeout
-        session.wait(timeout)
+        # Serve until callback is received, timeout, or the waiting run is stopped
+        oauth_session.wait_for_browser(session, timeout)
     finally:
         # Cleanup
         session.close()
@@ -751,6 +751,7 @@ class AuthGPTTokenStore:
         )
         self._account_id = account_id
         self._lock = threading.RLock()
+        self._sign_in = oauth_session.SharedSignIn("AuthGPT", account_id=account_id)
         self._tokens: Optional[Dict] = None
         self._on_change_callbacks: List = []  # called after save/clear
         # Eagerly load cached tokens from disk (if any)
@@ -963,74 +964,94 @@ class AuthGPTTokenStore:
         RuntimeError
             If a valid token cannot be obtained.
         """
-        with self._lock:
-            tokens = self.load_tokens()
+        # Never while holding the store's lock: a request that waits here must see Stop, and the
+        # other requests of the run wait for the same refresh / sign-in (oauth_session.SharedSignIn).
+        token = self._usable_access_token()
+        if token:
+            return token
+        tokens = self.load_tokens()
+        if tokens and tokens.get("refresh_token"):
+            token = self._sign_in.refresh(self._refresh_access_token)
+            if token:
+                return token
 
-            # Happy path – have a valid token
-            if tokens and tokens.get("access_token") and not self._is_token_expired(tokens):
-                return tokens["access_token"]
-
-            # Try refresh
-            if tokens and tokens.get("refresh_token"):
-                refreshed = self._try_refresh(tokens)
-                if refreshed and refreshed.get("access_token"):
-                    return refreshed["access_token"]
-
-            # No usable tokens – need interactive login
-            if not auto_login:
-                raise RuntimeError(
-                    "AuthGPT: No valid tokens and auto_login is disabled. "
-                    "Run the OAuth login flow first."
-                )
-
-            # Detect headless environments (HF Spaces, Docker, etc.) where browser login is impossible
-            is_headless = (
-                os.environ.get("SPACE_ID") is not None
-                or os.environ.get("HF_SPACES") == "true"
-                or os.environ.get("DOCKER_CONTAINER") == "true"
-                or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
+        # No usable tokens – need interactive login
+        if not auto_login:
+            raise RuntimeError(
+                "AuthGPT: No valid tokens and auto_login is disabled. "
+                "Run the OAuth login flow first."
             )
-            if is_headless:
-                # Check for manually-provided tokens via environment variables
-                env_access = os.environ.get("AUTHGPT_ACCESS_TOKEN", "").strip()
-                env_refresh = os.environ.get("AUTHGPT_REFRESH_TOKEN", "").strip()
-                if env_access:
-                    # User provided an access token directly — save and use it
-                    manual_tokens = {
-                        "access_token": env_access,
-                        "expires_at": time.time() + 3600,  # assume 1h validity
-                    }
-                    if env_refresh:
-                        manual_tokens["refresh_token"] = env_refresh
-                    self.save_tokens(manual_tokens)
-                    logger.info("AuthGPT: Using access token from AUTHGPT_ACCESS_TOKEN env var")
-                    return env_access
-                if env_refresh:
-                    # Try refreshing with the provided refresh token
-                    try:
-                        refreshed = refresh_access_token(env_refresh)
-                        self.save_tokens(refreshed)
-                        logger.info("AuthGPT: Obtained access token via AUTHGPT_REFRESH_TOKEN env var")
-                        return refreshed["access_token"]
-                    except Exception as ref_exc:
-                        raise RuntimeError(
-                            f"AuthGPT: AUTHGPT_REFRESH_TOKEN was set but refresh failed: {ref_exc}\n"
-                            "The refresh token may be expired. Please obtain a new one."
-                        )
-                raise RuntimeError(
-                    "AuthGPT: Browser-based OAuth login is not available in headless environments "
-                    "(e.g. Hugging Face Spaces, Docker containers).\n"
-                    "To use AuthGPT models, set one of these as environment secrets:\n"
-                    "  • AUTHGPT_ACCESS_TOKEN — a valid ChatGPT OAuth access token\n"
-                    "  • AUTHGPT_REFRESH_TOKEN — a ChatGPT OAuth refresh token (will auto-refresh)\n"
-                    "You can obtain these by running the OAuth flow locally first, then copying\n"
-                    "the tokens from ~/.glossarion/authgpt_tokens.json"
-                )
 
-            print("🔄 AuthGPT: No valid token found – starting browser login…")
-            new_tokens = run_oauth_flow()
-            self.save_tokens(new_tokens)
-            return new_tokens["access_token"]
+        # Detect headless environments (HF Spaces, Docker, etc.) where browser login is impossible
+        is_headless = (
+            os.environ.get("SPACE_ID") is not None
+            or os.environ.get("HF_SPACES") == "true"
+            or os.environ.get("DOCKER_CONTAINER") == "true"
+            or os.environ.get("KUBERNETES_SERVICE_HOST") is not None
+        )
+        if is_headless:
+            # Check for manually-provided tokens via environment variables
+            env_access = os.environ.get("AUTHGPT_ACCESS_TOKEN", "").strip()
+            env_refresh = os.environ.get("AUTHGPT_REFRESH_TOKEN", "").strip()
+            if env_access:
+                # User provided an access token directly — save and use it
+                manual_tokens = {
+                    "access_token": env_access,
+                    "expires_at": time.time() + 3600,  # assume 1h validity
+                }
+                if env_refresh:
+                    manual_tokens["refresh_token"] = env_refresh
+                self.save_tokens(manual_tokens)
+                logger.info("AuthGPT: Using access token from AUTHGPT_ACCESS_TOKEN env var")
+                return env_access
+            if env_refresh:
+                # Try refreshing with the provided refresh token
+                try:
+                    refreshed = refresh_access_token(env_refresh)
+                    self.save_tokens(refreshed)
+                    logger.info("AuthGPT: Obtained access token via AUTHGPT_REFRESH_TOKEN env var")
+                    return refreshed["access_token"]
+                except Exception as ref_exc:
+                    raise RuntimeError(
+                        f"AuthGPT: AUTHGPT_REFRESH_TOKEN was set but refresh failed: {ref_exc}\n"
+                        "The refresh token may be expired. Please obtain a new one."
+                    )
+            raise RuntimeError(
+                "AuthGPT: Browser-based OAuth login is not available in headless environments "
+                "(e.g. Hugging Face Spaces, Docker containers).\n"
+                "To use AuthGPT models, set one of these as environment secrets:\n"
+                "  • AUTHGPT_ACCESS_TOKEN — a valid ChatGPT OAuth access token\n"
+                "  • AUTHGPT_REFRESH_TOKEN — a ChatGPT OAuth refresh token (will auto-refresh)\n"
+                "You can obtain these by running the OAuth flow locally first, then copying\n"
+                "the tokens from ~/.glossarion/authgpt_tokens.json"
+            )
+
+        return self._sign_in.sign_in(
+            self._sign_in_in_browser,
+            "your saved ChatGPT session has expired and could not be renewed" if tokens
+            else "no ChatGPT account is signed in",
+            signed_in=self._usable_access_token,
+        )
+
+    def _usable_access_token(self) -> Optional[str]:
+        """The saved access token while it is valid, else None."""
+        tokens = self.load_tokens()
+        if tokens and tokens.get("access_token") and not self._is_token_expired(tokens):
+            return tokens["access_token"]
+        return None
+
+    def _refresh_access_token(self) -> Optional[str]:
+        """A new access token from the saved refresh token, or None (runs once for all requests)."""
+        return self._usable_access_token() or (self._try_refresh(self.load_tokens() or {}) or {}).get("access_token")
+
+    def _sign_in_in_browser(self) -> str:
+        """The access token of a browser sign-in (runs once for all requests)."""
+        token = self._usable_access_token()
+        if token:
+            return token
+        new_tokens = run_oauth_flow()
+        self.save_tokens(new_tokens)
+        return new_tokens["access_token"]
 
     def recover_from_unauthorized(
         self,
@@ -1062,12 +1083,11 @@ class AuthGPTTokenStore:
                 "AuthGPT: Backend rejected the cached access token; forcing re-login"
             )
             self.clear_tokens()
-            if not auto_login:
-                raise RuntimeError(
-                    "AuthGPT: Access token was rejected and interactive login is disabled."
-                )
-            print("🔐 AuthGPT: Session expired – opening browser login…")
-            return self.get_valid_access_token(auto_login=True)
+        if not auto_login:
+            raise RuntimeError(
+                "AuthGPT: Access token was rejected and interactive login is disabled."
+            )
+        return self.get_valid_access_token(auto_login=True)
 
     @property
     def has_tokens(self) -> bool:
@@ -1221,6 +1241,7 @@ def _build_responses_body(
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     reasoning: Optional[Dict[str, Any]] = None,
+    image_output: Optional[Dict[str, Any]] = None,
 ) -> Dict:
     """Build a Codex Responses API request body from standard OpenAI messages.
 
@@ -1233,6 +1254,16 @@ def _build_responses_body(
     max_tokens is sent as max_output_tokens except for gpt-6-astra, which
     rejects it. For other models, the send layer retries without it, with
     an explicit log message, only if the backend rejects the field.
+
+    ``image_output`` (size/quality/output_format) asks for an image reply: the
+    request carries the Responses image_generation tool and requires it, so the
+    model generates an image instead of answering that it cannot. A request
+    that attaches a picture sets the tool's ``action`` to ``edit``: the image
+    model then draws from the attached pictures (their art style, line work and
+    colouring) instead of from a text description of them, which kept only a
+    loose idea of an art-style reference. Such a request has no "reasoning": the Codex
+    backend passes the effort on to the image model, which fails every value
+    ("Complexity 'low' is not supported for this image model.").
     """
     instructions = ""
     input_items: List[Dict[str, Any]] = []
@@ -1328,10 +1359,54 @@ def _build_responses_body(
     if max_tokens is not None and model.strip().lower() != "gpt-6-astra":
         body["max_output_tokens"] = max_tokens
 
-    if reasoning:
+    if reasoning and image_output is None:
         body["reasoning"] = dict(reasoning)
 
+    if image_output is not None:
+        tool: Dict[str, Any] = {"type": "image_generation"}
+        for key in ("size", "quality", "output_format"):
+            value = str(image_output.get(key) or "").strip().lower()
+            if value:
+                tool[key] = value
+        if any(part.get("type") == "input_image" for item in input_items for part in item.get("content") or ()):
+            tool["action"] = "edit"
+        body["tools"] = [tool]
+        body["tool_choice"] = {"type": "image_generation"}
+
     return body
+
+
+_IMAGE_FORMAT_MIME = {"png": "image/png", "jpeg": "image/jpeg", "jpg": "image/jpeg", "webp": "image/webp"}
+
+
+def _image_from_output_item(item: Any) -> Optional[Dict[str, Any]]:
+    """An image_generation_call output item as {mime, data, ...}, or None.
+
+    The Codex backend returns the image as base64 in the item's ``result``."""
+    if not isinstance(item, dict) or item.get("type") != "image_generation_call":
+        return None
+    encoded = item.get("result")
+    if not encoded or not isinstance(encoded, str):
+        return None
+    try:
+        data = base64.b64decode(encoded)
+    except (ValueError, TypeError):
+        return None
+    output_format = str(item.get("output_format") or "png").lower()
+    return {
+        "mime": _IMAGE_FORMAT_MIME.get(output_format, "image/png"),
+        "data": data,
+        "id": item.get("id"),
+        "action": item.get("action"),
+        "size": item.get("size"),
+        "quality": item.get("quality"),
+    }
+
+
+def _add_image(images: List[Dict[str, Any]], image: Optional[Dict[str, Any]]) -> None:
+    """Appends *image* unless the same output item was already collected."""
+    if image and not any(image.get("id") and seen.get("id") == image.get("id") for seen in images):
+        images.append(image)
 
 
 def _parse_responses_result(data: Dict) -> Dict:
@@ -1340,13 +1415,15 @@ def _parse_responses_result(data: Dict) -> Dict:
     finish_reason = "stop"
     usage = None
     response_id = data.get("id")
+    images: List[Dict[str, Any]] = []
 
-    # The output field contains a list of items; find the message
-    for item in data.get("output", []):
+    # The output field contains a list of items; find the message (and any image)
+    for item in data.get("output", []) or []:
         if item.get("type") == "message":
             for part in item.get("content", []):
                 if part.get("type") == "output_text":
                     content += part.get("text", "")
+        _add_image(images, _image_from_output_item(item))
 
     # Check status
     status = data.get("status", "")
@@ -1375,6 +1452,8 @@ def _parse_responses_result(data: Dict) -> Dict:
         "message_id": response_id,
         "usage": usage,
     }
+    if images:
+        result["images"] = images
     if data.get("error"):
         result["error_details"] = data.get("error")
     return result
@@ -1762,6 +1841,22 @@ def _process_sse_line(
         except Exception:
             pass
 
+    # Image generation tool (image_output requests): progress lines and the image itself
+    if data is not None and event_type.startswith("response.image_generation_call."):
+        if event_type.endswith(".generating") and not state.get("image_generating_logged"):
+            state["image_generating_logged"] = True
+            _log("🎨 AuthGPT: Generating image…")
+        elif event_type.endswith(".partial_image"):
+            _log(f"🎨 AuthGPT: Partial image {int(data.get('partial_image_index', 0) or 0) + 1} received")
+    if data is not None and event_type == "response.output_item.done":
+        item = data.get("item")
+        if isinstance(item, dict) and item.get("type") == "image_generation_call":
+            image = _image_from_output_item(item)
+            if image:
+                _add_image(state["images"], image)
+            else:
+                _log(f"⚠️ AuthGPT: Image generation call ended without an image (status={item.get('status')})")
+
     # Stop signals
     if line.strip() == "data: [DONE]":
         return True
@@ -1803,8 +1898,23 @@ def _finalize_stream(state: Dict, _log, log_stream: bool, t_start: float) -> Dic
         result["thinking_chunks"] = state.get("thinking_chunks", 0)
         result["thinking_text"] = "".join(state.get("thinking_text_parts", []))
 
+    images = list(state.get("images") or [])
+    for image in result.pop("images", None) or []:
+        _add_image(images, image)
+    if images:
+        result["images"] = images
+        first = images[0]
+        _log(
+            f"🖼️ AuthGPT: Image returned ({first.get('action') or 'generate'}, {first.get('size') or '?'}, "
+            f"quality={first.get('quality') or '?'}, {first['mime']}, {len(first['data']) / 1024:.0f} KB)"
+        )
+
+    error = result.get("error_details")
+    if isinstance(error, dict) and (error.get("message") or error.get("code")):
+        _log(f"❌ AuthGPT: Response failed ({error.get('type') or error.get('code')}): {error.get('message', '')}")
+
     content = result.get("content", "")
-    if not content:
+    if not content and not images:
         event_types = sorted(state.get("event_types_seen", []))
         _log(f"⚠️ AuthGPT: Empty content after parsing. Event types seen: {event_types}")
     return result
@@ -1830,6 +1940,8 @@ def _new_stream_state() -> Dict:
         "event_types_seen": set(),
         "event_types_logged": set(),
         "model": None,
+        "images": [],
+        "image_generating_logged": False,
     }
 
 
@@ -1911,14 +2023,41 @@ def _stream_with_httpx(
             )
 
         # iter_lines() in httpx yields str lines as they arrive
-        for line in resp.iter_lines():
-            if is_cancelled():
-                resp.close()
-                raise RuntimeError("AuthGPT: stream cancelled by user")
-            if _process_sse_line(line, state, _log, log_stream, t_start):
-                break
+        watching = _close_on_cancel(resp)
+        try:
+            for line in resp.iter_lines():
+                if is_cancelled():
+                    resp.close()
+                    raise RuntimeError("AuthGPT: stream cancelled by user")
+                if _process_sse_line(line, state, _log, log_stream, t_start):
+                    break
+        except Exception:
+            if is_cancelled():   # the watcher closed the response under the read
+                raise RuntimeError("AuthGPT: stream cancelled by user") from None
+            raise
+        finally:
+            watching.set()
 
     return _finalize_stream(state, _log, log_stream, t_start)
+
+
+def _close_on_cancel(resp):
+    """Close ``resp`` as soon as Stop cancels. The read loops check ``is_cancelled()`` only when a line arrives, and a
+    stream can send nothing for many seconds (an image being drawn), so Stop waited for the next event. Closing the
+    response ends the blocked read at once. Returns the event that ends the watcher (set it when the stream ends)."""
+    done = threading.Event()
+
+    def watch():
+        while not done.wait(0.2):
+            if is_cancelled():
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                return
+
+    threading.Thread(target=watch, name="authgpt-cancel-watch", daemon=True).start()
+    return done
 
 
 # ---------------------------------------------------------------------------
@@ -1970,15 +2109,23 @@ def _stream_with_requests(
             f"AuthGPT: {resp.status_code} – {summary} [reason={reason}]", resp.status_code, error_body
         )
 
-    for raw_line in resp.iter_lines(chunk_size=1):
-        if is_cancelled():
-            resp.close()
-            raise RuntimeError("AuthGPT: stream cancelled by user")
-        if raw_line is None:
-            continue
-        line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
-        if _process_sse_line(line, state, _log, log_stream, t_start):
-            break
+    watching = _close_on_cancel(resp)
+    try:
+        for raw_line in resp.iter_lines(chunk_size=1):
+            if is_cancelled():
+                resp.close()
+                raise RuntimeError("AuthGPT: stream cancelled by user")
+            if raw_line is None:
+                continue
+            line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
+            if _process_sse_line(line, state, _log, log_stream, t_start):
+                break
+    except Exception:
+        if is_cancelled():   # the watcher closed the response under the read
+            raise RuntimeError("AuthGPT: stream cancelled by user") from None
+        raise
+    finally:
+        watching.set()
 
     return _finalize_stream(state, _log, log_stream, t_start)
 
@@ -1998,6 +2145,7 @@ def send_chat_completion(
     log_fn: Optional[Any] = None,
     connect_timeout: Optional[float] = None,
     reasoning: Optional[Dict[str, Any]] = None,
+    image_output: Optional[Dict[str, Any]] = None,
 ) -> Dict:
     """Send a chat completion request via the ChatGPT Codex Responses API.
 
@@ -2020,12 +2168,16 @@ def send_chat_completion(
         Request timeout in seconds.
     base_url : str or None
         Override the ChatGPT backend base URL.
+    image_output : dict or None
+        ``{"size", "quality", "output_format"}`` asks for an image reply through
+        the Responses image_generation tool (generate, or edit an input image).
 
     Returns
     -------
     dict
         ``{"content": str, "finish_reason": str, "usage": dict|None,
-           "conversation_id": str|None, "message_id": str|None}``
+           "conversation_id": str|None, "message_id": str|None}``, plus
+        ``"images": [{"mime", "data", ...}]`` when the reply carries an image.
 
     Raises
     ------
@@ -2043,6 +2195,7 @@ def send_chat_completion(
         temperature=temperature,
         max_tokens=max_tokens,
         reasoning=reasoning,
+        image_output=image_output,
     )
 
     headers = {
@@ -2054,6 +2207,20 @@ def send_chat_completion(
     _log = log_fn or print
     normalize_none_effort(body, _log)
     logger.info("AuthGPT: POST %s  model=%s", url, model)
+    if image_output is not None:
+        tool = body["tools"][0]
+        _log(
+            f"🎨 AuthGPT: Image output requested; sending the image_generation tool "
+            f"(size={tool.get('size', 'auto')}, quality={tool.get('quality', 'auto')}, "
+            f"format={tool.get('output_format', 'png')}"
+            + ("; action=edit: it draws from the attached pictures" if tool.get("action") == "edit" else "")
+            + "; the Codex backend may choose size and quality itself)"
+        )
+        if reasoning:
+            _log(
+                f"📝 AuthGPT: reasoning_effort={reasoning.get('effort', '?')} is not sent with the image tool "
+                f"(the Codex image model rejects every effort value)"
+            )
     if max_tokens is not None:
         if "max_output_tokens" in body:
             _log(f"📏 AuthGPT max_output_tokens={max_tokens}")
@@ -2098,7 +2265,10 @@ def send_chat_completion(
             raise RuntimeError("AuthGPT: stream cancelled by user")
 
     def _send(request_body):
-        return call_with_reasoning_retry(_send_once, request_body, _log, _check_retry_cancel)
+        result = call_with_reasoning_retry(_send_once, request_body, _log, _check_retry_cancel)
+        if image_output is not None and not result.get("images"):
+            _log("⚠️ AuthGPT: Image output was requested but the reply has no image")
+        return result
 
     try:
         return _send(body)

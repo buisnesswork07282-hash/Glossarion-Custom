@@ -1,8 +1,10 @@
 """Bridge to the in-repo Flet extension ``flet_glossarion_native``.
 
 ``create_native(page, handlers)`` returns the real ``GlossarionNative`` service
-on Android/iOS when the extension imports, otherwise ``NativeStub`` (desktop
-dev, host tests, or a build where the extension failed to load). Both expose
+on Android/iOS and in the built Flet Mini app (Windows / macOS / Linux, where the
+extension serves the notification methods only) when the extension imports,
+otherwise ``NativeStub`` (``flet run``, the web, host tests, or a build where the
+extension failed to load). Both expose
 the same async API with safe defaults, so callers never branch on the platform.
 The event handlers are passed to the constructor, as the extension requires,
 so they are registered before the Dart service starts.
@@ -44,7 +46,8 @@ DEFAULT_TIMEOUT = 45.0
 #: ``flet_glossarion_native._LONG_TIMEOUT``): the outer guard waits longer, or Python would report a failure
 #: while the native copy still runs (the copy-once mirror, Save to Downloads, the transfer.it handoff).
 METHOD_TIMEOUTS = {"save_to_downloads": 960.0, "save_to_downloads_entry": 960.0,
-                   "take_photo": 960.0}  # ＋ › Camera: the user takes their time in the camera app
+                   "take_photo": 960.0, "drive_authorize": 305.0,
+                   "web_sign_in": 905.0}  # the user signs in (web_pages.SIGN_IN_TIMEOUT 900 s)
 #: Document destinations (U10, ``flet_glossarion_native`` documents API): off-device every one answers
 #: ``{"ok": False, "error": "unavailable"}``. The cloud sync calls them on the extension directly
 #: (``cloud_sync.NativeDocs``): the extension bounds each one itself (pickers 1 h, writes by size).
@@ -54,6 +57,12 @@ DOCUMENT_METHODS = ("pick_folder", "pick_save_location", "pick_document", "list_
 #: answers ``{"ok": False, "error": "unavailable"}``. ``services.native_webview`` calls them through
 #: ``NativeBridge.call`` (the extension bounds each one itself; ``web_eval`` by the script's own timeout).
 WEB_METHODS = ("web_open", "web_load", "web_eval", "web_title", "web_close", "web_reset", "web_status")
+#: ``NativeBridge.notification_error`` when Windows' notification service did not answer (``toast_probe``)
+NOTIFICATION_SERVICE_SILENT = ("Windows' notification service is not answering, so notifications were not turned "
+                               "on (asking would freeze the window). Try again later.")
+#: ``NativeBridge.notification_error`` in Flet Mini run from source (``desktop_window.is_source_run``)
+NOTIFICATIONS_NEED_BUILD = ("Notifications work in the installed Flet Mini app. launch_Flet_Mini runs Flet's own "
+                            "window, which cannot show system notifications.")
 
 
 def to_plain(value: Any, _depth: int = 0) -> Any:
@@ -131,11 +140,23 @@ class NativeStub:
     async def move_task_to_back(self) -> bool:
         return False
 
+    async def bring_to_front(self) -> bool:
+        return False
+
     async def unfocus(self) -> bool:
         return False
 
     async def take_photo(self) -> dict:
         return {"path": None, "error": "unavailable", "message": "The camera is only available in the phone app"}
+
+    async def can_install_packages(self) -> bool:
+        return False
+
+    async def open_install_settings(self) -> bool:
+        return False
+
+    async def install_package(self, path: str) -> dict:
+        return {"ok": False, "error": "unavailable", "message": "Installing updates needs the Android app"}
 
     async def begin_background_task(self, *args: Any, **kwargs: Any) -> int:
         return -1
@@ -256,18 +277,21 @@ def _is_mobile_page(page: Any) -> bool:
 
 
 def create_native(page: Any, handlers: Optional[dict[str, Any]] = None) -> Any:
-    """Real ``GlossarionNative`` on Android/iOS, ``NativeStub`` elsewhere.
+    """Real ``GlossarionNative`` on Android/iOS and in the built Flet Mini app, ``NativeStub`` elsewhere.
 
     Must be called with the page as the current Flet context (inside ``main``
     or an event handler) so the service auto-registers. Keep a strong reference
-    to the result: Flet unregisters services nobody references. The desktop
-    Flutter client has no GlossarionNative service, so desktop always gets the
-    stub (the extension would only return defaults there anyway).
+    to the result: Flet unregisters services nobody references. A ``flet run``
+    desktop client has no GlossarionNative service, so it gets the stub; the built
+    Flet Mini app (``desktop_window.is_desktop_build``) has it for notifications
+    (``NativeBridge.desktop``).
     """
+    from glossarion_mobile import desktop_window
+
     handlers = dict(handlers or {})
     if os.environ.get("GLOSSARION_FORCE_NATIVE_STUB") == "1":
         return NativeStub("forced by GLOSSARION_FORCE_NATIVE_STUB", **handlers)
-    if not _is_mobile_page(page):
+    if not _is_mobile_page(page) and not desktop_window.is_desktop_build(page):
         return NativeStub("not a mobile platform", **handlers)
     module = load_extension()
     cls = getattr(module, "GlossarionNative", None) if module is not None else None
@@ -485,6 +509,12 @@ class NativeBridge:
 
     def __init__(self, page: Any = None, *, native: Any = None, timeout: float = DEFAULT_TIMEOUT) -> None:
         self.timeout = timeout
+        self.page = page
+        #: Flet Mini: the name and the absolute icon path its notifications show (``init_notifications``; the
+        #: app sets it, Windows registers both under the toasts' AppUserModelID).
+        self.notification_identity: dict = {}
+        #: why the last ``init_notifications`` did not start notifications ("" when it did or nothing was asked)
+        self.notification_error = ""
         self.service_holds = ServiceHolds()
         self._listeners: dict[str, list[Callable[[dict], Any]]] = {name: [] for name in EVENTS}
         handlers = {f"on_{name}": self._make_handler(name) for name in EVENTS}
@@ -496,8 +526,34 @@ class NativeBridge:
         self.native = native  # strong reference keeps the Flet service registered
 
     @property
+    def desktop(self) -> bool:
+        """Flet Mini (the built desktop app): the extension serves the notification methods only
+        (``flet_glossarion_native.DESKTOP_METHODS``), every phone service keeps its stand-in."""
+        if getattr(self.native, "is_stub", False):
+            return False
+        from glossarion_mobile import desktop_window
+
+        return desktop_window.is_desktop_build(self.page)
+
+    @property
+    def desktop_platform(self) -> str:
+        """``windows`` / ``macos`` / ``linux`` in Flet Mini, else ""."""
+        if not self.desktop:
+            return ""
+        from glossarion_mobile import desktop_window
+
+        return desktop_window.desktop_platform(self.page)
+
+    @property
     def is_stub(self) -> bool:
-        return bool(getattr(self.native, "is_stub", False))
+        """No phone services (share intake, camera, in-app browser pages, documents, installer ...): the stub,
+        and Flet Mini, whose extension only posts notifications (``notifications_native``)."""
+        return bool(getattr(self.native, "is_stub", False)) or self.desktop
+
+    @property
+    def notifications_native(self) -> bool:
+        """Notifications reach the operating system: the phone app or Flet Mini."""
+        return not bool(getattr(self.native, "is_stub", False))
 
     # ---- events -----------------------------------------------------------
 
@@ -555,8 +611,28 @@ class NativeBridge:
 
     async def init_notifications(self) -> bool:
         # channels=None -> the extension's DEFAULT_NOTIFICATION_CHANNELS
-        # (jobs.progress / jobs.done / jobs.action); iOS asks for permission here.
-        return bool(await self.call("init_notifications", None, request_permission=True, default=False))
+        # (jobs.progress / jobs.done / jobs.action); iOS and macOS ask for permission here.
+        kwargs: dict = {"request_permission": True}
+        self.notification_error = ""
+        if self.desktop:
+            from glossarion_mobile import desktop_window
+
+            if desktop_window.is_source_run(self.page):
+                # the stock client answers nothing useful (the button looked dead): say why instead
+                self.notification_error = NOTIFICATIONS_NEED_BUILD
+                return False
+        if self.desktop and self.desktop_platform == "windows":
+            from glossarion_mobile.services import toast_probe
+
+            # the toast plug-in's init blocks the window's UI thread while the notification service does not
+            # answer (toast_probe notes): it is only started once the same call answered on a Python thread
+            if not await toast_probe.service_answers():
+                self.notification_error = NOTIFICATION_SERVICE_SILENT
+                return False
+        if self.desktop:
+            kwargs.update({key: value for key, value in self.notification_identity.items()
+                           if key in ("app_name", "icon_path") and value})
+        return bool(await self.call("init_notifications", None, default=False, **kwargs))
 
     async def show_notification(
         self, notification_id: int, title: str, body: str, *, channel_id: str = "jobs.action", payload: Optional[str] = None
@@ -595,6 +671,11 @@ class NativeBridge:
         moved. False elsewhere, on a timeout or without the extension."""
         return (await self.call("move_task_to_back", default=False)) is True
 
+    async def bring_to_front(self) -> bool:
+        """Android: Glossarion's Activity in front again, closing the Custom Tab above it (a Grok sign-in
+        that finished in the browser, v9.15.7 hotfix 6). False elsewhere, on a timeout or without the extension."""
+        return (await self.call("bring_to_front", default=False)) is True
+
     async def unfocus(self) -> bool:
         """The focused text field lets go of the focus and its keyboard (a tap outside it, hotfix 5);
         True when a field lost the focus. False elsewhere, on a timeout or without the extension."""
@@ -608,6 +689,27 @@ class NativeBridge:
             return {"path": None, "error": "unavailable", "message": "The camera is only available in the phone app"}
         path = result.get("path")
         return {"path": str(path) if path else None, "error": result.get("error") or None,
+                "message": str(result.get("message") or "")}
+
+    # ---- in-app updates (About › Updates, ``services.updates.ApkInstaller``) ---------------------------
+
+    async def can_install_packages(self) -> bool:
+        """Android: may Glossarion open the system installer (``canRequestPackageInstalls``, the user's
+        "Install unknown apps" switch for Glossarion)? False elsewhere."""
+        return (await self.call("can_install_packages", default=False)) is True
+
+    async def open_install_settings(self) -> bool:
+        """Android: open "Install unknown apps" for Glossarion (one switch); True when it opened."""
+        return (await self.call("open_install_settings", default=False)) is True
+
+    async def install_package(self, path: str) -> dict:
+        """Android: hand the APK at ``path`` (in ``<cache>/updates``) to the system installer, which asks
+        the user to confirm the update: ``{"ok": True}`` once its screen opened, else ``{"ok": False,
+        "error": "permission" | "missing" | "bad_args" | "unavailable" | "native_error", "message"}``."""
+        result = await self.call("install_package", str(path or ""), default=None)
+        if not isinstance(result, dict):
+            return {"ok": False, "error": "unavailable", "message": "Installing updates needs the Android app"}
+        return {"ok": result.get("ok") is True, "error": result.get("error") or None,
                 "message": str(result.get("message") or "")}
 
     async def begin_background_task(self, name: str) -> int:

@@ -176,7 +176,14 @@ def test_route_controls_match_the_frozen_desktop_handler(legacy_owner_class, tmp
         rc = sr.route_controls(model, config, hints=hints, api_key_check=False)
         where = (model, pool, hints, creds_path)
         for provider in ("authgpt", "authgrok", "authcd", "authgem"):
-            assert getattr(owner, f"{provider}_login_btn").isVisible() == (provider in rc.logins), where
+            shown = getattr(owner, f"{provider}_login_btn").isVisible()
+            if provider == "authgem" and shown and "authgem" not in rc.logins:
+                # Deliberate change (Nov 2026): authgem/ left Google's retired Code Assist OAuth for
+                # the Gemini app with the Google Login's cookies, so an authgem/ route shows the
+                # Google Login; the OAuth button stays for authgem-vertex/ only.
+                assert "google" in rc.logins and not rc.authgem_vertex, where
+                continue
+            assert shown == (provider in rc.logins), where
         assert owner.gcloud_button.isEnabled() == rc.needs_google_creds, where
         assert owner.vertex_location_entry.isVisible() == rc.vertex_location, where
         assert owner.gcloud_status_label.text() == rc.google_creds_text, where
@@ -442,10 +449,22 @@ def test_thoughts_lock_rule():
     assert sr.thoughts_lock_state(0) == (False, "0", False)
     config = {"enable_thoughts": False}
     assert sr.apply_thoughts_lock(config, True) == {"ENABLE_THOUGHTS": "1"} and config["enable_thoughts"] is True
-    assert sr.thoughts_lock({}) == {"enable_thoughts": sr.LockInfo(locked=False)}   # fresh install: off
+    # fresh install: stream thinking logs is on by default (STREAMING_DEFAULT), so thoughts are locked on
+    assert sr.thoughts_lock({})["enable_thoughts"].locked
+    assert sr.thoughts_lock({"stream_thinking_logs": False}) == {"enable_thoughts": sr.LockInfo(locked=False)}
     info = sr.evaluate_locks({"stream_thinking_logs": True})["enable_thoughts"]
     assert info.locked and info.value is True and info.allowed == (True,) and "Stream thinking" in info.reason
     assert not sr.evaluate_locks({"stream_thinking_logs": "0"})["enable_thoughts"].locked
+
+
+def test_streaming_toggles_default_on():
+    # every real-time streaming toggle is on when nothing is saved (owner 2026-12-17)
+    assert sr.STREAMING_DEFAULT is True
+    assert sr.streaming_states({}) == {key: True for key in sr.STREAMING_KEYS} and sr.streaming_mode({}) == "on"
+    import settings_schema
+    assert all(settings_schema.effective_default(key) is True for key in sr.STREAMING_KEYS)
+    # a saved value still wins (no migration of existing configs)
+    assert sr.streaming_mode({key: False for key in sr.STREAMING_KEYS}) == "off"
 
 
 @pytest.mark.skipif(not HAS_QT, reason="needs PySide6 (other_settings)")

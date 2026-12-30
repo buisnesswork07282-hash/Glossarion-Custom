@@ -69,7 +69,26 @@ __all__ = [
     "ON_DEVICE_TRANSLATION_PROFILES",
     "on_device_translation_profile",
     "PROFILE_KEY",
+    "RELATIONS_FIELD_KEY",
+    "RELATIONS_TRACKER_KEY",
+    "MINIMAL_RELATIONS_KEY",
+    "RELATIONS_FRESH_KEY",
+    "RELATIONS_FRESH_DEFAULT_KEYS",
+    "apply_relations_fresh_defaults",
+    "ENTRY_TYPES_KEY",
+    "apply_fresh_entry_types",
+    "is_sigma_q8_model",
+    "RELATIONS_MOBILE_DEFAULT_TEXT",
+    "relations_default_for_model",
+    "relations_fresh_defaults_writes",
+    "relations_follows_model",
+    "with_mobile_relations_defaults",
+    "reset_relations_toggle",
+    "restore_relations_toggle",
     "RULE_KEYS",
+    "effective_custom_fields",
+    "relations_field_name",
+    "relations_tracker_writes",
     "STREAMING_KEY",
     "STREAMING_KEYS",
     "STREAMING_WRITES",
@@ -143,6 +162,24 @@ EXTRACTION_KEY = "text_extraction_method"
 #: the glossary's extra columns (desktop Glossary Manager › Custom Fields) and its "description was
 #: removed on purpose" flag (owner_state adds "description" back to an empty list without it)
 CUSTOM_FIELDS_KEY = "custom_glossary_fields"
+#: Glossary › General "Enable Relations Tracker" (``relations_tracking.CONFIG_ENABLE``; literals: this module
+#: loads before the backend): turning it on adds the relations column to the custom fields, off removes it
+#: (GlossaryManager_GUI ``_sync_relations_custom_field``), in the same store write
+RELATIONS_TRACKER_KEY = "glossary_enable_relations_tracker"
+#: the relations column's name (renamed on the locked row of the Custom Fields editor)
+RELATIONS_FIELD_KEY = "glossary_relations_field_name"
+RELATIONS_DEFAULT_FIELD = "relations"
+#: Minimal Generation "Include Relations Column" (``relations_tracking.CONFIG_MINIMAL``)
+MINIMAL_RELATIONS_KEY = "glossary_minimal_include_relations"
+#: The mark (``relations_tracking.FRESH_DEFAULTS_KEY``) of the Relations Tracker toggles the user never set (a
+#: fresh config's two, an existing config's absent ones): they follow the selected model
+#: (``relations_default_for_model``: on, off for on-device models) until the user sets them
+RELATIONS_FRESH_KEY = "glossary_relations_fresh_defaults"
+RELATIONS_FRESH_DEFAULT_KEYS = (RELATIONS_TRACKER_KEY, MINIMAL_RELATIONS_KEY)
+#: Glossary › Entry Type Configuration (a fresh config's start value: ``apply_fresh_entry_types``)
+ENTRY_TYPES_KEY = "custom_entry_types"
+#: names the relations column can never take (``relations_tracking.RESERVED_FIELD_NAMES``; literals as above)
+RELATIONS_RESERVED_FIELDS = ("type", "raw_name", "translated_name", "gender", "description")
 #: the temperature an on-device model sets (owner 2026-10-21: 0.4; was Qwen's 0.7 until 2026-10-20). Only
 #: on-device models get it; cloud models keep the saved / desktop default, and leaving restores it.
 ON_DEVICE_TEMPERATURE = 0.4
@@ -334,7 +371,7 @@ def streaming_enabled(source: Any) -> bool:
 def default_batch_size(model: Any) -> int:
     """``settings_rules.default_batch_size``: 1 for the web-chat routes (authds/, authchatgpt/), else 5;
     1 for an on-device ``local/`` model too (mobile only: its engine answers one request at a time)."""
-    if str(model or "").strip().lower().startswith("local/"):
+    if _is_local_model(model):
         return 1
     rules = _rules()
     if rules is not None and hasattr(rules, "default_batch_size"):
@@ -347,6 +384,16 @@ def default_batch_size(model: Any) -> int:
 
 #: Job config of a ``local/`` (on-device) model, whatever the saved settings say.
 LOCAL_ENGINE_JOB_CONFIG = {"batch_translation": False, "enable_parallel_extraction": False, "extraction_workers": 1}
+LOCAL_BATCH_BEFORE_KEY = "batch_before_local"
+
+
+def local_parallel_requests() -> bool:
+    try:
+        from glossarion_mobile.services.local_llm.service import default_service
+        service = default_service()
+        return bool(service and service.parallel_requests())
+    except Exception:
+        return False
 
 
 def local_output_limit(model: Any) -> Optional[int]:
@@ -422,9 +469,10 @@ def with_mobile_streaming_defaults(config: Any) -> Any:
     if config.get("batch_size") in (None, ""):
         config["batch_size"] = default_batch_size(config.get("model"))
     if str(config.get("model") or "").strip().lower().startswith("local/"):
-        # the on-device engine (services.local_llm) answers one request at a time: parallel requests would
-        # only queue at its endpoint and spend the client's timeout waiting
-        config.update(LOCAL_ENGINE_JOB_CONFIG)
+        # Serial by default for every on-device model, including Sigma Q8. The opt-in
+        # parallel mode honors the job's saved batching and extraction-worker settings.
+        if not local_parallel_requests():
+            config.update(LOCAL_ENGINE_JOB_CONFIG)
         # the saved output budget (owner 2026-10-20: editable on the Welcome), never more than the model's
         # context; without one, half the context (owner 2026-10-18), the prompt keeping the rest
         context = local_context_limit(config.get("model"))
@@ -799,15 +847,307 @@ def _glossary_mode_after_on_device(store: Any, settings: Mapping, applied: Mappi
     return GLOSSARY_MODE_AFTER_ON_DEVICE
 
 
+def uses_on_device_defaults(model: Any) -> bool:
+    if not _is_local_model(model):
+        return False
+    try:
+        from glossarion_mobile.services.local_llm.service import default_service
+        service = default_service()
+        return not (service and service.uses_normal_settings(str(model)))
+    except Exception:
+        return True
+
+
 def _write_model(store: Any, value: Any) -> list:
     """The global model, plus the On-device prompt profiles when it moves to or from a ``local/`` model."""
     _present, old = _stored_value(store, "model")
-    changed = _set_many(store, {"model": value})
-    if _is_local_model(value) and not _is_local_model(old):
+    batch_present, batch = _stored_value(store, "batch_size")
+    had_batch_record, batch_record = _stored_value(store, LOCAL_BATCH_BEFORE_KEY)
+    changed = []
+    if _is_local_model(value) and not had_batch_record:
+        _present, profile_record = _stored_value(store, ON_DEVICE_BEFORE_KEY)
+        saved_batch = (profile_record.get("settings", {}).get("batch_size")
+                       if isinstance(profile_record, Mapping) else None)
+        batch_record = saved_batch if isinstance(saved_batch, (list, tuple)) and len(saved_batch) == 2 else [batch_present, batch]
+        changed += _set_many(store, {LOCAL_BATCH_BEFORE_KEY: batch_record})
+    changed += _set_many(store, {"model": value})
+    if uses_on_device_defaults(value) and not uses_on_device_defaults(old):
         changed += _use_on_device_profiles(store, value)
-    elif value and _is_local_model(old) and not _is_local_model(value):
+    elif value and not uses_on_device_defaults(value) and (
+            uses_on_device_defaults(old) or _stored_value(store, ON_DEVICE_BEFORE_KEY)[0]):
         changed += _restore_profiles_before_on_device(store)
+    if _is_local_model(value):
+        if (not _is_local_model(old)
+                or uses_on_device_defaults(value) != uses_on_device_defaults(old)
+                or (not had_batch_record and not uses_on_device_defaults(value))):
+            changed += _set_many(store, {"batch_size": 1})
+    elif had_batch_record:
+        if batch == 1 and isinstance(batch_record, (list, tuple)) and len(batch_record) == 2:
+            changed += (_set_many(store, {"batch_size": batch_record[1]}) if batch_record[0]
+                        else _unset(store, "batch_size"))
+        changed += _unset(store, LOCAL_BATCH_BEFORE_KEY)
+    # a fresh config's Relations Tracker toggles the user has not set follow the model
+    changed += _set_many(store, relations_fresh_defaults_writes(store))
     return changed
+
+
+def relations_field_name(source: Any) -> str:
+    """The relations column's name stored in ``source`` (a config store or mapping), else "relations"."""
+    _present, name = _stored_value(source, RELATIONS_FIELD_KEY)
+    name = str(name or "").strip()
+    if name.casefold() in RELATIONS_RESERVED_FIELDS:
+        name = ""
+    return name or RELATIONS_DEFAULT_FIELD
+
+
+def effective_custom_fields(source: Any) -> list:
+    """``custom_glossary_fields`` as the desktop loads it: the stored list, else ["description"] unless
+    the user removed it (``owner_state``: an empty list without ``custom_field_description_removed``)."""
+    _present, fields = _stored_value(source, CUSTOM_FIELDS_KEY)
+    fields = list(fields) if isinstance(fields, (list, tuple)) else []
+    if not fields:
+        _present, removed = _stored_value(source, DESCRIPTION_REMOVED_KEY)
+        if not removed:
+            fields = ["description"]
+    return fields
+
+
+def relations_tracker_writes(source: Any, on: Any) -> dict:
+    """What turning the Relations Tracker on / off writes: the toggle and, when it changes, the custom
+    fields with the relations column added / removed (``relations_tracking.apply_relations_field``)."""
+    values: dict = {RELATIONS_TRACKER_KEY: bool(on)}
+    try:
+        core = importlib.import_module("relations_tracking")
+    except Exception:
+        log.debug("relations_tracking unavailable; writing the toggle alone", exc_info=True)
+        return values
+    fields = effective_custom_fields(source)
+    name = relations_field_name(source)
+    _present, was_on = _stored_value(source, RELATIONS_TRACKER_KEY)
+    if on and not was_on:
+        # turned on: a field that already has the name is the user's own column (enable_field_name)
+        free = str(core.enable_field_name(fields, name))
+        if free != name:
+            name = free
+            values[RELATIONS_FIELD_KEY] = name
+    updated = list(core.apply_relations_field(fields, bool(on), name))
+    if updated != fields:
+        values[CUSTOM_FIELDS_KEY] = updated
+    return values
+
+
+def is_sigma_q8_model(model: Any) -> bool:
+    """The on-device Sigma Korean-to-English model in its Q8_0 quant (``presets.uses_normal_settings``: the
+    registry entry's repository and file, whatever its stem); False without the engine service."""
+    if not _is_local_model(model):
+        return False
+    try:
+        from glossarion_mobile.services.local_llm.service import default_service
+        service = default_service()
+        return bool(service and service.uses_normal_settings(str(model).strip()))
+    except Exception:
+        log.debug("sigma check failed", exc_info=True)
+        return False
+
+
+def relations_default_for_model(model: Any) -> bool:
+    """The Relations Tracker toggles' mobile default with ``model`` selected (owner 2026-11-15: "on in mobile,
+    except for on device models"): off for every on-device ``local/`` model (Sigma Q8 included, off since
+    2026-11-13), on for every other model (no saved model: ``MOBILE_DEFAULT_MODEL``). The desktop default
+    stays off."""
+    return not _is_local_model(model or MOBILE_DEFAULT_MODEL)
+
+
+#: the toggles' default as the mobile Settings info sheet states it (``relations_default_for_model``)
+RELATIONS_MOBILE_DEFAULT_TEXT = "On (Off while an on-device model is selected)"
+
+
+def relations_fresh_defaults_writes(store: Any) -> dict:
+    """What a fresh config's toggles need now: each key ``RELATIONS_FRESH_KEY`` still lists (the user has not
+    set it) takes the selected model's default; turning the tracker on / off adds / removes its column
+    (``relations_tracking.apply_relations_field``, the name kept: the column is the seeded one). ``{}``
+    for an existing config (no ``RELATIONS_FRESH_KEY``) and when everything already matches."""
+    present, following = _stored_value(store, RELATIONS_FRESH_KEY)
+    if not present or not isinstance(following, (list, tuple)):
+        return {}
+    _present, model = _stored_value(store, "model")
+    on = relations_default_for_model(model)
+    values: dict = {}
+    for key in RELATIONS_FRESH_DEFAULT_KEYS:
+        if key not in following:
+            continue
+        present, current = _stored_value(store, key)
+        if not present or bool(current) != on:
+            values[key] = on
+    if RELATIONS_TRACKER_KEY in values:
+        try:
+            core = importlib.import_module("relations_tracking")
+        except Exception:
+            log.debug("relations_tracking unavailable; writing the toggles alone", exc_info=True)
+            return values
+        fields = effective_custom_fields(store)
+        updated = list(core.apply_relations_field(fields, on, relations_field_name(store)))
+        if updated != fields or (on and not _stored_value(store, CUSTOM_FIELDS_KEY)[0]):
+            values[CUSTOM_FIELDS_KEY] = updated
+    return values
+
+
+def relations_follows_model(store: Any, key: Any) -> bool:
+    """``key`` holds the mobile default that follows the selected model, not a choice (no "modified" mark,
+    nothing to reset): a Relations Tracker toggle the user never set (``RELATIONS_FRESH_KEY`` lists it), or
+    Custom Fields while it is exactly what that tracker toggle put there (the default columns, the relations
+    column added or removed with the toggle)."""
+    if isinstance(key, (list, tuple)):
+        key = key[0] if len(key) == 1 else None
+    present, following = _stored_value(store, RELATIONS_FRESH_KEY)
+    if not present or not isinstance(following, (list, tuple)):
+        return False
+    if key in RELATIONS_FRESH_DEFAULT_KEYS:
+        return key in following
+    if key != CUSTOM_FIELDS_KEY or RELATIONS_TRACKER_KEY not in following:
+        return False
+    stored, fields = _stored_value(store, CUSTOM_FIELDS_KEY)
+    if not stored:
+        return False
+    try:
+        core = importlib.import_module("relations_tracking")
+    except Exception:
+        return False
+    # Custom Fields as an untouched config has them (``effective_custom_fields`` without a stored list)
+    base = effective_custom_fields({DESCRIPTION_REMOVED_KEY: _stored_value(store, DESCRIPTION_REMOVED_KEY)[1]})
+    _present, on = _stored_value(store, RELATIONS_TRACKER_KEY)
+    return list(fields or []) == list(core.apply_relations_field(base, bool(on), relations_field_name(store)))
+
+
+def with_mobile_relations_defaults(config: Any) -> Any:
+    """A job's config snapshot (changed in place and returned): the Relations Tracker toggles the user never
+    set (listed in ``RELATIONS_FRESH_KEY``, or absent from a config without the mark) take the RUN's own
+    model's mobile default (``relations_default_for_model``; a chat or Translate sheet can run another model
+    than the global one), the relations column added / removed with the tracker. A toggle the user set
+    stays; config.json is never written."""
+    if not isinstance(config, dict):
+        return config
+    present, following = _stored_value(config, RELATIONS_FRESH_KEY)
+    if not present:
+        following = [key for key in RELATIONS_FRESH_DEFAULT_KEYS if key not in config]
+    if not isinstance(following, (list, tuple)) or not following:
+        return config
+    view = dict(config)
+    view[RELATIONS_FRESH_KEY] = list(following)
+    config.update(relations_fresh_defaults_writes(view))
+    return config
+
+
+def _relations_set_by_user(store: Any, key: str) -> list:
+    """The user set ``key`` (a Relations Tracker toggle): it stops following the model."""
+    present, following = _stored_value(store, RELATIONS_FRESH_KEY)
+    if not present or not isinstance(following, (list, tuple)) or key not in following:
+        return []
+    rest = [item for item in following if item != key]
+    return _set_many(store, {RELATIONS_FRESH_KEY: rest}) if rest else _unset(store, RELATIONS_FRESH_KEY)
+
+
+def apply_relations_fresh_defaults(store: Any, fresh: bool = False) -> list:
+    """At load: the Relations Tracker toggles the config does not hold (never set: the mobile store writes
+    keys sparsely, so an absent key is one the user never chose) are marked ``RELATIONS_FRESH_KEY``, then the
+    marked toggles take the selected model's default (``relations_default_for_model``). That is both toggles
+    of a fresh config (``fresh``: no config.json), and since 2026-11-15 the untouched toggles of an existing
+    one too (owner: "change the relations toggle defaults to be on. In mobile"); a stored value, an explicit
+    false included, is the user's and stays. Marked values are seeded like loaded ones (``store.seed``: nothing
+    is written until the next real save, so the file stays as it was until then); a config that already
+    carried the mark (Reset Settings to Defaults) gets ordinary writes. Returns the keys set."""
+    if store is None:
+        return []
+    seed = getattr(store, "seed", None)
+    seeding = False
+    if not _stored_value(store, RELATIONS_FRESH_KEY)[0]:
+        untouched = [key for key in RELATIONS_FRESH_DEFAULT_KEYS if fresh or not _stored_value(store, key)[0]]
+        if untouched:
+            seeding = True
+            marker = {RELATIONS_FRESH_KEY: untouched}
+            if callable(seed):
+                seed(marker)
+            else:
+                _set_many(store, marker)
+    values = relations_fresh_defaults_writes(store)
+    if not values:
+        return []
+    if seeding and callable(seed):
+        seed(values)
+        return list(values)
+    return _set_many(store, values)
+
+
+def apply_fresh_entry_types(store: Any, reset: bool = False) -> list:
+    """A fresh config (no config.json; ``reset``: Reset Settings to Defaults) starts with the fresh entry types,
+    the Surnames type listed but not active (``extract_glossary_from_epub.fresh_custom_entry_types``, the desktop
+    startup's own; owner 2026-12-13). Seeded like loaded ones (``store.seed``) at load, written on a reset. A
+    config that holds ``custom_entry_types`` keeps them; an existing one without them is never called with this
+    (it runs on the built-in types, Surnames active, as before). Returns the keys set."""
+    if store is None or _stored_value(store, ENTRY_TYPES_KEY)[0]:
+        return []
+    try:
+        values = {ENTRY_TYPES_KEY: importlib.import_module("extract_glossary_from_epub").fresh_custom_entry_types()}
+    except Exception:
+        log.debug("extract_glossary_from_epub unavailable; entry types left unset", exc_info=True)
+        return []
+    seed = getattr(store, "seed", None)
+    if not reset and callable(seed):
+        seed(values)
+        return list(values)
+    return _set_many(store, values)
+
+
+def apply_glossary_name_check_migration(store: Any) -> list:
+    """The desktop's glossary name check upgrade at load (``glossary_name_check.migrate_config``, which
+    ``owner_state`` runs too): the retired "Use NER" key is removed and a saved Auto-fix becomes Review first
+    once, recorded in ``glossary_name_check_migrations`` so an Auto-fix picked later is kept. The new values
+    are seeded like loaded ones (``store.seed``: nothing is written until the next real save, so a load alone
+    never rewrites config.json; until then every load migrates the same way); only a config that still holds
+    the retired key gets a write that removes it. Returns the keys changed."""
+    if store is None or not getattr(store, "loaded", True) or getattr(store, "read_only", False):
+        return []
+    checker = importlib.import_module("glossary_name_check")
+    before = store.snapshot()
+    after = dict(before)
+    if not checker.migrate_config(after):
+        return []
+    changed = [key for key in after if key not in before or before[key] != after[key]]
+    removed = [key for key in before if key not in after]
+    values = {key: after[key] for key in changed}
+    seed = getattr(store, "seed", None)
+    if values:
+        if callable(seed):
+            seed(values)
+        else:
+            _set_many(store, values)
+    for key in removed:
+        _unset(store, key)
+    return changed + removed
+
+
+def reset_relations_toggle(store: Any, key: str) -> dict:
+    """Settings' "Reset to default" of a Relations Tracker toggle: it follows the selected model again (the
+    mobile default, ``relations_default_for_model``), its relations column with it. Returns ``{key: old
+    value}`` of every key it changed (``None`` for one that was absent) for Undo (``restore_relations_toggle``)."""
+    touched = (key, RELATIONS_FRESH_KEY, CUSTOM_FIELDS_KEY)
+    old = {name: _stored_value(store, name) for name in touched}
+    _present, following = _stored_value(store, RELATIONS_FRESH_KEY)
+    following = list(following) if isinstance(following, (list, tuple)) else []
+    if key not in following:
+        _set_many(store, {RELATIONS_FRESH_KEY: following + [key]})
+    _set_many(store, relations_fresh_defaults_writes(store))
+    return {name: (value if present else None) for name, (present, value) in old.items()
+            if _stored_value(store, name) != (present, value)}
+
+
+def restore_relations_toggle(store: Any, old: Mapping) -> None:
+    """Undo of ``reset_relations_toggle``: the keys as they were (``None``: absent)."""
+    for name, value in dict(old or {}).items():
+        if value is None:
+            _unset(store, name)
+        else:
+            _set_many(store, {name: value})
 
 
 def write_setting(store: Any, key: Any, value: Any) -> list:
@@ -828,6 +1168,12 @@ def write_setting(store: Any, key: Any, value: Any) -> list:
         return _write_model(store, value)
     if key == EXTRACTION_KEY:
         return _write_extraction_method(store, value)
+    if key in RELATIONS_FRESH_DEFAULT_KEYS:
+        # set by the user: from now on the toggle keeps this value whatever the model
+        changed = _relations_set_by_user(store, key)
+        if key == RELATIONS_TRACKER_KEY:
+            return changed + _set_many(store, relations_tracker_writes(store, value))
+        return changed + _set_many(store, {key: value})
     snapshot = getattr(store, "snapshot", None)
     if key not in RULE_KEYS or not callable(snapshot):
         return _set_many(store, {key: value})

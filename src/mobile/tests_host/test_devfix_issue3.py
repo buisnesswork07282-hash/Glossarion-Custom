@@ -410,6 +410,12 @@ def test_job_logs_render_at_8_in_job_detail_qa_and_manga(app_env, tmp_path, monk
     from glossarion_mobile.ui.screens.jobs import JobsScreen
     from glossarion_mobile.ui.tools.qa_screen import QaScannerScreen
 
+    from glossarion_mobile.ui.tools.manga.screen import MangaScreen
+
+    async def downloaded(self):  # the manga package and models are here: the Files tab, not the download screen
+        return True
+
+    monkeypatch.setattr(MangaScreen, "check_deps", downloaded)
     wire = WireRecorder(monkeypatch)
     runs = FakeRuns(monkeypatch, ("translate", "qa_scan", "manga"))
     _fake_backend(monkeypatch, tmp_path)
@@ -600,12 +606,11 @@ def test_reader_live_thinking_pane_renders_at_8(app_env, novel, tmp_path, monkey
                                 and app.reader.active.state == "ready", 30)
             screen = app.reader.active
             assert screen.index == 1 and screen.deps.jobs is service
-            # 🌐 Translate this chapter (chapter 2 is pending: no retranslate question)
-            if not await ui.exists(key="reader-translate", timeout=2):
-                screen.handle_payload({"type": "tap", "seq": 900, "zone": "center", "chapter": screen.index,
-                                       "doc": screen.current_doc})  # the centre tap shows the chrome
-            await ui.tap(key="reader-translate", timeout=5)
-            assert await _until(lambda: screen.live is not None, 10), "🌐 Translate did not start a live run"
+            # ⋮ › Settings › Translate this chapter (chapter 2 is pending: no retranslate question)
+            await ui.tap(key="reader-more", timeout=5)
+            await ui.tap(key="reader-more-settings", timeout=5)
+            await ui.tap(key="reader-more-translate", timeout=5)
+            assert await _until(lambda: screen.live is not None, 10), "Translate this chapter did not start a live run"
             live = screen.live
             assert service.snapshot(live.job_id).spec.kind == "single_chapter"
             assert await asyncio.to_thread(runs.entered["single_chapter"].wait, 10)

@@ -271,8 +271,11 @@ def test_collector_classifies_tier_b_imports_as_pinned(tmp_path):
                  "google-cloud-texttospeech", "google-cloud-vision", "deep-translator", "google-genai",
                  "google-auth", "anthropic"):
         assert third.get(dist, {}).get("status") == "pinned", (dist, third.get(dist))
-    for dist in ("google-cloud-aiplatform", "vertexai", "sentence-transformers", "argostranslate"):
+    for dist in ("sentence-transformers", "argostranslate"):
         assert third.get(dist, {}).get("status") == "unavailable", (dist, third.get(dist))
+    # aiplatform / vertexai: no backend module imports them any more (desktop dropped them too)
+    for dist in ("google-cloud-aiplatform", "vertexai"):
+        assert third.get(dist, {}).get("status") in (None, "unavailable"), (dist, third.get(dist))
     tier_b_errors = [f for f in result.errors if any(n in f.message for n in TIER_B_PINS)]
     assert not tier_b_errors, [f.message for f in tier_b_errors]
     assert "grpc_gemini_client" in set(result.closure)
@@ -349,8 +352,9 @@ def test_unified_api_client_sees_the_tier_b_sdks(uac):
     # _ensure_*: the import-time values on desktop, the first-use import on mobile (deferred, below)
     assert uac._ensure_grpc_gemini() is True and uac.GrpcGeminiClient is not None
     assert uac._ensure_google_translate() is True and uac.google_translate is not None
-    # uv.lock has no aiplatform / vertexai (protobuf<7): the REST path below serves Vertex.
-    assert uac.VERTEX_AI_AVAILABLE is (_has("vertexai") and _has("google.cloud.aiplatform"))
+    # No aiplatform / vertexai anywhere (aiplatform 2.x needs google-genai<3): Vertex runs over
+    # REST through google-genai, so its availability is google-genai's.
+    assert uac.VERTEX_AI_AVAILABLE is uac.GENAI_AVAILABLE
 
 
 _DEFERRED_IMPORT_PROBE = r"""
@@ -368,11 +372,11 @@ print("PROBE " + json.dumps(out))
 
 
 @pytest.mark.parametrize("mobile", [True, False])
-def test_grpc_sdks_are_imported_on_first_use_on_mobile_only(isolated, mobile):
-    """The launch warm import (runtime_bootstrap.WARM_IMPORT_MODULES) imports unified_api_client; on
-    mobile it must not pull grpcio in through the two opt-in routes (grpc_gemini_client: ~110
+def test_grpc_sdks_are_imported_on_first_use(isolated, mobile):
+    """The launch warm import (runtime_bootstrap.WARM_IMPORT_MODULES) imports unified_api_client; it
+    must not pull grpcio in through the two opt-in routes (grpc_gemini_client: ~110
     google.ai.generativelanguage modules; google.cloud.translate_v2: the gRPC translate_v3 package).
-    The first request that uses one imports it. Desktop keeps the import-time imports."""
+    The first request that uses one imports it. Desktop defers them too (faster source start)."""
     _require_tier_b()
     env = dict(os.environ, GLOSSARION_HTTP_LOG="0", PYTHONIOENCODING="utf-8")
     for name in ("GLOSSARION_MOBILE", "GLOSSARION_NO_PROCESSES"):
@@ -384,11 +388,8 @@ def test_grpc_sdks_are_imported_on_first_use_on_mobile_only(isolated, mobile):
     assert out.returncode == 0, out.stderr[-3000:]
     probe = json.loads(next(line for line in out.stdout.splitlines() if line.startswith("PROBE "))[6:])
     everything = {"grpc": True, "translate": True, "generativelanguage": True}
-    if mobile:
-        assert probe["import"] == {"grpc": False, "translate": False, "generativelanguage": False}
-        assert probe["flags"] == [False, False]
-    else:
-        assert probe["import"] == everything and probe["flags"] == [True, True]
+    assert probe["import"] == {"grpc": False, "translate": False, "generativelanguage": False}
+    assert probe["flags"] == [False, False]
     assert probe["ensure"] == [True, True] and probe["after"] == everything and probe["client"] is True
 
 
@@ -661,7 +662,8 @@ def _vertex_env(monkeypatch, isolated, server, uac, *, mobile):
     if mobile:
         monkeypatch.setenv("GLOSSARION_MOBILE", "1")
         monkeypatch.setenv("GLOSSARION_NO_PROCESSES", "1")
-    # google-cloud-aiplatform / vertexai are absent on mobile (protobuf<7): block them everywhere.
+    # google-cloud-aiplatform / vertexai are not installed anywhere (aiplatform 2.x needs
+    # google-genai<3): block them so a stray install cannot hide a dependency on them.
     monkeypatch.setitem(sys.modules, "google.cloud.aiplatform", None)
     monkeypatch.setitem(sys.modules, "vertexai", None)
     # Gemini safety-config payloads go to the test dir, never next to the module.
@@ -671,17 +673,19 @@ def _vertex_env(monkeypatch, isolated, server, uac, *, mobile):
     return sa
 
 
+@pytest.mark.parametrize("mobile", [True, False], ids=["mobile", "desktop"])
 @pytest.mark.parametrize("model, expected", [
     ("vertex/claude-sonnet-4@20250514", "Hello from Vertex Claude"),
     ("vertex/gemini-2.5-flash", "Hello from Vertex Gemini"),
 ])
-def test_vertex_runs_over_rest_without_aiplatform_on_mobile(isolated, uac, monkeypatch, model, expected):
-    """Vertex Model Garden on mobile: no google-cloud-aiplatform, REST + google-auth service-account
-    tokens (Claude through anthropic.AnthropicVertex, Gemini through google-genai vertexai=True)."""
+def test_vertex_runs_over_rest_without_aiplatform(isolated, uac, monkeypatch, model, expected, mobile):
+    """Vertex Model Garden on mobile and desktop: no google-cloud-aiplatform, REST + google-auth
+    service-account tokens (Claude through anthropic.AnthropicVertex, Gemini through google-genai
+    vertexai=True)."""
     pytest.importorskip("google.genai")
     pytest.importorskip("anthropic")
     with _LoopbackHttp(_vertex_answers()) as server:
-        sa = _vertex_env(monkeypatch, isolated, server, uac, mobile=True)
+        sa = _vertex_env(monkeypatch, isolated, server, uac, mobile=mobile)
         client = uac.UnifiedClient(api_key=str(sa), model=model)
         assert client.client_type == "vertex_model_garden"
         response = client._send_vertex_model_garden(
@@ -700,18 +704,21 @@ def test_vertex_runs_over_rest_without_aiplatform_on_mobile(isolated, uac, monke
     assert server.calls[-1][1] == "Bearer loopback-token"
 
 
-def test_vertex_without_aiplatform_keeps_the_desktop_error(isolated, uac, monkeypatch):
-    """Desktop is unchanged: without google-cloud-aiplatform the route still fails before any request."""
+def test_vertex_request_follows_the_threads_own_key_model(isolated, uac, monkeypatch):
+    """With rotating keys another thread's key changes the client's shared model: a Vertex request still goes to
+    its own key's model with that model's thinking level."""
+    pytest.importorskip("google.genai")
+    monkeypatch.setenv("ENABLE_GEMINI_THINKING", "1")
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "xhigh")
     with _LoopbackHttp(_vertex_answers()) as server:
         sa = _vertex_env(monkeypatch, isolated, server, uac, mobile=False)
-        client = uac.UnifiedClient(api_key=str(sa), model="vertex/claude-sonnet-4@20250514")
-        with pytest.raises(uac.UnifiedClientError) as info:
-            client._send_vertex_model_garden([{"role": "user", "content": "Hi"}], temperature=0.2, max_tokens=64)
-    message = str(info.value)
-    assert "Vertex AI Model Garden error" in message
-    # the import error itself ("google.cloud.aiplatform", or "google.cloud" when no google-cloud-* is installed)
-    assert "aiplatform" in message or "google.cloud" in message, message
-    assert server.calls == []
+        client = uac.UnifiedClient(api_key=str(sa), model="vertex/gemini-helium")
+        client._ensure_thread_client()
+        client.model = "vertex/gemini-2.5-flash"      # what another thread's key assignment does
+        client._send_vertex_model_garden([{"role": "user", "content": "Hi"}], temperature=0.2, max_tokens=64)
+    path, _auth, body = server.calls[-1]
+    assert path.endswith("/models/gemini-helium:generateContent")
+    assert "xhigh" in json.dumps(body, default=str).lower()
 
 
 # ============================================================================ device runtime note

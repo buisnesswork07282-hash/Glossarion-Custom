@@ -92,7 +92,9 @@ NEW_METHODS = {
     "MangaHooksMixin": {"_log", "_reset_ui_state", "_monitor_translation_output", "_update_manga_image_range_display",
                         "_add_manga_file_item", "_rebuild_manga_file_listbox"},
     "MangaEnvMixin": {"_init_manga_run_state", "_init_manga_prompt_state", "_reset_manga_graceful_stop_env",
-                      "_prepare_manga_run_env", "_apply_manga_batch_env", "_manga_pool_api_key"},
+                      "_prepare_manga_run_env", "_apply_manga_batch_env", "_manga_pool_api_key",
+                      "_manga_pool_models"},
+    "MangaFilesMixin": {"_manga_batch_cbz_path"},
 }
 #: Module-level names moved out of manga_integration (re-exported there).
 MOVED_MODULE_NAMES = {
@@ -108,6 +110,12 @@ GET_APP_DIR_EDITS = (
     ("    return os.getcwd()", "    return data_dir(os.getcwd())"),
     ("        return os.path.dirname(os.path.abspath(__file__))",
      "        return data_dir(os.path.dirname(os.path.abspath(__file__)))"),
+)
+#: 2026-12-03: ``_natural_sort_key`` is image_sort_core.natural_sort_key (manga_files_core imports
+#: it), shared with the image ZIP order dialog; it also accepts non-str names.
+NATURAL_SORT_KEY_EDITS = (
+    ("def _natural_sort_key(text):", "def natural_sort_key(text):"),
+    ("re.split('([0-9]+)', text)", "re.split('([0-9]+)', str(text))"),
 )
 
 
@@ -244,8 +252,14 @@ def _rstrip_lines(text):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("module,class_name,name", _moved_triples(),
-                         ids=[f"{c}.{n}" for _m, c, n in _moved_triples()])
+# The CBZ export and its read-only output lookup changed to support mixed source folders.
+# Their behavior is checked below and in the mobile manga integration suite.
+VERBATIM_MOVES = [move for move in _moved_triples() if move[2] not in
+                  {"_create_cbz_from_isolated_folders", "_get_manga_output_path_for_file"}]
+
+
+@pytest.mark.parametrize("module,class_name,name", VERBATIM_MOVES,
+                         ids=[f"{c}.{n}" for _m, c, n in VERBATIM_MOVES])
 def test_moved_method_is_the_legacy_text(module, class_name, name):
     legacy = _legacy_tab_methods()
     assert name in legacy, f"{name} was not a MangaTranslationTab method at {LEGACY_SHA[:12]}"
@@ -253,8 +267,46 @@ def test_moved_method_is_the_legacy_text(module, class_name, name):
     if name == "_start_translation_heavy":
         new = _inline_start_translation_heavy(new)
         assert _rstrip_lines(new) == _rstrip_lines(legacy[name])
+    elif name == "_stop_translation":
+        # multi-instance: the Stop's "end every child process" sweep spares the instance processes
+        assert new.count(_INSTANCE_SWEEP[1]) == 1
+        assert new.replace(_INSTANCE_SWEEP[1], _INSTANCE_SWEEP[0]) == legacy[name]
+    elif name == "_generate_manga_glossary_from_ocr_pages":
+        # 2026-12-17: the generation dedup is a glossary diff history version, named by its context
+        assert new.count(_MANGA_DEDUP_HISTORY) == 1
+        assert new.replace(_MANGA_DEDUP_HISTORY, "") == legacy[name]
     else:
         assert new == legacy[name]
+
+
+#: The lines the glossary diff history added to the manga glossary's dedup call.
+_MANGA_DEDUP_HISTORY = (
+    '                        history_operation="dedup_manga",\n'
+    '                        history_context=f"Manga glossary – generation dedup ({len(entries)} entries)",\n'
+)
+
+#: The one owner-requested change of MangaRunMixin._stop_translation since the move: (legacy, now).
+_INSTANCE_SWEEP = (
+    "                    processes_to_terminate = []\n"
+    "                    for child in children:\n"
+    "                        try:\n"
+    "                            # Get process name to avoid killing important processes\n"
+    "                            name = child.name().lower()\n"
+    "                            # Only terminate Python/script processes, not system processes\n"
+    "                            # Skip inpainter workers — they survive stop and are reused\n"
+    "                            if ('python' in name or 'glossarion' in name) and child.pid not in _protected_pids:\n",
+    "                    from instance_plan import in_instance_process_tree\n"
+    "                    processes_to_terminate = []\n"
+    "                    for child in children:\n"
+    "                        try:\n"
+    "                            # Get process name to avoid killing important processes\n"
+    "                            name = child.name().lower()\n"
+    "                            # Only terminate Python/script processes, not system processes\n"
+    "                            # Skip inpainter workers — they survive stop and are reused — and the\n"
+    "                            # instance processes of a multi-instance run (they have their own Stop)\n"
+    "                            if (('python' in name or 'glossarion' in name) and child.pid not in _protected_pids\n"
+    "                                    and not in_instance_process_tree(child)):\n",
+)
 
 
 def _inline_start_translation_heavy(text):
@@ -269,8 +321,12 @@ def _inline_start_translation_heavy(text):
     replace(["            self._reset_manga_graceful_stop_env()"], _indent(graceful, 8))
     prep = _body_lines(env["_prepare_manga_run_env"])
     assert prep[0] == "    import os" and prep[-1] == "    return ocr_config, api_key, model, needs_new_client"
-    prep = [re.sub(r"^(\s+)return None$", r"\1return", line) for line in prep[1:-1]
-            if line != POOL_KEY_LINE]  # the one owner-requested addition (not in the legacy method)
+    prep = "\n".join(prep)
+    for legacy_text, now_text in KEYLESS_POOL_EDITS:  # owner-requested edits (not in the legacy method)
+        assert prep.count(now_text) == 1
+        prep = prep.replace(now_text, legacy_text)
+    prep = [re.sub(r"^(\s+)return None$", r"\1return", line) for line in prep.split("\n")[1:-1]
+            if line != POOL_KEY_LINE]  # owner-requested addition (not in the legacy method)
     replace(["            prepared = self._prepare_manga_run_env(start_token)",
              "            if prepared is None:",
              "                return",
@@ -283,6 +339,56 @@ def _inline_start_translation_heavy(text):
 #: Owner request (2026-10-11): an empty main API key falls back to the translation key pools
 #: (``_manga_pool_api_key``) before "API key not found".
 POOL_KEY_LINE = "    api_key = api_key or self._manga_pool_api_key(model)  # a key from the translation key pools"
+
+#: Owner request (2026-11-08): a multi-key pool entry with a sign-in model and no API key (authgpt/...)
+#: counts as valid (``UnifiedClient._key_data_is_usable``), and the client log names the pool's model(s)
+#: instead of the main tab's model. (legacy text, now) in ``_prepare_manga_run_env``'s body lines.
+KEYLESS_POOL_EDITS = (
+    ("    if not hasattr(self.main_gui, 'client') or not self.main_gui.client:\n"
+     "        needs_new_client = True\n"
+     "        self._log(f\"\U0001f6e0 Creating new API client with model: {model}\", \"info\")\n"
+     "    elif hasattr(self.main_gui.client, 'model') and self.main_gui.client.model != model:\n"
+     "        needs_new_client = True\n"
+     "        self._log(f\"\U0001f6e0 Model changed from {self.main_gui.client.model} to {model}, creating new client\", \"info\")",
+     "    # With the translation key pool on, requests go to its keys, so name the pool's model(s)\n"
+     "    pool_models = self._manga_pool_models()\n"
+     "    model_label = f\"{', '.join(pool_models)} (translation key pool)\" if pool_models else model\n"
+     "    if not hasattr(self.main_gui, 'client') or not self.main_gui.client:\n"
+     "        needs_new_client = True\n"
+     "        self._log(f\"\U0001f6e0 Creating new API client with model: {model_label}\", \"info\")\n"
+     "    elif hasattr(self.main_gui.client, 'model') and self.main_gui.client.model != model:\n"
+     "        needs_new_client = True\n"
+     "        self._log(f\"\U0001f6e0 Model changed from {self.main_gui.client.model} to {model_label}, creating new client\", \"info\")"),
+    ("                # Validate multi-key configuration before applying\n"
+     "                valid_keys = 0\n"
+     "                for key_data in mk_list:\n"
+     "                    if isinstance(key_data, dict) and key_data.get('api_key') and key_data.get('model'):\n"
+     "                        valid_keys += 1\n",
+     "                # Validate multi-key configuration before applying: an entry needs a model, and a key\n"
+     "                # unless its model signs in without one (authgpt/, authcd/, authgem/...)\n"
+     "                from unified_api_client import UnifiedClient as _UC\n"
+     "                valid_keys = sum(1 for key_data in mk_list if _UC._key_data_is_usable(key_data))\n"),
+    ("                    self._log(\"   Each key must have both 'api_key' and 'model' fields.\", \"error\")",
+     "                    self._log(\"   Each key needs a model, and an API key unless the model signs in without one.\", \"error\")"),
+)
+
+#: The run log lines those edits change, mapped to their legacy text for the start comparison.
+_KEYLESS_POOL_LOG_EDITS = {
+    "   Each key needs a model, and an API key unless the model signs in without one.":
+        "   Each key must have both 'api_key' and 'model' fields.",
+}
+
+
+def _legacy_log_text(events):
+    out = []
+    for event in events:
+        if isinstance(event, (list, tuple)) and len(event) == 3 and event[0] == "log":
+            text = _KEYLESS_POOL_LOG_EDITS.get(event[2], event[2])
+            if text.startswith("\U0001f6e0 Creating new API client with model: "):
+                text = "\U0001f6e0 Creating new API client with model: <model>"
+            event = type(event)([event[0], event[1], text])
+        out.append(event)
+    return out
 
 
 def test_split_out_methods_have_exactly_the_documented_edits():
@@ -342,6 +448,15 @@ def test_module_helpers_are_verbatim():
                 return None
             new = find(tree, text)
             old = find(legacy_tree, legacy)
+            if name == "_natural_sort_key":
+                assert "from image_sort_core import natural_sort_key as _natural_sort_key" in text
+                shared = _module_text("image_sort_core")
+                name = "natural_sort_key"
+                new = find(ast.parse(shared), shared)
+                name = "_natural_sort_key"
+                for before, after in NATURAL_SORT_KEY_EDITS:
+                    assert old.count(before) == 1, before
+                    old = old.replace(before, after)
             if name in ("_lower_current_thread_priority_and_affinity", "_demote_non_main_threads", "_IS_WINDOWS"):
                 continue  # inside the Windows block: checked below
             assert new is not None and old is not None, name
@@ -526,7 +641,9 @@ _TOP_LEVEL_ATTRS = {
     'manga_shadow_enabled': 'shadow_enabled_value', 'manga_shadow_offset_x': 'shadow_offset_x_value',
     'manga_shadow_offset_y': 'shadow_offset_y_value', 'manga_shadow_blur': 'shadow_blur_value',
     'manga_font_style': 'font_style_value', 'manga_full_page_context': 'full_page_context_value',
-    'manga_glossary_enabled': 'manga_glossary_enabled_value', 'manga_custom_glossary_path': 'manga_custom_glossary_path',
+    'manga_glossary_enabled': 'manga_glossary_enabled_value',
+    'manga_glossary_include_images': 'manga_glossary_include_images_value',
+    'manga_custom_glossary_path': 'manga_custom_glossary_path',
     'manga_generated_glossary_path': 'manga_generated_glossary_path',
     'manga_glossary_auto_load_suppressed': 'manga_glossary_auto_load_suppressed',
     'manga_glossary_auto_load_suppressed_root': 'manga_glossary_auto_load_suppressed_root',
@@ -623,6 +740,10 @@ def make_fake_client(rec):
         @classmethod
         def _model_needs_api_key(cls, model):
             return real._model_needs_api_key(model)
+
+        @classmethod
+        def _key_data_is_usable(cls, key_data):
+            return real._key_data_is_usable(key_data)
 
         @classmethod
         def set_global_cancellation(cls, value):
@@ -917,7 +1038,7 @@ def test_run_start_matches_the_legacy_start(tmp_path, monkeypatch, name):
     legacy = _run_start(tmp_path, monkeypatch, scenario, "legacy")
     monkeypatch.undo()
     new = _run_start(tmp_path, monkeypatch, scenario, "new")
-    assert new["events"] == legacy["events"]
+    assert _legacy_log_text(new["events"]) == _legacy_log_text(legacy["events"])
     assert new["env"] == legacy["env"]
     assert new["config"] == legacy["config"]
     assert new["queue"] == legacy["queue"]
@@ -1549,7 +1670,11 @@ def _trace_process_image(tmp_path, monkeypatch, module, side, scenario, *, mobil
     regions = result.get("regions") or []
     assert result.get("success") and [r.get("translated_text") for r in regions] == [b[5] for b in PIPELINE_BUBBLES], \
         result
+    # 2026-11-06 (owner request): each rendered region records the size it was drawn with; the
+    # legacy renderer has no such field, the rest of the result is compared as it was
+    rendered_sizes = [r.pop("rendered_font_size", None) for r in regions if isinstance(r, dict)]
     return {
+        "rendered_sizes": rendered_sizes,
         "calls": trace.snapshot(),
         "result": trace.norm({k: v for k, v in result.items() if not k.startswith("_")}),
         "output": _pixels(str(out)),
@@ -1572,6 +1697,8 @@ def test_process_image_trace_matches_the_legacy_pipeline(tmp_path, monkeypatch, 
     new = _trace_process_image(tmp_path, monkeypatch, manga_translator, "new", scenario)
     assert new["calls"] == legacy["calls"]
     assert new["result"] == legacy["result"]
+    assert set(legacy["rendered_sizes"]) == {None}
+    assert new["rendered_sizes"] and all(size and size > 0 for size in new["rendered_sizes"])
     assert new["files"] == legacy["files"]
     assert new["output"] == legacy["output"] and new["output"] is not None
     assert new["cleaned"] == legacy["cleaned"]
@@ -1584,6 +1711,7 @@ def test_process_image_trace_matches_the_legacy_pipeline(tmp_path, monkeypatch, 
     monkeypatch.delenv("GLOSSARION_MOBILE", raising=False)
     mobile = _trace_process_image(tmp_path, monkeypatch, manga_translator, "mobile", scenario, mobile=True)
     assert mobile["calls"] == new["calls"] and mobile["result"] == new["result"]
+    assert mobile["rendered_sizes"] == new["rendered_sizes"]
     assert mobile["output"] == new["output"] and mobile["cleaned"] == new["cleaned"]
     assert mobile["hijacked"] == []  # mobile never replaces builtins.print
 
@@ -1627,6 +1755,36 @@ def test_headless_runner_translates_pages_and_packages_cbz(tmp_path, monkeypatch
         assert len(zf.namelist()) == 2
     assert progress and progress[-1][1]["label"].startswith("Complete!")
     assert [e[1] for e in rec.events if e[0] == "process_image"] == ["1.png", "3.png"]
+
+
+def test_batch_cbz_uses_mapped_outputs_without_overwriting_imported_archive(tmp_path, monkeypatch):
+    from manga_files_core import MangaFilesMixin
+
+    monkeypatch.delenv("OUTPUT_DIRECTORY", raising=False)
+    imported = tmp_path / "Manga" / "Manga.cbz"
+    extracted = tmp_path / "temp" / "001.png"
+    loose = tmp_path / "loose" / "001.png"
+    missing = loose.with_name("002.png")
+    host = MangaFilesMixin()
+    host.selected_files = [str(extracted), str(loose), str(missing)]
+    imported_output = imported.with_name("Manga_translated")
+    host.cbz_jobs = {str(imported): {"out_dir": str(imported_output)}}
+    host.cbz_image_to_job = {str(extracted): str(imported)}
+    host._log = lambda *_args: None
+
+    for source, contents in ((extracted, b"translated archive page"), (loose, b"translated loose page")):
+        Path(host._get_manga_output_path_for_file(str(source))).write_bytes(contents)
+    original_archive = imported.with_name("Manga_translated.cbz")
+    original_archive.write_bytes(b"existing archive")
+
+    batch = Path(host._create_cbz_from_isolated_folders())
+    assert batch == imported.with_name("Manga_batch_translated.cbz")
+    assert original_archive.read_bytes() == b"existing archive"
+    assert not missing.with_name("002_translated").exists()
+    with zipfile.ZipFile(batch) as archive:
+        assert archive.namelist() == ["001.png", "001_2.png"]
+        assert archive.read("001.png") == b"translated archive page"
+        assert archive.read("001_2.png") == b"translated loose page"
 
 
 def test_headless_runner_refuses_like_the_start_button(tmp_path, monkeypatch):
@@ -1935,3 +2093,27 @@ def test_empty_main_key_runs_on_a_sign_in_model_in_the_key_pool():
     assert mixin({"use_multi_api_keys": True, "multi_api_keys": disabled})._manga_pool_api_key("x") == ""
     keyed = [{"api_key": "k1", "model": "gpt-4o"}, {"api_key": "k2", "model": "gemini-2.5-flash"}]
     assert mixin({"use_multi_api_keys": True, "multi_api_keys": keyed})._manga_pool_api_key("gemini-2.5-flash") == "k2"
+
+
+def test_start_translation_accepts_a_keyless_sign_in_model_in_the_multi_key_pool(monkeypatch):
+    """Owner (2026-11-08): Start Translation stopped with "Multi-key mode is enabled but no valid keys
+    are configured" for a pool holding only authgpt/gpt-6.1-terra with no API key, and logged the
+    main tab's model (authchatgpt/auto) instead of the pool's. The pool is checked like UnifiedClient
+    does (``_key_data_is_usable``) and its models are named."""
+    import manga_env
+    from unified_api_client import UnifiedClient
+
+    pool = [{"api_key": "", "model": "authgpt/gpt-6.1-terra", "enabled": True},
+            {"api_key": "", "model": "authgpt/gpt-6.1-terra", "enabled": True},
+            {"api_key": "", "model": "gpt-4o", "enabled": True}]  # needs a key: not usable
+    assert [UnifiedClient._key_data_is_usable(entry) for entry in pool] == [True, True, False]
+
+    obj = manga_env.MangaEnvMixin.__new__(manga_env.MangaEnvMixin)
+    obj.main_gui = types.SimpleNamespace(config={"use_multi_api_keys": True, "multi_api_keys": pool})
+    assert obj._manga_pool_models() == ["authgpt/gpt-6.1-terra"]
+    obj.main_gui.config["use_multi_api_keys"] = False
+    assert obj._manga_pool_models() == []
+
+    source = (SRC / "manga_env.py").read_text(encoding="utf-8")
+    assert "key_data.get('api_key') and key_data.get('model')" not in source
+    assert "for key_data in mk_list if _UC._key_data_is_usable(key_data)" in source

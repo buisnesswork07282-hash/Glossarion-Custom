@@ -7,18 +7,22 @@ Channels (created by ``init_notifications`` from the extension's
   (owned by ``BackgroundExecution``: ``start/update/stop_job_service``);
 * ``jobs.done``: "Done: *Book*" / "Stopped: *Book* (12/80)" / "Failed: *Book*";
   tap -> the job's route, actions **Open** and **Share** (when the job has one
-  compiled output);
+  compiled output); withdrawn once the job is resumed (``cancel_resumed``);
 * ``jobs.action``: "Glossary ready: review needed" (actions **Accept** /
   **Review**), "Answer needed: *question*" (Tools › Async batch), "Sign-in
-  required for ChatGPT", "Paused (system limit): tap to resume".
+  required for ChatGPT", "Paused (system limit): tap to resume";
+* app updates (About › Updates, ``ui.screens.updates.UpdatesFeature``): "Glossarion <version> is available"
+  (actions **Update** / **View**, on ``jobs.action``), then one notification that follows the download on
+  ``jobs.progress`` (a quiet progress bar), "Update downloaded" with **Install and restart** (Flet Mini) and
+  "Update failed" with **Retry**.
 
 Payloads are app routes as deep links (``glossarion://app/job/<jid>``; a chat
 job's glossary question opens its chat, ``/chat/<cid>``), never paths or user text. ``parse_event`` turns a tap/action event back into
 ``(action, route, job_id, notification_id)`` for the app. Android action buttons
 always bring the app forward (``PendingIntent.getActivity``), so **Accept** is
 answered by the app (``JobsFeature._on_notification``), never in the background.
-All calls go through ``NativeBridge`` (safe defaults on desktop / unsupported
-platforms); a post the platform refuses (no permission, notifications off) is
+All calls go through ``NativeBridge`` (real OS notifications in the phone app and in the built Flet Mini
+desktop app, safe defaults in a ``flet run`` window / unsupported platforms); a post the platform refuses (no permission, notifications off) is
 logged and kept in ``last_result``. Pure asyncio, no Flet import.
 """
 
@@ -31,9 +35,11 @@ from typing import Any, Mapping, Optional
 
 __all__ = [
     "ACTION_ACCEPT",
+    "ACTION_INSTALL",
     "ACTION_OPEN",
     "ACTION_RESUME",
     "ACTION_SHARE",
+    "ACTION_UPDATE",
     "ASYNC_BATCH_QUESTION",
     "ASYNC_BATCH_ROUTE",
     "CHANNEL_ACTION",
@@ -41,8 +47,12 @@ __all__ = [
     "CHANNEL_PROGRESS",
     "JobNotifications",
     "NotificationTap",
+    "UPDATES_ROUTE",
+    "UPDATE_AVAILABLE_ID",
+    "UPDATE_DOWNLOAD_ID",
     "action_notification_id",
     "chat_of",
+    "done_notification_id",
     "done_text",
     "job_route",
     "question_route",
@@ -59,7 +69,9 @@ ACTION_OPEN = "open"
 ACTION_SHARE = "share"
 ACTION_RESUME = "resume"
 ACTION_ACCEPT = "accept"  # "Glossary ready" -> answer the pending glossary gate Yes (JobsFeature)
-_ACTIONS = (ACTION_OPEN, ACTION_SHARE, ACTION_RESUME, ACTION_ACCEPT)
+ACTION_UPDATE = "update"  # "… is available" / "Update failed" -> download it (UpdatesFeature)
+ACTION_INSTALL = "install"  # "Update downloaded" (Flet Mini) -> install and restart (UpdatesFeature)
+_ACTIONS = (ACTION_OPEN, ACTION_SHARE, ACTION_RESUME, ACTION_ACCEPT, ACTION_UPDATE, ACTION_INSTALL)
 
 #: Tools › Async batch asks the dialog's questions through the job (``ui/tools/async_batch.py``).
 ASYNC_BATCH_QUESTION = "async_batch_question"
@@ -67,6 +79,11 @@ ASYNC_BATCH_ROUTE = "/tools/async"
 
 DEEP_LINK_PREFIX = "glossarion://app"
 _DONE_BASE = 41200  # 41100 is the foreground-service notification (JOB_SERVICE_NOTIFICATION_ID)
+#: About › Updates: "… is available" and the download's one notification (progress, downloaded, failed), below
+#: the job ranges (41101 is iOS's background-expiry notice)
+UPDATE_AVAILABLE_ID = 41110
+UPDATE_DOWNLOAD_ID = 41111
+UPDATES_ROUTE = "/settings/updates"
 _ACTION_BASE = 41600
 _ID_SPAN = 390
 
@@ -125,6 +142,11 @@ def action_notification_id(job_id: str) -> int:
     return _notification_id(_ACTION_BASE, str(job_id))
 
 
+def done_notification_id(job_id: str) -> int:
+    """The id of job ``job_id``'s ``jobs.done`` notification ("Done" / "Stopped: … Tap to resume" / "Failed")."""
+    return _notification_id(_DONE_BASE, str(job_id))
+
+
 def done_text(snap: Any) -> tuple:
     """(title, body) for the ``jobs.done`` notification."""
     from glossarion_mobile.services.jobs import JobState
@@ -156,23 +178,36 @@ class JobNotifications:
         #: The last post: {"id", "channel", "title", "ok"} (Settings › Notifications and Diagnostics show it).
         self.last_result: Optional[dict] = None
 
-    async def ensure_init(self) -> bool:
-        """Create the channels once (iOS also asks for permission here)."""
+    async def ensure_init(self, *, retry: bool = False) -> bool:
+        """Create the channels once (iOS also asks for permission here). Not started because the system did not
+        answer (``NativeBridge.notification_error``, Windows): asked again by the next call. ``retry`` (the user
+        pressed "Allow notifications"): a set-up that failed before is asked again instead of answering its
+        cached False (Flet Mini: the button did nothing after the first try failed)."""
+        if retry and self._initialised is False:
+            self._initialised = None
         if self._initialised is None:
             try:
                 self._initialised = bool(await self.native.init_notifications())
             except Exception as exc:
                 log.warning("init_notifications failed: %s", exc)
                 self._initialised = False
+            error = getattr(self.native, "notification_error", "")
+            if not self._initialised and isinstance(error, str) and error:
+                self._initialised = None
+                return False
         return bool(self._initialised)
 
     async def _show(self, notification_id: int, title: str, body: str, *, channel: str, route: Optional[str],
-                    actions: Optional[list] = None) -> bool:
+                    actions: Optional[list] = None, progress: Optional[tuple] = None, silent: bool = False) -> bool:
         await self.ensure_init()
         payload = _deep_link(route) if route else None
         kwargs: dict = {"channel_id": channel, "payload": payload}
         if actions:
             kwargs["actions"] = actions
+        if progress is not None:
+            kwargs.update(progress=progress, ongoing=True)
+        if silent:
+            kwargs["silent"] = True
         try:
             ok = bool(await self.native.call("show_notification", notification_id, title, body, default=False, **kwargs))
         except Exception as exc:
@@ -198,7 +233,7 @@ class JobNotifications:
         if len(snap.outputs) == 1:
             actions.append({"id": ACTION_SHARE, "title": "Share"})
         await self.cancel_action(snap.id)
-        return await self._show(_notification_id(_DONE_BASE, snap.id), title, body, channel=CHANNEL_DONE,
+        return await self._show(done_notification_id(snap.id), title, body, channel=CHANNEL_DONE,
                                 route=job_route(snap.id), actions=actions)
 
     async def glossary_review_needed(self, snap: Any) -> bool:
@@ -231,11 +266,62 @@ class JobNotifications:
                                 f"Sign-in required for {account_label}", "Tap to sign in", channel=CHANNEL_ACTION,
                                 route=route)
 
+    # ---- app updates (UpdatesFeature) ------------------------------------------------------------------------
+
+    async def update_available(self, message: str, *, can_download: bool) -> bool:
+        """A newer release has a file for this device: **Update** downloads it in the app (when it can), **View**
+        and a tap open About › Updates."""
+        actions = [{"id": ACTION_UPDATE, "title": "Update"}] if can_download else []
+        actions.append({"id": ACTION_OPEN, "title": "View"})
+        return await self._show(UPDATE_AVAILABLE_ID, "Glossarion update available", message, channel=CHANNEL_ACTION,
+                                route=UPDATES_ROUTE, actions=actions)
+
+    async def update_progress(self, name: str, percent: int, done_mb: float, total_mb: float) -> bool:
+        """The update download, kept current in one quiet notification with a progress bar."""
+        percent = max(0, min(100, int(percent)))
+        body = f"{done_mb:.0f} of {total_mb:.0f} MB" if total_mb > 0 else f"{percent}%"
+        return await self._show(UPDATE_DOWNLOAD_ID, f"Downloading {name}", body, channel=CHANNEL_PROGRESS,
+                                route=UPDATES_ROUTE, progress=(percent, 100), silent=True)
+
+    async def update_downloaded(self, name: str, *, install_action: bool) -> bool:
+        """The verified update is ready: **Install and restart** (Flet Mini) or a tap to About › Updates."""
+        actions = [{"id": ACTION_INSTALL, "title": "Install and restart"}] if install_action else None
+        await self.cancel_update_available()
+        return await self._show(UPDATE_DOWNLOAD_ID, "Update downloaded", f"{name} is ready to install",
+                                channel=CHANNEL_DONE, route=UPDATES_ROUTE, actions=actions)
+
+    async def update_failed(self, error: str) -> bool:
+        """The download or the install failed: **Retry** downloads again."""
+        return await self._show(UPDATE_DOWNLOAD_ID, "Update failed", (error or "The update could not be downloaded")[:200],
+                                channel=CHANNEL_DONE, route=UPDATES_ROUTE,
+                                actions=[{"id": ACTION_UPDATE, "title": "Retry"}])
+
+    async def cancel_update_available(self) -> None:
+        try:
+            await self.native.cancel_notification(UPDATE_AVAILABLE_ID)
+        except Exception:
+            pass
+
+    async def cancel_update_download(self) -> None:
+        try:
+            await self.native.cancel_notification(UPDATE_DOWNLOAD_ID)
+        except Exception:
+            pass
+
     async def cancel_action(self, job_id: str) -> None:
         try:
             await self.native.cancel_notification(action_notification_id(job_id))
         except Exception:
             pass
+
+    async def cancel_resumed(self, job_id: str) -> None:
+        """Job ``job_id`` was resumed (``jobs.RESUMED_EVENT``, from any Resume button): its "Stopped: … Tap to
+        resume" / "Failed" notification and its "Paused (system limit)" one have nothing left to resume."""
+        try:
+            await self.native.cancel_notification(done_notification_id(job_id))
+        except Exception:
+            pass
+        await self.cancel_action(job_id)
 
     @staticmethod
     def parse_event(event: Mapping[str, Any]) -> Optional[NotificationTap]:

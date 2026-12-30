@@ -135,6 +135,8 @@ STARTING_ELSEWHERE = "“{name}” is already starting in another chat"
 _GLOSSARY_QUESTION_KINDS = GLOSSARY_QUESTION_KINDS
 #: JobService kinds a chat run can be (Direct Text send, generative-only run).
 CHAT_JOB_KINDS = (DIRECT_TEXT_JOB_KIND, GENERATE_MEDIA_JOB_KIND)
+#: Jobs whose Resume on the Jobs page follows the model the drawer shows (image, manga and media jobs chose theirs)
+RESUME_SHOWN_MODEL_KINDS = (DIRECT_TEXT_JOB_KIND, "translate", "single_chapter", "retranslate", "extract_glossary")
 #: ``last_job_ending`` values whose job card still offers Resume (running, stopped, failed,
 #: interrupted, discarded) or Retry failed (done with failed chapters, "issues"), UI_SPEC §2.12.4.
 RESUMABLE_ENDINGS = ("live", "stopped", "failed", "interrupted", "discarded", "issues")
@@ -305,12 +307,14 @@ class ChatRuns:
         run_io: Optional[Callable[..., Any]] = None,  # async run_io(fn, *args)
         temp_dir: Optional[str] = None,
         model_name: Callable[[], Optional[str]] = lambda: None,
+        shown_model: Callable[[], Optional[str]] = lambda: None,  # the model the drawer shows
     ) -> None:
         self.store = store
         self.jobs = jobs
         self.run_io = run_io
         self.temp_dir = temp_dir
         self.model_name = model_name
+        self.shown_model = shown_model
         self._lock = threading.RLock()
         self.runs: dict = {}  # cid -> ChatRun (live or the last finished one)
         self.status: dict = {}  # cid -> last status caption when idle
@@ -386,12 +390,45 @@ class ChatRuns:
     def _resume_params(self, spec: Any) -> Optional[dict]:
         """``JobService.resume_params``: a chat job resumed outside the chat runs with the chat's model now and
         with the Run options its stopped card shows by default ("Only for this run" off: the settings now, never
-        the Send-time values the Jobs page cannot show)."""
+        the Send-time values the Jobs page cannot show). A translation run follows the model now as well: the
+        chat's that started it, else the one picked last, else the global one, never a model pinned when it was
+        queued. The Jobs page has no chat of its own, so a translating job runs on the model the drawer shows
+        when it is known (owner: Resume kept authnan/ after the drawer moved to authgpt/). A chat's own Resume
+        goes through ``resubmit`` and keeps that chat's model."""
         origin = getattr(spec, "origin", None) or {}
-        cid = origin.get("cid") if origin.get("type") == "chat" else None
-        if cid is None or getattr(spec, "kind", None) not in CHAT_JOB_KINDS or self.store.session(cid) is None:
-            return None
+        kind = getattr(spec, "kind", None)
         params = dict(getattr(spec, "params", None) or {})
+        shown = str(self.shown_model() or "").strip() if kind in RESUME_SHOWN_MODEL_KINDS else ""
+        if shown:
+            overrides = params.get("config_overrides")
+            overrides = dict(overrides) if isinstance(overrides, Mapping) else {}
+            if kind == DIRECT_TEXT_JOB_KIND:
+                overrides = with_run_config(overrides, {})
+            overrides["model"] = shown
+            params["config_overrides"] = overrides
+            params["model"] = shown
+            return params
+        if kind == "translate":
+            from glossarion_mobile.services.jobs import MODEL_CHAT_PARAM
+
+            cid = origin.get("cid") if origin.get("type") == "chat" else params.get(MODEL_CHAT_PARAM)
+            if cid is not None and self.store.session(cid) is not None:
+                return self.with_current_model(cid, params)
+            overrides = dict(params.get("config_overrides") or {})
+            picker = getattr(self.store, "last_picked_model", None)
+            picked = picker() if callable(picker) else ""
+            if not picked and "model" not in overrides and "model" not in params:
+                return None
+            overrides.pop("model", None)
+            params.pop("model", None)
+            if picked:
+                overrides["model"] = picked
+                params["model"] = picked
+            params["config_overrides"] = overrides
+            return params
+        cid = origin.get("cid") if origin.get("type") == "chat" else None
+        if cid is None or kind not in CHAT_JOB_KINDS or self.store.session(cid) is None:
+            return None
         if getattr(spec, "kind", None) == DIRECT_TEXT_JOB_KIND and isinstance(params.get("config_overrides"), Mapping):
             params["config_overrides"] = with_run_config(params["config_overrides"], {})
         return self.with_current_model(cid, params)
@@ -927,7 +964,8 @@ class ChatRuns:
 
     def _chat_jobs(self, cid: str) -> list:
         """``[(snapshot, interrupted)]``: this chat's direct_text jobs JobService remembers (the
-        Interrupted list and the history), newest first. Survives a relaunch, unlike ``runs``."""
+        Interrupted list, the history and the entries a newer job of their book took out of it), newest
+        first. Survives a relaunch, unlike ``runs``."""
         view = getattr(self.jobs.jobs, "view", None) if self.jobs.jobs is not None else None
         if not callable(view):
             return []
@@ -935,6 +973,7 @@ class ChatRuns:
             jobs_view = view()
             entries = [(snap, True) for snap in (getattr(jobs_view, "interrupted", ()) or ())]
             entries += [(snap, False) for snap in (getattr(jobs_view, "history", ()) or ())]
+            entries += [(snap, False) for snap in (getattr(jobs_view, "carried_on", ()) or ())]
         except Exception:
             return []
         entries = [(snap, interrupted) for snap, interrupted in entries
@@ -1181,6 +1220,12 @@ class ChatRuns:
         params["user_index"] = user_index  # a new submission records the turn where it is now
         if run_config is not None and (run_config_for is None or run_config_for == turn_key(params)):
             params["config_overrides"] = with_run_config(params.get("config_overrides"), run_config)
+            if "output_mode" in run_config:
+                from glossarion_mobile.ui.chat.output_modes import normalize_mode
+                mode = normalize_mode(run_config["output_mode"])
+                run_dict = {**run_dict, "output_mode": mode}
+                params["run"] = run_dict
+                params["options"] = {**(params.get("options") or {}), "output_mode": mode}
         if overrides is not None:
             params["config_overrides"] = with_chat_overrides(params.get("config_overrides"), overrides)
         if settings is not None and kind != GENERATE_MEDIA_JOB_KIND and isinstance(params.get("options"), Mapping):

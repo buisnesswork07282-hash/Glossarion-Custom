@@ -146,9 +146,9 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 0 | Run Translation (single input) | Chat: attach → Send → Plan card → Start; Library › Translate… (TranslateSheet) |  |
 | 1 | Multiple input files / batch queue | ＋ Files multi-select → BatchPlanCard (one job, sub-items); Jobs queue |  |
 | 2 | Browse folder + Deep scan | BatchPlanCard "Include subfolders" switch |  |
-| 3 | Input normalization & workspace collision rename | FileBridge copies with a " (2)" suffix | Automatic; originals are never renamed |
+| 3 | Input normalization & workspace collision rename | FileBridge copies with a " (2)" suffix; an EPUB under another extension (or none) is copied as `.epub` | Automatic; originals are never renamed |
 | 4 | ZIP / CBZ / standalone HTML input conversion | Plan card "ZIP → EPUB on start" | Automatic |
-| 5 | Subtitle & synced-lyrics ZIP bundles (SRT/ASS/LRC) | Attach .zip → Plan card; Book › Chapters subtitle rows |  |
+| 5 | Subtitle & synced-lyrics ZIP bundles (SRT/ASS/LRC) | Attach .zip → Plan card; Book › Chapters subtitle rows | Also SSA, VTT and SBV |
 | 6 | PDF translation | Attach PDF → Plan card; Settings › PDF |  |
 | 7 | SDLXLIFF translation | Attach .sdlxliff → Plan card |  |
 | 8 | TXT/MD/JSON/CSV translation | Paste or attach in chat |  |
@@ -215,7 +215,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 2 | PDF input translation | Attach PDF; Settings › PDF › Input |  |
 | 3 | PDF alignment / RTL layout options | Settings › PDF › Input layout |  |
 | 4 | PDF output format (PDF vs EPUB) and PDF compile options | Settings › PDF |  |
-| 5 | Subtitle translation (SRT/ASS/LRC) | Attach → chat; result file chip |  |
+| 5 | Subtitle translation (SRT/ASS/LRC) | Attach → chat; result file chip | Also SSA, VTT and SBV |
 | 6 | Subtitle/lyrics ZIP bundle | Attach .zip → Plan card |  |
 | 7 | SDLXLIFF translation round-trip | Attach .sdlxliff; output chip; Tools › SDLXLIFF reviewer |  |
 | 8 | HTML / chapter ZIP / CBZ input → EPUB | Plan card note | Automatic |
@@ -326,7 +326,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 48 | OcAgy (ocagy/, ocagy0/, ocagyN/) | Accounts › Unavailable on mobile (disabled row + ReasonChip) | **Excluded** |
 | 49 | AuthArena (autharena/, autharena0/, autharenaN/) | Accounts › Unavailable on mobile (disabled row + ReasonChip) | **Excluded** |
 | 50 | AuthND (authnd/, authndN/) NVIDIA Build browser route | Accounts › Experimental (WebViewBridge); Settings › Response handling › NIM/AuthND helpers | Experimental (U9): a hidden in-app page runs the desktop page scripts through `browser_driver` (hotfix 3: a native page the extension owns, which screen changes never rebuild; flet-webview fallback); limits shown in Accounts › Experimental; disabled row + ReasonChip where flet-webview is unavailable (Windows/Linux dev) |
-| 51 | Gemini Free (search/, search/gemini) | Accounts › Experimental (WebViewBridge); Settings › Response handling › Gemini Free chunking | Experimental (U9): a hidden in-app page runs the desktop page scripts through `browser_driver` (hotfix 3: a native page the extension owns, which screen changes never rebuild; flet-webview fallback); limits shown in Accounts › Experimental; disabled row + ReasonChip where flet-webview is unavailable (Windows/Linux dev) |
+| 51 | Gemini Free (search/, search/gemini) | Accounts › Experimental (WebViewBridge) | Experimental (U9): a hidden in-app page opens google.com in AI Mode with the prompt and reads the answer with the desktop page script through `browser_driver` (hotfix 3: a native page the extension owns, which screen changes never rebuild; flet-webview fallback); limits shown in Accounts › Experimental; disabled row + ReasonChip where flet-webview is unavailable (Windows/Linux dev) |
 | 52 | Opera Aria (search/opera) | ModelSheet search/opera rows + Accounts › Unavailable on mobile (disabled row + ReasonChip) | **Excluded** |
 | 53 | Tor proxy for provider traffic | Settings › Response handling & retries › "Tor proxy" (disabled row + ReasonChip) | **Excluded**; value preserved |
 | 54 | Streaming responses | Settings › Response handling › Streaming (one switch) |  |
@@ -397,7 +397,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 21 | NIM / AuthND token helper settings | Settings › Response handling › NIM/AuthND helpers | Adapted: the subprocess-limit field is shown disabled with a ReasonChip (no subprocesses on mobile) |
 | 22 | AuthND model catalog polling | Models › Poll providers |  |
 | 23 | Gemini Free (search/gemini) | Accounts › Experimental | Experimental (U9): AI Mode runs in the hidden in-app WebView; Google consent / verification pages surface as errors |
-| 24 | Gemini Free browser chunking settings | Settings › Response handling | (U9) Every chunking setting applies: one hidden page per helper request (at most 4) |
+| 24 | Gemini Free browser chunking settings | Removed with the desktop section (search/gemini AI Mode overhaul) | No chunking settings on desktop or mobile: one request is one AI Mode question on one hidden page; old config keys are ignored |
 | 25 | Opera Aria (search/opera, search/opera-think) | ModelSheet search/opera rows + Accounts › Unavailable on mobile (disabled row + ReasonChip) | **Excluded** |
 | 26 | TOR proxy rotation (search/opera and ocz/) | Settings › Response handling & retries › "Tor rotation" (disabled row + ReasonChip) | **Excluded**; value preserved |
 | 27 | Antigravity Login (antigravity/, antigravityN/) | Accounts › Unavailable on mobile (disabled row + ReasonChip) | **Excluded** |
@@ -555,7 +555,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 41 | Application Updates: Check for Updates + Check on startup | About › Updates | (U9) Install excluded |
 | 42 | Config Backup: Create Backup / Restore Backup | Data › Backup & restore |  |
 | 43 | Default Output Folder Override | Data › Storage › Output folder | Adapted: app storage / iOS Documents (+ Android phone folder Downloads/Glossarion: books through Cloud sync & sharing, overwritten in place; other outputs copied once) |
-| 44 | Auto DPI Scale / GUI Scale Factor / GUI Font Scale | Settings › Appearance › "Auto DPI / GUI scale" (disabled row + ReasonChip); Appearance › Text scale replaces it | **Excluded**: DPI scaling (the OS handles it); value preserved |
+| 44 | Auto DPI Scale / GUI Scale Factor / GUI Font Scale | Settings › Appearance › Text scale replaces it (no "Auto DPI / GUI scale" row on mobile) | **Excluded**: DPI scaling (the OS handles it); value preserved |
 | 45 | Enable streaming responses (OpenAI-compatible) | Settings › Response handling › Streaming (one switch) |  |
 | 46 | Stream thinking/reasoning logs | Settings › Response handling › Streaming (one switch) |  |
 | 47 | Allow streaming logs during batch mode | Settings › Response handling › Streaming (one switch) |  |
@@ -571,7 +571,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 57 | NIM / AuthND Token Helpers (auto limits, token concurrency, subprocess limit, token timeout) | Settings › Response handling › NIM/AuthND helpers | Adapted: the subprocess-limit field is shown disabled with a ReasonChip (no subprocesses) |
 | 58 | Dispatch order timeout (s) | Response handling |  |
 | 59 | Enable TOR proxy rotation (search/opera, ocz/) | Settings › Response handling & retries › "Tor rotation" (disabled row + ReasonChip) | **Excluded**: Tor; value preserved |
-| 60 | Gemini Free Browser Chunking (search/gemini) | Response handling (shown when the search/gemini experimental route is enabled) | Adapted: experimental WebView route (U9); every chunking setting applies; not in the exclusion list |
+| 60 | Gemini Free Browser Chunking (search/gemini) | Removed with the desktop section (search/gemini AI Mode overhaul) | The desktop Other Settings section and its logic are gone; old config keys are ignored |
 | 61 | Parallel Extraction: Enable + Workers | Response handling › Parallel extraction | Threads; capped by CPU |
 | 62 | Enable GUI Responsiveness Yield | Settings › Response handling & retries › "GUI Responsiveness Yield" (disabled row + ReasonChip) | **Excluded**: Qt event-loop workaround; the mobile UI thread never blocks. Value preserved |
 | 63 | Translation Keys (Main Pool) status + Configure API Keys | Response handling › KeyPoolTile → Keys |  |
@@ -692,7 +692,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | # | Feature | Mobile surface | Notes |
 |---|---|---|---|
 | 0 | Open Progress Manager (routing) | Book › Chapters; Tools › Progress (`?out=`) for chat workspaces, non-Library outputs, ZIPs, image folders; Job card › Progress |  |
-| 1 | Output folder resolution and creation | Book › Chapters and Tools › Progress header: output-folder chip (tap → Files); "📁 Created: <folder>" snackbar | Automatic resolution |
+| 1 | Output folder resolution and creation | Book › Chapters and Tools › Progress header: output-folder chip (tap → Files); "📁 Created: <folder>" snackbar | Automatic resolution. Book › Chapters has no folder chip since m5 (owner 2026-11-16): the folder opens from Chapters ⋯ › Files and Overview's 📁 icon |
 | 2 | Workspace source link (source_epub.txt + Library registry) | Automatic (no control) on open; the raw link shows on Book › Output › Raw source row | Automatic |
 | 3 | Auto-discovery of existing outputs | Automatic (no control) on full refresh (⟳ Refresh / pull-to-refresh) | Automatic. A desktop regex bug is recorded; it is fixed only in a separate, user-approved commit |
 | 4 | Missing-file cleanup on open | Automatic (no control) during a read-write refresh | Automatic |
@@ -706,9 +706,9 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 12 | PDF Vision OCR summary row | Pinned summary row |  |
 | 13 | Image Generation summary row | Pinned summary row |  |
 | 14 | Row status vocabulary, icons and colors | StatusAvatar + StatusChip (PM vocabulary) |  |
-| 15 | Output-mode aware view (Text/Vision/Image/Video/Audio/Refinement) | Mode badge; labels Reset TTS / Not Refined / No TTS |  |
+| 15 | Output-mode aware view (Text/Vision/Image/Video/Audio/Refinement) | Mode badge; labels Reset TTS / Not Refined / No TTS | On the Book page the badge is the summary strip's above the tabs (m5: none in the Chapters header) |
 | 16 | Statistics bar with jump-to-status | StatusChipRow (tap filters, long-press jumps) |  |
-| 17 | Show special files toggle | Chapters filter menu (persisted `epub_details_show_special_files`) |  |
+| 17 | Show special files toggle | Chapters filter menu (persisted `epub_details_show_special_files`) | Mobile divergence (owner 2026-11-16, m5): no toggle in the mobile Chapters menu; special files are always listed, a skipped one as "⏭️ Special file (Skipped)" and not counted in Total; the key stays (desktop, Reader) |
 | 18 | Show Model Info toggle | Chapters filter menu (persisted) |  |
 | 19 | Selection controls | Selection top bar (Select all, Select ▾ by status, Clear) |  |
 | 20 | Retranslate Selected | Bottom bar Retranslate (verbatim confirm) |  |
@@ -732,7 +732,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 38 | Multi-file Progress Manager | Tools › Progress output dropdown | Adapted: Library books get their own pages |
 | 39 | Image folder / single image retranslation | Chapters thumbnail-grid variant (Mark as Skipped / Delete Selected) | Ported to v2.1 structure |
 | 40 | Parallel EPUB pair Progress Manager | Tools › Progress (parallel context) |  |
-| 41 | Glossary Progress dialog | Book › Glossary tab; Tools › Glossary progress |  |
+| 41 | Glossary Progress dialog | Book › Glossary tab; Tools › Glossary progress | Mobile (m5): the rows follow the extractor's special-file decision from the user's config (protect-interior included; `special_files`), and each file it skips is listed at its spine position as "⏭️ Special file (Skipped)"; the desktop panel is unchanged |
 | 42 | Glossary Progress: Mark as Completed / Remove from progress | Glossary tab selection bar + row ⋯ (Mark as completed / Remove from progress) | Writes use the extractor's lock + atomic replace (desktop plain dumps recorded as a bug) |
 | 43 | Glossary Progress: Footnotes and completed summary | Glossary tab row ⋯ › Show footnote; selection More › Show glossary footnote(s) / Generate completed summary (share .md) |  |
 | 44 | Glossary Progress: Manual glossary refinement | Glossary tab ✨ Refinement → preview sheet → job; row ⋯ › ✨ Refine this |  |
@@ -875,7 +875,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 38 | Inpaint method: custom-image-edit (OpenAI-compatible image edit endpoint) | Inpainting (endpoint, prompt, batch) |  |
 | 39 | Test custom image edit endpoint | Inpainting › Test (the desktop check and texts, `manga_env.test_custom_image_edit_endpoint`) · Image keys (`inpainter` pool) |  |
 | 40 | Inpaint method: Hybrid | Inpainting method list: Hybrid row (disabled row + ReasonChip) | **Excluded**: depends on torch models |
-| 41 | Local model file Browse / Load / Download / Model Info / status | Inpainting › Local / API model ⓘ (the desktop Model Information text, `manga_models.MODEL_INFO`) · "Import model file…" (`manga_<type>_model_path`, a private copy) · Model manager (download, delete) | Adapted: Browse is Import model file (U9) |
+| 41 | Local model file Browse / Load / Download / Model Info / status | Inpainting › Local (Light-weight) model ⓘ (the desktop Model Information text, `manga_models.MODEL_INFO`) · "Import model file…" (`manga_<type>_model_path`, a private copy) · Model manager (download, delete) | Adapted: Browse is Import model file (U9) |
 | 42 | Disable Performance Mode (local inpaint) | Inpainting |  |
 | 43 | Inpainter preload / pool tracker | Inpainting method row status chip (Preloaded / Loading / Not downloaded / Needs key) | Adapted |
 | 44 | Background settings (opacity, size, style Box/Circle/Wrap, preserve free text) | Settings › Rendering |  |
@@ -961,8 +961,8 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 29 | Scan for Raw (pair missing raws) | Chip "Scan for raw (N)" → `/library/scan-raw` |  |
 | 30 | Library loading spinner / toast / F11 fullscreen | Skeletons, snackbars | F11 n/a |
 | 31 | Book Details hero page | Book › Overview hero; Reader top bar ⓘ Book Details and ⋯ › Open Book Details (the Book page of the book or file the Reader shows; hotfix 3) | New: from the Reader |
-| 32 | Start reading / Read raw source | Overview primary / tonal buttons |  |
-| 33 | Edit metadata.json | Overview › Edit → metadata form; ⋯ Edit raw JSON (CodeEditor) (the resolved workspace; an organized book edits its workspace's metadata.json) |  |
+| 32 | Start reading / Read raw source | Overview "📖  Open Reader" (raw source only while nothing is translated); the Reader switches Original / Translated / Bilingual | Adapted: one button |
+| 33 | Edit metadata.json | Overview › Edit → metadata form; ⋯ Edit raw JSON (CodeEditor) (the resolved workspace; an organized book edits its workspace's metadata.json) | m5: ✏️ Edit sits in the Overview hero beside the cover (no METADATA section) |
 | 34 | Chapter list (Book Details) | Book › Chapters (PM parity; filters persisted via `epub_details_*` incl. rows per page); a book without a workspace lists its EPUB's own chapters (`BookDetailsModel.row_specs`) |  |
 | 35 | Translate / Retranslate this chapter (Book Details) | Chapters row ⋯ (SINGLE_CHAPTER job) |  |
 | 36 | Reader: open modes (plain / overlay / dual-path / PDF workspace) | Reader (plain / overlay / dual-path / PDF workspace) |  |
@@ -976,7 +976,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 44 | Reader: search across book | Reader search sheet |  |
 | 45 | Reader: selection context menu (Google Translate / Define on web) | Selection chip row (+ Add to glossary, Ask in chat) |  |
 | 46 | Reader: live 'Translate' current chapter (inline streaming translation) | Reader 🌐 → LivePanel (native) |  |
-| 47 | Reader: images | Reader (served from localhost; tap image → viewer) |  |
+| 47 | Reader: images | Reader (served from localhost); double-tap an image (or spread two fingers on it) → the full-screen MediaViewer (pinch zoom, pan, double tap to zoom, ✕ / Back close); a single tap acts like a tap on text | Adapted |
 | 48 | Reader: special files filtering | Chapters drawer "Show special files" |  |
 | 49 | Reader: fullscreen & settings persistence | Reader full screen + `epub_reader_*` keys + per-book overrides, `reader_positions` and `reader_bookmarks` in `mobile_state.json` (Prefs) | New: reading positions |
 | 50 | Reader: QtWebEngine prewarm & QTextBrowser fallback | Reader (flet-webview on Android/iOS; native fallback renderer elsewhere) | **Excluded** (Qt-specific); replaced |
@@ -1034,7 +1034,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 43 | Target language list | ModelSheet › Language; all language fields |  |
 | 44 | Emoticon whitelist for QA scanning | Settings › QA › Foreign characters |  |
 | 45 | Gemini prohibited-use refusal detection | Automatic (no control); ErrorCard "Blocked by the provider's safety filter" | Automatic |
-| 46 | EPUB metadata extraction/merge helpers | Automatic (no control); used by the Book › Overview metadata list | Automatic |
+| 46 | EPUB metadata extraction/merge helpers | Automatic (no control); used by the Book › Overview metadata list | Automatic. m5: the values show in the Overview hero (title, author, publisher when set, language / year chips) |
 | 47 | Hard stop / shutdown progress restore | Jobs › Interrupted recovery | Automatic |
 | 48 | Startup splash and module preloading | Native splash + immediate shell + warm import ("Preparing engine…" on Send and the drawer status) | Adapted: native splash, then the shell at once; until the warm import ends Send shows `blocked` "Preparing engine…" and the drawer status chip says so (no separate Boot View); undecryptable keys: Settings home notice |
 | 49 | Dialog fade animations / spinning Halgakos icons | M3 motion tokens; Halgakos in the native splash, the drawer header, About and the empty states | Adapted |
@@ -1102,7 +1102,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 1 | TXT/MD/CSV/JSON translation | Chat |  |
 | 2 | PDF input extraction (fast_semantic / fast_layout / xhtml / absolute / image render modes, TOC grouping, images, CSS) | Settings › PDF › Input (render mode) | PyMuPDF |
 | 3 | PDF output generation | Settings › PDF › Output; Compile PDF | PyMuPDF |
-| 4 | Subtitle translation (SRT/ASS/LRC, bundles) | Chat attach |  |
+| 4 | Subtitle translation (SRT/ASS/LRC, bundles) | Chat attach | Also SSA, VTT and SBV |
 | 5 | SDLXLIFF translation | Chat attach; SDLXLIFF reviewer |  |
 | 6 | In-EPUB image translation (vision) and Vision OCR source prepass | Settings › Image & vision; Mode options › Vision |  |
 | 7 | Watermark detection/removal | Settings › Image & vision › Watermark | numpy / cv2 |
@@ -1151,7 +1151,7 @@ The design decisions behind the surfaces are in `UI_SPEC.md`, with plan §5 as t
 | 50 | Enhanced text extraction (html2text) | Settings › Processing › Extraction |  |
 | 51 | Markdown/TXT sidecar outputs and enhanced-text-to-HTML conversion | Settings › EPUB output |  |
 | 52 | Remote image localization during extraction | Settings › EPUB output |  |
-| 53 | Process priority / CPU affinity / child-process cleanup | Data › Logs & diagnostics: "Process priority / CPU affinity" rows (disabled row + ReasonChip) | **Excluded**: desktop process management |
+| 53 | Process priority / CPU affinity / child-process cleanup | Data › Logs & diagnostics › Developer options (no Process priority / CPU affinity rows: mobile apps cannot change them) | **Excluded**: desktop process management |
 | 54 | DPI/font scaling | Appearance › Text scale | **Excluded**: DPI scaling (OS-managed) |
 | 55 | Stop / graceful stop / wait-for-chunks | State machine; Settings › Stop logic |  |
 
@@ -1220,5 +1220,20 @@ Not desktop features (no inventory rows; tests/parity/DISCREPANCIES.md "U10"). U
 | b | Save each file separately (cloud apps not offered as a folder) | Data › Cloud sync & sharing › Save each file separately; Book › Output "Choose where to save…" / "Choose cloud file…" | **New** (U10): one save location per output, later compiles update it; one "needs a save location" notification |
 | c | Phone folder Downloads/Glossarion (backup apps such as TeraBox) | Data › Cloud sync & sharing › Phone folder; Data › Storage "Phone folder" section | **New** (U10, Android 10+): replaces the pre-U10 mirror for books (same MediaStore entry updated in place); other outputs keep the copy-once switch |
 | d | Per-book Default / Always / Never and Send now | Book › Output › Cloud & sharing; chat Result card "Send to cloud" | **New** (U10) |
-| e | Share file via link: transfer.it hand-off, Gofile, Send (end-to-end encrypted), pixeldrain (user's key) | Book › Output › Share file via link + Saved links; chat Result card; Data › Cloud sync & sharing (service switches, consent sheets, pixeldrain key, Send options) | **New** (U10): tap only, every service off until enabled with consent; transfer.it is a browser hand-off (no API call); secrets encrypted |
+| e | Share file via link: Litterbox (expires by itself), Gofile, Send (end-to-end encrypted), transfer.it hand-off, pixeldrain (user's key) | Book › Output › Share file via link + Saved links; chat Result card; Data › Cloud sync & sharing (service switches, consent sheets, pixeldrain key, Send options, Litterbox link lifetime) | **New** (U10): tap only, every service off until enabled with consent; transfer.it is a browser hand-off (no API call); secrets encrypted |
 | f | Cloud / upload failure and "needs a save location" notifications | `jobs.action` notifications (routes only) | **New** (U10): failures only; progress in the shared foreground notification |
+| g | Google Drive sync: Compiled output only / Full output folder / Full output folder + raw source (RAW subfolder), into a named Drive folder, updated in place on recompile | Data › Cloud sync & sharing (first card) and Library settings › Cloud (the same section and service); Book card ⋯ › ☁️ Sync to Drive now | Shared with the desktop Library's ⚙️ Settings (`drive_sync_core`, `google_drive_core`); mobile signs in with the share-link service's native Google sign-in (`drive.file`), no share-link site needed; off by default; uploads after a Library job's DONE (`services/drive_sync.py`) |
+| h | Library settings › Cloud tab | Library ⋯ › Library settings (4th tab) | Google Drive sync on top, then the device cloud copy and share-link summaries, and Open Cloud sync & sharing (UI_SPEC §3.1) |
+
+## 19. desktop-additions: desktop features added after the inventory
+
+Desktop features shipped after the planning inventory (no inventory rows), mapped like the rest.
+
+| # | Feature | Mobile surface | Notes |
+|---|---|---|---|
+| a | Relations Tracker: Enable Relations Tracker + Earlier relations shown (Previous one only / Full history / Current only) | Glossary › General (schema tiles, directly above Skip Gender Tracking; the dropdown is locked while the toggle is off) | Turning it on / off adds / removes the relations column in Custom Fields in the same write (`state.setting_writes.relations_tracker_writes`); mobile default On, Off while an on-device model is selected, for a toggle never set, judged by each run's own model (`relations_default_for_model`, `with_mobile_relations_defaults`; desktop default Off) |
+| b | Relations Tracker: prompt check + "- {relations_instruction}" warning row with Copy | Glossary › General, under the toggle (Reset-to-default question per prompt, then a warning notice with the line and Copy) | Shared rules: `relations_tracking.prompts_missing_placeholder`; the On-device profile is never offered a reset, as on desktop |
+| c | Relations Tracker: locked relations column in Custom Fields (amber, no Remove, rename) | Glossary › Balanced/Full › Custom Fields (ListEditor locked row) | A rename writes `glossary_relations_field_name` with the list; blank or duplicate names are refused; EntrySheet never offers the column |
+| d | Relations Tracker: {relations_instruction} placeholder | Balanced/Full and Minimal prompt editors (placeholder chips) |  |
+| e | Relations Tracker: relationship diagram with chapter slider | Glossary › ⋯ › Relationship diagram; Glossary › General › View diagram… | Relations & Gender Tracker screen: canvas inside an InteractiveViewer (pinch zoom, pan), opened zoomed out to the whole diagram and fitted again on a Focus / Unlisted names change; chapter number box (− field +) over the slider; focus character, Former relations, Unlisted names; Relations / Gender / Hide filters stored in the tracker's view key; names tinted by the gender at the slider's chapter; tap a name to make it the Focus; long-press a name for Details and history (its sheet: description, gender history, relation history with edit / delete, Add relation; a name there opens its sheet) / Add relation / Edit description / Set gender / Hide from view / Remove from tracker; deletes ask first; Undo in the app bar; the files are checked once a second while open |
+| f | AI prompt placeholders shown like links with what each says now (desktop: blue + live hover tooltip) | The prompt editors whose request replaces placeholders, as the desktop marks them (every PromptTile with a `links_for_setting` entry, incl. Other › Stored `system_prompt` and Other › Metadata `metadata_system_prompt`; profiles, prefill, chat settings, glossary card, review, manga, Parallel EPUB; not marked, as on desktop: `glossary_translation_prompt`, `glossary_format_instructions`, manga manual-edit translate prompt): link-styled chips (tap inserts, hold opens the value sheet), the `{ }` marked-view toggle (placeholders blue and tappable), the value sheet (UI_SPEC §5.5 `PlaceholderLinker`) | Values from the same GUI-free cores as the desktop tooltip (`extract_glossary_from_epub.placeholder_value`, `glossary_refinement.refinement_placeholder_value`, `prompt_defaults`), from the live config when the sheet opens; display only |

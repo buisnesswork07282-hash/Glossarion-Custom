@@ -306,6 +306,7 @@ class GlossarionWeb:
         
         # Default prompts from the GUI (same as translator_gui.py)
         from subtitle_processor import DEFAULT_SUBTITLE_TRANSLATION_PROMPT
+        from transcription_core import DEFAULT_PROMPT as DEFAULT_TRANSCRIPTION_PROMPT
 
         self.default_prompts = {
             "Universal": (
@@ -448,7 +449,9 @@ class GlossarionWeb:
                 "- If a character looks angry, use appropriately intense language.\n"
                 "- If a character looks shy or embarrassed, reflect that in the translation.\n"
                 "- Keep speech patterns consistent with the character's appearance and demeanor.\n"
-                "- Retain honorifics and onomatopoeia in Romaji.\n"
+                "- Retain Korean honorifics and respectful speech markers in romanized form, including but not limited to: -nim, -ssi, -yang, -gun, -isiyeo, -hasoseo. For archaic/classical Korean honorific forms (like 이시여/isiyeo, 하소서/hasoseo), preserve them as-is rather than converting to modern equivalents.\n"
+                "- Retain Korean familial address terms in romanized form rather than translating them (examples: oppa, eonni, hyung, noona, omma, appa, halabeoji, halmeoni), preserving their nuance and relationship context instead of converting them to English equivalents like brother, sister, mom, or dad.\n"
+                "- Retain onomatopoeia in Romaji.\n"
                 "- Keep original Korean quotation marks (\" \", ' ', 「」, 『』) as-is without converting to English quotes.\n\n"
                 "IMPORTANT: Use both the visual context and text to create the most accurate and natural-sounding translation.\n"
             ),
@@ -484,6 +487,7 @@ class GlossarionWeb:
                 "- Preserve variables, formatting markers, accelerator keys, punctuation that functions as markup, and line breaks where meaningful.\n"
             ),
             "Subtitle Translation": DEFAULT_SUBTITLE_TRANSLATION_PROMPT,
+            "Transcription": DEFAULT_TRANSCRIPTION_PROMPT,
         }
         
         # Load profiles from config and merge with defaults
@@ -703,10 +707,10 @@ class GlossarionWeb:
         os.environ['ENABLE_GPT_THINKING'] = '1' if config('enable_gpt_thinking', True) else '0'
         os.environ['GPT_THINKING_EFFORT'] = config('gpt_thinking_effort', 'medium')
         os.environ['OR_THINKING_TOKENS'] = str(config('or_thinking_tokens', 2000))
-        os.environ['ENABLE_GEMINI_THINKING'] = '1' if config('enable_gemini_thinking', False) else '0'
-        os.environ['GEMINI_THINKING_BUDGET'] = str(config('gemini_thinking_budget', 0))
+        os.environ['ENABLE_GEMINI_THINKING'] = '1' if config('enable_gemini_thinking', True) else '0'
+        os.environ['GEMINI_THINKING_BUDGET'] = str(config('gemini_thinking_budget', -1))
         # IMPORTANT: Also set THINKING_BUDGET for unified_api_client compatibility
-        os.environ['THINKING_BUDGET'] = str(config('gemini_thinking_budget', 0))
+        os.environ['THINKING_BUDGET'] = str(config('gemini_thinking_budget', -1))
         
         # Translation Settings
         os.environ['CONTEXTUAL'] = '1' if config('contextual', False) else '0'
@@ -6035,17 +6039,17 @@ CRITICAL EXTRACTION RULES:
                             gr.Markdown("**Gemini Thinking Mode**")
                             enable_gemini_thinking = gr.Checkbox(
                                 label="Enable Gemini Thinking",
-                                value=self.get_config_value('enable_gemini_thinking', False),
+                                value=self.get_config_value('enable_gemini_thinking', True),
                                 info="Control Gemini's thinking process",
                                 interactive=True
                             )
                             
                             gemini_thinking_budget = gr.Number(
                                 label="Budget",
-                                value=self.get_config_value('gemini_thinking_budget', 0),
-                                minimum=0,
+                                value=self.get_config_value('gemini_thinking_budget', -1),
+                                minimum=-1,
                                 maximum=50000,
-                                info="tokens (0 = disabled)",
+                                info="tokens (-1 = dynamic, 0 = disabled)",
                                 interactive=True
                             )
                             
@@ -6238,8 +6242,8 @@ CRITICAL EXTRACTION RULES:
                     self.get_config_value('enable_gpt_thinking', True),  # enable_gpt_thinking
                     self.get_config_value('gpt_thinking_effort', 'medium'),  # gpt_thinking_effort
                     self.get_config_value('or_thinking_tokens', 2000),  # or_thinking_tokens
-                    self.get_config_value('enable_gemini_thinking', False),  # enable_gemini_thinking - disabled by default
-                    self.get_config_value('gemini_thinking_budget', 0),  # gemini_thinking_budget - 0 = disabled
+                    self.get_config_value('enable_gemini_thinking', True),  # enable_gemini_thinking - on by default, like Settings
+                    self.get_config_value('gemini_thinking_budget', -1),  # gemini_thinking_budget - -1 = dynamic, 0 = off
                     # Manga settings
                     self.get_config_value('model', 'authgpt/gpt-5.2'),  # manga_model
                     self.get_config_value('api_key', ''),  # manga_api_key

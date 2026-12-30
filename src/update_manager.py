@@ -20,7 +20,8 @@ from PySide6.QtCore import Qt, QTimer, QObject, QThread, Signal, Slot, QUrl, QRu
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PySide6.QtGui import QFont, QIcon, QPixmap, QTextCursor, QTextDocument, QImage, QDesktopServices
 from datetime import datetime
-from update_core import UpdateCoreMixin, HeadlessUpdateChecker, UpdateCancelled, UpdateVerificationError
+from update_core import (UpdateCoreMixin, HeadlessUpdateChecker, UpdateCancelled, UpdateVerificationError,
+                         frozen_child_env, handoff_command, pretend_current_version)
 
 
 def _expand_release_emoji_aliases(line):
@@ -55,6 +56,13 @@ def _windows_update_script(current_exe, update_file):
               'echo Update could not replace the running file; both files were kept.',
               ':cleanup', '(goto) 2>nul & del "%~f0"', '']
     return '\n'.join(lines), launch_path
+
+
+# Release notes are text: with HTML on, Qt's Markdown importer counts a mention like
+# config.corrupt-<time>.json as an open tag and drops everything after it.
+_RELEASE_MARKDOWN = (QTextDocument.MarkdownFeature.MarkdownDialectGitHub
+                     | QTextDocument.MarkdownFeature.MarkdownNoHTML)
+_RELEASE_INLINE_IMAGE = re.compile(r'(?P<ticks>`+).*?(?P=ticks)|<img\b[^>]*>', re.IGNORECASE)
 
 
 class _ReleaseImageSignals(QObject):
@@ -108,6 +116,24 @@ class ReleaseNotesBrowser(QTextBrowser):
             app._release_image_pool.setMaxThreadCount(3)
         self._image_pool = app._release_image_pool
 
+    def _release_image(self, tag):
+        """Markdown for a GitHub image tag, its declared size kept; None without a source."""
+        parser = _ReleaseImageTag()
+        parser.feed(tag)
+        attrs = getattr(parser, 'attrs', {})
+        source = attrs.get('src')
+        if not source:
+            return None
+        url = self.document().baseUrl().resolved(QUrl(source)).toString()
+        try:
+            width = max(0, float(attrs.get('width') or 0))
+            height = max(0, float(attrs.get('height') or 0))
+            self._declared_image_sizes[url] = (width, height)
+        except ValueError:
+            pass
+        alt = (attrs.get('alt') or '').replace('[', '\\[').replace(']', '\\]')
+        return f'![{alt}](<{source}>)'
+
     def set_release_notes(self, markdown):
         # Qt treats standalone raw HTML images as inline content, even after a
         # blank line. Convert GitHub's image tags to proper Markdown paragraphs.
@@ -128,24 +154,17 @@ class ReleaseNotesBrowser(QTextBrowser):
                 lines.append(line)
                 continue
             if fence is None and re.fullmatch(r'<img\b[^>]*>', stripped, re.IGNORECASE):
-                parser = _ReleaseImageTag()
-                parser.feed(stripped)
-                attrs = getattr(parser, 'attrs', {})
-                source = attrs.get('src')
-                if source:
-                    url = self.document().baseUrl().resolved(QUrl(source)).toString()
-                    try:
-                        width = max(0, float(attrs.get('width') or 0))
-                        height = max(0, float(attrs.get('height') or 0))
-                        self._declared_image_sizes[url] = (width, height)
-                    except ValueError:
-                        pass
-                    alt = (attrs.get('alt') or '').replace('[', '\\[').replace(']', '\\]')
-                    lines.extend(['', f'![{alt}](<{source}>)', ''])
+                image = self._release_image(stripped)
+                if image:
+                    lines.extend(['', image, ''])
                     continue
+            elif fence is None:  # an image after text on the same line
+                line = _RELEASE_INLINE_IMAGE.sub(
+                    lambda match: match.group() if match.group('ticks')
+                    else self._release_image(match.group()) or match.group(), line)
             lines.append(line if fence is not None or line.startswith(('    ', '\t'))
                          else _expand_release_emoji_aliases(line))
-        self.setMarkdown('\n'.join(lines))
+        self.document().setMarkdown('\n'.join(lines), _RELEASE_MARKDOWN)
         self._fit_images()
 
     def loadResource(self, resource_type, url):
@@ -593,6 +612,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
         self._last_check_time = self.main_gui.config.get('last_update_check_time', 0)
         self._check_cache_duration = 1800  # Cache for 30 minutes
         self.selected_asset = None  # Store selected asset for download
+        self._open_packages_tab = False  # show_packages(): the dialog opens on its Packages tab
+        self.packages_panel = None
         self._build_variant = self._detect_build_variant()
         print(f"[DEBUG] Detected build variant: {self._build_variant}")
         
@@ -606,6 +627,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
                 self.CURRENT_VERSION = title.split('v')[-1].strip()
             else:
                 self.CURRENT_VERSION = "0.0.0"
+        # The CI update test's pretend version (only with its loopback/local feed; update_core)
+        self.CURRENT_VERSION = pretend_current_version(self.CURRENT_VERSION)
 
     def _load_halgakos_pixmap(self, logical_size: int = 72):
         """Load Halgakos icon with HiDPI scaling."""
@@ -679,7 +702,12 @@ class UpdateManager(UpdateCoreMixin, QObject):
             msg.setIcon(QMessageBox.Critical)
             msg.setWindowTitle("Update Check Failed")
             msg.setText(f"Failed to check for updates: {error_msg}")
+            msg.addButton(QMessageBox.Ok)
+            # Installed packages are listed without the release check (it can fail offline)
+            packages = msg.addButton(PACKAGES_TAB_TITLE, QMessageBox.ActionRole)
             msg.exec()
+            if msg.clickedButton() is packages:
+                self.show_packages()
 
     @Slot()
     def _on_update_cancelled(self):
@@ -880,11 +908,26 @@ class UpdateManager(UpdateCoreMixin, QObject):
         except:
             pass  # Dialog might already be destroyed
     
-    def show_update_dialog(self):
+    def show_packages(self):
+        """The Update Manager on its Packages tab; it opens without release data too (offline)."""
+        self._open_packages_tab = True
+        self.show_update_dialog(packages=True)
+
+    @Slot(object)
+    def _on_packages_changed(self, result):
+        """An install or removal finished: the main window re-runs its feature probes (manga, QA truncation)."""
+        handler = getattr(self.main_gui, '_on_runtime_packages_changed', None)
+        if callable(handler):
+            try:
+                handler(result)
+            except Exception as exc:
+                print(f"[DEBUG] Package change handler failed: {exc}")
+
+    def show_update_dialog(self, packages=False):
         """Show update dialog (for updates or version history)"""
         print("[DEBUG] show_update_dialog called")
-        
-        if not self.latest_release and not self.all_releases:
+
+        if not packages and not self.latest_release and not self.all_releases:
             # Empty history must never start requests on the Qt GUI thread.
             self.check_for_updates_async(silent=False, force_show=True)
             return
@@ -1132,8 +1175,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
         
         if release_to_check:
             # Get downloadable files from the first/latest release (.exe for Windows, .dmg for macOS)
-            all_installable = [a for a in release_to_check.get('assets', []) 
-                               if a['name'].lower().endswith(('.exe', '.dmg', '.appimage', '.deb', '.tar.gz'))
+            all_installable = [a for a in release_to_check.get('assets', [])
+                               if self._offered_asset_name(a['name'])
                                and self._eligible_update_asset(a)]
 
             # Partition into same-platform and cross-platform assets
@@ -1167,10 +1210,11 @@ class UpdateManager(UpdateCoreMixin, QObject):
                 asset_layout.setColumnStretch(0, 1)
                 asset_layout.setColumnStretch(1, 1)
                 
+                # The default choice (update_core): this build's variant on this platform/CPU, else the first
+                default_asset = self._pick_update_asset(release_to_check)
                 if len(all_installable) > 1:
                     # Multiple files - show radio buttons to choose
                     self.asset_button_group = QButtonGroup()
-                    first_native_set = False  # track whether we set a default
 
                     for i, asset in enumerate(all_installable):
                         filename = asset['name']
@@ -1183,21 +1227,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
                             (current_arch == 'unknown' or asset_arch == 'unknown' or asset_arch == current_arch)
                         )
                         
-                        # Identify variant type from filename keywords
-                        fname_lower = filename.lower()
-                        if 'omegalite' in fname_lower:
-                            variant_type = "OmegaLite"
-                        elif 'superlite' in fname_lower:
-                            variant_type = "SuperLite"
-                        elif 'turbolite' in fname_lower:
-                            variant_type = "TurboLite"
-                        elif 'nocuda' in fname_lower or fname_lower.startswith('n_'):
-                            variant_type = "NoCuda (Manga)"
-                        elif 'lite' in fname_lower and (fname_lower.startswith('l_') or fname_lower.endswith('.dmg')):
-                            variant_type = "Lite"
-                        else:
-                            first_letter = filename[0].upper() if filename else ''
-                            variant_type = "Standard" if first_letter == 'G' else filename
+                        # Identify variant type from filename keywords (update_core: Linux Z_ zips too)
+                        variant_type = self._asset_variant(filename)
 
                         # Mark if this matches current running build (variant + platform)
                         is_current = (
@@ -1240,15 +1271,9 @@ class UpdateManager(UpdateCoreMixin, QObject):
                         
                         # Auto-select: exact variant match on current platform wins;
                         # otherwise first native asset is the default
-                        if is_current:
+                        if asset is default_asset:
                             rb.setChecked(True)
                             self.selected_asset = asset
-                            first_native_set = True
-                        elif is_native_arch and not first_native_set:
-                            # Tentative default — may be overridden by an exact variant match
-                            rb.setChecked(True)
-                            self.selected_asset = asset
-                            first_native_set = True
                     
                     # Add listener for selection changes
                     def on_asset_change(button_id):
@@ -1258,7 +1283,7 @@ class UpdateManager(UpdateCoreMixin, QObject):
                 else:
                     # Only one installable file - just show it and set it as selected
                     asset = all_installable[0]
-                    self.selected_asset = asset if self._compatible_update_asset(asset) else None
+                    self.selected_asset = default_asset
                     filename = asset['name']
                     size_mb = asset['size'] / (1024 * 1024)
                     asset_label = QLabel(f"{filename} ({size_mb:.1f} MB)")
@@ -1351,6 +1376,18 @@ class UpdateManager(UpdateCoreMixin, QObject):
             date = page.property("release_date") if page is not None else ''
             date_label.setText(f"Released: {date}" if date else '')
             date_label.setVisible(bool(date))
+
+        # Packages (runtime_packages): install or remove the optional parts of the app (manga, PyTorch, GPU...)
+        packages_index = -1
+        try:
+            self.packages_panel = PackagesPanel(parent=tab_widget)
+            self.packages_panel.changed.connect(self._on_packages_changed)
+            packages_index = tab_widget.addTab(self.packages_panel, PACKAGES_TAB_TITLE)
+        except Exception as exc:
+            print(f"[DEBUG] Packages tab unavailable: {exc}")
+        if self._open_packages_tab and packages_index >= 0:
+            tab_widget.setCurrentIndex(packages_index)
+        self._open_packages_tab = False
 
         tab_widget.currentChanged.connect(update_release_date)
         update_release_date(tab_widget.currentIndex())
@@ -1498,10 +1535,7 @@ class UpdateManager(UpdateCoreMixin, QObject):
             # We're up to date but have downloadable files
             # Check if there are multiple downloadable files
             release_to_check = self.latest_release or (self.all_releases[0] if self.all_releases else None)
-            exe_count = 0
-            if release_to_check:
-                exe_count = len([a for a in release_to_check.get('assets', []) 
-                               if a['name'].lower().endswith(('.exe', '.dmg'))])
+            exe_count = self._download_choice_count(release_to_check)
             
             if exe_count > 1:
                 # Multiple versions available
@@ -1693,6 +1727,16 @@ class UpdateManager(UpdateCoreMixin, QObject):
         msg.setText(error_msg)
         msg.exec()
 
+    def _update_download_path(self, asset):
+        """Where a release file is downloaded: beside the running executable (frozen; ``.new`` when the name is
+        the running file's own), else in the app folder."""
+        current_exe = sys.executable if getattr(sys, 'frozen', False) else None
+        directory = os.path.dirname(current_exe) if current_exe else self.base_dir
+        path = os.path.join(directory, asset['name'])
+        if current_exe and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(current_exe)):
+            path += '.new'
+        return path
+
     def download_update(self, dialog):
         """Download and verify in a background thread; only verified bytes reach install."""
         if getattr(self, 'download_thread', None) and self.download_thread.is_alive():
@@ -1703,14 +1747,10 @@ class UpdateManager(UpdateCoreMixin, QObject):
             self._show_download_error(dialog, "Select a file for this platform and architecture.")
             return
         if not self._eligible_update_asset(asset):
-            self._show_download_error(dialog, "Update must contain Glossarion in its filename and be at least 60 MB. "
+            self._show_download_error(dialog, "Update must be a Glossarion installer listed in the release. "
                                              + asset.get('_verification_error', ''))
             return
-        current_exe = sys.executable if getattr(sys, 'frozen', False) else None
-        directory = os.path.dirname(current_exe) if current_exe else self.base_dir
-        path = os.path.join(directory, asset['name'])
-        if current_exe and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(current_exe)):
-            path += '.new'
+        path = self._update_download_path(asset)
         self._current_download_path = path
         self._verified_download_asset = None
         self._download_cancelled = False
@@ -1839,79 +1879,1165 @@ class UpdateManager(UpdateCoreMixin, QObject):
         # orphan .exe / .exe.new files in the directory).
         self.install_update(file_path)
     
+    def _download_choice_count(self, release):
+        """How many files the up-to-date dialog's download button chooses from ("Download Different Path"
+        when more than one): .exe/.dmg files as before on Windows and macOS; on Linux this platform's
+        installable files (the Z_ zips, .deb, .AppImage, .tar.gz), never a Flet Mini file."""
+        assets = (release or {}).get('assets', [])
+        if self._detect_platform() == 'linux':
+            return len([a for a in assets if self._installable_asset_name(a['name'])
+                        and self._asset_platform(a['name']) == 'linux'])
+        if self._running_variant() == 'Base':   # a folder (Base) app is offered its own zip only
+            return len([a for a in assets if self._offered_asset_name(a['name'])])
+        # the setup installer (B_Glossarion_Setup_*.exe, earlier S_Glossarion_Setup_*.exe) is no update file, so it is not a choice either
+        return len([a for a in assets if a['name'].lower().endswith(('.exe', '.dmg'))
+                    and self._installable_asset_name(a['name'])])
+
+    def _install_linux_update(self, update_file):
+        """Frozen Linux build: the verified Z_Glossarion*_Linux.zip holds the new onefile binary of the same
+        variant. update_core stages it next to the running one and writes the hand-off script; it runs
+        detached once this process exits (replace, chmod +x kept, remove the old binary, start the new one)."""
+        import subprocess
+        plan = self._linux_update_plan(update_file, sys.executable, os.getpid())
+        self.main_gui.save_config(show_message=False)
+        # Without the onefile's LD_LIBRARY_PATH (its _MEI folder is about to go) and with a fresh extraction
+        restart_env = frozen_child_env()
+        proc = subprocess.Popen(
+            handoff_command('linux', plan['script_path']),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True, env=restart_env,
+        )
+        print(f"[DEBUG] Linux update hand-off {plan['script_path']} (PID {proc.pid}) will start {plan['launch']}")
+        os._exit(0)
+
+    def _install_base_update(self, update_file):
+        """Frozen Windows folder (Base) build: the verified Glossarion_v<ver>.zip replaces the program files of this app folder
+        (packages and config.json stay). update_core stages it and writes the hand-off script; it runs detached
+        once this process exits (swap each entry, remove the old exe and the zip, start the new exe). The
+        installed packages the new release's manifest changed show as "Update" in the Packages tab on the next start."""
+        import subprocess
+        plan = self._base_update_plan(update_file, sys.executable, os.getpid())
+        # the new exe has another name (it carries the version): keep the setup installer's record and shortcuts working
+        self._repoint_setup_install(os.path.dirname(os.path.abspath(sys.executable)), plan['target'],
+                                    os.path.basename(update_file))
+        self.main_gui.save_config(show_message=False)
+        subprocess.Popen(
+            handoff_command('windows', plan['script_path']),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=0x00000008 | 0x00000200 | 0x08000000,   # DETACHED_PROCESS | NEW_PROCESS_GROUP | NO_WINDOW
+            env=frozen_child_env(),
+        )
+        print(f"[DEBUG] Base update hand-off {plan['script_path']} will start {plan['launch']}")
+        os._exit(0)
+
     def install_update(self, update_file):
         """Launch the update installer and exit current app"""
         try:
-            self._verify_downloaded_update(update_file, getattr(self, '_verified_download_asset', None))
-            if self._detect_platform() != 'windows':
-                # Existing packages are opened for manual installation; never run a Windows
-                # replacement batch or delete the running app on macOS/Linux.
-                if not QDesktopServices.openUrl(QUrl.fromLocalFile(update_file)):
-                    raise ValueError("Cannot open the verified package. Install it manually from: " + update_file)
-                return
-            # Save current state/config if needed
-            self.main_gui.save_config(show_message=False)
-            
-            # The updated program outlives this process. Force a new onefile
-            # extraction instead of borrowing our soon-to-be-deleted _MEIPASS.
-            # Set the public flag on a child-only copy; leave PATH and the
-            # parent/build environment untouched, and let PyInstaller reset
-            # its own private _PYI_* variables.
-            restart_env = os.environ.copy()
-            restart_env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
-
-            # Get current executable path
-            if getattr(sys, 'frozen', False):
-                current_exe = sys.executable
-                current_dir = os.path.dirname(current_exe)
-                
-                # Create a batch file to handle the update
-                # Note: uses ping instead of timeout for compatibility
-                # with CREATE_NO_WINDOW (timeout requires console input)
-                batch_content, launch_path = _windows_update_script(current_exe, update_file)
-                batch_path = os.path.join(current_dir, "update_glossarion.bat")
-                with open(batch_path, 'w') as f:
-                    f.write(batch_content)
-                
-                # Run the batch file detached from this process so it
-                # survives our exit.  Redirect all handles to DEVNULL
-                # (close_fds=True conflicts with creationflags on Windows
-                # and silently fails to spawn).
-                import subprocess
-                DETACHED_PROCESS = 0x00000008
-                CREATE_NEW_PROCESS_GROUP = 0x00000200
-                CREATE_NO_WINDOW = 0x08000000
-                proc = subprocess.Popen(
-                    ['cmd.exe', '/c', batch_path],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
-                    env=restart_env,
-                )
-                
-                print(f"[DEBUG] Update batch file created: {batch_path}")
-                print(f"[DEBUG] Batch process PID: {proc.pid}")
-                print(f"[DEBUG] Current executable: {current_exe}")
-                print(f"[DEBUG] Will start: {launch_path}")
-            else:
-                # Running as script, just start the new exe
-                import subprocess
-                subprocess.Popen([update_file], env=restart_env)
-            
-            # Hard-exit so QApplication cleanup doesn't kill children.
-            # os._exit skips atexit handlers and Python cleanup, which
-            # is exactly what we want – the batch must outlive us.
-            print("[DEBUG] Closing application for update...")
-            try:
-                self.main_gui.save_config(show_message=False)
-            except Exception:
-                pass
-            os._exit(0)
-            
+            self._start_install(update_file)
         except Exception as e:
             msg = QMessageBox(self.dialog if hasattr(self.dialog, 'show') else None)
             msg.setIcon(QMessageBox.Critical)
             msg.setWindowTitle("Installation Error")
             msg.setText(f"Could not start update process:\n{str(e)}")
             msg.exec()
+
+    def _start_install(self, update_file):
+        """Re-verify the download, start the hand-off and exit (frozen Windows / Linux); macOS and other
+        packages are opened for manual installation and this returns. Raises on any failure."""
+        self._verify_downloaded_update(update_file, getattr(self, '_verified_download_asset', None))
+        if (self._detect_platform() == 'linux' and getattr(sys, 'frozen', False)
+                and update_file.lower().endswith('.zip')):
+            self._install_linux_update(update_file)
+            return
+        if (self._detect_platform() == 'windows' and getattr(sys, 'frozen', False)
+                and self._is_base_zip(update_file) and self._running_variant() == 'Base'):
+            self._install_base_update(update_file)
+            return
+        if self._detect_platform() != 'windows':
+            # Existing packages are opened for manual installation; never run a Windows
+            # replacement batch or delete the running app on macOS/Linux.
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(update_file)):
+                raise ValueError("Cannot open the verified package. Install it manually from: " + update_file)
+            return
+        # Save current state/config if needed
+        self.main_gui.save_config(show_message=False)
+        
+        # The updated program outlives this process. Force a new onefile
+        # extraction instead of borrowing our soon-to-be-deleted _MEIPASS.
+        # Set the public flag on a child-only copy; leave PATH and the
+        # parent/build environment untouched, and let PyInstaller reset
+        # its own private _PYI_* variables.
+        restart_env = os.environ.copy()
+        restart_env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+
+        # Get current executable path
+        if getattr(sys, 'frozen', False):
+            current_exe = sys.executable
+            current_dir = os.path.dirname(current_exe)
+            
+            # Create a batch file to handle the update
+            # Note: uses ping instead of timeout for compatibility
+            # with CREATE_NO_WINDOW (timeout requires console input)
+            batch_content, launch_path = _windows_update_script(current_exe, update_file)
+            batch_path = os.path.join(current_dir, "update_glossarion.bat")
+            with open(batch_path, 'w') as f:
+                f.write(batch_content)
+            
+            # Run the batch file detached from this process so it
+            # survives our exit.  Redirect all handles to DEVNULL
+            # (close_fds=True conflicts with creationflags on Windows
+            # and silently fails to spawn).
+            import subprocess
+            DETACHED_PROCESS = 0x00000008
+            CREATE_NEW_PROCESS_GROUP = 0x00000200
+            CREATE_NO_WINDOW = 0x08000000
+            proc = subprocess.Popen(
+                ['cmd.exe', '/c', batch_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                env=restart_env,
+            )
+            
+            print(f"[DEBUG] Update batch file created: {batch_path}")
+            print(f"[DEBUG] Batch process PID: {proc.pid}")
+            print(f"[DEBUG] Current executable: {current_exe}")
+            print(f"[DEBUG] Will start: {launch_path}")
+        else:
+            # Running as script, just start the new exe
+            import subprocess
+            subprocess.Popen([update_file], env=restart_env)
+        
+        # Hard-exit so QApplication cleanup doesn't kill children.
+        # os._exit skips atexit handlers and Python cleanup, which
+        # is exactly what we want – the batch must outlive us.
+        print("[DEBUG] Closing application for update...")
+        try:
+            self.main_gui.save_config(show_message=False)
+        except Exception:
+            pass
+        os._exit(0)
+
+
+# ---- runtime packages: the Update Manager's Packages tab and the manga panel's download screen ------------------
+# Both are built on runtime_packages (GUI-free; shared with the Flet app and, by its words and ids, with the Rust
+# app and the setup installer). Status, the package list and every download run on a worker thread. The words
+# (questions, notes, the manga screen's texts) and the manga screen's list (runtime_packages.manga_needs) come from
+# runtime_packages itself, so the Flet screens say the same.
+
+PACKAGES_TAB_TITLE = "Packages"
+PACKAGES_LOADING = "Checking packages…"
+PACKAGES_REMOVING = "Removing…"
+MANGA_GATE_LOAD_FAILED = "The manga packages are here, but manga translation could not load: {error}"
+MANGA_OPTIONS_BUTTON = "Manga Options"
+MANGA_NEEDS_DOWNLOADS_TIP = "Manga needs a few downloads first."
+
+_PACKAGE_STATE_COLORS = {"built_in": "#4caf50", "installed": "#4caf50", "missing": "#b0b0b0",
+                         "unavailable": "#777777"}
+_PACKAGE_RESTART_COLOR = "#e0a040"
+_PACKAGE_ERROR_COLOR = "#ff6b6b"
+_PACKAGE_OK_COLOR = "#4caf50"
+_PACKAGES_STYLE = """
+    QLabel#package_purpose { color: #a8a8a8; }
+    QLabel#packages_folder { color: #8a8a8a; }
+    QScrollArea { border: none; background: transparent; }
+"""
+_PACKAGE_BUTTON_STYLES = {
+    "install": ("QPushButton { background-color: #28a745; color: white; padding: 5px 14px; font-weight: bold;"
+                " border-radius: 4px; } QPushButton:hover { background-color: #218838; }"
+                " QPushButton:disabled { background-color: #2f4a35; color: #8a8a8a; }"),
+    "update": ("QPushButton { background-color: #3c7dd9; color: white; padding: 5px 14px; font-weight: bold;"
+               " border-radius: 4px; } QPushButton:hover { background-color: #4b8ee6; }"
+               " QPushButton:disabled { background-color: #2c3e55; color: #8a8a8a; }"),
+    "remove": ("QPushButton { background-color: #6c757d; color: white; padding: 5px 14px; font-weight: bold;"
+               " border-radius: 4px; } QPushButton:hover { background-color: #5a6268; }"
+               " QPushButton:disabled { background-color: #3a3d40; color: #8a8a8a; }"),
+}
+
+
+def _packages_backend(backend=None):
+    """``runtime_packages`` (tests pass a fake with the same names)."""
+    if backend is not None:
+        return backend
+    import runtime_packages
+    return runtime_packages
+
+
+def _package_words():
+    """The real ``runtime_packages`` (with a test backend too): the shared words and ``manga_needs``."""
+    import runtime_packages
+    return runtime_packages
+
+
+def _package_error_text(error):
+    """``str(error)`` is the text to show (runtime_packages' PackageError texts are written for the user)."""
+    return str(error).strip() or type(error).__name__
+
+
+def _was_cancelled(error):
+    """A package (PackageCancelled) or model (verified_download.DownloadCancelled) download stopped by Cancel."""
+    return type(error).__name__ in ("PackageCancelled", "DownloadCancelled")
+
+
+def _widget_alive(widget):
+    """False once Qt has deleted the widget (a package job can finish after its screen closed)."""
+    try:
+        import shiboken6
+        return widget is not None and shiboken6.isValid(widget)
+    except Exception:
+        return widget is not None
+
+
+class PackageJob(QObject):
+    """One ``runtime_packages`` call on a worker thread. ``work(report, cancel)`` returns the result;
+    ``report(value)`` sends progress (at most every 0.1 s, phase changes always). Results arrive on the GUI
+    thread through the signals; a window closed meanwhile is ignored."""
+
+    progress = Signal(object)
+    succeeded = Signal(object)
+    failed = Signal(object)
+
+    def __init__(self, work, name="package-job"):
+        super().__init__()
+        self._work = work
+        self._name = name
+        self.cancel_event = threading.Event()
+        self._last_report = (0.0, None)
+
+    def start(self):
+        threading.Thread(target=self._run, name=self._name, daemon=True).start()
+        return self
+
+    def cancel(self):
+        self.cancel_event.set()
+
+    def _report(self, value):
+        # a new phase, package or item always goes through
+        now = time.monotonic()
+        step = (getattr(value, 'phase', None), getattr(value, 'package_id', None), getattr(value, 'item', None))
+        last_time, last_step = self._last_report
+        if step == last_step and step[0] not in ('done', 'unpack') and now - last_time < 0.1:
+            return
+        self._last_report = (now, step)
+        self._emit(self.progress, value)
+
+    def _run(self):
+        try:
+            result = self._work(self._report, self.cancel_event)
+        except BaseException as exc:  # shown to the user; never kills the worker thread silently
+            self._emit(self.failed, exc)
+        else:
+            self._emit(self.succeeded, result)
+
+    @staticmethod
+    def _emit(signal, value):
+        try:
+            signal.emit(value)
+        except RuntimeError:
+            pass  # the window that started the job was closed
+
+
+class _PackageProgress(QWidget):
+    """Progress of a download: what runs, the amount, the bar, and Cancel."""
+
+    cancel_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 4, 0, 4)
+        row = QHBoxLayout()
+        self.label = QLabel("")
+        self.label.setObjectName("package_progress_label")
+        self.numbers = QLabel("")
+        self.numbers.setObjectName("package_progress_numbers")
+        self.numbers.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row.addWidget(self.label, 1)
+        row.addWidget(self.numbers)
+        layout.addLayout(row)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(10)
+        self.bar.setStyleSheet("QProgressBar { background-color: #3a3a3a; border: none; border-radius: 5px; }"
+                               " QProgressBar::chunk { background-color: #3c7dd9; border-radius: 5px; }")
+        layout.addWidget(self.bar)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setObjectName("package_cancel")
+        self.cancel_button.clicked.connect(self.cancel_requested.emit)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.cancel_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        self.setVisible(False)
+
+    def busy(self, text, cancellable=True):
+        self.label.setText(text)
+        self.numbers.setText("")
+        self.bar.setRange(0, 0)
+        self.cancel_button.setEnabled(cancellable)
+        self.cancel_button.setVisible(cancellable)
+        self.setVisible(True)
+
+    def set_progress(self, line, done=0, total=0, amount=""):
+        """``line`` with the bar at ``done`` of ``total`` (moving when the total is unknown) and ``amount``."""
+        self.label.setText(line)
+        self.numbers.setText(amount)
+        if total > 0:
+            self.bar.setRange(0, 100)
+            self.bar.setValue(int(min(1.0, done / total) * 100))
+        else:
+            self.bar.setRange(0, 0)
+        self.setVisible(True)
+
+    def cancelling(self):
+        self.label.setText("Cancelling…")
+        self.cancel_button.setEnabled(False)
+
+    def done(self):
+        self.setVisible(False)
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+
+
+class _PackageRow(QWidget):
+    """One package of the Packages tab, like the Flet and Rust rows: its title, "what it is for" line, state
+    (``runtime_packages.STATE_LABELS``) and download size, the reason or "Restart Glossarion to finish.", and the
+    Install / Update / Remove button its state allows (none for the app itself and what is built in). The row
+    being installed shows the progress bar with Cancel."""
+
+    def __init__(self, status, panel, show_title=True, only_remove=False, key=""):
+        super().__init__()
+        self.status = status
+        self._key = key or status.id  # object names; the None choice's Remove row is "none_<base>"
+        self.setObjectName(f"package_row_{self._key}")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 4, 0, 6)
+        layout.setSpacing(12)
+        lines = QVBoxLayout()
+        lines.setSpacing(2)
+        title = QLabel(status.title)
+        title.setObjectName(f"package_title_{self._key}")
+        font = title.font()
+        font.setBold(True)
+        title.setFont(font)
+        lines.addWidget(title)
+        title.setVisible(show_title)  # inside a choice entry the entry carries the title ("PyTorch")
+        purpose = QLabel(status.purpose)
+        purpose.setObjectName("package_purpose")
+        purpose.setWordWrap(True)
+        lines.addWidget(purpose)
+        meta = QHBoxLayout()
+        meta.setSpacing(10)
+        color = _PACKAGE_STATE_COLORS.get(status.state, "#b0b0b0")
+        self.state_label = QLabel(status.label)
+        self.state_label.setObjectName(f"package_state_{self._key}")
+        self.state_label.setStyleSheet(f"color: {color}; border: 1px solid {color}; border-radius: 9px;"
+                                       " padding: 1px 8px;")
+        meta.addWidget(self.state_label)
+        self.size_label = QLabel(status.size_text if status.state == 'missing' else "")
+        self.size_label.setObjectName(f"package_size_{self._key}")
+        self.size_label.setStyleSheet("color: #a8a8a8;")
+        self.size_label.setVisible(bool(self.size_label.text()))
+        meta.addWidget(self.size_label)
+        meta.addStretch(1)
+        lines.addLayout(meta)
+        self.reason_label = QLabel(status.reason or "")
+        self.reason_label.setObjectName(f"package_reason_{self._key}")
+        self.reason_label.setWordWrap(True)
+        self.reason_label.setStyleSheet(f"color: {_PACKAGE_RESTART_COLOR}; font-weight: bold;"
+                                        if status.restart_required else "color: #a8a8a8;")
+        self.reason_label.setVisible(bool(status.reason))
+        lines.addWidget(self.reason_label)
+        self.progress = _PackageProgress()
+        self.progress.cancel_requested.connect(panel.cancel)
+        lines.addWidget(self.progress)
+        layout.addLayout(lines, 1)
+
+        actions = QVBoxLayout()
+        actions.setSpacing(4)
+        self.buttons = {}
+        if not status.locked:
+            if status.state == 'missing' and status.installable and not only_remove:
+                self._button(actions, 'install', "Install", lambda: panel.install(status.id))
+            if status.state == 'installed' and status.outdated and not only_remove:
+                self._button(actions, 'update', "Update", lambda: panel.install(status.id))
+            if status.state == 'installed' and status.removable and not status.included_in:
+                self._button(actions, 'remove', "Remove", lambda: panel.remove(status.id))
+        actions.addStretch(1)
+        layout.addLayout(actions)
+
+    def _button(self, layout, kind, text, handler):
+        button = QPushButton(text)
+        button.setObjectName(f"package_{kind}_{self._key}")
+        button.setStyleSheet(_PACKAGE_BUTTON_STYLES[kind])
+        button.setCursor(Qt.PointingHandCursor)
+        button.clicked.connect(handler)
+        layout.addWidget(button)
+        self.buttons[kind] = button
+
+    def set_enabled(self, enabled):
+        for button in self.buttons.values():
+            button.setEnabled(enabled)
+
+
+class _PackageChoiceRow(QWidget):
+    """One entry that holds a package and its other builds (``runtime_packages.choice_entries``): PyTorch with the
+    radio choice None / PyTorch (CPU) / PyTorch (GPU), and "NVIDIA GeForce RTX 4090 found" on its own line below
+    when the driver names a card. Below that, the chosen build's own row (purpose, state, size, Install / Remove,
+    progress); the rows of the other builds stay hidden until they are chosen. None shows the Remove of the build
+    that is here (behind the same question), or nothing when no build is here. Like the Flet and Rust entries."""
+
+    def __init__(self, base, options, panel, gpu=""):
+        super().__init__()
+        self.base = base
+        self.setObjectName(f"package_choice_{base.id}")
+        words = panel.words
+        none = words.NONE_CHOICE
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(2)
+        title = QLabel(words.CHOICE_TITLES.get(base.id, base.title))
+        title.setObjectName(f"package_choice_title_{base.id}")
+        font = title.font()
+        font.setBold(True)
+        title.setFont(font)
+        layout.addWidget(title)
+        radios = QHBoxLayout()
+        radios.setSpacing(18)
+        self.group = QButtonGroup(self)
+        self.radios = {}
+        self.rows = {}
+        for choice_id, text in [(none, words.NONE_LABEL)] + [(st.id, st.title) for st in options]:
+            radio = QRadioButton(text)
+            radio.setObjectName(f"package_radio_{choice_id}")  # styled by the Update Manager dialog's radio rules
+            radio.setCursor(Qt.PointingHandCursor)
+            self.group.addButton(radio)
+            self.radios[choice_id] = radio
+            radios.addWidget(radio)
+            radio.toggled.connect(lambda on, i=choice_id: on and self.choose(i, remember=True))
+        radios.addStretch(1)
+        layout.addLayout(radios)
+        if gpu and len(options) > 1:
+            found = QLabel(words.GPU_FOUND_NOTE.format(gpu=gpu))
+            found.setObjectName(f"package_gpu_found_{base.id}")
+            found.setStyleSheet("color: #a8a8a8; font-size: 8.5pt;")
+            layout.addWidget(found)
+        for st in options:
+            row = _PackageRow(st, panel, show_title=False)
+            layout.addWidget(row)
+            self.rows[st.id] = row
+        here = words.present_variant(options)
+        self.none_row = None
+        if here:
+            # None where a build is here: that build's Remove (the panel asks first, as for any Remove)
+            self.none_row = _PackageRow(next(st for st in options if st.id == here), panel, show_title=False,
+                                        only_remove=True, key=f"{none}_{base.id}")
+            layout.addWidget(self.none_row)
+        self._panel = panel
+        chosen = panel._choices.get(base.id)
+        if chosen not in self.radios or (here and chosen != none):
+            chosen = words.chosen_variant(options)
+        self.choose(chosen)
+
+    def choose(self, package_id, remember=False):
+        """Show ``package_id``'s row (the radio follows); ``remember`` keeps the choice over the next reload."""
+        if package_id not in self.radios:
+            return
+        if remember:
+            self._panel._choices[self.base.id] = package_id
+        radio = self.radios[package_id]
+        if not radio.isChecked():
+            radio.setChecked(True)
+        for i, row in self.rows.items():
+            row.setVisible(i == package_id)
+        if self.none_row is not None:
+            self.none_row.setVisible(package_id == self._panel.words.NONE_CHOICE)
+
+    def visible_row(self, package_id):
+        """The row of ``package_id`` that is on screen (the None choice's Remove row, or the build's own row)."""
+        if self.none_row is not None and self.none_row.isVisibleTo(self) and self.none_row.status.id == package_id:
+            return self.none_row
+        return self.rows.get(package_id)
+
+    def set_enabled(self, enabled):
+        for radio in self.radios.values():
+            radio.setEnabled(enabled)
+        if self.none_row is not None:
+            self.none_row.set_enabled(enabled)
+
+
+class PackagesPanel(QWidget):
+    """The Update Manager's "Packages" tab: every package of :data:`runtime_packages.CATALOG` grouped Mandatory /
+    Recommended / Optional, one row each with its own Install / Update / Remove (the Flet and Rust Packages lists).
+    Install first asks with what will be downloaded (``runtime_packages.install_question``: what is added with it
+    and the total), then the row shows a progress bar with Cancel; everything runs on a worker thread.
+    ``changed`` carries the ``InstallResult`` of each install or removal."""
+
+    changed = Signal(object)
+
+    def __init__(self, backend=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("packages_panel")
+        self.backend = _packages_backend(backend)
+        self.words = _package_words()
+        self.setStyleSheet(_PACKAGES_STYLE)
+        self._statuses = []
+        self._rows = {}
+        self._job = None
+        self._active = None  # the row being installed or removed
+        self._choices = {}  # the CPU / GPU choice made in this panel (base id -> chosen id)
+        self._choice_rows = []
+        self._loaded_once = False
+        self._notice_text = ""
+        self._notice_color = ""
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        from qt_widget_helpers import HalgakosLoadingWidget
+        self.loading = HalgakosLoadingWidget(PACKAGES_LOADING)
+        self.loading.setObjectName("packages_loading")
+        layout.addWidget(self.loading, 1)
+
+        self.content = QWidget()
+        content = QVBoxLayout(self.content)
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(8)
+        intro = QLabel(self.words.PACKAGES_INTRO)
+        intro.setObjectName("packages_intro")
+        intro.setWordWrap(True)
+        content.addWidget(intro)
+        self.notice = QLabel("")
+        self.notice.setObjectName("packages_notice")
+        self.notice.setWordWrap(True)
+        self.notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.notice.setVisible(False)
+        content.addWidget(self.notice)
+        from PySide6.QtWidgets import QScrollArea
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.groups_widget = QWidget()
+        self.groups_layout = QVBoxLayout(self.groups_widget)
+        self.groups_layout.setContentsMargins(0, 0, 4, 0)
+        self.groups_layout.setSpacing(10)
+        self.scroll.setWidget(self.groups_widget)
+        content.addWidget(self.scroll, 1)
+        self.folder_label = QLabel("")
+        self.folder_label.setObjectName("packages_folder")
+        self.folder_label.setWordWrap(True)
+        self.folder_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        content.addWidget(self.folder_label)
+        layout.addWidget(self.content, 1)
+        self.content.setVisible(False)
+
+    # -- loading ---------------------------------------------------------------------------------------------
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._loaded_once and self._job is None:
+            self.reload()
+
+    def reload(self):
+        """Read every package's state again (off the UI thread; the Halgakos spinner shows meanwhile)."""
+        self._loaded_once = True
+        backend = self.backend
+        if not self._statuses:
+            self.loading.setVisible(True)
+            self.content.setVisible(False)
+
+        def work(_report, _cancel):
+            return backend.statuses(), backend.packages_dir(), backend.nvidia_gpu()
+
+        self._start(PackageJob(work, "packages-status"), self._loaded, self._load_failed)
+
+    def _start(self, job, on_success, on_failure, on_progress=None):
+        self._job = job
+        job.succeeded.connect(lambda result, j=job: self._finish(j, on_success, result))
+        job.failed.connect(lambda error, j=job: self._finish(j, on_failure, error))
+        if on_progress is not None:
+            job.progress.connect(on_progress)
+        self._sync_rows()
+        job.start()
+
+    def _finish(self, job, handler, value):
+        if self._job is job:
+            self._job = None
+        if not _widget_alive(self):
+            return  # the tab was closed while the job ran
+        handler(value)
+        self._sync_rows()
+
+    def _loaded(self, result):
+        statuses, folder, gpu = result
+        self._statuses = list(statuses)
+        self.folder_label.setText(f"Folder: {folder}")
+        self._build_rows(gpu)
+        self.loading.setVisible(False)
+        self.content.setVisible(True)
+        restart = [s for s in self._statuses if s.restart_required]
+        if restart and not self._notice_text:
+            self._set_notice(self.backend.RESTART_NOTE, _PACKAGE_RESTART_COLOR)
+
+    def _load_failed(self, error):
+        self.loading.setVisible(False)
+        self.content.setVisible(True)
+        self._set_notice(_package_error_text(error), _PACKAGE_ERROR_COLOR)
+
+    # -- the rows --------------------------------------------------------------------------------------------
+    def _build_rows(self, gpu=""):
+        from PySide6.QtWidgets import QGroupBox as _Box
+        while self.groups_layout.count():
+            item = self.groups_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        self._rows = {}
+        self._choice_rows = []
+        self._active = None
+        backend = self.backend
+        entries = self.words.choice_entries(self._statuses)
+        for group in backend.GROUPS:
+            members = [(base, options) for base, options in entries if base.group == group]
+            if not members:
+                continue
+            box = _Box(backend.GROUP_TITLES.get(group, group.title()))
+            box.setObjectName(f"packages_group_{group}")
+            rows = QVBoxLayout(box)
+            rows.setContentsMargins(12, 14, 12, 8)
+            rows.setSpacing(4)
+            for base, options in members:
+                if len(options) > 1:
+                    entry = _PackageChoiceRow(base, options, self, gpu)
+                    rows.addWidget(entry)
+                    self._rows.update(entry.rows)
+                    self._choice_rows.append(entry)
+                    continue
+                row = _PackageRow(base, self)
+                rows.addWidget(row)
+                self._rows[base.id] = row
+            self.groups_layout.addWidget(box)
+        self.groups_layout.addStretch(1)
+        self._sync_rows()
+
+    def _sync_rows(self):
+        idle = self._job is None
+        for row in self._rows.values():
+            row.set_enabled(idle)
+        for entry in self._choice_rows:
+            entry.set_enabled(idle)
+
+    def _set_notice(self, text, color=""):
+        self._notice_text, self._notice_color = text, color
+        self.notice.setText(text)
+        self.notice.setStyleSheet(f"color: {color};" if color else "")
+        self.notice.setVisible(bool(text))
+
+    def _title(self, package_id):
+        try:
+            return self.backend.get_package(package_id).title
+        except Exception:
+            return package_id
+
+    def _row_progress(self):
+        row = self._rows.get(self._active)
+        for entry in self._choice_rows:
+            if self._active in entry.rows:
+                row = entry.visible_row(self._active)
+        return row.progress if row is not None else None
+
+    # -- install / remove --------------------------------------------------------------------------------------
+    def _confirm(self, title, text, action):
+        """Ask ``title`` / ``text`` with the buttons ``action`` and Cancel (the Flet question's)."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle(title)
+        box.setText(title)
+        box.setInformativeText(text)
+        yes = box.addButton(action, QMessageBox.AcceptRole)
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.exec()
+        return box.clickedButton() is yes
+
+    def install(self, package_id):
+        """Install (or update) one package and what it needs: the plan first (it may fetch this release's package
+        list), the question, then the download with the row's progress bar."""
+        if self._job is not None:
+            return
+        self._set_notice("")
+        self._active = package_id
+        progress = self._row_progress()
+        if progress is not None:
+            progress.busy(f"{self._title(package_id)}: starting", cancellable=False)
+        backend = self.backend
+        self._start(PackageJob(lambda _r, _c: backend.plan_install([package_id]), "packages-plan"),
+                    lambda plan: self._planned(package_id, plan), self._install_failed)
+
+    def _planned(self, package_id, plan):
+        progress = self._row_progress()
+        if progress is not None:
+            progress.done()
+        if not plan.ids:
+            self.reload()
+            return
+        title, text = self.words.install_question(plan, self._title)
+        if not self._confirm(title, text, "Install"):
+            return
+        backend = self.backend
+        names = ", ".join(self._title(i) for i in plan.ids)
+        if progress is not None:
+            progress.busy(f"{names}: starting")
+        self._start(PackageJob(lambda report, cancel: backend.install([package_id], progress=report, cancel=cancel),
+                               "packages-install"),
+                    self._installed, self._install_failed, self._show_progress)
+        self._sync_rows()
+
+    def _show_progress(self, report):
+        progress = self._row_progress()
+        if progress is not None and progress.cancel_button.isEnabled():
+            progress.set_progress(report.text, report.done_bytes, report.total_bytes)
+
+    def cancel(self):
+        if self._job is not None:
+            self._job.cancel()
+            progress = self._row_progress()
+            if progress is not None:
+                progress.cancelling()
+
+    def _installed(self, result):
+        progress = self._row_progress()
+        if progress is not None:
+            progress.done()
+        if result.restart_required:
+            self._set_notice(self.backend.RESTART_NOTE, _PACKAGE_RESTART_COLOR)
+        else:
+            names = ", ".join(self._title(i) for i in result.installed)
+            self._set_notice(self.words.INSTALLED_NOTE.format(names=names) if names else "", _PACKAGE_OK_COLOR)
+        self.changed.emit(result)
+        self.reload()
+
+    def _install_failed(self, error):
+        progress = self._row_progress()
+        if progress is not None:
+            progress.done()
+        self._set_notice(_package_error_text(error), _PACKAGE_ERROR_COLOR)
+        self.reload()
+
+    def remove(self, package_id):
+        if self._job is not None:
+            return
+        title, text = self.words.remove_question(package_id, self._title)
+        if not self._confirm(title, text, "Remove"):
+            return
+        self._set_notice("")
+        self._active = package_id
+        progress = self._row_progress()
+        if progress is not None:
+            progress.busy(PACKAGES_REMOVING, cancellable=False)
+        backend = self.backend
+        self._start(PackageJob(lambda _r, _c: backend.remove([package_id]), "packages-remove"),
+                    lambda result: self._removed(package_id, result), self._install_failed)
+
+    def _removed(self, package_id, result):
+        progress = self._row_progress()
+        if progress is not None:
+            progress.done()
+        if result.restart_required:
+            self._set_notice(self.backend.RESTART_NOTE, _PACKAGE_RESTART_COLOR)
+        else:
+            self._set_notice(self.words.REMOVED_NOTE.format(title=self._title(package_id)), _PACKAGE_OK_COLOR)
+        self.changed.emit(result)
+        self.reload()
+
+
+class _GateProgress:
+    """A manga download step reported to the screen (``item`` downloading, ``done`` bytes of the whole download)."""
+
+    def __init__(self, phase, item, done):
+        self.phase, self.item, self.done = phase, item, done
+
+
+class MangaPackagesGate(QDialog):
+    """The manga panel while the manga packages are missing (the Flet and Rust MangaDepsGate): what the current
+    manga settings need, from ``runtime_packages.manga_needs`` (the "Manga translation" package and the local models
+    ``manga_models.required_models`` lists), each with its size or "Installed", the total, "Download dependencies",
+    one progress bar with Cancel (the next download resumes where it stopped), Manga Options and Close.
+    ``installed`` carries the ``InstallResult``; when the packages work in this run the gate closes (accepted),
+    else it says to restart. ``config``: the app config the manga settings are read from; ``models``: the
+    ``manga_models`` registry (None: import it; False: no models)."""
+
+    installed = Signal(object)
+
+    def __init__(self, parent=None, backend=None, package_ids=None, load_error="", open_options=None, config=None,
+                 models=None):
+        super().__init__(parent)
+        self.setObjectName("manga_packages_gate")
+        self.setWindowTitle("🎌 Manga Panel Translator")
+        self.backend = _packages_backend(backend)
+        self.words = _package_words()
+        self.package_ids = list(package_ids or self.words.MANGA_PACKAGES)
+        self.load_error = str(load_error or "")
+        self.config = config if isinstance(config, dict) else {}
+        self.models = models
+        self.needs = None
+        self._open_options = open_options
+        self._job = None
+        self._present = False
+        self._package_result = None  # the packages this screen installed (live or after a restart)
+        self._total = 0
+        self.setStyleSheet("""
+            QDialog, QWidget { background-color: #1e1e1e; color: white; }
+            QLabel { background: transparent; }
+            QLabel#manga_gate_muted, QLabel#packages_folder, QLabel#manga_gate_item_size { color: #a8a8a8; }
+            QFrame#manga_gate_card { background-color: #252526; border: 1px solid #3d3d3d; border-radius: 10px; }
+            QFrame#manga_gate_card QWidget { background-color: #252526; }
+        """ + _PACKAGES_STYLE)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 14, 18, 18)
+        header = QHBoxLayout()
+        heading = QLabel("Manga Studio")
+        heading_font = heading.font()
+        heading_font.setPointSize(heading_font.pointSize() + 3)
+        heading_font.setBold(True)
+        heading.setFont(heading_font)
+        header.addWidget(heading, 1)
+        self.options_button = QPushButton(MANGA_OPTIONS_BUTTON)
+        self.options_button.setObjectName("manga_gate_options")
+        self.options_button.clicked.connect(self._options)
+        self.options_button.setVisible(open_options is not None)
+        header.addWidget(self.options_button)
+        outer.addLayout(header)
+
+        from PySide6.QtWidgets import QFrame
+        card = QFrame()
+        card.setObjectName("manga_gate_card")
+        body = QVBoxLayout(card)
+        body.setContentsMargins(20, 18, 20, 18)
+        body.setSpacing(10)
+        title = QLabel("💾 " + self.words.MANGA_GATE_TITLE)
+        title_font = title.font()
+        title_font.setBold(True)
+        title_font.setPointSize(title_font.pointSize() + 1)
+        title.setFont(title_font)
+        body.addWidget(title)
+        from qt_widget_helpers import HalgakosLoadingWidget
+        self.loading = HalgakosLoadingWidget(self.words.MANGA_GATE_CHECKING)
+        self.loading.setObjectName("manga_gate_loading")
+        body.addWidget(self.loading)
+        self.intro = QLabel("")
+        self.intro.setObjectName("manga_gate_intro")
+        self.intro.setWordWrap(True)
+        body.addWidget(self.intro)
+        self.items_widget = QWidget()
+        self.items_layout = QGridLayout(self.items_widget)
+        self.items_layout.setContentsMargins(0, 2, 0, 2)
+        self.items_layout.setHorizontalSpacing(16)
+        self.items_layout.setVerticalSpacing(2)
+        self.items_layout.setColumnStretch(0, 1)
+        body.addWidget(self.items_widget)
+        self.hint = QLabel(self.words.MANGA_GATE_HINT)
+        self.hint.setObjectName("manga_gate_muted")
+        self.hint.setWordWrap(True)
+        self.hint.setVisible(False)
+        body.addWidget(self.hint)
+        self.folder_label = QLabel("")
+        self.folder_label.setObjectName("packages_folder")
+        self.folder_label.setWordWrap(True)
+        self.folder_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        body.addWidget(self.folder_label)
+        self.notice = QLabel("")
+        self.notice.setObjectName("manga_gate_notice")
+        self.notice.setWordWrap(True)
+        self.notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.notice.setVisible(False)
+        body.addWidget(self.notice)
+        self.progress = _PackageProgress()
+        self.progress.cancel_requested.connect(self.cancel)
+        body.addWidget(self.progress)
+        buttons = QHBoxLayout()
+        self.download_button = QPushButton("⬇ " + self.words.MANGA_GATE_BUTTON)
+        self.download_button.setObjectName("manga_gate_download")
+        self.download_button.setStyleSheet(
+            "QPushButton { background-color: #3c7dd9; color: white; padding: 7px 16px; font-weight: bold;"
+            " border-radius: 6px; } QPushButton:hover { background-color: #4b8ee6; }"
+            " QPushButton:disabled { background-color: #2c3e55; color: #8a8a8a; }")
+        self.download_button.clicked.connect(self.download)
+        self.download_button.setVisible(False)
+        buttons.addWidget(self.download_button)
+        buttons.addStretch(1)
+        close = QPushButton("Close")
+        close.setObjectName("manga_gate_close")
+        close.clicked.connect(self.reject)
+        buttons.addWidget(close)
+        body.addLayout(buttons)
+        outer.addWidget(card)
+        outer.addStretch(1)
+        self.resize(640, 480)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._job is None and self.needs is None and not self._present:
+            self.reload()
+
+    def reload(self):
+        """What the current manga settings need (off the UI thread): ``runtime_packages.manga_needs``."""
+        backend, words, config, models = self.backend, self.words, dict(self.config), self.models
+        self.loading.setVisible(self.needs is None)
+
+        def work(_report, _cancel):
+            return words.manga_needs(config, package_statuses=backend.statuses(),
+                                     packages_folder=backend.packages_dir(), models_module=models)
+
+        self._start(PackageJob(work, "manga-packages-status"), self._loaded, self._failed_to_load)
+
+    def _start(self, job, on_success, on_failure, on_progress=None):
+        self._job = job
+        job.succeeded.connect(lambda value, j=job: self._finish(j, on_success, value))
+        job.failed.connect(lambda error, j=job: self._finish(j, on_failure, error))
+        if on_progress is not None:
+            job.progress.connect(on_progress)
+        self._sync_buttons()
+        job.start()
+
+    def _finish(self, job, handler, value):
+        if self._job is job:
+            self._job = None
+        if not _widget_alive(self) or not _widget_alive(self.loading):
+            return  # the screen was closed while the job ran
+        handler(value)
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        idle = self._job is None
+        self.download_button.setEnabled(idle)
+        self.options_button.setEnabled(idle)
+
+    def _clear_items(self):
+        while self.items_layout.count():
+            item = self.items_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+
+    def _add_item(self, row, item):
+        label = QLabel(item.name)
+        font = label.font()
+        font.setBold(True)
+        label.setFont(font)
+        size = "Installed" if item.installed else f"~{self.backend.format_size(item.size)}"
+        size_label = QLabel(size)
+        size_label.setObjectName("manga_gate_item_size")
+        size_label.setAlignment(Qt.AlignRight | Qt.AlignTop)
+        self.items_layout.addWidget(label, row, 0)
+        self.items_layout.addWidget(size_label, row, 1)
+        if item.description:
+            muted = QLabel(item.description)
+            muted.setObjectName("manga_gate_muted")
+            muted.setWordWrap(True)
+            self.items_layout.addWidget(muted, row + 1, 0, 1, 2)
+            return row + 2
+        return row + 1
+
+    def _loaded(self, needs):
+        self.needs = needs
+        self.loading.setVisible(False)
+        self._clear_items()
+        row = 0
+        for item in needs.items:
+            row = self._add_item(row, item)
+        self.intro.setText(self.words.manga_gate_intro(needs.download_bytes))
+        self.hint.setVisible(True)
+        folders = [f"Packages: {needs.packages_dir}" if needs.packages_dir else "",
+                   f"Models: {needs.models_dir}" if needs.models_dir else ""]
+        self.folder_label.setText(" · ".join(f for f in folders if f))
+        packages = [i for i in needs.items if i.kind == "package"]
+        if needs.restart:
+            self._set_notice(self.backend.RESTART_NOTE, _PACKAGE_RESTART_COLOR)
+            self.download_button.setVisible(False)
+            return
+        if packages and all(i.installed for i in packages) and self._package_result is None:
+            # the packages are here, yet the manga modules did not load (this screen opens only then)
+            self._present = True
+            self.download_button.setVisible(False)
+            self._set_notice(MANGA_GATE_LOAD_FAILED.format(
+                error=self.load_error or "Manga translation modules not found."), _PACKAGE_ERROR_COLOR)
+            return
+        self.download_button.setVisible(bool(needs.missing))
+
+    def _failed_to_load(self, error):
+        self.loading.setVisible(False)
+        self._set_notice(_package_error_text(error), _PACKAGE_ERROR_COLOR)
+
+    def _set_notice(self, text, color=""):
+        self.notice.setText(text)
+        self.notice.setStyleSheet(f"color: {color};" if color else "")
+        self.notice.setVisible(bool(text))
+
+    def _models_module(self):
+        if self.models is None:
+            import manga_models
+            self.models = manga_models
+        return self.models
+
+    def download(self):
+        """Install the missing packages, then download the missing models: one bar for all, Cancel stops both."""
+        needs = self.needs
+        if self._job is not None or needs is None or not needs.missing:
+            return
+        self._set_notice("")
+        backend, words = self.backend, self.words
+        packages = [i for i in needs.missing if i.kind == "package"]
+        models = [i for i in needs.missing if i.kind == "model"]
+        registry = self._models_module() if models else None
+        self._total = needs.download_bytes
+        self.download_button.setVisible(False)  # the progress and Cancel take its place
+        self.options_button.setVisible(False)
+        first = (packages or models)[0].name
+        self.progress.set_progress(f"Downloading {first}", 0, self._total, self._amount(0))
+
+        def work(report, cancel):
+            result, finished = None, 0
+            if packages:
+                def on_package(p, base=finished):
+                    report(_GateProgress(p.phase, self._title(p.package_id), base + int(p.done_bytes or 0)))
+
+                result = backend.install([i.id for i in packages], progress=on_package, cancel=cancel)
+                self._package_result = result  # kept when a model download fails after it
+                finished += sum(int(i.size or 0) for i in packages)
+            for item in models:
+                if cancel.is_set():
+                    raise words.PackageCancelled(words.ERR_CANCELLED)
+                report(_GateProgress("download", item.name, finished))
+
+                def on_model(d, base=finished, name=item.name):
+                    report(_GateProgress("download", name, base + int(getattr(d, "downloaded", 0) or 0)))
+
+                registry.download(item.id, progress=on_model, cancel=cancel)
+                finished += int(item.size or 0)
+            return result or self._package_result or words.InstallResult()
+
+        self._start(PackageJob(work, "manga-packages-install"), self._installed, self._install_failed,
+                    self._show_progress)
+
+    def _title(self, package_id):
+        try:
+            return self.backend.get_package(package_id).title
+        except Exception:
+            return package_id
+
+    def _amount(self, done):
+        total = max(0, int(getattr(self, "_total", 0) or 0))
+        percent = int(min(1.0, done / total) * 100) if total else 0
+        return f"{self.backend.format_size(done)} / {self.backend.format_size(total)} ({percent}%)"
+
+    def _show_progress(self, report):
+        if not self.progress.cancel_button.isEnabled():
+            return  # cancelling
+        verb = "Unpacking" if report.phase == "unpack" else "Downloading"
+        self.progress.set_progress(f"{verb} {report.item}", report.done, self._total, self._amount(report.done))
+
+    def cancel(self):
+        if self._job is not None:
+            self._job.cancel()
+            self.progress.cancelling()
+
+    def _installed(self, result):
+        self.progress.done()
+        self.options_button.setVisible(self._open_options is not None)
+        self.installed.emit(result)
+        if result.restart_required:
+            self.download_button.setVisible(False)
+            self._set_notice(self.backend.RESTART_NOTE, _PACKAGE_RESTART_COLOR)
+            return
+        self.accept()
+
+    def _install_failed(self, error):
+        self.progress.done()
+        self.options_button.setVisible(self._open_options is not None)
+        if _was_cancelled(error):
+            self._set_notice(self.words.MANGA_GATE_STOPPED)
+        else:
+            self._set_notice(f"{_package_error_text(error)} {self.words.MANGA_GATE_KEPT}", _PACKAGE_ERROR_COLOR)
+        self.download_button.setVisible(True)
+        self.reload()  # what finished before the stop is listed as Installed now
+
+    def _options(self):
+        if self._open_options is not None:
+            self._open_options(self)
+
+    def done(self, code):
+        if self._job is not None:
+            self._job.cancel()  # closing stops the download; the next one resumes
+        super().done(code)
+
+
+class _SelfTestConfig:
+    """The update self-test's ``main_gui``: settings in memory only (never the user's config.json)."""
+
+    def __init__(self, app_version):
+        self.config = {}
+        self.__version__ = app_version
+
+    def save_config(self, show_message=False):
+        pass
+
+
+def run_update_selftest(app_version, base_dir=None):
+    """The CI update end-to-end test inside the PySide app (``--update-selftest`` / GLOSSARION_UPDATE_SELFTEST=1,
+    started from translator_gui before the GUI imports; src/mobile/ci/updater_e2e.py drives it).
+
+    Needs update_core's test feed (loopback or local only) and an absolute GLOSSARION_UPDATE_SELFTEST_MARKER;
+    otherwise it does nothing and returns 2. The first run takes the real update path without a dialog: the check
+    (``_check_for_updates_core``), the dialog's default file (``_pick_update_asset``: this variant on this
+    platform), the verified download beside the executable, then ``_start_install`` (the hand-off script that
+    swaps the binary and starts the new one; the process exits there). It records each step in
+    ``<marker>.first.json`` and leaves a relaunch record beside the executable; the restarted build finds that
+    record and writes the marker (its version, pid, executable, launched_by_updater) and returns 0.
+    Returns 1 when a step fails (the reason is in ``<marker>.first.json``)."""
+    import update_core as core
+
+    marker = core.selftest_marker_path()
+    if marker is None:
+        print("[update self-test] needs GLOSSARION_UPDATE_TEST_FEED (a loopback URL or a local folder) and an "
+              "absolute GLOSSARION_UPDATE_SELFTEST_MARKER", file=sys.stderr)
+        return 2
+    frozen = bool(getattr(sys, 'frozen', False))
+    here = (os.path.dirname(os.path.abspath(sys.executable)) if frozen
+            else os.path.abspath(base_dir or os.path.dirname(os.path.abspath(__file__))))
+    manager = UpdateManager(_SelfTestConfig(app_version), here)
+    record = core.take_relaunch_record(here)
+    if record is not None or os.environ.get(core.SELFTEST_PHASE_ENV) == 'relaunched':
+        core.write_selftest_marker(marker, record, app_version, variant=manager._build_variant, frozen=frozen)
+        return 0
+    record_path = None
+    try:
+        core.selftest_progress(marker, 'start', version=manager.CURRENT_VERSION, real_version=str(app_version),
+                               variant=manager._build_variant, platform=manager._detect_platform(),
+                               executable=os.path.abspath(sys.executable), frozen=frozen)
+        available, release = manager._check_for_updates_core(force_show=True)
+        if not available or not release:
+            raise RuntimeError(f"the test feed has no release newer than {manager.CURRENT_VERSION}")
+        asset = manager._pick_update_asset(release)
+        if asset is None:
+            raise RuntimeError(f"{release.get('tag_name')} has no installable file for this platform and variant")
+        manager.latest_release, manager.selected_asset = release, asset
+        core.selftest_progress(marker, 'picked', asset=asset['name'], tag=release['tag_name'])
+        path = manager._update_download_path(asset)
+        manager._verified_download_asset = manager._download_verified_update(
+            asset, release, path, lambda *progress: None, lambda: False)
+        core.selftest_progress(marker, 'downloaded', path=path, size=manager._verified_download_asset['size'],
+                               sha256=manager._verified_download_asset['_sha256'])
+        # A restarted build that inherits this environment never installs again
+        os.environ[core.SELFTEST_PHASE_ENV] = 'relaunched'
+        record_path = core.write_relaunch_record(here, marker, manager.CURRENT_VERSION, asset['name'],
+                                                 release['tag_name'])
+        core.selftest_progress(marker, 'install')
+        manager._start_install(path)  # exits once the hand-off runs
+        raise RuntimeError("this platform opens the package for a manual install; nothing was replaced")
+    except Exception as exc:
+        if record_path:
+            try:
+                os.remove(record_path)
+            except OSError:
+                pass
+        core.selftest_progress(marker, 'failed', error=f"{type(exc).__name__}: {exc}")
+        print(f"[update self-test] failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1

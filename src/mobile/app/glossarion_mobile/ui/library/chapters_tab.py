@@ -1,7 +1,8 @@
 """Book page › Chapters: Progress Manager parity (UI_SPEC §3.7; Retranslation_GUI single-file view).
 
-Header: "📁 <output folder>" chip (Files) + "Mode: Text" badge + Run translation · Run QA scan (the book's
-one-tap Quick Scan); both wait, disabled with the reason as tooltip, while a translation or glossary run goes
+Header: Run translation · Run QA scan (the book's one-tap Quick Scan) in one row sharing the width (the band
+above the tabs already names the book and its mode; ⋯ › Files opens the folder); both wait, disabled with the
+reason as tooltip, while a translation or glossary run goes
 or one is queued for this book (``book_page.run_wait_reason``, followed live on every jobs event). Stats row: the
 ``progress_core`` stats as chips "✅ Completed n" · "🔗 Merged n" · "🔄 In Progress n" ·
 "❓ Pending n" · "⬜ Not Translated n" (Not Refined / No TTS by mode) · "❌ Failed n"
@@ -10,11 +11,12 @@ long-press jumps to the next matching row and wraps (``GestureDetector``, deskto
 click behaviour). "Total: N (N-k chapters + k chunks)".
 
 Toolbar: "🔍 Search chapters…" (titles, file names, chunk text, QA issues), a
-filter menu (Show special files · Show model info · Show raw titles, persisted as
-``epub_details_show_special_files`` / ``retranslation_show_model_info`` /
+filter menu (Show model info · Show raw titles, persisted as ``retranslation_show_model_info`` /
 ``epub_details_show_raw_titles``; Rows per page = ``epub_details_chapter_page_size``;
 QA failures only; Chunked chapters only) and ⋯ (Manual editing · 🔍 Edit
-Translation · 📊 Glossary Progress · ⟳ Refresh · Files).
+Translation · 📊 Glossary Progress · ⟳ Refresh · Files). Special files are always listed (owner 2026-11-16, no
+"Show special files" item on mobile): a special file translation skips reads "⏭️ Special file (Skipped)"
+(``progress_model.SPECIAL_SKIPPED_LABEL``) and is not counted in the total.
 
 Rows: StatusAvatar · line 1 · line 2 (output file or model, chunk summary) ·
 badges · expandable QA line · expandable chunk children "↳ Chunk i/T". The list
@@ -60,7 +62,7 @@ from glossarion_mobile.ui.components.info_sheet import InfoSheet
 from glossarion_mobile.ui.components.pull_to_refresh import PullToRefresh
 from glossarion_mobile.ui.components.skeleton import Skeleton
 from glossarion_mobile.ui.library import progress_model as pm
-from glossarion_mobile.ui.library.common import BusyBar, icon_button, mode_badge, stat_chip, status_avatar, tinted
+from glossarion_mobile.ui.library.common import BusyBar, icon_button, stat_chip, status_avatar, tinted
 from glossarion_mobile.ui.library.models import PAGE_SIZES, page_size_value
 from glossarion_mobile.ui.library.selection_bar import BulkAction, BulkActionBar, SelectionTopBar
 from glossarion_mobile.ui.theme import HIT_TARGET, status_color
@@ -76,16 +78,31 @@ EMPTY_BODY = "Start a translation to see chapter progress."
 RETRANSLATE_TITLE = "Retranslate chapter"
 ALREADY_RUNNING = "A translation is already running.\nPlease wait for it to finish (or stop it) first."
 UNTRACKED_STATUSES = ("", "not_translated")  # rows with no progress entry to reset
-# Desktop _start_single_progress_qa_resolution / prepare_single_qa_resolution "Process Running"
+# progress_core.progress_write_refusal (PROCESS_RUNNING_TITLE / _MESSAGE): any job runs (owner 2026-12-13)
 PROCESS_RUNNING_TITLE = "Process Running"
-PROCESS_RUNNING = "Wait for the current translation or glossary process to finish first."
+PROCESS_RUNNING = ("Wait for the running job to finish (or stop it) first. "
+                   "It saves its own copy of the progress and would undo this change.")
 RETRANSLATE_FAILED = "Retranslation Reset Failed"
+#: The desktop result-box title of an action that did what it was asked: the reloaded rows / grid show it, so
+#: no message (owner 2026-11-18: no pop-up for what the screen already shows); a warning or "nothing changed"
+#: outcome is still said.
+RESULT_SUCCESS = "Success"
 # Hotfix 1 issue 9: a job-backed action that waits behind another job says so (it would otherwise do nothing
 # visible until that job ends)
 RETRANSLATE_QUEUED = "Queued: resetting {count} row(s) for retranslation · runs after the current job"
 QA_QUEUED = "Queued: QA scan · runs after the current job"
 # Hotfix 1 issue 7: Run QA scan (the book's one-tap Quick Scan, next to Run translation)
 QA_RUNNING = "This book's QA scan is already queued or running"
+#: The header's two buttons (one row, sharing the width) and their side padding in dp.
+RUN_TRANSLATION_LABEL = "Run translation"
+RUN_QA_LABEL = "Run QA scan"
+HEADER_BUTTON_PADDING = 12
+
+
+def _one_line(label: str) -> ft.Text:
+    """A button label that never wraps: a label too wide for its half of the row ends in "…"."""
+    return ft.Text(label, max_lines=1, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS)
+
 QA_UNAVAILABLE = "QA scans are not available in this session"
 QA_NO_FOLDER = "No output folder to scan"
 #: The desktop result-box titles of the Progress Manager actions (a long result text opens in a sheet under
@@ -95,8 +112,13 @@ QA_NO_FOLDER = "No output folder to scan"
 ACTION_RESULT_TITLES = {
     "remove_qa": "Success", "remove_pending": "Remove Pending Mark", "remove_refinement": "Success",
     "restore_in_progress": "In Progress Restored", "reset_tts": "TTS Reset", "delete_audio": "Audio Deleted",
-    "do_not_skip": "Do not skip",
+    "do_not_skip": "Do not skip", "ignore_qa": "Ignore QA failure", "unignore_qa": "Unignore",
 }
+#: Why Ignore QA failure / Unignore is off for a selection (only QA-failed / ignored chapter rows qualify).
+NOT_QA_FAILED_REASON = "No QA-failed chapter selected"
+NOT_QA_IGNORED_REASON = "No ignored QA failure selected"
+#: More-menu actions left out (not shown greyed) while they cannot apply to the selection
+_HIDDEN_WHEN_OFF = frozenset({"ignore_qa", "unignore_qa"})
 #: Desktop row menu: "🔍 Edit Translation" is offered when Manual editing is on for an HTML
 #: row, or when the source exists and the row has a translated output.
 EDIT_TRANSLATION_REASON = "No translated output for this row (turn on Manual editing to edit it)"
@@ -129,7 +151,8 @@ def _text_chapter(row: Any) -> bool:
 def row_palette_status(status: str) -> str:
     """Display status -> shared palette key (file_missing / unknown read as pending)."""
     return status if status in ("completed", "merged", "in_progress", "pending", "not_translated", "not_refined",
-                                "no_tts", "refine_failed", "failed", "qa_failed", "skipped") else "pending"
+                                "no_tts", "refine_failed", "failed", "qa_failed", "qa_ignored",
+                                "skipped") else "pending"
 
 
 def confirm_copy(action: str, count: int, extra: Optional[Mapping[str, Any]] = None) -> Optional[tuple]:
@@ -199,7 +222,9 @@ class ChaptersTab:
         cfg = page.service.cfg
         self.filter_group: Optional[str] = initial_filter
         self.query = ""
-        self.show_special = bool(cfg("epub_details_show_special_files", cfg("translate_special_files", False)))
+        # Always on (owner 2026-11-16): special files are listed, a skipped one marked "Special file (Skipped)".
+        # The desktop toggle's key (epub_details_show_special_files) stays for the desktop and the Reader.
+        self.show_special = True
         self.show_model = bool(cfg("retranslation_show_model_info", True))
         self.raw_titles = bool(cfg("epub_details_show_raw_titles", False))
         self.page_size_raw = cfg("epub_details_chapter_page_size", 20)
@@ -240,9 +265,8 @@ class ChaptersTab:
     # ---- build ----------------------------------------------------------------------------------
 
     def build(self) -> ft.Control:
-        self.folder_chip = ft.Chip(label=ft.Text("\U0001f4c1 —"), on_click=lambda e: self.page.open_files(),
-                                   key="ch-folder")
-        self.mode = mode_badge(pm.mode_label("text"), key="ch-mode")
+        # Owner 2026-11-16: no folder chip and no mode badge here - the band above the tabs shows the book's name
+        # and "Mode: …", and ⋯ › Files (also Overview's folder icon) opens the files.
         self.stats_row = ft.Row(spacing=6, run_spacing=6, scroll=ft.ScrollMode.AUTO,
                                 wrap=self.ctx.text_scale >= tokens.COMPACT_TEXT_SCALE, key="ch-stats")
         self.total_text = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_SMALL, key="ch-total")
@@ -255,6 +279,7 @@ class ChaptersTab:
         self.selection_bar = SelectionTopBar(on_close=self.exit_selection, on_select_all=self.select_all,
                                              select_menu=[("Completed", lambda: self.select_group("completed")),
                                                           ("QA Failed", lambda: self.select_status("qa_failed")),
+                                                          ("QA ignored", lambda: self.select_status("qa_ignored")),
                                                           ("Failed group", lambda: self.select_group("failed"))],
                                              key="ch-selection")
         self.banner = ft.Container(visible=False, bgcolor=ft.Colors.ERROR_CONTAINER, padding=8,
@@ -264,12 +289,18 @@ class ChaptersTab:
         self.bulk_bar = BulkActionBar(page=self.ctx.page, tablet=self.ctx.tablet,
                                       compact=self.ctx.text_scale >= tokens.COMPACT_TEXT_SCALE, key="ch-bulk")
         # U13 item 1: the desktop "Run Translation" for this book: pending / failed chapters are translated
-        self.run_button = ft.FilledTonalButton(content="Run translation", icon=ft.Icons.PLAY_ARROW, key="ch-run",
+        # One row on a 360 dp phone (owner 2026-11-16): the two buttons share the width, no wrap. 12 dp side
+        # padding instead of M3's 16 / 24 for an icon button leaves "Run translation" ~17 dp of room in its half
+        # at text scale 1.0; a wider system font or a larger text size ends the label in "…" rather than wrapping.
+        header_style = ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=HEADER_BUTTON_PADDING))
+        self.run_button = ft.FilledTonalButton(content=_one_line(RUN_TRANSLATION_LABEL), icon=ft.Icons.PLAY_ARROW,
+                                               key="ch-run", style=header_style, expand=True,
                                                on_click=lambda e: self.ctx.spawn(self.run_translation()))
         # Hotfix 1 issue 7: the book's QA scan next to it; both wait while a translation / glossary run goes
-        self.qa_button = ft.FilledTonalButton(content="Run QA scan", icon=ft.Icons.FACT_CHECK, key="ch-qa",
+        self.qa_button = ft.FilledTonalButton(content=_one_line(RUN_QA_LABEL), icon=ft.Icons.FACT_CHECK, key="ch-qa",
+                                              style=header_style, expand=True,
                                               on_click=lambda e: self.ctx.spawn(self.run_qa_scan()))
-        header = ft.Row([self.folder_chip, self.mode, self.run_button, self.qa_button], spacing=8, wrap=True)
+        header = ft.Row([self.run_button, self.qa_button], spacing=8, key="ch-actions")
         self.sync_run_buttons()
         if self.image_folder:
             return self._build_image_folder(header)
@@ -338,11 +369,6 @@ class ChaptersTab:
         """The loaded view's output folder, else the book's resolved workspace (``pm.book_workspace``)."""
         folder = self.view.output_dir if self.view is not None else ""
         return folder or pm.book_workspace(self.page.service, self.page.book)
-
-    def _apply_image_header(self, view: pm.ProgressView) -> None:
-        folder = view.output_dir or pm.book_workspace(self.page.service, self.page.book)
-        self.folder_chip.label = ft.Text(f"\U0001f4c1 {os.path.basename(folder) if folder else '—'}")
-        self.mode.content.value = pm.mode_label(view.mode)
 
     def _image_source(self) -> str:
         service = self.page.service
@@ -451,6 +477,10 @@ class ChaptersTab:
             self.ctx.say("Please select at least one image to mark as skipped." if action == "mark_skipped"
                          else "Please select at least one file.")
             return None
+        refusal = pm.write_refusal(self.page.service)
+        if refusal is not None:  # a running job would undo the change (the shared refusal, owner 2026-12-13)
+            self.show_message(str(refusal[1]), str(refusal[2]))
+            return None
         copy_text = image_confirm_copy(action, items)
         if copy_text is None:
             self.ctx.say("Selected items are already in the images folder (skipped).")
@@ -475,7 +505,8 @@ class ChaptersTab:
                 return None
             self.image_selected = set()
             await self.reload_images()
-        self.show_message(title, message)
+        if title != RESULT_SUCCESS:  # the reloaded grid shows a success; a partial one says what failed
+            self.show_message(title, message)
         return message
 
     def _more_items(self) -> list:
@@ -487,6 +518,9 @@ class ChaptersTab:
             ft.PopupMenuItem(content="\U0001f50d Edit Translation", key="m-edit-translation",
                              on_click=lambda e: self.ctx.spawn(self.open_reviewer())),
             ft.PopupMenuItem(content="\U0001f4ca Glossary Progress", on_click=lambda e: self.page.set_tab("glossary")),
+            # the desktop Translation tab's "🖼 Interactive Images" button (switches to that tab)
+            ft.PopupMenuItem(content="\U0001f5bc Interactive Images", on_click=lambda e: self.page.set_tab("images"),
+                             key="m-interactive-images"),
             ft.PopupMenuItem(content="⟳ Refresh", on_click=lambda e: self.ctx.spawn(self.page.full_refresh())),
             ft.PopupMenuItem(content="Files", on_click=lambda e: self.page.open_files()),
         ]
@@ -496,7 +530,6 @@ class ChaptersTab:
             return ft.PopupMenuItem(content=label, checked=value, on_click=lambda e: handler(), key=key)
 
         return [
-            check("Show special files", self.show_special, self.toggle_special, "f-special"),
             check("Show model info", self.show_model, self.toggle_model, "f-model"),
             check("Show raw titles", self.raw_titles, self.toggle_raw_titles, "f-raw"),
             ft.PopupMenuItem(content=f"Rows per page: {self._page_size_label()}",
@@ -521,7 +554,6 @@ class ChaptersTab:
         if getattr(self, "root", None) is None:
             return
         if self.image_folder:
-            self._apply_image_header(view)
             self.ctx.spawn(self.reload_images())
             return
         self.spine_mode = bool(getattr(view, "no_workspace", False))
@@ -531,10 +563,6 @@ class ChaptersTab:
             self.ctx.push(self.root)
             return
         self.loading.visible = self.busy.active
-        folder = view.output_dir or pm.book_workspace(self.page.service, self.page.book)
-        self.folder_chip.label = ft.Text(f"\U0001f4c1 {os.path.basename(folder) if folder else '—'}")
-        self.folder_chip.visible = self.mode.visible = True
-        self.mode.content.value = pm.mode_label(view.mode)
         self._render_chips()
         self.total_text.value = view.total_text
         if view.error:
@@ -581,7 +609,6 @@ class ChaptersTab:
             self._sync_selection()
         self.filter_group = None
         self.loading.visible = self.busy.active
-        self.folder_chip.visible = self.mode.visible = False
         self.stats_row.controls = []
         details = self.page.details
         if details is None or (details.get("chapters_info") is None and not details.get("error")):
@@ -629,11 +656,7 @@ class ChaptersTab:
     def _filtered(self) -> list:
         groups = self.view.groups if self.view is not None else {}
         out = []
-        for row in self.rows:
-            if row.hidden_unless_special and not self.show_special:
-                continue
-            if row.skipped_special and not self.show_special:
-                continue
+        for row in self.rows:  # special files are never filtered out (owner 2026-11-16)
             if self.filter_group and row.status not in groups.get(self.filter_group, (self.filter_group,)):
                 if not any(child.status in groups.get(self.filter_group, ()) for child in row.children):
                     continue
@@ -837,11 +860,15 @@ class ChaptersTab:
             *trailing,
         ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.START)
         parts: list[ft.Control] = [main]
+        # an ignored QA failure reads pink (row tint + its kept QA message), never error red
+        ignored = row.status == "qa_ignored"
+        ignored_color = status_color("qa_ignored", dark) if ignored else None
         if row.qa_lines:
             open_qa = row.key in self.qa_open
             shown = row.qa_lines if open_qa else row.qa_lines[:1]
             parts.append(ft.Container(
-                content=ft.Text("\n".join(shown), theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ERROR,
+                content=ft.Text("\n".join(shown), theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                color=ignored_color or ft.Colors.ERROR,
                                 max_lines=None if open_qa else 2, overflow=ft.TextOverflow.ELLIPSIS, selectable=open_qa),
                 on_click=lambda e, k=row.key: self.toggle_qa(k), padding=ft.Padding.only(left=40), key="qa"))
         if row.children and row.key in self.expanded:
@@ -852,7 +879,8 @@ class ChaptersTab:
             key=ft.ScrollKey(row.key),
             padding=ft.Padding.symmetric(horizontal=8, vertical=6),
             border_radius=tokens.RADII["card"],
-            bgcolor=ft.Colors.SECONDARY_CONTAINER if selected else ft.Colors.SURFACE_CONTAINER_LOW,
+            bgcolor=ft.Colors.SECONDARY_CONTAINER if selected else (
+                f"{ignored_color},0.12" if ignored else ft.Colors.SURFACE_CONTAINER_LOW),
             border=ft.Border.all(2, ft.Colors.PRIMARY) if selected else None,
             on_click=lambda e, r=row: self.on_row_tap(r),
             on_long_press=lambda e, r=row: self.on_row_long_press(r),
@@ -954,11 +982,6 @@ class ChaptersTab:
         self.query = str(self.search.value or "").strip()
         self._render_list(self._filtered())
         self.ctx.push(self.list_holder)
-
-    def toggle_special(self) -> None:
-        self.show_special = not self.show_special
-        self.page.service.set_cfg("epub_details_show_special_files", self.show_special)
-        self._after_toggle(reload=True)
 
     def toggle_model(self) -> None:
         self.show_model = not self.show_model
@@ -1116,6 +1139,11 @@ class ChaptersTab:
             return "Only in Audio output mode"
         if action in _SINGLE_ROW_ACTIONS and len(rows) != 1:
             return "Select one chapter"
+        if action in ("ignore_qa", "unignore_qa"):
+            # only QA-failed chapter rows (Ignore) / ignored ones (Unignore); the shared plan re-checks
+            wanted = "qa_failed" if action == "ignore_qa" else "qa_ignored"
+            if not any(r.status == wanted and r.kind != "chunk" for r in rows):
+                return NOT_QA_FAILED_REASON if action == "ignore_qa" else NOT_QA_IGNORED_REASON
         return None
 
     def bulk_actions(self, rows: Sequence[pm.RowVM]) -> tuple:
@@ -1128,8 +1156,10 @@ class ChaptersTab:
                        lambda: self.ctx.spawn(self.run_action("remove_qa", rows)), self._reason("remove_qa", rows)),
         ]
         more = []
-        for action in ("remove_pending", "remove_refinement", "restore_in_progress", "resolve_qa", "insert_image",
-                       "do_not_skip", "delete_audio"):
+        for action in ("ignore_qa", "unignore_qa", "remove_pending", "remove_refinement", "restore_in_progress",
+                       "resolve_qa", "insert_image", "do_not_skip", "delete_audio"):
+            if action in _HIDDEN_WHEN_OFF and self._reason(action, rows):
+                continue  # Ignore QA failure / Unignore are left out when they cannot apply
             more.append(BulkAction(action, pm.ACTION_LABELS[action], "CHEVRON_RIGHT",
                                    (lambda a=action: self.ctx.spawn(self.run_action(a, rows))),
                                    self._reason(action, rows)))
@@ -1367,6 +1397,12 @@ class ChaptersTab:
                        key="row-insert-image"),
             ActionItem(pm.ACTION_LABELS["remove_qa"], lambda: self.ctx.spawn(self.run_action("remove_qa", rows)),
                        icon="CLEANING_SERVICES", disabled_reason=gate("remove_qa", "No QA mark"), key="row-remove-qa"),
+            ActionItem(pm.ACTION_LABELS["ignore_qa"], lambda: self.ctx.spawn(self.run_action("ignore_qa", rows)),
+                       icon="VISIBILITY_OFF", disabled_reason=gate("ignore_qa", NOT_QA_FAILED_REASON),
+                       key="row-ignore-qa"),
+            ActionItem(pm.ACTION_LABELS["unignore_qa"], lambda: self.ctx.spawn(self.run_action("unignore_qa", rows)),
+                       icon="VISIBILITY", disabled_reason=gate("unignore_qa", NOT_QA_IGNORED_REASON),
+                       key="row-unignore-qa"),
             ActionItem(pm.ACTION_LABELS["remove_pending"],
                        lambda: self.ctx.spawn(self.run_action("remove_pending", rows)), icon="PENDING_ACTIONS",
                        disabled_reason=gate("remove_pending", "Not a pending row with a saved output"),
@@ -1382,6 +1418,8 @@ class ChaptersTab:
                        disabled_reason=None if single_ok else "Single-chapter jobs are not available in this build",
                        key="row-translate"),
         ]
+        # Ignore QA failure / Unignore are left out when they cannot apply (the desktop menu hides them too)
+        items = [item for item in items if not (item.key in ("row-ignore-qa", "row-unignore-qa") and item.disabled_reason)]
         sheet = ActionSheet(items, title=row.title, subtitle=f"{row.icon} {row.label}", tablet=self.ctx.tablet)
         self.ctx.show(sheet)
         return sheet
@@ -1602,8 +1640,8 @@ class ChaptersTab:
         return job_id
 
     async def _on_qa_end(self, snap: Any) -> Optional[str]:
-        """The scan ended: the rows reload (its QA marks), the Output tab lists the new report, and a finished
-        scan offers its report (a failed one says why)."""
+        """The scan ended: the rows reload (its QA marks) and the Output tab lists the new report; a failed scan
+        says why."""
         try:
             await self.page.reload_progress(force=True)
         except Exception:
@@ -1619,15 +1657,7 @@ class ChaptersTab:
             return message
         if state != "DONE":
             return None
-        from glossarion_mobile.job_kinds.qa import REPORT_FILE
-
-        report = next((str(p) for p in getattr(snap, "outputs", ()) or () if str(p).endswith(REPORT_FILE)), None)
-        if report:
-            from glossarion_mobile.ui.tools.qa_screen import open_qa_report
-
-            self.ctx.say("QA scan finished", "Report", lambda: open_qa_report(self.ctx, report))
-        else:
-            self.ctx.say("QA scan finished")
+        # no message: the rows show the QA marks and the Output tab lists the report (owner 2026-11-18)
         return "QA scan finished"
 
     async def retranslate(self, rows: Sequence[pm.RowVM]) -> Any:
@@ -1693,11 +1723,8 @@ class ChaptersTab:
         return getattr(self.page, "job", None) is not None
 
     def _jobs_busy(self) -> bool:
-        jobs = getattr(self.page.service, "jobs", None)
-        busy = getattr(jobs, "busy", False) if jobs is not None else False
-        if callable(busy):
-            busy = busy()
-        return bool(busy)
+        """A job of any instance runs (``progress_model.jobs_running``)."""
+        return pm.jobs_running(self.page.service)
 
     def show_message(self, title: str, message: str) -> Any:
         """A desktop message box: short texts as a snackbar, long ones in a sheet."""
@@ -1769,8 +1796,14 @@ class ChaptersTab:
             self.show_message(RETRANSLATE_FAILED, str(snap.error))
             return str(snap.error)
         message = str(result.get("retranslate_message") or "")
-        if message:
-            self.show_message(str(result.get("retranslate_title") or "Retranslate"), message)
+        title = str(result.get("retranslate_title") or "Retranslate")
+        counts = result.get("retranslate_counts") or {}
+        # a "Success" text can still name files it failed to delete (SDLXLIFF sidecars, Machine Translation
+        # previews): nothing on screen shows those, so it is said
+        failed = any(str(key).endswith("_failed_count") and int(value or 0) > 0
+                     for key, value in (counts.items() if isinstance(counts, dict) else ()))
+        if message and (title != RESULT_SUCCESS or failed):  # the reloaded rows show the reset; a warning says why
+            self.show_message(title, message)
         return message or None
 
     async def _on_resolve_qa_end(self, snap: Any) -> Optional[str]:
@@ -1839,6 +1872,13 @@ class ChaptersTab:
         if plan.refusal:
             self.ctx.say(plan.refusal)
             return None
+        if action == "resolve_qa" and plan.extra.get("glossary_name_file"):
+            from glossarion_mobile.ui.tools.qa_glossary_names import start_name_check
+
+            return await start_name_check(self.ctx, [plan.extra["output_dir"]],
+                                          output_file=plan.extra["glossary_name_file"],
+                                          progress_path=plan.extra.get("progress_path"),
+                                          title=self.page.book.get("name") or "", bid=self.page.bid)
         if action == "resolve_qa" and plan.extra.get("partial_b") is not None:
             return await self.resolve_qa_job(plan)
         copy = confirm_copy(action, plan.count, plan.extra)
@@ -1858,9 +1898,9 @@ class ChaptersTab:
         return True
 
     async def _apply_planned(self, plan: pm.ActionPlan) -> Optional[str]:
-        """Apply a confirmed plan on the io pool, refresh the rows and the stats, then the desktop result text
-        (``show_message``: a snackbar, a sheet when long), like the desktop Progress Manager's result box after
-        its refresh (hotfix 1 issue 9: the action used to change the file without any confirmation)."""
+        """Apply a confirmed plan on the io pool, refresh the rows and the stats (hotfix 1 issue 9: the action
+        used to change the file without any visible change); an outcome the rows do not show
+        (``progress_model.TitledResult``) then opens the desktop result text (``show_message``)."""
         async with self.busy.run():
             try:
                 message = await self.ctx.io(pm.apply_action, self.page.service, self.view, plan)
@@ -1874,9 +1914,10 @@ class ChaptersTab:
         repairs = getattr(message, "repairs", None)
         if repairs and int(getattr(message, "repaired", 0) or 0) > 0:
             self.show_repair_comparison(str(message), repairs, int(message.repaired))
-        elif str(message or ""):
-            own = message.box_title if isinstance(message, pm.TitledResult) else ""
-            title = own or ACTION_RESULT_TITLES.get(plan.action, "Progress Manager")
+        elif isinstance(message, pm.TitledResult) and str(message):
+            # a plain result is what the reloaded rows show (owner 2026-11-18: no pop-up for it); a titled one
+            # is an outcome they do not (a QA repair, an image insert, nothing changed)
+            title = message.box_title or ACTION_RESULT_TITLES.get(plan.action, "Progress Manager")
             self.show_message(title, str(message))
         return message
 

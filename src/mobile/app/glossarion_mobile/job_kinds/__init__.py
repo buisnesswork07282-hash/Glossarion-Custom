@@ -42,6 +42,9 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 __all__ = ["KindInfo", "KIND_MODULES", "available_kinds", "compiled_outputs", "get_kind", "owner_method", "result_fields"]
 
+#: what the job's lines call a glossary extraction: an extraction job, and a book job in its glossary stage
+INDEXING = "Indexing"
+
 #: kind -> adapter module (inside this package)
 KIND_MODULES = {
     "translate": "translate",
@@ -55,6 +58,7 @@ KIND_MODULES = {
     "single_chapter": "single_chapter",
     # U6 tools (Tools › QA Scanner / Converter / Headers & metadata, Library metadata)
     "qa_scan": "qa",
+    "glossary_names": "glossary_names",
     "validate_epub": "compile",
     "rename_outputs": "compile",
     "translate_headers": "headers",
@@ -73,6 +77,8 @@ KIND_MODULES = {
     # U9 (Tools › Converter: the desktop Other Settings retroactive actions)
     "md_txt_sidecars": "compile",
     "br_to_paragraphs": "compile",
+    # Interactive Images (Book page › Images, Tools › Interactive Images; interactive_images_runner)
+    "interactive_images": "interactive_images",
 }
 
 
@@ -153,7 +159,11 @@ def result_fields(result: Any) -> tuple:
 
 #: Top-level files of an output folder listed as job outputs (the Result card / export).
 OUTPUT_EXTENSIONS = (".epub", ".pdf")
-TRANSLATED_SUFFIXES = ("_translated.txt", "_translated.srt", "_translated.ass", "_translated.lrc")
+TRANSLATED_SUFFIXES = ("_translated.txt", "_translated.srt", "_translated.ass", "_translated.ssa", "_translated.vtt",
+                       "_translated.sbv", "_translated.lrc")
+#: the raw copy of a run's streamed reply (``direct_text_store._persist_output_folder``, when the run left no
+#: output file of its own): the reply is already in the chat, so it is not listed as an output (owner 2026-10-31)
+STREAM_OUTPUT_NAME = "direct_text_stream_translated.txt"
 
 
 def compiled_outputs(folders: Iterable[Optional[str]]) -> list:
@@ -162,12 +172,19 @@ def compiled_outputs(folders: Iterable[Optional[str]]) -> list:
     for folder in folders:
         if not folder or not os.path.isdir(folder):
             continue
+        if os.path.isfile(os.path.join(folder, "video_job.json")):  # a video or audio input
+            from video_subtitle_job import result_files
+
+            found += [path for path in result_files(folder) if path not in found]
+            continue
         try:
             names = sorted(os.listdir(folder))
         except OSError:
             continue
         for name in names:
             lower = name.lower()
+            if lower == STREAM_OUTPUT_NAME:
+                continue
             if lower.endswith(OUTPUT_EXTENSIONS) or lower.endswith(TRANSLATED_SUFFIXES):
                 path = os.path.join(folder, name)
                 if os.path.isfile(path) and path not in found:

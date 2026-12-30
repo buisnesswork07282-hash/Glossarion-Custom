@@ -1,24 +1,28 @@
-# Self-built mobile wheels: the security pins (cryptography==50.0.2, pillow==13.0.0) and the on-device
-# engine with vision (llama-cpp-python==0.3.32 with libmtmd).
+# The mobile wheelhouse: the security pins (cryptography==50.0.2, pillow==13.0.0), the on-device
+# engine with vision (llama-cpp-python==0.3.37 with libmtmd) and the video subtitle feature on phones
+# (av==19.0.2 with flet-libffmpeg==8.1.3, pywhispercpp==1.5.1).
 #
-# pypi.flet.dev and PyPI have no Android/iOS cp313 wheels for these versions (pypi.flet.dev's
-# llama-cpp-python 0.3.32 builds lack libmtmd: LLAVA_BUILD=OFF), so
-# .github/workflows/mobile-wheels.yml builds them with flet-dev/mobile-forge and the
-# mobile builds feed them to `flet build` through PIP_FIND_LINKS
-# (.github/actions/mobile-wheelhouse). Nothing here is uploaded to an index or a release.
+# No index had Android/iOS cp313 wheels for these versions we could ship (pypi.flet.dev's
+# llama-cpp-python builds stop at 0.3.32 and lack libmtmd: LLAVA_BUILD=OFF; its pillow-13.0.0-1 iOS builds lack
+# AVIF, ImageCms, JPEG 2000 and LZMA), so .github/workflows/mobile-wheels.yml builds them with
+# flet-dev/mobile-forge, except the [wheel.retag] targets (iOS Pillow), which are PyPI's official
+# wheels retagged with build_tag. The mobile builds feed the wheelhouse to `flet build` through
+# PIP_FIND_LINKS (.github/actions/mobile-wheelhouse). Nothing here is uploaded to an index or a release.
 #
 # Read by:
-#   ci/wheels/wheels.py             env / fetch / stage-openssl / collect / verify-native / assert-selftest
+#   ci/wheels/wheels.py             env / fetch / stage-openssl / stage-opencl / stage-hexagon / stage-ane / collect / retag /
+#                                   verify-native / verify-site-packages / assert-selftest
 #   tools/check_mobile_wheels.py    --wheelhouse / --wheelhouse-plan / --verify-wheelhouse / --verify-installed
 #
 # Every sha256 below was checked on 2026-10-07 against the GitHub release asset digest
-# (or PyPI's JSON API for the sdists) AND by hashing the downloaded bytes.
+# (or PyPI's JSON API for the sdists) AND by hashing the downloaded bytes ([wheel.retag]: 2026-11-16).
 # Changing any value here, build_wheels.sh, wheels.py or a recipe changes the wheel
 # cache key, so the next run rebuilds.
 
 schema = 1
 
-# Every wheel we build is tagged <name>-<version>-<build_tag>-cp313-cp313-<platform>.whl.
+# Every wheel we build or retag is tagged <name>-<version>-<build_tag>-cp313-cp313-<platform>.whl
+# (a C library's, [[wheel]] tag = "py3-none": <name>-<version>-<build_tag>-py3-none-<platform>.whl).
 # pip ranks a higher build tag above an otherwise identical index file (an exact tie goes
 # to the index), and pypi.flet.dev uses build tags <= 11 today.
 build_tag = 1000
@@ -90,6 +94,82 @@ abis = ["arm64-v8a"]
 headers = { url = "https://github.com/KhronosGroup/OpenCL-Headers/archive/refs/tags/v2026.05.29.tar.gz", sha256 = "d9e6c48357de5002da11ce45de600e0c3ffe6ab4f628a3b9fe2b38603161658a", file = "OpenCL-Headers-2026.05.29.tar.gz" }
 icd_loader = { url = "https://github.com/KhronosGroup/OpenCL-ICD-Loader/archive/refs/tags/v2026.05.29.tar.gz", sha256 = "48fd0c5181db7cd046f4f731d5955694892e10998d49d09ee0d997e7e04fd939", file = "OpenCL-ICD-Loader-2026.05.29.tar.gz" }
 
+# The optional NPU backend (Qualcomm Hexagon HTP; llama.cpp's ggml-hexagon, in 0.3.37's llama.cpp a956a852):
+# the Android arm64 llama-cpp-python build adds libggml-hexagon.so (an arm64 library next to libggml-opencl,
+# it dlopens the phone's libcdsprpc.so itself) and the marker llama_cpp/npu-backend.txt (recipe patch, 10.).
+#
+# THE SWITCH: enabled = false builds the engine exactly without it: no SDK download, GGML_HEXAGON OFF
+# (stage-hexagon still writes the initial cache the arm64 recipe loads), and verify-native /
+# verify-site-packages then expect no libggml-hexagon and no marker. x86_64 and iOS never build it.
+#
+# LICENCE: the HTP skeletons (libggml-htp-v73..v85.so, Hexagon DSP code the cDSP loads through FastRPC)
+# link the Hexagon SDK's runtime statically, and the SDK licence does not allow shipping them. The build
+# does not compile them, and verify-native / verify-site-packages / ci/verify_apk.py fail on any
+# libggml-htp* file, *.so.dsp file or Hexagon ELF (e_machine 164) in the wheel, the site-packages or the
+# APK. The app downloads the phone's skeleton at first NPU use from llama.cpp's own GitHub release of the
+# llama.cpp commit llama-cpp-python 0.3.37 vendors (skeleton_* below). The SDK is still needed here: the
+# ARM side compiles against its headers and its qaic stub generator. See src/mobile/README.md
+# "NPU (Snapdragon)".
+#
+# sdk: the Hexagon SDK 6.7.0.0 as llama.cpp's own Android toolchain image (snapdragon-toolchain/docker,
+# HEXAGON_SDK_ROOT=/opt/hexagon/6.7.0.0, HEXAGON_TOOLS_ROOT=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/21.0.04)
+# installs it: github.com/snapdragon-toolchain/hexagon-sdk release v6.7.0.0 (2026-10-19), no account
+# needed; 741,882,016 bytes; sha256 = the GitHub release asset digest, read on 2026-11-18 (not yet
+# confirmed by hashing the downloaded bytes: the download is checked against it in every build).
+# htp_archs: the HTP archs ggml-hexagon supports at this commit (v73 v75 v79 v81 v85; the backend clamps the
+# arch the cDSP reports to v73..v85): the keys of [hexagon.skeleton_files].
+#
+# The skeleton pins BELONG TO THE VENDORED llama.cpp COMMIT (llama-cpp-python 0.3.37 vendors llama.cpp
+# a956a852, see recipes/llama-cpp-python/meta.yaml) and MUST MOVE TOGETHER with any llama-cpp-python bump:
+# libggml-hexagon talks to the skeleton through htp_iface, so both must come from the same commit.
+# skeleton_release: llama.cpp's release tag built from skeleton_commit; skeleton_archive: its
+# llama-<tag>-bin-linux-arm64-snapdragon.tar.gz (checked 2026-11-18: the android-arm64-snapdragon archive of
+# the same release holds byte-identical skeletons); skeleton_files: per arch the archive member (a regular
+# file; the archive's symlinks and other files are ignored), its size and sha256. The patched loader carries
+# the same values (npu_skeleton_source(), mobile.patch 10.); tests_host/test_engine_npu_build.py fails when
+# the two differ. To bump: take the release whose tag points at the new vendored commit, hash the archive and
+# each member, update both places.
+[hexagon]
+enabled = true
+abis = ["arm64-v8a"]
+version = "6.7.0.0"
+tools = "21.0.04"
+htp_archs = ["v73", "v75", "v79", "v81", "v85"]
+sdk = { url = "https://github.com/snapdragon-toolchain/hexagon-sdk/releases/download/v6.7.0.0/hexagon-sdk-v6.7.0.0-amd64-lnx.tar.xz", sha256 = "00725fc449916d7b9af2c2a3c6b54d61f3c872d5dbc1d3ca3fd2f839b1d5dc70", file = "hexagon-sdk-v6.7.0.0-amd64-lnx.tar.xz" }
+skeleton_release = "b12387"
+skeleton_commit = "a956a852c9c8bc1fb07206364838ddef299178c0"
+skeleton_archive = { url = "https://github.com/ggml-org/llama.cpp/releases/download/b12387/llama-b12387-bin-linux-arm64-snapdragon.tar.gz", size = 26027402, sha256 = "0fca14a6c6427f9baab799dc4324a06423fbc7de8944cc829eeb93d897924d1a" }
+
+[hexagon.skeleton_files]
+v73 = { name = "libggml-htp-v73.so", member = "llama-b12387/lib/libggml-htp-v73.so", size = 1009416, sha256 = "7f1d429176aa3d2683df8d984f5645c818a6468aa3cc362c71420b71b60609ee" }
+v75 = { name = "libggml-htp-v75.so", member = "llama-b12387/lib/libggml-htp-v75.so", size = 1013512, sha256 = "f977cf79cdb6edf564a74c5e6aabf707fb1ea871b707ab907a0e839d8a1a660e" }
+v79 = { name = "libggml-htp-v79.so", member = "llama-b12387/lib/libggml-htp-v79.so", size = 1034088, sha256 = "d92f8f270d799184ba22893568fa574335e06e1bc3aa60384d27b1a8d554b01b" }
+v81 = { name = "libggml-htp-v81.so", member = "llama-b12387/lib/libggml-htp-v81.so", size = 1046408, sha256 = "f635668d342ff7cb7c088795d549bc8a94ba11a4c8afa2384e610ad61c925526" }
+v85 = { name = "libggml-htp-v85.so", member = "llama-b12387/lib/libggml-htp-v85.so", size = 1046408, sha256 = "35cb77a2447b98451b2c5919bdf1feba5d0b1b32e9786341c10cb1e27488201d" }
+
+# The optional NPU backend on iOS (Apple Neural Engine; ggml-ane from llama.cpp pull request 31969, commit a45d7d2e,
+# a DRAFT that is not merged upstream): recipes/llama-cpp-python/patches/ane-backend.patch adds libggml-ane.dylib
+# (linked into libggml, like libggml-metal) and the marker llama_cpp/npu-backend.txt to all three iOS slices; the
+# loader refuses simulators and iOS below 18 at run time.
+#
+# THE SWITCH: enabled = false builds the engine without it: wheels.py stage-ane writes GGML_ANE OFF into the CMake
+# initial cache the iOS recipe loads (the patch itself is always applied, and with GGML_ANE OFF it adds no code and
+# installs nothing: the same code as without it, only __LINE__ numbers in ggml-backend-reg.cpp move), and
+# verify-native / verify-site-packages / ci/verify_ipa.py then expect no libggml-ane and no marker. Android never
+# builds it. ci/verify_ipa.py fails an App Store / TestFlight build that carries it.
+#
+# CAVEATS: it uses Apple's PRIVATE AppleNeuralEngine.framework (dlopen at run time, classes by name; nothing private
+# is linked, verify-native fails on any PrivateFrameworks load command), which App Store / TestFlight review
+# refuses: test builds only. Every compiled program stays in the OS compile cache, which the app cannot remove
+# (about 2.5x the model's int8 weights per model, a minute or more to compile at its first NPU load). See
+# src/mobile/README.md "NPU (Apple Neural Engine)".
+# targets: exactly the three iOS slices; pr / commit: where ane-backend.patch comes from (informational).
+[ane]
+enabled = true
+targets = ["iphoneos.arm64", "iphonesimulator.arm64", "iphonesimulator.x86_64"]
+pr = 31969
+commit = "a45d7d2e"
+
 # The wheels we promise. version must equal the pyproject pin, sdist_sha256 the uv.lock sdist
 # hash, and requires_dist the wheel METADATA's Requires-Dist entries that carry no extra marker.
 # serious_python installs all three iOS slices, so iOS needs all three.
@@ -104,29 +184,76 @@ requires_dist = [
     "typing-extensions>=4.13.2; python_full_version < \"3.11\"",
 ]
 
-# iOS keeps PyPI's official pillow-13.0.0 cp313 wheels; only Android is built here.
-# Android links the flet-lib* C libraries as published on pypi.flet.dev (follow-up: newer
-# libjpeg-turbo / FreeType builds).
+# Android is built here and links the flet-lib* C libraries as published on pypi.flet.dev
+# (follow-up: newer libjpeg-turbo / FreeType builds).
+# iOS ships PyPI's official pillow-13.0.0 cp313 wheels (PIL._avif, PIL._imagingcms and the full
+# codec set, statically linked). pypi.flet.dev's reduced pillow-13.0.0-1 would outrank them (build
+# tag 1 > none) and lacks AVIF and ImageCms (verify-native checks both), so they are promised here:
+# wheels.py retag downloads each [wheel.retag] url, checks its sha256 (PyPI JSON API, confirmed by
+# hashing the downloaded bytes on 2026-11-16) and changes only the file name, WHEEL "Build:" and
+# RECORD's WHEEL row to build_tag. No forge build for them; Requires-Dist: every entry has an extra.
 [[wheel]]
 name = "pillow"
 version = "13.0.0"
 recipe = "recipes/pillow"
 sdist_sha256 = "cdcd1ba258178f7356d74170c9a81ba4eab6a5d55748bc402a5a2a6fe6be3510"
-targets = ["arm64-v8a", "x86_64"]
+targets = ["arm64-v8a", "x86_64", "iphoneos.arm64", "iphonesimulator.arm64", "iphonesimulator.x86_64"]
 requires_dist = ["flet-libjpeg==3.0.90", "flet-libfreetype==2.13.3", "flet-libwebp==1.6.0"]
+requires_dist_ios = []
 
-# The built-in llama.cpp engine with the multimodal library (libmtmd) for vision models. Same
-# version as pypi.flet.dev's build 2 (the pyproject pin), built from forge's recipe with
-# LLAVA_BUILD=ON (recipes/llama-cpp-python). A device-only pin: uv.lock has no entry, so the sdist
-# URL and hash are here (PyPI JSON, checked 2026-10-17 against the downloaded bytes).
+[wheel.retag]
+"iphoneos.arm64" = { url = "https://files.pythonhosted.org/packages/82/e2/9132d38df320e8099e2642d9fa538f18a7dfebf68a875a31725dc2a115aa/pillow-13.0.0-cp313-cp313-ios_13_0_arm64_iphoneos.whl", sha256 = "e98b4f91f99b24b1da72e10621ba181f7281922384a7403094debb4199de6c00" }
+"iphonesimulator.arm64" = { url = "https://files.pythonhosted.org/packages/cb/be/436dac0996876f65ef1916ffb711c5ef4af2ebc57414b6f16642e07f6b47/pillow-13.0.0-cp313-cp313-ios_13_0_arm64_iphonesimulator.whl", sha256 = "34fb3db1149c879343861831728c243c432d4a5afc8f1878ca7612ef8de2a033" }
+"iphonesimulator.x86_64" = { url = "https://files.pythonhosted.org/packages/60/16/7c1007162e4169ea0d5bec47e2e0b2174f56c50cf5b8c02a1dc23e41037e/pillow-13.0.0-cp313-cp313-ios_13_0_x86_64_iphonesimulator.whl", sha256 = "2d50500a4a3bc6469adcdb319cf05d688b08ca3bf0f22a05339f3b25b433a599" }
+
+# The built-in llama.cpp engine with the multimodal library (libmtmd) for vision models. Newer than
+# pypi.flet.dev's 0.3.32 build 2 (the pyproject pin is 0.3.37: PLaMo 3's tokenizer needs its
+# llama.cpp), built from forge's recipe with LLAVA_BUILD=ON (recipes/llama-cpp-python). A
+# device-only pin: uv.lock has no entry, so the sdist URL and hash are here (PyPI JSON, checked
+# 2026-11-17 against the downloaded bytes).
 # Requires-Dist: forge adds the Android host requirement flet-libcpp-shared (libc++_shared.so).
 [[wheel]]
 name = "llama-cpp-python"
-version = "0.3.32"
+version = "0.3.37"
 recipe = "recipes/llama-cpp-python"
-sdist_sha256 = "b06502361770f82eb08b7f1a192eb084b9ead2b88fe32cda8c397a2782eabde6"
-sdist_url = "https://files.pythonhosted.org/packages/18/c8/3eb9c10c138eaa9d6148471701476169322eafbd825fdc13ec326552b516/llama_cpp_python-0.3.32.tar.gz"
+sdist_sha256 = "bf4108fc76e933ea4969b61b1e281a2d232dd3e43361d1fdca5e2e029d62f729"
+sdist_url = "https://files.pythonhosted.org/packages/7f/9a/3ebc0b3ef42b8d9cc7d15dc9b147b3e8ce11bfdb61eb381c3eb7d9762373/llama_cpp_python-0.3.37.tar.gz"
 targets = ["arm64-v8a", "x86_64", "iphoneos.arm64", "iphonesimulator.arm64", "iphonesimulator.x86_64"]
 requires_dist = ["typing-extensions>=4.5.0", "numpy>=1.20.0", "diskcache>=5.6.1", "jinja2>=2.11.3"]
 requires_dist_android = ["typing-extensions>=4.5.0", "numpy>=1.20.0", "diskcache>=5.6.1", "jinja2>=2.11.3",
                          "flet-libcpp-shared>=27.2.12479018"]
+
+# Video subtitles on phones, where the ffmpeg program cannot run: FFmpeg's libraries for PyAV, src/video_media.py's
+# in-process back end. LGPL build (recipes/flet-libffmpeg; verify-native checks every library says so). pypi.flet.dev has
+# av 19.0.2 with a fuller flet-libffmpeg 8.1.3 (every encoder and network protocol); ours has what the app uses.
+# Listed before av: forge builds in this order and takes av's flet-libffmpeg from its own dist/. sha256 of FFmpeg's
+# release tarball, hashed on 2026-12-23 (https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz.asc signs the same file).
+[[wheel]]
+name = "flet-libffmpeg"
+version = "8.1.3"
+tag = "py3-none"
+recipe = "recipes/flet-libffmpeg"
+sdist_sha256 = "7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3"
+sdist_url = "https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz"
+targets = ["arm64-v8a", "x86_64", "iphoneos.arm64", "iphonesimulator.arm64", "iphonesimulator.x86_64"]
+requires_dist = []
+
+[[wheel]]
+name = "av"
+version = "19.0.2"
+recipe = "recipes/av"
+sdist_sha256 = "bebbc52598886480f4d861c575dc2b020785d6c04e1308680ddcc545e1b94c66"
+sdist_url = "https://files.pythonhosted.org/packages/23/01/76b6bf563fe907597cf58f10d10168e93fe588b6db9f2658db87e87efa7e/av-19.0.2.tar.gz"
+targets = ["arm64-v8a", "x86_64", "iphoneos.arm64", "iphonesimulator.arm64", "iphonesimulator.x86_64"]
+requires_dist = ["flet-libffmpeg==8.1.3"]
+
+# Whisper on the phone itself: the on-device entries of the Transcription pool (src/whisper_on_device.py). One module
+# with whisper.cpp 1.8.5 linked in, so it shares no library with llama-cpp-python; no index has a mobile build.
+[[wheel]]
+name = "pywhispercpp"
+version = "1.5.1"
+recipe = "recipes/pywhispercpp"
+sdist_sha256 = "5df897e5dd9d9f16804fc937bd85b9f5880a0b29a55f8843585e0e03d76195e5"
+sdist_url = "https://files.pythonhosted.org/packages/9f/35/610787a277e177e6b7983277a35a2969c0876b46c0d889bc6a0c4b4ac4a7/pywhispercpp-1.5.1.tar.gz"
+targets = ["arm64-v8a", "x86_64", "iphoneos.arm64", "iphonesimulator.arm64", "iphonesimulator.x86_64"]
+requires_dist = ["numpy", "requests", "tqdm", "platformdirs"]

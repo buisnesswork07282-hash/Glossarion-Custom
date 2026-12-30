@@ -26,16 +26,22 @@ import importlib
 import logging
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping, Optional
 
+from glossarion_mobile.state.setting_writes import relations_follows_model
 from glossarion_mobile.ui.settings.model import (
+    ANTI_DUPLICATE_BIAS_SECTION,
+    ANTI_DUPLICATE_MASTER,
+    ANTI_DUPLICATE_OFF,
+    ANTI_DUPLICATE_SECTION,
     CURATED_REMNANT_GROUPS,
     CURATED_SECTIONS,
     CURATED_SOURCE_PREFIXES,
     FOLDED_KEYS,
     SECTION_ORDER,
     SECTION_TITLES,
+    TOGGLE_DEPENDENCIES,
     VIRTUAL_SPECS,
     config_path,
     env_names,
@@ -46,7 +52,7 @@ from glossarion_mobile.ui.settings.model import (
     spec_attr,
     virtual_writes,
 )
-from glossarion_mobile.job_kinds.qa import MOBILE_QUICK_SAMPLE_SIZE, QUICK_SAMPLE_KEY
+from glossarion_mobile.job_kinds.qa import MOBILE_QUICK_SAMPLE_SIZE, QUICK_SAMPLE_KEY, WORKERS_KEY, default_scan_workers
 from glossarion_mobile.state.setting_writes import MOBILE_STREAMING_DEFAULT, STREAMING_KEYS
 
 __all__ = ["MOBILE_DISPLAY_DEFAULTS", "SchemaAccess", "SearchHit", "SectionInfo", "UNAVAILABLE_REASON",
@@ -55,8 +61,10 @@ __all__ = ["MOBILE_DISPLAY_DEFAULTS", "SchemaAccess", "SearchHit", "SectionInfo"
 #: Display defaults that differ on Glossarion Mobile (owner 2026-10-08); the QA job applies the same
 #: value when config.json has none, so Settings › QA shows what the scans use ("Reset" means 0). The
 #: streaming toggles are ON when absent: every job's config snapshot gets the same default
-#: (``setting_writes.with_mobile_streaming_defaults``), the Streaming switch shows it.
+#: (``setting_writes.with_mobile_streaming_defaults``), the Streaming switch shows it. A QA scan with no
+#: workers saved uses half the cores (owner 2026-11-01), so Settings › AI Hunter shows that number.
 MOBILE_DISPLAY_DEFAULTS = {".".join(QUICK_SAMPLE_KEY): MOBILE_QUICK_SAMPLE_SIZE,
+                           ".".join(WORKERS_KEY): default_scan_workers(),
                            **{key: MOBILE_STREAMING_DEFAULT for key in STREAMING_KEYS},
                            "glossary_dedupe_translations": True}
 
@@ -141,6 +149,13 @@ def curate_sections(sections: list) -> tuple[list, dict]:
     present = {s.id for s in out}
     aliases = {sid: max(counts, key=lambda target: counts[target])
                for sid, counts in moved_from.items() if sid not in present and counts}
+    file_section = next((s for s in out if s.id == "main.file"), None)
+    processing = next((s for s in out if s.id == "other.processing"), None)
+    if file_section is not None and processing is not None:
+        merged = replace(processing, keys=tuple(dict.fromkeys((*file_section.keys, *processing.keys))))
+        out = [merged if s is processing else s for s in out if s is not file_section]
+        # Existing links and search results still reach the setting at its new home.
+        aliases["main.file"] = processing.id
     position = {sid: index for index, sid in enumerate(SECTION_ORDER)}
     schema_order = {s.id: index for index, s in enumerate(sections)}
     out.sort(key=lambda s: (position.get(s.id, len(position)), schema_order.get(s.id, len(schema_order))))
@@ -297,12 +312,9 @@ class SchemaAccess:
         if module is None:
             return None
         try:
-            found = module.spec(key)
-            if found is not None:
-                return found
+            return module.spec(key)
         except Exception:
-            pass
-        return VIRTUAL_SPECS.get(key)  # mobile-only virtual controls have no desktop schema key
+            return VIRTUAL_SPECS.get(key)  # U9: a control without a config key (the Context mode combo)
 
     def all_specs(self) -> list[Any]:
         module = self.module
@@ -345,16 +357,20 @@ class SchemaAccess:
 
     def is_modified(self, store: Any, key: str) -> bool:
         """A tile's "modified" dot / the "Modified" search filter: any key it stands for is stored and differs
-        from its display default."""
+        from its display default. A Relations Tracker toggle that still follows the model holds the mobile
+        default (``setting_writes.relations_follows_model``), not a change."""
         try:
-            return any(store.is_modified(self.path_of(name)) for name in self.represented_keys(key))
+            return any(store.is_modified(self.path_of(name)) and not relations_follows_model(store, name)
+                       for name in self.represented_keys(key))
         except Exception:
             return False
 
     def is_stored(self, store: Any, key: str) -> bool:
-        """Any key the tile ``key`` stands for is in config.json (a section reset has something to remove)."""
+        """Any key the tile ``key`` stands for is in config.json (a section reset has something to remove; a
+        Relations Tracker toggle that follows the model has nothing)."""
         try:
-            return any(store.has(self.path_of(name)) for name in self.represented_keys(key))
+            return any(store.has(self.path_of(name)) and not relations_follows_model(store, name)
+                       for name in self.represented_keys(key))
         except Exception:
             return False
 
@@ -448,16 +464,6 @@ class SchemaAccess:
     def coerce(self, key: str, value: Any) -> Any:
         """Schema conversion of an edited value; raises ``ValueError`` with a message for invalid input."""
         module = self.module
-        spec = self.spec(key)
-        virtual = VIRTUAL_SPECS.get(str(key))
-        if virtual is not None and spec is virtual:
-            # Mobile-only virtual controls have no desktop schema entry. Their values are already
-            # typed by the control, but normalize bools here so config.json always stores JSON booleans.
-            if str(spec_attr(virtual, "type", "")).lower() == "bool":
-                if isinstance(value, str):
-                    return value.strip().lower() in ("1", "true", "yes", "on")
-                return bool(value)
-            return value
         func = getattr(module, "coerce", None) if module is not None else None
         if func is None:
             return value
@@ -552,7 +558,24 @@ class SchemaAccess:
                     return func
         return None
 
-    def lock_reason(self, spec: Any, config: Mapping[str, Any]) -> Optional[str]:
+    def lock_reason(self, spec: Any, config: Mapping[str, Any], *, include_dependencies: bool = True) -> Optional[str]:
+        key = spec_attr(spec, "key")
+        section = spec_attr(spec, "section")
+        if include_dependencies and key != ANTI_DUPLICATE_MASTER and section in (
+            ANTI_DUPLICATE_SECTION, ANTI_DUPLICATE_BIAS_SECTION
+        ):
+            if not config.get(ANTI_DUPLICATE_MASTER):
+                return ANTI_DUPLICATE_OFF
+            if key in ("logit_bias_strength", "bias_common_words", "bias_repetitive_phrases"):
+                if not config.get("logit_bias_enabled"):
+                    return "Enable word bias first"
+            if key in ("forced_truncation_seconds", "mark_glossary_forced_truncation_complete"):
+                if not config.get("forced_truncation_enabled"):
+                    return "Turn on Forced Truncation first"
+        if include_dependencies and key in TOGGLE_DEPENDENCIES:
+            toggle, reason = TOGGLE_DEPENDENCIES[key]
+            if not config.get(toggle):
+                return reason
         return self._evaluate(spec_attr(spec, "locked_if", None), config, _LOCK_REASON)
 
     def hidden_reason(self, spec: Any, config: Mapping[str, Any]) -> Optional[str]:

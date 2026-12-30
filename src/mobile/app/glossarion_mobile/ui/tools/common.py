@@ -16,19 +16,21 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
 import flet as ft
 
 from glossarion_mobile.ui import tokens
-from glossarion_mobile.ui.components.dialogs import close_dialog, dialog_column
+from glossarion_mobile.ui.components.section_card import section_title
+from glossarion_mobile.ui.components.dialogs import close_dialog, dialog_body, dialog_column
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.library.common import LibraryContext
 from glossarion_mobile.ui.theme import HIT_TARGET, icon_data
 
 __all__ = ["ChoiceDialog", "JobWatch", "ToolsContext", "action_button", "ask", "card", "failed_job_card", "hint_text",
-           "job_failed", "kv_line", "schema_tiles", "section_header"]
+           "job_failed", "kv_line", "moved_workspace", "recall_workspace", "remember_workspace", "schema_tiles", "section_header"]
 
 log = logging.getLogger("glossarion.tools")
 
@@ -277,9 +279,59 @@ class JobWatch:
 # ---- widgets -------------------------------------------------------------------------------------
 
 
+def recall_workspace(prefs: Any, key: str, valid: Optional[Callable[[Any], bool]] = None,
+                     service: Any = None) -> Optional[dict]:
+    """The workspace a tool showed last (``prefs[key]``: ``{"folder", ..., "at"}``) when its folder is still
+    ``valid`` (default: a directory); None otherwise. The SDLXLIFF reviewer and Interactive Images open on it.
+    With the Library ``service``, a folder that is gone is followed to where its book moved
+    (``LibraryService.moved_workspace``: a chat book moved into the Library, a joined workspace); the saved
+    dict then comes back with that ``folder``."""
+    try:
+        saved = prefs.get(key, None) if prefs is not None else None
+    except Exception:
+        return None
+    if not isinstance(saved, dict):
+        return None
+    check = valid or _is_dir
+    folder = saved.get("folder")
+    if check(folder):
+        return saved
+    moved = moved_workspace(service, folder, check)
+    return {**saved, "folder": moved} if moved else None
+
+
+def _is_dir(folder: Any) -> bool:
+    return bool(folder) and os.path.isdir(str(folder))
+
+
+def moved_workspace(service: Any, folder: Any, valid: Optional[Callable[[Any], bool]] = None) -> str:
+    """Blocking: where the book of a gone workspace ``folder`` is now (``LibraryService.moved_workspace``), when
+    that folder is ``valid`` (default: a directory); "" when ``folder`` still exists or nothing is found."""
+    finder = getattr(service, "moved_workspace", None) if service is not None else None
+    if not folder or not callable(finder) or os.path.isdir(str(folder)):
+        return ""
+    try:
+        moved = str(finder(str(folder)) or "")
+    except Exception:
+        log.debug("following the moved workspace %s failed", folder, exc_info=True)
+        return ""
+    return moved if moved and (valid or _is_dir)(moved) else ""
+
+
+def remember_workspace(prefs: Any, key: str, folder: str, **extra: Any) -> bool:
+    """Keep ``folder`` (and ``extra``, e.g. title / source / piece) as the workspace the tool opens on next time."""
+    if prefs is None or not folder:
+        return False
+    try:
+        prefs.set(key, {"folder": str(folder), **extra, "at": time.time()})
+        return True
+    except Exception:
+        log.debug("remembering the %s workspace failed", key, exc_info=True)
+        return False
+
+
 def section_header(text: str, *, key: Optional[str] = None) -> ft.Text:
-    return ft.Text(text, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                   weight=ft.FontWeight.W_600, key=key)
+    return section_title(text, key=key)
 
 
 def hint_text(text: str, *, key: Optional[str] = None, color: Any = None) -> ft.Text:
@@ -340,7 +392,9 @@ def icon_tile_button(icon: Any, tooltip: str, on_click: Any, *, key: Optional[st
 def schema_tiles(ctx: Any, keys: Sequence[str]) -> tuple:
     """Settings tiles for schema keys (the Settings pages' own tiles): ``(controls, {key: tile})``.
 
-    Keys the schema does not know are skipped; without a SettingsContext the list is empty.
+    Keys the schema does not know are skipped, and so are settings that are not available on mobile
+    (owner 2026-11-18: no "Not available on mobile" rows; their stored values are kept untouched);
+    without a SettingsContext the list is empty.
     """
     settings = getattr(ctx, "settings", None)
     schema = getattr(settings, "schema", None) if settings is not None else None
@@ -356,7 +410,7 @@ def schema_tiles(ctx: Any, keys: Sequence[str]) -> tuple:
             spec = schema.spec(key)
         except Exception:
             spec = None
-        if spec is None:
+        if spec is None or not schema.availability(key)[0]:
             continue
         try:
             tile = make_tile(spec, settings, config=config)
@@ -403,7 +457,7 @@ class ChoiceDialog:
             modal=True,
             scrollable=True,
             title=ft.Text(title),
-            content=ft.Container(width=tokens.SIZES["dialog_max"], content=self.column),
+            content=dialog_body(self.column),
             actions=actions,
             actions_alignment=ft.MainAxisAlignment.END,
             on_dismiss=lambda e: self._resolve(None),

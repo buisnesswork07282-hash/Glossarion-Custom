@@ -50,7 +50,7 @@ Supported models and their prefixes (Updated July 2025):
 - Groq: groq/* (e.g., groq/llama-3.1-8b-instant)
 - AuthGPT: authgpt/* (e.g., authgpt/gpt-4o, authgpt/o3) – ChatGPT subscription via OAuth
 - AuthGrok: authgrok/* (e.g., authgrok/grok-4.5) – Grok account via xAI OAuth
-- AuthGem: authgem/* (e.g., authgem/gemini-2.5-flash) – Gemini via Google OAuth + AI Studio (no API key)
+- AuthGem: authgem/* (e.g., authgem/gemini-4-neon) – the Gemini app (gemini.google.com) with the Google Login's cookies
 - AuthGem-Key: authgem-key/* (e.g., authgem-key/gemini-2.5-flash) – Gemini via AI Studio API key
 - AuthGem-Vertex: authgem-vertex/* (e.g., authgem-vertex/gemini-2.5-flash) – Gemini via Google OAuth + Vertex AI
 - Z.AI: za/* (e.g., za/glm-4-plus) – Zhipu AI via API key
@@ -136,12 +136,18 @@ import sys
 import os
 from reasoning_compatibility import (
     ReasoningEffortRejected, normalize_none_effort, supported_reasoning_efforts,
-    repair_reasoning_effort, call_with_reasoning_retry,
+    repair_reasoning_effort, call_with_reasoning_retry, effort_change_note,
 )
 import json
 from request_parameters import normalize_request_parameters
 import requests
+import oauth_session
+import request_schedule
 from key_contexts import key_enabled_for_context, route_key_context, current_key_context
+from instance_plan import current_instance as _current_instance
+from instance_plan import key_scope as _key_scope, scope_keys as _scope_keys, scoped_env as _scoped_env
+from instance_plan import pool_switch as _pool_switch
+from instance_plan import foreign_key_owners as _foreign_key_owners, instance_payloads_dir as _instance_payloads_dir
 import contextvars
 from requests.adapters import HTTPAdapter
 try:
@@ -160,6 +166,7 @@ except Exception as e:
     print(f"Warning: Could not enable HTTP logging: {e}")
 import re
 import base64
+import tts_core
 import contextlib
 import asyncio
 # PIL Image import removed — unused in this module. The top-level import
@@ -175,12 +182,18 @@ import html
 import builtins as _builtins
 try:
     from gemini_policy import (is_google_prohibited_use_policy_refusal, uses_gemini_thinking_level,
-                               omit_gemini_legacy_parameters, gemini_ignores_sampling,
-                               gemini_safety_thresholds, describe_gemini_safety)
+                               gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
+                               gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
+                               new_gemini_api_client as _new_gemini_api_client, gemini_client_has_key,
+                               supports_native_system_instruction, split_system_messages, all_thinking_levels,
+                               configured_gemini_thinking_level, gemini_thinking_is_off, gemini_request_thinking)
 except ImportError:
     from .gemini_policy import (is_google_prohibited_use_policy_refusal, uses_gemini_thinking_level,
-                                omit_gemini_legacy_parameters, gemini_ignores_sampling,
-                                gemini_safety_thresholds, describe_gemini_safety)
+                                gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
+                                gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
+                                new_gemini_api_client as _new_gemini_api_client, gemini_client_has_key,
+                                supports_native_system_instruction, split_system_messages, all_thinking_levels,
+                                configured_gemini_thinking_level, gemini_thinking_is_off, gemini_request_thinking)
 try:
     from multi_api_key_manager import APIKeyPool, APIKeyEntry, RateLimitCache
 except ImportError:
@@ -195,6 +208,9 @@ except ImportError:
         class RateLimitCache:
             def __init__(self): pass
 import threading
+import socket
+import weakref
+import auto_redaction
 from temperature_compatibility import (
     is_temperature_rejection, model_rejects_temperature,
     remember_temperature_rejection, strip_temperature, omit_claude_sampling_parameters,
@@ -250,6 +266,43 @@ def set_current_thread_actual_request_model(model=None, key_identifier=None):
         _ACTUAL_REQUEST_MODEL_TLS.key_identifier = key_id
     elif hasattr(_ACTUAL_REQUEST_MODEL_TLS, "key_identifier"):
         delattr(_ACTUAL_REQUEST_MODEL_TLS, "key_identifier")
+
+# Some routes learn the model that really answers only after the request is sent (the Gemini app
+# swaps a model the account cannot use). The progress rows marked in progress for that request
+# already show the requested model: while a refresh scope is open on the request thread, those
+# writers register a model-only refresher here, and the route calls them with the served model.
+_ACTUAL_MODEL_REFRESH_TLS = threading.local()
+
+@contextlib.contextmanager
+def actual_model_refresh_scope():
+    """One API request on this thread: progress writers may register model refreshers until it ends."""
+    previous = getattr(_ACTUAL_MODEL_REFRESH_TLS, "refreshers", None)
+    _ACTUAL_MODEL_REFRESH_TLS.refreshers = []
+    try:
+        yield
+    finally:
+        _ACTUAL_MODEL_REFRESH_TLS.refreshers = previous
+
+def register_actual_model_refresher(refresher):
+    """Call ``refresher(model, key_identifier)`` if this thread's request turns out to be served by
+    another model. Only rewrites the model it recorded: no dispatch, watchdog or notify side effects.
+    A no-op (False) outside an ``actual_model_refresh_scope``."""
+    refreshers = getattr(_ACTUAL_MODEL_REFRESH_TLS, "refreshers", None)
+    if refreshers is None or not callable(refresher):
+        return False
+    refreshers.append(refresher)
+    return True
+
+def notify_actual_model_changed(model, key_identifier=None):
+    """Run this thread's registered model refreshers with the model that really answers."""
+    model_name = str(model or "").strip()
+    if not model_name:
+        return
+    for refresher in list(getattr(_ACTUAL_MODEL_REFRESH_TLS, "refreshers", None) or ()):
+        try:
+            refresher(model_name, key_identifier)
+        except Exception as exc:
+            logger.debug("Actual model refresher failed: %s", exc)
 
 class _RunIdFilter(logging.Filter):
     """Allow transport logs only for the currently-active run id (when configured)."""
@@ -401,30 +454,50 @@ def _api_watchdog_norm_int(val):
         except Exception:
             return None
 
+def _openai_http_module():
+    """The HTTP library whose Client/Limits/Timeout objects ``openai.OpenAI`` takes:
+    httpx2 for openai 3+ (its default client; legacy httpx objects run only through a
+    temporary escape hatch), httpx for older openai releases. None when neither is usable."""
+    if openai is not None and httpx2 is not None and hasattr(openai, 'DefaultHttpx2Client'):
+        return httpx2
+    return httpx
+
+
+def _openai_timeout(*args, **kwargs):
+    """``Timeout`` of the openai SDK's HTTP library (see ``_openai_http_module``), else None."""
+    module = _openai_http_module()
+    if module is None:
+        return None
+    return module.Timeout(*args, **kwargs)
+
+
 def _create_isolated_httpx_client(timeout=None):
-    """Create an httpx.Client with an isolated connection pool.
+    """Create an HTTP client with an isolated connection pool for ``openai.OpenAI``.
 
     Every ``openai.OpenAI()`` instance that does *not* receive an explicit
-    ``http_client`` will share httpx's process-wide default connection pool.
+    ``http_client`` will share the process-wide default connection pool.
     When *any* of those clients is garbage-collected or explicitly closed, the
     shared pool's sockets are torn down, killing in-flight streams belonging to
     other clients.
 
-    This helper returns a dedicated ``httpx.Client`` (or ``None`` on failure)
-    that callers should pass as ``http_client=`` to ``openai.OpenAI()``.
+    This helper returns a dedicated client (``httpx2.Client`` for openai 3+,
+    ``httpx.Client`` before; ``None`` on failure) that callers should pass as
+    ``http_client=`` to ``openai.OpenAI()``. ``timeout`` must come from the same
+    library (``_openai_timeout``) or be a number.
     """
     try:
-        if httpx is None:
+        module = _openai_http_module()
+        if module is None:
             return None
         kwargs = {}
         if timeout is not None:
             kwargs["timeout"] = timeout
-        kwargs["limits"] = httpx.Limits(
+        kwargs["limits"] = module.Limits(
             max_connections=100,
             max_keepalive_connections=5,
             keepalive_expiry=30,
         )
-        return httpx.Client(**kwargs)
+        return module.Client(**kwargs)
     except Exception:
         return None
 
@@ -469,6 +542,8 @@ def _api_watchdog_external_write(state: dict) -> None:
             tmp_path = f"{path}.tmp"
             state = dict(state or {})
             state["pid"] = os.getpid()
+            # Multi-instance: the GUI's watchdog dropdown filters the merged files by it
+            state["instance"] = _current_instance()
             state["updated_ts"] = time.time()
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(state, f, ensure_ascii=False)
@@ -957,19 +1032,27 @@ def get_api_watchdog_state() -> Dict[str, Any]:
         }
 
 # Enable HTTP request logging for debugging
+#: Loggers of the HTTP client libraries: httpx (our direct calls, cohere) and httpx2 (openai 3,
+#: anthropic 2, mistralai 3, google-genai 3).
+_HTTP_CLIENT_LOGGER_NAMES = ('httpx', 'httpx2')
+
 def setup_http_logging():
     """Enable detailed HTTP request/response logging for debugging"""
     import logging
 
+    # httpx logs our own direct calls; httpx2 logs the SDKs that run on it
+    # (openai 3, anthropic 2, mistralai 3, google-genai 3). Same "HTTP Request: ..." lines.
+    http_loggers = [logging.getLogger(name) for name in _HTTP_CLIENT_LOGGER_NAMES]
+
     # Suppress HTTP logs during graceful stop
     if os.environ.get('GRACEFUL_STOP') == '1' or os.environ.get('GRACEFUL_STOP_HTTP_SUPPRESS') == '1':
-        httpx_logger = logging.getLogger("httpx")
-        httpx_logger.setLevel(logging.CRITICAL)
+        for httpx_logger in http_loggers:
+            httpx_logger.setLevel(logging.CRITICAL)
         return
 
-    # Enable httpx logging (used by OpenAI SDK)
-    httpx_logger = logging.getLogger("httpx")
-    httpx_logger.setLevel(logging.INFO)
+    # Enable httpx / httpx2 logging (used by the OpenAI SDK and the other SDKs)
+    for httpx_logger in http_loggers:
+        httpx_logger.setLevel(logging.INFO)
     # Enable requests logging (fallback HTTP calls)
     requests_logger = logging.getLogger("requests.packages.urllib3")
     requests_logger.setLevel(logging.INFO)
@@ -981,18 +1064,21 @@ def setup_http_logging():
     # Add a filter to suppress stale logs from previous runs (safe even if run id not set)
     # and prepend 🌐 emoji to httpx HTTP Request lines
     class _HttpEmojiFilter(logging.Filter):
-        """Prepend 🌐 to httpx 'HTTP Request' log messages."""
+        """Prepend 🌐 to httpx / httpx2 'HTTP Request' log messages."""
         def filter(self, record):
-            if record.name == 'httpx' and 'HTTP Request' in (record.getMessage() or ''):
+            if record.name in _HTTP_CLIENT_LOGGER_NAMES and 'HTTP Request' in (record.getMessage() or ''):
                 record.msg = f"🌐 {record.msg}"
             return True
 
     try:
-        # Avoid adding duplicates
-        if not any(isinstance(f, _RunIdFilter) for f in (getattr(httpx_logger, 'filters', None) or [])):
-            httpx_logger.addFilter(_RunIdFilter())
-        if not any(isinstance(f, _HttpEmojiFilter) for f in (getattr(httpx_logger, 'filters', None) or [])):
-            httpx_logger.addFilter(_HttpEmojiFilter())
+        # Avoid adding duplicates. The emoji filter by class name: it is a new class on every call
+        # and in every multi-instance copy of this module (Glossarion Mobile), and two of them
+        # print "🌐 🌐". Each copy keeps its own run-id filter (it passes the other copies' records).
+        for httpx_logger in http_loggers:
+            if not any(isinstance(f, _RunIdFilter) for f in (getattr(httpx_logger, 'filters', None) or [])):
+                httpx_logger.addFilter(_RunIdFilter())
+            if not any(type(f).__name__ == _HttpEmojiFilter.__name__ for f in (getattr(httpx_logger, 'filters', None) or [])):
+                httpx_logger.addFilter(_HttpEmojiFilter())
         if not any(isinstance(f, _RunIdFilter) for f in (getattr(openai_logger, 'filters', None) or [])):
             openai_logger.addFilter(_RunIdFilter())
     except Exception:
@@ -1005,12 +1091,14 @@ def setup_http_logging():
         formatter = logging.Formatter('%(levelname)s:%(name)s:%(message)s')
         console_handler.setFormatter(formatter)
 
-        httpx_logger.addHandler(console_handler)
+        for httpx_logger in http_loggers:
+            httpx_logger.addHandler(console_handler)
         requests_logger.addHandler(console_handler)
         openai_logger.addHandler(console_handler)
 
         # Prevent duplicate logs
-        httpx_logger.propagate = False
+        for httpx_logger in http_loggers:
+            httpx_logger.propagate = False
         requests_logger.propagate = False
         openai_logger.propagate = False
 
@@ -1042,6 +1130,38 @@ def _mobile_data_dir(default_dir: str) -> str:
         return default_dir
     return _mobile_runtime.data_dir(default_dir)
 
+
+#: UnifiedClient's in-memory key list of each pool (instance_plan.POOLS names)
+_IN_MEMORY_POOL_KEYS = {
+    'main': '_in_memory_multi_keys',
+    'glossary': '_in_memory_glossary_keys',
+    'glossary_refinement': '_in_memory_glossary_refinement_keys',
+    'qa_scan': '_in_memory_qa_scan_keys',
+    'rolling_summary': '_in_memory_rolling_summary_keys',
+    'truncation_retry': '_in_memory_truncation_retry_keys',
+    'inpainter': '_in_memory_inpainter_keys',
+    'tts': '_in_memory_tts_keys',
+    'transcription': '_in_memory_transcription_keys',
+}
+
+
+def _key_pool_env(name, default=None):
+    """``os.getenv(name, default)`` for a key-pool variable (``FALLBACK_KEYS``, ``USE_GLOSSARY_KEYS``,
+    ``USE_MAIN_KEY_FALLBACK`` ...). Inside one instance of a multi-instance run
+    (``instance_plan.key_scope``) the value is narrowed to that instance's keys, whoever exported
+    it (``instance_plan.scoped_env``); otherwise it is the plain environment value, except that a
+    dedicated pool's switch reads "0" while the pool holds no enabled key
+    (``instance_plan.pool_switch``): an empty pool is not an enabled pool."""
+    value = os.getenv(name, default)
+
+    def memory_rows(pool):
+        attr = _IN_MEMORY_POOL_KEYS.get(pool)
+        return list(getattr(UnifiedClient, attr, None) or []) if attr else []
+
+    if _key_scope() is None:
+        return _pool_switch(name, value, memory_rows)
+    return _scoped_env(name, value, memory_rows)
+
 def _payloads_dir() -> str:
     global _payloads_resolved_dir, _PAYLOADS_DISABLED
     if _payloads_resolved_dir is not None:
@@ -1060,7 +1180,7 @@ def _payloads_dir() -> str:
         # Glossarion Mobile: the app dir is read-only (iOS) or replaced on
         # every update (Android); desktop never sets GLOSSARION_DATA_DIR.
         _base = _mobile_data_dir(_base)
-        _candidate = os.path.join(_base, "Payloads")
+        _candidate = _instance_payloads_dir(os.path.join(_base, "Payloads"))
         try:
             os.makedirs(_candidate, exist_ok=True)
             # Verify we can actually write there (unique name to avoid thread races)
@@ -1079,7 +1199,7 @@ def _payloads_dir() -> str:
         # Fallback: use temp directory
         try:
             import tempfile
-            fallback = os.path.join(tempfile.gettempdir(), "Glossarion_Payloads")
+            fallback = _instance_payloads_dir(os.path.join(tempfile.gettempdir(), "Glossarion_Payloads"))
             os.makedirs(fallback, exist_ok=True)
             _payloads_resolved_dir = fallback
             logger.info(f"Payloads directory: using fallback {fallback} (primary {_candidate!r} not writable)")
@@ -1332,13 +1452,13 @@ print = _gui_print
 # On desktop the extra class is ImportError again, i.e. nothing extra.
 _MOBILE_IMPORT_FAILURE = Exception if _is_mobile_runtime() else ImportError
 
-# Glossarion Mobile (U9 Tier B) defers the two optional SDKs that pull grpcio in at import time:
-# grpc_gemini_client (grpc + ~110 google.ai.generativelanguage modules) and google.cloud.translate_v2
-# (its package imports the gRPC translate_v3 client). Every app launch warm-imports this module while
-# both routes are opt-in, so on mobile the first request that uses one imports it
-# (_ensure_grpc_gemini / _ensure_google_translate). On desktop this is False and both imports below
-# run at import time as before.
-_DEFER_GRPC_SDKS = _is_mobile_runtime()
+# The two optional SDKs that pull grpcio in at import time are imported by the first request that
+# uses them (_ensure_grpc_gemini / _ensure_google_translate): grpc_gemini_client (grpc + ~110
+# google.ai.generativelanguage modules) and google.cloud.translate_v2 (its package imports the gRPC
+# translate_v3 client). Every app launch imports this module while both routes are opt-in, and each
+# of them runs google.api_core's Python version check, which reads the file list of every installed
+# package (about 4 s per import on a desktop source install). Mobile (U9 Tier B) deferred them first.
+_DEFER_GRPC_SDKS = True
 
 # OpenAI SDK
 try:
@@ -1353,7 +1473,14 @@ try:
 except (ImportError, _MOBILE_IMPORT_FAILURE):
     httpx = None
     class HTTPStatusError(Exception): pass
-    
+# httpx2: the HTTP client openai 3 / anthropic 2 / mistralai 3 / google-genai 3 run on.
+# Client, Limits and Timeout objects handed to one of those SDKs must come from here;
+# the standalone streaming code (raw SSE, proxies) keeps using httpx.
+try:
+    import httpx2
+except (ImportError, _MOBILE_IMPORT_FAILURE):
+    httpx2 = None
+
 # Gemini SDK
 try:
     from google import genai
@@ -1364,10 +1491,101 @@ except (ImportError, _MOBILE_IMPORT_FAILURE):
     types = None
     GENAI_AVAILABLE = False
 
+
+def new_gemini_api_client(api_key):
+    """Gemini Developer API client of this module's ``genai`` (gemini_policy pins v1beta)."""
+    if genai is None:
+        raise ImportError("google-genai is not installed")
+    return track_genai_client(_new_gemini_api_client(api_key, genai))
+
+
+# google-genai keeps its own httpx / httpx2 client inside ``client._api_client``; none of the
+# registries UnifiedClient.hard_cancel_all closes ever saw it, so a force stop left a native
+# Gemini call (streaming or not) blocked in its socket read. Every genai client this module makes
+# is tracked here (weakly: Vertex makes one per request) and a hard cancel cuts its connections.
+_GENAI_API_CLIENTS = weakref.WeakSet()
+_GENAI_API_CLIENTS_LOCK = threading.Lock()
+
+
+def track_genai_client(client):
+    """Let ``hard_cancel_all`` cut the connections of a google-genai ``Client``; returns it."""
+    api_client = getattr(client, '_api_client', None)
+    if api_client is not None:
+        try:
+            with _GENAI_API_CLIENTS_LOCK:
+                _GENAI_API_CLIENTS.add(api_client)
+        except TypeError:
+            pass
+    return client
+
+
+def _shut_down_pool_connection(connection):
+    """Shut down the socket under one httpcore / httpcore2 pool connection, in use or idle.
+
+    A shutdown (not only a close) wakes a thread blocked in ``recv`` on every platform: it
+    returns EOF / an error at once, so the SDK raises instead of waiting for the server.
+    """
+    inner = getattr(connection, '_connection', None) or connection
+    stream = getattr(inner, '_network_stream', None)
+    if stream is None:
+        return
+    try:
+        sock = stream.get_extra_info('socket')
+    except Exception:
+        sock = None
+    if sock is None:
+        return
+    try:
+        # the base method: ssl.SSLSocket.shutdown would drop its SSL object under the reader
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except Exception:
+        pass
+
+
+def sever_http_client_connections(http_client):
+    """Cut every connection of an httpx / httpx2 ``Client`` (in-flight ones too) and keep the
+    client itself open: the pools are emptied, not closed, so the next request reconnects."""
+    if http_client is None:
+        return
+    transports = [getattr(http_client, '_transport', None)]
+    try:
+        transports.extend((getattr(http_client, '_mounts', None) or {}).values())
+    except Exception:
+        pass
+    for transport in transports:
+        pool = getattr(transport, '_pool', None)
+        if pool is None:
+            continue
+        try:
+            connections = list(getattr(pool, 'connections', None) or [])
+        except Exception:
+            connections = []
+        for connection in connections:
+            _shut_down_pool_connection(connection)
+        try:
+            pool.close()
+        except Exception:
+            pass
+
+
+def sever_genai_connections():
+    """Cut the connections of every tracked google-genai client (hard cancel / force stop)."""
+    with _GENAI_API_CLIENTS_LOCK:
+        api_clients = list(_GENAI_API_CLIENTS)
+    for api_client in api_clients:
+        sever_http_client_connections(getattr(api_client, '_httpx_client', None))
+        # Vertex with a client certificate goes through google-auth's requests session
+        session = getattr(api_client, '_authorized_session', None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
 # Gemini gRPC client (optional - raw gRPC transport for maximum performance)
 try:
     if _DEFER_GRPC_SDKS:
-        raise ImportError("grpc_gemini_client is imported on first use on mobile (_ensure_grpc_gemini)")
+        raise ImportError("grpc_gemini_client is imported on first use (_ensure_grpc_gemini)")
     from grpc_gemini_client import GrpcGeminiClient, GrpcGeminiError, GrpcGeminiResponse, GRPC_AVAILABLE as GEMINI_GRPC_AVAILABLE
 except (ImportError, _MOBILE_IMPORT_FAILURE):
     GrpcGeminiClient = None
@@ -1403,19 +1621,10 @@ except (ImportError, _MOBILE_IMPORT_FAILURE):
         ChatMessage = None
     
 # Google Vertex AI API Cloud
-# NOTE: We do NOT eagerly import vertexai here — doing so loads 1,265+ proto
-# submodules (v1 + v1beta1 descriptors) and costs ~215 MB of RAM at startup.
-# Instead, check availability with find_spec (zero cost) and import lazily
-# inside each function that actually needs it.
-try:
-    import importlib.util as _ilu
-    VERTEX_AI_AVAILABLE = (
-        _ilu.find_spec('vertexai') is not None and
-        _ilu.find_spec('google.cloud.aiplatform') is not None
-    )
-    del _ilu
-except Exception:
-    VERTEX_AI_AVAILABLE = False
+# Vertex Gemini runs through google-genai (vertexai=True) and Vertex Claude through
+# anthropic.AnthropicVertex, both REST + google-auth; google-cloud-aiplatform and the
+# vertexai package are no longer used (aiplatform 2.x requires google-genai<3).
+VERTEX_AI_AVAILABLE = GENAI_AVAILABLE
 
 try:
     import deepl
@@ -1426,22 +1635,21 @@ except (ImportError, _MOBILE_IMPORT_FAILURE):
 
 try:
     if _DEFER_GRPC_SDKS:
-        raise ImportError("google.cloud.translate_v2 is imported on first use on mobile (_ensure_google_translate)")
+        raise ImportError("google.cloud.translate_v2 is imported on first use (_ensure_google_translate)")
     from google.cloud import translate_v2 as google_translate
     GOOGLE_TRANSLATE_AVAILABLE = True
 except (ImportError, _MOBILE_IMPORT_FAILURE):
     google_translate = None
     GOOGLE_TRANSLATE_AVAILABLE = False
 
-# Mobile only (_DEFER_GRPC_SDKS): the deferred imports above, done once by the first request that
-# needs them. On desktop nothing is pending and these return the import-time availability.
+# The deferred imports above, done once by the first request that needs them.
 _GRPC_GEMINI_PENDING = _DEFER_GRPC_SDKS
 _GOOGLE_TRANSLATE_PENDING = _DEFER_GRPC_SDKS
 _DEFERRED_SDK_LOCK = threading.Lock()
 
 
 def _ensure_grpc_gemini():
-    """GEMINI_GRPC_AVAILABLE, after importing grpc_gemini_client if mobile deferred it."""
+    """GEMINI_GRPC_AVAILABLE, after importing grpc_gemini_client on first use."""
     global _GRPC_GEMINI_PENDING, GrpcGeminiClient, GrpcGeminiError, GrpcGeminiResponse, GEMINI_GRPC_AVAILABLE
     if _GRPC_GEMINI_PENDING:
         with _DEFERRED_SDK_LOCK:
@@ -1460,7 +1668,7 @@ def _ensure_grpc_gemini():
 
 
 def _ensure_google_translate():
-    """GOOGLE_TRANSLATE_AVAILABLE, after importing google.cloud.translate_v2 if mobile deferred it."""
+    """GOOGLE_TRANSLATE_AVAILABLE, after importing google.cloud.translate_v2 on first use."""
     global _GOOGLE_TRANSLATE_PENDING, google_translate, GOOGLE_TRANSLATE_AVAILABLE
     if _GOOGLE_TRANSLATE_PENDING:
         with _DEFERRED_SDK_LOCK:
@@ -1521,25 +1729,25 @@ except (ImportError, _MOBILE_IMPORT_FAILURE):
 try:
     from authgem_auth import get_default_store as _authgem_get_store
     from authgem_auth import get_store as _authgem_get_store_by_id
-    from authgem_auth import send_chat_completion_aistudio as _authgem_send_aistudio
+    from authgem_auth import send_chat_completion_web as _authgem_send_web
+    from authgem_auth import GeminiWebError as _AuthGemWebError
     from authgem_auth import send_chat_completion_aistudio_key as _authgem_send_aistudio_key
     from authgem_auth import send_chat_completion_vertex as _authgem_send_vertex
     from authgem_auth import send_chat_completion as _authgem_send  # backward-compat alias
     from authgem_auth import cancel_stream as _authgem_cancel_stream
     from authgem_auth import reset_cancel as _authgem_reset_cancel
-    from authgem_auth import _reset_code_assist_setup
     from authgem_auth import reset_verification as _authgem_reset_verification
     AUTHGEM_AVAILABLE = True
 except (ImportError, _MOBILE_IMPORT_FAILURE):
     _authgem_get_store = None
     _authgem_get_store_by_id = None
-    _authgem_send_aistudio = None
+    _authgem_send_web = None
+    _AuthGemWebError = None
     _authgem_send_aistudio_key = None
     _authgem_send_vertex = None
     _authgem_send = None
     _authgem_cancel_stream = None
     _authgem_reset_cancel = None
-    _reset_code_assist_setup = None
     _authgem_reset_verification = None
     AUTHGEM_AVAILABLE = False
 
@@ -1600,7 +1808,7 @@ try:
     from glm_proxy import reset_cancel as _authza_reset_cancel
     from glm_proxy import capture_cancel_generation as _authza_capture_cancel_generation
     from glm_proxy import is_cancel_generation_cancelled as _authza_generation_cancelled
-    from glm_proxy import open_login as _authza_open_login
+    from glm_proxy import renew_login as _authza_renew_login
     from glm_proxy import claim_free_plan as _authza_claim_free_plan
     from glm_proxy import uses_general_api as _authza_uses_general_api
     from glm_proxy import ensure_proxy_running as _authza_ensure_running
@@ -1613,7 +1821,7 @@ except (ImportError, _MOBILE_IMPORT_FAILURE):
     _authza_reset_cancel = None
     _authza_capture_cancel_generation = None
     _authza_generation_cancelled = None
-    _authza_open_login = None
+    _authza_renew_login = None
     _authza_claim_free_plan = None
     _authza_uses_general_api = None
     _authza_ensure_running = None
@@ -1651,7 +1859,7 @@ except (ImportError, _MOBILE_IMPORT_FAILURE):
     _authnd_reasoning_status_label = None
     AUTHND_AVAILABLE = False
 
-# Search/Gemini Free - Google Search browser-backed route (optional, no API key)
+# Search/Gemini Free - google.com AI Mode in a browser page (optional, no API key)
 try:
     from gemini_free import send_chat_completion as _search_gemini_send
     from gemini_free import cancel_stream as _search_gemini_cancel_stream
@@ -1751,7 +1959,7 @@ _CONTEXT_ERROR_MARKERS = (
     "exceeds the context window", "exceeds the maximum number of tokens allowed",
 )
 _CONTEXT_MAX_RES = (
-    re.compile(r"max(?:imum)?[_ ]context(?:[_ ]length)?(?:\s+is)?\s*[=:]?\s*([\d,]+)", re.IGNORECASE),
+    re.compile(r"max(?:imum)?[_ ]context(?:[_ ](?:length|tokens))?(?:\s+is)?['\"]?\s*[=:]?\s*([\d,]+)", re.IGNORECASE),
     re.compile(r"maximum number of tokens allowed\s*\(([\d,]+)\)", re.IGNORECASE),
     re.compile(r">\s*([\d,]+)\s+maximum", re.IGNORECASE),
 )
@@ -1762,6 +1970,7 @@ _CONTEXT_INPUT_RES = (
     re.compile(r"prompt is too long:\s*([\d,]+)", re.IGNORECASE),
     re.compile(r"input token count\s*\(([\d,]+)\)", re.IGNORECASE),
     re.compile(r"request\s+has\s+([\d,]+)\s+input\s+tokens?", re.IGNORECASE),
+    re.compile(r"\binput[_ ]tokens?['\"]?\s*[:=]\s*([\d,]+)", re.IGNORECASE),
 )
 _KNOWN_CONTEXT_WINDOWS: Dict[str, int] = {}
 _KNOWN_CONTEXT_WINDOWS_LOCK = threading.Lock()
@@ -2067,6 +2276,7 @@ class UnifiedClient:
     _CUSTOM_PREFIX_ENDPOINT_TYPES = (
         "/chat/completions",
         "/images/generations",
+        "/images/edits",
         "/v1/messages",
         "/v1/ocr",
         "/{model_id}",
@@ -3411,9 +3621,11 @@ class UnifiedClient:
         'or': 'openrouter',
         'openrouter': 'openrouter',
         'ollamapull/': 'ollamapull',
+        'koboldpull/': 'koboldpull',
         'ollama/': 'ollama',
         'lmstudio/': 'lmstudio',
         'local/': 'local',
+        'inworld-': 'openai',   # Inworld TTS model ids (inworld-tts-2 ...): only text_to_speech uses them, over plain HTTP
         'lr/': 'literouter',
         'lr': 'literouter',
         'ocz/': 'opencode-zen',  # OpenCode Zen free-tier; routed through the OpenCode CLI binary
@@ -3484,7 +3696,7 @@ class UnifiedClient:
     
     # Models/prefixes that authenticate without a traditional API key
     _NO_API_KEY_PREFIXES = (
-        'ollamapull/',
+        'ollamapull/', 'koboldpull/',
         'ollama/', 'lmstudio/', 'local/',
         'autharena/', 'autharena',
         'authgpt/', 'authgpt',
@@ -3555,6 +3767,8 @@ class UnifiedClient:
                 task = 'glossary'
         except Exception:
             pass
+        if UnifiedClient._subtitle_run():
+            task = f'subtitle_{task}'  # no such kind is banned, on the phone's own engine too
         mode = (os.getenv('AUTO_GLOSSARY_MODE') or '').strip().lower().replace(' ', '_').replace('-', '_')
         explicit = (os.getenv('SINGLE_PASS_GLOSSARY_MODE') or '').strip().lower().replace(' ', '_').replace('-', '_')
         single_pass = (explicit in ('1', 'true', 'yes', 'single_pass', 'singlepass', 'single')
@@ -3563,7 +3777,294 @@ class UnifiedClient:
         target = (os.getenv('OUTPUT_LANGUAGE') or '').strip()
         if target:
             fields['target_language'] = target
+        if UnifiedClient._script_ban_allow_kaomoji():
+            fields['glossarion_allow_kaomoji'] = True
+        if UnifiedClient._script_ban_whitelist_source():
+            fields['glossarion_whitelist_source'] = True
         return fields
+
+    @staticmethod
+    def _subtitle_run() -> bool:
+        """This run's input is a subtitle file (a ZIP's run names its first one). The script ban leaves those
+        alone (owner 2026-11-03: "Subtitle formats should be excluded from script ban")."""
+        from subtitle_processor import SUBTITLE_EXTENSIONS
+        path = os.getenv('input_path') or os.getenv('EPUB_PATH') or ''
+        return path.strip().lower().endswith(SUBTITLE_EXTENSIONS)
+
+    @staticmethod
+    def _script_ban_allow_kaomoji() -> bool:
+        """"Allow emoticons and symbols from other scripts (kaomoji)" (SCRIPT_BAN_ALLOW_KAOMOJI, off by
+        default): the script ban lets kaomoji punctuation through (``script_ban_core.KAOMOJI_RANGES``)."""
+        return (os.getenv('SCRIPT_BAN_ALLOW_KAOMOJI') or '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
+    @staticmethod
+    def _script_ban_whitelist_source() -> bool:
+        """"Whitelist source text" (SCRIPT_BAN_WHITELIST_SOURCE, off by default): every banned request may use the
+        characters of its own source text, not only the ones that always may (``source_whitelisted``)."""
+        return (os.getenv('SCRIPT_BAN_WHITELIST_SOURCE') or '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
+    def _repeat_watch(self, messages, base_url=None):
+        """The ``forced_truncation.RepetitionWatch`` of one streamed answer, None while "Forced Truncation" is off
+        (FORCED_TRUNCATION) and for the on-device endpoint, whose engine watches its own answer."""
+        if (os.getenv('FORCED_TRUNCATION') or '0').strip().lower() not in ('1', 'true', 'yes', 'on'):
+            return None
+        if base_url and self._is_on_device_endpoint(base_url):
+            return None
+        import forced_truncation
+        users = [m.get('content') for m in (messages or []) if isinstance(m, dict) and m.get('role') == 'user']
+        source = "\n".join(c if isinstance(c, str) else " ".join(str(p.get('text') or '') for p in c if isinstance(p, dict))
+                           for c in users if isinstance(c, (str, list)))
+        return forced_truncation.RepetitionWatch(source, os.getenv('FORCED_TRUNCATION_SECONDS') or forced_truncation.DEFAULT_SECONDS)
+
+    def _note_forced_truncation(self, watch) -> None:
+        """This thread's answer was stopped by Forced Truncation (``_trim_forced_truncation`` trims it)."""
+        print(f"✂️ Forced Truncation: the answer repeated the same text for {watch.seconds:.0f} s and the source does not; "
+              f"it ends here, marked truncated")
+        self._get_thread_local_client()._forced_truncation = True
+
+    def _trim_forced_truncation(self, content, finish_reason, context=None) -> tuple:
+        """(the answer, its finish reason) after Forced Truncation: a stopped answer without the copies of its
+        repeat. "Mark glossary forced truncation as complete" (MARK_GLOSSARY_FORCED_TRUNCATION_COMPLETE): a stopped
+        glossary request ends with ``stop``. On-device models stop inside their engine, which has its own switch and
+        already chose the finish reason: only the copies are taken off here."""
+        tls = self._get_thread_local_client()
+        stopped, tls._forced_truncation = getattr(tls, '_forced_truncation', False), False
+        on_device = str(getattr(self, 'model', '') or '').lower().startswith('local/')
+        if on_device:
+            try:
+                from glossarion_mobile.services.local_llm.service import default_service
+                service = default_service()
+                if service and service.uses_normal_settings(self.model) and not service.forced_truncation(self.model):
+                    return content, finish_reason
+            except ImportError:
+                pass  # desktop clients have no mobile engine
+        glossary = 'glossary' in str(context or '').lower()
+        if not isinstance(content, str) or not (stopped or (on_device and (glossary or self._is_truncation_finish_reason(
+                self._normalize_finish_reason(finish_reason) or finish_reason)))):
+            return content, finish_reason
+        import forced_truncation
+        trimmed = forced_truncation.trim_repeats(content)
+        if (stopped and glossary and not on_device
+                and (os.getenv('MARK_GLOSSARY_FORCED_TRUNCATION_COMPLETE') or '0').strip().lower() in ('1', 'true', 'yes', 'on')):
+            print("✂️ Forced Truncation: this glossary request counts as complete")
+            finish_reason = 'stop'
+        return trimmed, finish_reason
+
+    def _script_ban_scripts(self, context=None) -> tuple:
+        """The scripts the universal "Block other scripts in translations (adaptive, all models)" bans for
+        this request (Other Settings › Anti-Duplicate Parameters › Logit Bias and Ollama Settings › Sampling;
+        BLOCK_OTHER_SCRIPTS, only while ENABLE_ANTI_DUPLICATE is on, except on ollamapull/, whose own dialog
+        has the switch and which sends no anti-duplicate parameter), () for none. The same decision as the
+        on-device engine's own switch (``script_ban_core.banned_scripts`` with ``_on_device_task_fields``); a
+        send whose own context is not a target-language request (review, QA, OCR, other glossary kinds) never
+        bans; Extract Glossary bans too (``_script_ban_request`` lets its source's characters through). The
+        switch is one for all requests: a glossary request does not read the GLOSSARY_ settings for it."""
+        try:
+            if (os.getenv("ENABLE_ANTI_DUPLICATE", "0") != "1"
+                    and not str(getattr(self, 'model', '') or '').lower().startswith('ollamapull/')):
+                return ()
+            if os.getenv("BLOCK_OTHER_SCRIPTS", "0") != "1" or self._subtitle_run():
+                return ()
+            import script_ban_core
+            kind = str(context or '').strip().lower()
+            if kind and kind not in script_ban_core.BAN_TASKS and kind not in script_ban_core.SOURCE_WHITELIST_TASKS:
+                return ()
+            fields = self._on_device_task_fields()
+            task = kind if kind in script_ban_core.SOURCE_WHITELIST_TASKS else fields.get('glossarion_task')
+            return tuple(script_ban_core.banned_scripts(
+                task, fields.get('target_language'), single_pass=fields.get('glossarion_single_pass')))
+        except Exception:
+            return ()
+
+    def _script_ban_request(self, messages, context=None) -> tuple:
+        """(banned scripts, the characters of them this request may still use) for one request. Extract
+        Glossary, refinement and a single-pass translation copy raw names: the characters of the user text
+        are let through, and without text (an image) there is nothing to tell them by, so nothing is banned.
+        "Whitelist source text" lets every other request's text through too; its image keeps the plain ban."""
+        scripts = self._script_ban_scripts(context)
+        if not scripts:
+            return (), frozenset()
+        import script_ban_core
+        fields = self._on_device_task_fields()
+        kind = str(context or '').strip().lower() or str(fields.get('glossarion_task') or '')
+        always = script_ban_core.source_whitelisted(kind, single_pass=fields.get('glossarion_single_pass'))
+        if not always and not self._script_ban_whitelist_source():
+            return scripts, frozenset()
+        users = [m for m in (messages or []) if isinstance(m, dict) and m.get('role') == 'user']
+        if any(isinstance(m.get('content'), list) and any(isinstance(p, dict) and p.get('type') != 'text' for p in m['content'])
+               for m in users):
+            return ((), frozenset()) if always else (scripts, frozenset())
+        return scripts, script_ban_core.source_chars(users, scripts, allow_kaomoji=self._script_ban_allow_kaomoji())
+
+    @staticmethod
+    def _bias_host(base_url) -> str:
+        """The host a request goes to (no base URL: the official OpenAI API)."""
+        if not base_url:
+            return 'api.openai.com'
+        try:
+            from urllib.parse import urlparse
+            return (urlparse(str(base_url)).hostname or '').lower()
+        except Exception:
+            return ''
+
+    def _official_openai_chat(self, provider, base_url, use_responses_api=False) -> bool:
+        return (not use_responses_api and str(provider or '').strip().lower() == 'openai'
+                and self._bias_host(base_url) == 'api.openai.com')
+
+    #: "Preset Bias Targets" (Other Settings › Anti-Duplicate Parameters › Logit Bias, also the Glossary
+    #: Manager's GLOSSARY_ copies): the words pushed down, each as "w", " w", "W", " W" when that is one token
+    PRESET_BIAS_WORDS = {
+        'BIAS_COMMON_WORDS': ('the', 'and', 'said'),
+        'BIAS_REPETITIVE_PHRASES': ('suddenly', 'instantly', 'immediately', 'slightly', 'faintly', 'indeed',
+                                    'however', 'actually', 'really', 'very'),
+    }
+
+    def _preset_logit_bias(self, provider, model, base_url, use_responses_api=False) -> dict:
+        """``{token id: bias}`` of "Enable Logit Bias (OpenAI only)" with its preset targets, for official
+        OpenAI chat models (``script_ban_core.openai_encoding_name``; tiktoken knows their tokenizer). The
+        bias is -|Bias Strength| (0 to -2: OpenAI documents -1..1 as a nudge, -100 as a ban)."""
+        if not self._official_openai_chat(provider, base_url, use_responses_api):
+            return {}
+        if self._get_anti_duplicate_env("ENABLE_ANTI_DUPLICATE", "0") != "1":
+            return {}
+        if self._get_anti_duplicate_env("LOGIT_BIAS_ENABLED", "0") != "1":
+            return {}
+        words = [w for key, group in self.PRESET_BIAS_WORDS.items()
+                 if self._get_anti_duplicate_env(key, "0") == "1" for w in group]
+        if not words:
+            return {}
+        try:
+            import script_ban_core
+            import tiktoken
+            name = script_ban_core.openai_encoding_name(model)
+            if not name:
+                return {}
+            encoding = tiktoken.get_encoding(name)
+            strength = float(self._get_anti_duplicate_env("LOGIT_BIAS_STRENGTH", "1.0") or 1.0)
+        except Exception:
+            return {}
+        value = -min(abs(strength), 100.0)
+        if not value:
+            return {}
+        bias = {}
+        for word in words:
+            for variant in (word, f" {word}", word.capitalize(), f" {word.capitalize()}"):
+                ids = encoding.encode(variant)
+                if len(ids) == 1 and ids[0] <= 100256:  # a key every OpenAI chat model accepts
+                    bias[str(ids[0])] = round(value, 2)
+        return bias
+
+    _SERVER_BIAS_CACHE: dict = {}
+
+    _SERVER_PAIRS_CACHE: dict = {}  # the same key -> the server's (id, piece) pairs
+    _SERVER_BIAS_LOCK = threading.Lock()
+
+    def _server_tokenize(self, base_url, model, text):
+        """``[(id, piece)]`` for ``text`` from an OpenAI-compatible server's own tokenizer: llama.cpp's
+        ``POST /tokenize {"content", "with_pieces"}``, then vLLM's ``{"model", "prompt",
+        "return_token_strs"}``; None when the server has neither."""
+        root = str(base_url or '').rstrip('/')
+        if root.endswith('/v1'):
+            root = root[:-3]
+        headers = {'Content-Type': 'application/json'}
+        if getattr(self, 'api_key', None):
+            headers['Authorization'] = f"Bearer {self.api_key}"
+        bodies = ({'content': text, 'with_pieces': True, 'add_special': False},
+                  {'model': model, 'prompt': text, 'return_token_strs': True, 'add_special_tokens': False})
+        for body in bodies:
+            try:
+                reply = requests.post(f"{root}/tokenize", json=body, headers=headers, timeout=(3, 20))
+                if reply.status_code != 200:
+                    continue
+                data = reply.json()
+            except Exception:
+                continue
+            tokens = data.get('tokens') if isinstance(data, dict) else None
+            if not isinstance(tokens, list) or not tokens:
+                continue
+            if isinstance(tokens[0], dict):  # llama.cpp with_pieces
+                pairs = [(t.get('id'), t.get('piece')) for t in tokens if isinstance(t, dict)]
+            else:  # vLLM: ids beside their spellings
+                strs = data.get('token_strs')
+                if not isinstance(strs, list) or len(strs) != len(tokens):
+                    continue
+                pairs = list(zip(tokens, strs))
+            if pairs:
+                return pairs
+        return None
+
+    def _server_script_ban_bias(self, provider, model, base_url, scripts, allow_kaomoji, exempt_chars=frozenset()) -> dict:
+        """The script ban as a ``logit_bias`` built from an OpenAI-compatible server's own tokenizer
+        (``script_ban_core.server_logit_bias``), asked once per server, model and ban; {} for servers
+        without ``/tokenize`` (the output guard stays their only ban)."""
+        if not base_url or self._is_on_device_endpoint(base_url):  # mobile's engine bans on its own
+            return {}
+        import ipaddress
+        host = self._bias_host(base_url)
+        try:
+            private = host == 'localhost' or host.endswith(('.local', '.localhost', '.lan')) or (
+                ipaddress.ip_address(host).is_private or ipaddress.ip_address(host).is_loopback)
+        except ValueError:
+            private = False
+        if str(provider or '').strip().lower() not in ('openai', 'local') and not private:
+            return {}
+        key = (str(base_url).rstrip('/'), str(model or ''), tuple(scripts), bool(allow_kaomoji))
+        with self._SERVER_BIAS_LOCK:
+            import script_ban_core
+            if key not in self._SERVER_BIAS_CACHE:
+                text = script_ban_core.server_probe_text(scripts, allow_kaomoji=allow_kaomoji)
+                pairs = self._server_tokenize(base_url, model, text) if text else None
+                bias = script_ban_core.server_logit_bias(pairs or (), scripts, allow_kaomoji=allow_kaomoji)
+                self._SERVER_BIAS_CACHE[key] = bias
+                self._SERVER_PAIRS_CACHE[key] = pairs or ()
+                if bias:
+                    print(f"🔤 Block other scripts: {len(bias)} tokens from {host}'s own tokenizer for {model}")
+            if not exempt_chars:
+                return self._SERVER_BIAS_CACHE[key]
+            return script_ban_core.server_logit_bias(self._SERVER_PAIRS_CACHE.get(key) or (), scripts,
+                                                     allow_kaomoji=allow_kaomoji, exempt_chars=exempt_chars)
+
+    def _script_ban_logit_bias(self, provider, model, base_url, use_responses_api=False, limit=None, messages=None) -> dict:
+        """``{"logit_bias": {...}}`` pushing down the banned scripts' tokens: official OpenAI chat models
+        get their most frequent ones (tiktoken knows the tokenizer: ``script_ban_core.openai_logit_bias``),
+        an OpenAI-compatible server with ``/tokenize`` (llama.cpp server, vLLM) gets ids from its own
+        tokenizer (``_server_script_ban_bias``); {} for every other route."""
+        if use_responses_api:
+            return {}
+        scripts, exempt = self._script_ban_request(messages, getattr(self, 'context', None))
+        if not scripts:
+            return {}
+        import script_ban_core
+        allow = self._script_ban_allow_kaomoji()
+        if not self._official_openai_chat(provider, base_url):
+            bias = self._server_script_ban_bias(provider, model, base_url, scripts, allow, exempt)
+            return {"logit_bias": dict(bias)} if bias else {}
+        kwargs = {}
+        if allow:  # kaomoji punctuation left out of the 300 entries
+            kwargs['allow_kaomoji'] = True
+        if exempt:
+            kwargs['exempt_chars'] = exempt
+        if limit is not None:
+            kwargs['limit'] = limit
+        bias = script_ban_core.openai_logit_bias(model, scripts, **kwargs)
+        if not bias:
+            return {}
+        self._log_once(f"🔤 Block other scripts: logit_bias on {len(bias)} tokens for {model}")
+        return {"logit_bias": bias}
+
+    def _logit_bias_params(self, provider, model, base_url, use_responses_api=False, messages=None) -> dict:
+        """The request's ``logit_bias``: the preset targets (``_preset_logit_bias``) and the script ban
+        (``_script_ban_logit_bias``; its -100 wins a shared token) in one map, within OpenAI's 300."""
+        import script_ban_core
+        presets = self._preset_logit_bias(provider, model, base_url, use_responses_api)
+        room = script_ban_core.OPENAI_LOGIT_BIAS_LIMIT - len(presets)
+        ban = self._script_ban_logit_bias(provider, model, base_url, use_responses_api, limit=room if presets else None,
+                                          messages=messages).get('logit_bias') or {}
+        if not presets and not ban:
+            return {}
+        if presets:
+            self._log_once(f"🎯 Logit bias: {len(presets)} preset tokens at {next(iter(presets.values()))} for {model}")
+        return {"logit_bias": {**presets, **ban}}
 
     def _local_engine_health(self, base_url: str, model: str) -> Optional[dict]:
         """``GET <base>/../health?model=`` of Glossarion Mobile's on-device endpoint (None elsewhere:
@@ -3611,7 +4112,12 @@ class UnifiedClient:
             return
         seconds = health.get('load_seconds')
         took = f" in {float(seconds):.1f} s" if isinstance(seconds, (int, float)) else ''
-        print(f"✓ On-device model {target.get('stem') or model} loaded{took}")
+        # mobile only: the engine names its backend on phones whose NPU check passed
+        backend = health.get('backend')
+        runs = f" · runs on {backend}" if backend else ''
+        print(f"✓ On-device model {target.get('stem') or model} loaded{took}{runs}")
+        if health.get('npu_note'):
+            print(f"⚠ {health['npu_note']}")
 
     @classmethod
     def _local_permanent_error(cls, provider: str, http_status: Optional[int], err: Exception) -> Optional[str]:
@@ -3624,6 +4130,27 @@ class UnifiedClient:
         if code not in cls._LOCAL_PERMANENT_ERROR_CODES:
             return None
         return str(body.get('message') or err)
+
+    def _custom_prefix_not_found_error(self, provider: str, http_status: Optional[int],
+                                       url: Optional[str] = None) -> Optional["UnifiedClientError"]:
+        """A custom prefix request answered 404: the URL is wrong, so the same request is not retried here.
+
+        The error leaves the SDK retry loop at once; ``_send_custom_openai_with_endpoint_discovery`` then
+        searches the real endpoint (custom_endpoint_discovery) and retries once on the base it finds.
+        """
+        if http_status != 404 or (provider != 'custom_openai' and not url):
+            return None
+        route = self._get_custom_prefix_route_for_model(getattr(self, 'model', ''))
+        if not route:
+            return None
+        if provider != 'custom_openai' and not str(url).startswith(str(route.get('routing', '') or '').rstrip('/') + '/'):
+            return None  # an HTTP helper of another provider: its 404 keeps today's handling
+        url = f"{str(route.get('routing', '') or '').rstrip('/')}{route.get('endpoint_type') or '/chat/completions'}"
+        return UnifiedClientError(
+            f"Custom prefix '{route.get('prefix', '')}' answered HTTP 404 (Not Found) at {url}. "
+            "Check the routing URL of this prefix.",
+            error_type="endpoint_not_found", http_status=404,
+        )
 
     @classmethod
     def _local_openai_base_url(cls, provider: str) -> str:
@@ -3670,10 +4197,12 @@ class UnifiedClient:
             '': '/chat/completions',
             'openai_chat': '/chat/completions',
             'openai_images': '/images/generations',
+            'openai_image_edits': '/images/edits',
             'anthropic_messages': '/v1/messages',
             'mistral_ocr': '/v1/ocr',
             '{base_url}/chat/completions': '/chat/completions',
             '{base_url}/images/generations': '/images/generations',
+            '{base_url}/images/edits': '/images/edits',
             '{base_url}/v1/messages': '/v1/messages',
             '{base_url}/v1/ocr': '/v1/ocr',
             '{base_url}/{model_id}': '/{model_id}',
@@ -3762,6 +4291,8 @@ class UnifiedClient:
                 return 'authnan'
             if model_l.startswith('ollamapull/'):
                 return 'ollamapull'
+            if model_l.startswith('koboldpull/'):
+                return 'koboldpull'
             local_route = cls._local_openai_route(model_l)
             if local_route:
                 return local_route[1]
@@ -3882,7 +4413,7 @@ class UnifiedClient:
         """Return False for models that authenticate without an API key."""
         if re.match(r'^authnan\d{0,4}/', str(model or '').strip(), re.I):
             return False
-        if (model or '').lower().startswith('ollamapull/') or cls._local_openai_route(model):
+        if (model or '').lower().startswith(('ollamapull/', 'koboldpull/')) or cls._local_openai_route(model):
             return False
         # Local custom endpoint (Ollama/LM Studio/etc.) → no API key needed
         if cls._is_local_custom_endpoint():
@@ -3911,6 +4442,12 @@ class UnifiedClient:
             endpoint = ''
         if key_data.get('use_individual_endpoint') and endpoint:
             return False
+        try:
+            # the local Halgakos voice (Audio / TTS pool) runs in this process: no key
+            if str(key_data.get('tts_provider') or '').strip().lower() in tts_core.TTS_PROVIDER_HALGAKOS_LOCAL:
+                return False
+        except Exception:
+            pass
         return cls._model_needs_api_key(model)
 
     @classmethod
@@ -3927,6 +4464,7 @@ class UnifiedClient:
     @classmethod
     def setup_multi_key_pool(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Setup the shared API key pool"""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         with cls._pool_lock:
             if cls._api_key_pool is None:
                 cls._api_key_pool = APIKeyPool("Main key pool")
@@ -4007,6 +4545,7 @@ class UnifiedClient:
     @classmethod
     def set_in_memory_multi_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Configure multi-key mode without storing the full key list in environment variables."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         try:
             with cls._in_memory_multi_keys_lock:
                 cls._in_memory_multi_keys = keys_list
@@ -4033,7 +4572,7 @@ class UnifiedClient:
             if not bool(config.get('use_multi_api_keys', False)):
                 return []
             keys = config.get('multi_api_keys', [])
-            return keys if isinstance(keys, list) else []
+            return _scope_keys(keys) if isinstance(keys, list) else []
         except Exception:
             return []
 
@@ -4053,6 +4592,7 @@ class UnifiedClient:
     @classmethod
     def set_in_memory_glossary_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Configure glossary-key mode without storing the full key list in environment variables."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         try:
             with cls._in_memory_glossary_keys_lock:
                 cls._in_memory_glossary_keys = keys_list
@@ -4079,6 +4619,7 @@ class UnifiedClient:
     @classmethod
     def set_in_memory_glossary_refinement_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Configure glossary-refinement key mode without storing the full key list in environment variables."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         try:
             with cls._in_memory_glossary_refinement_keys_lock:
                 cls._in_memory_glossary_refinement_keys = keys_list
@@ -4101,6 +4642,7 @@ class UnifiedClient:
     @classmethod
     def setup_glossary_key_pool(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Setup the shared glossary API key pool (mirrors setup_multi_key_pool)."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         with cls._glossary_pool_lock:
             if cls._glossary_key_pool is None:
                 cls._glossary_key_pool = APIKeyPool("Glossary key pool")
@@ -4154,6 +4696,7 @@ class UnifiedClient:
     @classmethod
     def setup_glossary_refinement_key_pool(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Setup the shared glossary-refinement API key pool."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         with cls._glossary_refinement_pool_lock:
             if cls._glossary_refinement_key_pool is None:
                 cls._glossary_refinement_key_pool = APIKeyPool("Glossary refinement key pool")
@@ -4207,6 +4750,7 @@ class UnifiedClient:
     @classmethod
     def set_in_memory_qa_scan_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Configure Vision-key mode without storing the full key list in environment variables."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         try:
             with cls._in_memory_qa_scan_keys_lock:
                 cls._in_memory_qa_scan_keys = keys_list
@@ -4244,6 +4788,7 @@ class UnifiedClient:
     @classmethod
     def setup_qa_scan_key_pool(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Setup the shared Vision API key pool (mirrors setup_glossary_key_pool)."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         with cls._qa_scan_pool_lock:
             if cls._qa_scan_key_pool is None:
                 cls._qa_scan_key_pool = APIKeyPool("Vision key pool")
@@ -4315,6 +4860,7 @@ class UnifiedClient:
     @classmethod
     def set_in_memory_inpainter_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Configure Image gen/edit-key mode without storing the full key list in environment variables."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         try:
             with cls._in_memory_inpainter_keys_lock:
                 cls._in_memory_inpainter_keys = keys_list
@@ -4341,8 +4887,9 @@ class UnifiedClient:
         """Validate/decrypt a key list and load it into one dedicated APIKeyPool.
 
         Shared by dedicated pools whose keys use the standard key shape
-        (Image gen/edit, Audio / TTS).
+        (Image gen/edit, Audio / TTS, Transcription).
         """
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         with getattr(cls, lock_attr):
             if getattr(cls, pool_attr, None) is None:
                 setattr(cls, pool_attr, APIKeyPool(label))
@@ -4426,6 +4973,7 @@ class UnifiedClient:
     @classmethod
     def set_in_memory_tts_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Configure Audio / TTS key mode without storing the full key list in environment variables."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         try:
             with cls._in_memory_tts_keys_lock:
                 cls._in_memory_tts_keys = keys_list
@@ -4458,33 +5006,106 @@ class UnifiedClient:
             logged_attr='_tts_pool_logged',
         )
 
-    def _resolve_tts_key_pool(self):
-        """Return (pool, key_data_list) when the Audio / TTS pool applies, else (None, None)."""
-        if os.getenv('USE_TTS_KEYS', '0') != '1':
+    def _resolve_audio_key_pool(self, name, label, empty_message):
+        """Return (pool, key_data_list) when the ``name`` ('tts' / 'transcription') pool applies, else (None, None)."""
+        env = name.upper()
+        if _key_pool_env(f'USE_{env}_KEYS', '0') != '1':
             return None, None
         cls = self.__class__
-        pool = cls._tts_key_pool
+        pool = getattr(cls, f'_{name}_key_pool')
         if not pool or not getattr(pool, 'keys', []):
-            keys_json = os.getenv('TTS_API_KEYS', '[]')
+            keys_json = _key_pool_env(f'{env}_API_KEYS', '[]')
             if keys_json and keys_json != '[]':
                 try:
                     keys_list = json.loads(keys_json)
                     if keys_list:
-                        cls.set_in_memory_tts_keys(keys_list)
-                        pool = cls._tts_key_pool
+                        getattr(cls, f'set_in_memory_{name}_keys')(keys_list)
+                        pool = getattr(cls, f'_{name}_key_pool')
                 except Exception:
                     pass
         if not (pool and any(getattr(k, 'enabled', True) for k in getattr(pool, 'keys', []) or [])):
-            raise UnifiedClientError(
-                "Audio / TTS key pool is enabled for this context but has no enabled keys; refusing fallback to another pool",
-                error_type="no_keys",
-            )
-        with cls._in_memory_tts_keys_lock:
-            key_data_list = cls._in_memory_tts_keys or []
-        if not getattr(cls, '_tts_pool_logged', False):
-            print(f"[TTS KEYS] Using Audio / TTS key pool ({len(pool.keys)} keys)")
-            cls._tts_pool_logged = True
+            raise UnifiedClientError(empty_message, error_type="no_keys")
+        with getattr(cls, f'_in_memory_{name}_keys_lock'):
+            key_data_list = getattr(cls, f'_in_memory_{name}_keys') or []
+        if not getattr(cls, f'_{name}_pool_logged', False):
+            print(f"[{env} KEYS] Using {label} key pool ({len(pool.keys)} keys)")
+            setattr(cls, f'_{name}_pool_logged', True)
         return pool, key_data_list
+
+    def _resolve_tts_key_pool(self):
+        """Return (pool, key_data_list) when the Audio / TTS pool applies, else (None, None)."""
+        return self._resolve_audio_key_pool(
+            'tts', 'Audio / TTS',
+            "Audio / TTS key pool is enabled for this context but has no enabled keys; refusing fallback to another pool")
+
+    # Transcription dedicated key pool (requests with context "transcription"). A run uses one side of it:
+    # "local" (koboldpull/ entries), "api" (the others) or None (all): set_transcription_backend.
+    _transcription_key_pool: Optional[APIKeyPool] = None
+    _transcription_pool_lock = threading.Lock()
+    _in_memory_transcription_keys = None
+    _in_memory_transcription_keys_lock = RLock()
+    _transcription_backend = None
+    _all_transcription_keys = None
+
+    @classmethod
+    def set_in_memory_transcription_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
+        """Configure Transcription key mode without storing the full key list in environment variables."""
+        import transcription_core
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
+        with cls._in_memory_transcription_keys_lock:
+            cls._all_transcription_keys = keys_list
+            keys_list = transcription_core.entries_for(keys_list, cls._transcription_backend)
+            cls._in_memory_transcription_keys = keys_list
+            with cls._transcription_pool_lock:
+                cls._transcription_key_pool = None
+            if not keys_list:
+                return False
+            try:
+                return bool(cls.setup_transcription_key_pool(
+                    keys_list, force_rotation=force_rotation, rotation_frequency=rotation_frequency))
+            except Exception as e:
+                cls._last_transcription_pool_setup_status = f"error: {e}"
+                print(f"🔑 Transcription key pool setup failed: {e}")
+                return False
+
+    @classmethod
+    def clear_in_memory_transcription_keys(cls):
+        """Clear in-memory Transcription key configuration."""
+        with cls._in_memory_transcription_keys_lock:
+            cls._in_memory_transcription_keys = cls._all_transcription_keys = None
+        with cls._transcription_pool_lock:
+            cls._transcription_key_pool = None
+
+    @classmethod
+    def set_transcription_backend(cls, backend=None):
+        """Use only the pool's local entries (``"local"``), only its API entries (``"api"``), or all (None)."""
+        with cls._in_memory_transcription_keys_lock:
+            if backend == cls._transcription_backend:
+                return
+            cls._transcription_backend = backend
+            if cls._all_transcription_keys:
+                cls.set_in_memory_transcription_keys(cls._all_transcription_keys)
+
+    @classmethod
+    def setup_transcription_key_pool(cls, keys_list, force_rotation=True, rotation_frequency=1):
+        """Setup the shared Transcription API key pool."""
+        return cls._setup_named_dedicated_key_pool(
+            keys_list,
+            pool_attr='_transcription_key_pool',
+            lock_attr='_transcription_pool_lock',
+            label='Transcription key pool',
+            status_attr='_last_transcription_pool_setup_status',
+            logged_attr='_transcription_pool_logged',
+        )
+
+    def _resolve_transcription_key_pool(self):
+        """Return (pool, key_data_list) when the Transcription pool applies, else (None, None)."""
+        import transcription_core
+        backend = self.__class__._transcription_backend
+        return self._resolve_audio_key_pool(
+            'transcription', 'Transcription',
+            {'api': transcription_core.NO_API_KEYS, 'local': transcription_core.NO_LOCAL}.get(
+                backend, "Transcription Keys is on but has no enabled keys."))
 
     # In-memory truncation-retry key configuration.
     _in_memory_truncation_retry_keys = None
@@ -4493,6 +5114,7 @@ class UnifiedClient:
     @classmethod
     def set_in_memory_truncation_retry_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Configure truncation-retry key mode without storing the full key list in environment variables."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         try:
             with cls._in_memory_truncation_retry_keys_lock:
                 cls._in_memory_truncation_retry_keys = keys_list
@@ -4519,6 +5141,7 @@ class UnifiedClient:
     @classmethod
     def setup_truncation_retry_key_pool(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Setup the shared truncation-retry API key pool (mirrors setup_glossary_key_pool)."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         with cls._truncation_retry_pool_lock:
             if cls._truncation_retry_key_pool is None:
                 cls._truncation_retry_key_pool = APIKeyPool("Truncation retry key pool")
@@ -4573,6 +5196,7 @@ class UnifiedClient:
     @classmethod
     def set_in_memory_rolling_summary_keys(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Configure rolling-summary key mode without storing the full key list in environment variables."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         try:
             with cls._in_memory_rolling_summary_keys_lock:
                 cls._in_memory_rolling_summary_keys = keys_list
@@ -4599,6 +5223,7 @@ class UnifiedClient:
     @classmethod
     def setup_rolling_summary_key_pool(cls, keys_list, force_rotation=True, rotation_frequency=1):
         """Setup the shared rolling-summary API key pool (mirrors setup_glossary_key_pool)."""
+        keys_list = _scope_keys(keys_list)  # multi-instance: only this instance's keys
         with cls._rolling_summary_pool_lock:
             if cls._rolling_summary_key_pool is None:
                 cls._rolling_summary_key_pool = APIKeyPool("Rolling summary key pool")
@@ -4649,6 +5274,7 @@ class UnifiedClient:
     @classmethod
     def initialize_key_pool(cls, key_list: list):
         """Initialize the shared API key pool (legacy compatibility)"""
+        key_list = _scope_keys(key_list)  # multi-instance: only this instance's keys
         with cls._pool_lock:
             if cls._api_key_pool is None:
                 cls._api_key_pool = APIKeyPool("Main key pool")
@@ -4691,6 +5317,37 @@ class UnifiedClient:
         # Named aliases that don't contain 'image'
         _IMAGE_ALIASES = ('nano-banana',)
         return 'image' in m or any(alias in m for alias in _IMAGE_ALIASES)
+
+    _NOT_SUPPORTED_PHRASES = ('not enabled', 'not supported', 'not available', 'unsupported', 'not allowed')
+
+    @classmethod
+    def _gemini_rejected_image_options(cls, error_text: str) -> tuple:
+        """The image_config fields a Gemini 400 rejects, as ``('aspect_ratio', 'image_size')`` names.
+
+        "Aspect ratio is not enabled for this model" names only the aspect ratio; a rejected
+        ``image_config`` as a whole names both. Empty when the error is about something else.
+        """
+        text = str(error_text or '').lower()
+        if not any(phrase in text for phrase in cls._NOT_SUPPORTED_PHRASES):
+            return ()
+        squashed = re.sub(r'[\s_]+', '', text)
+        rejected = []
+        if 'aspectratio' in squashed:
+            rejected.append('aspect_ratio')
+        if 'imagesize' in squashed or 'resolution' in squashed:
+            rejected.append('image_size')
+        if not rejected and 'imageconfig' in squashed:
+            return ('aspect_ratio', 'image_size')
+        return tuple(rejected)
+
+    @classmethod
+    def _gemini_rejects_image_output(cls, error_text: str) -> bool:
+        """True when a Gemini error says the model cannot output images at all."""
+        text = str(error_text or '').lower()
+        if not any(phrase in text for phrase in cls._NOT_SUPPORTED_PHRASES):
+            return False
+        squashed = re.sub(r'[\s_]+', '', text)
+        return 'responsemodalit' in squashed or 'imageoutput' in squashed or 'outputmodalit' in squashed
 
     @staticmethod
     def _is_video_gen_model(model_name: str) -> bool:
@@ -4774,6 +5431,14 @@ class UnifiedClient:
         except Exception:
             pass
 
+        # Cut native Gemini (google-genai) connections. The stream registered above is a
+        # generator: close() from this thread raises "generator already executing" while the
+        # worker is blocked inside it, so only cutting the socket ends that read.
+        try:
+            sever_genai_connections()
+        except Exception:
+            pass
+
         # Close all HTTP sessions (requests)
         try:
             with cls._all_sessions_lock:
@@ -4808,7 +5473,7 @@ class UnifiedClient:
         # Suppress noisy transport logs after a force-stop (applies to this process).
         try:
             import logging
-            for logger_name in ['httpx', 'openai', 'urllib3']:
+            for logger_name in ['httpx', 'httpx2', 'openai', 'urllib3']:
                 logging.getLogger(logger_name).setLevel(logging.CRITICAL)
         except Exception:
             pass
@@ -4896,7 +5561,16 @@ class UnifiedClient:
                 _search_gemini_cancel_stream()
         except Exception:
             pass
-    
+
+        # End the local Ollama route's requests, also the ones still waiting for
+        # the model or for the first byte (only when the route has been used).
+        try:
+            _ollamapull = sys.modules.get('ollamapull')
+            if _ollamapull is not None:
+                _ollamapull.cancel_stream()
+        except Exception:
+            pass
+
     @classmethod
     def is_globally_cancelled(cls) -> bool:
         """Check if globally cancelled"""
@@ -4906,6 +5580,7 @@ class UnifiedClient:
     @classmethod
     def for_key_test(cls, **kwargs):
         """Create a single-key probe without reloading the shared translation pool."""
+        oauth_session.forget_sign_in_failures()  # the user asks again: the browser may open again
         return cls(**kwargs, _skip_multi_key_setup=True)
 
     def __init__(self, api_key: str, model: str, output_dir: str = "Output", _skip_cancel_reset: bool = False, _skip_multi_key_setup: bool = False):
@@ -5085,6 +5760,9 @@ class UnifiedClient:
         self.current_key_google_creds = None
         self.current_key_azure_endpoint = None
         self.current_key_google_region = None
+        # Audio / TTS pool entry: explicit provider ('' = auto) and voice id of the active key
+        self.current_key_tts_provider = ''
+        self.current_key_tts_voice = ''
         # Optional per-key output token limit (overrides global limit for this key when set)
         self.current_key_output_token_limit = None
         
@@ -5094,8 +5772,8 @@ class UnifiedClient:
         self.azure_api_version = None
 
         self.translator_config = {
-            'use_fallback_keys': os.getenv('USE_FALLBACK_KEYS', '0') == '1',
-            'fallback_keys': json.loads(os.getenv('FALLBACK_KEYS', '[]'))
+            'use_fallback_keys': _key_pool_env('USE_FALLBACK_KEYS', '0') == '1',
+            'fallback_keys': json.loads(_key_pool_env('FALLBACK_KEYS', '[]'))
         }
         
         # Check if multi-key mode should be enabled FOR THIS INSTANCE
@@ -5123,7 +5801,7 @@ class UnifiedClient:
         
         if use_multi_keys_env:
             # Initialize from environment OR from in-memory config (avoids Windows env var length limit)
-            multi_keys_json = os.getenv('MULTI_API_KEYS', '[]')
+            multi_keys_json = _key_pool_env('MULTI_API_KEYS', '[]')
             if debug_enabled:
                 print(f"[DEBUG] Loading multi-keys config...")
             force_rotation = self._force_rotation
@@ -5445,6 +6123,8 @@ class UnifiedClient:
         self.current_key_azure_endpoint = azure_endpoint
         self.current_key_azure_api_version = azure_api_version
         self.current_key_use_individual_endpoint = use_individual_endpoint
+        self.current_key_tts_provider = str(self._key_setting(key_entry, key_data, 'tts_provider', '') or '').strip()
+        self.current_key_tts_voice = str(self._key_setting(key_entry, key_data, 'tts_voice', '') or '').strip()
         self.current_key_output_token_limit = output_limit
         self.current_key_request_parameters = request_parameters
         self._per_key_api_delay = active_delay if active_delay > 0 else None
@@ -6070,8 +6750,11 @@ class UnifiedClient:
             except (TypeError, ValueError):
                 pass
 
-    def _handle_rate_limit_for_thread(self):
-        """Handle rate limit by marking current thread's key and getting a new one (thread-safe)"""
+    def _handle_rate_limit_for_thread(self, error_code: Optional[int] = 429):
+        """Handle rate limit by marking current thread's key and getting a new one (thread-safe).
+
+        ``error_code`` 429 rests the key (cooldown); any other code only counts the error on it
+        (a server error is no rate limit), and None leaves the key unmarked."""
         if not self._multi_key_mode:  # Check INSTANCE variable
             return
         
@@ -6099,8 +6782,16 @@ class UnifiedClient:
             current_key_index = self.current_key_index
             current_key_identifier = self.key_identifier
         
+        # A server error (5xx) or a network failure: leave this key without a cooldown
+        if error_code != 429:
+            if current_key_index is not None and self._api_key_pool:
+                if error_code is not None:
+                    self._api_key_pool.mark_key_error(current_key_index, error_code)
+                    defer_batch_log(f"[THREAD-{thread_name}] ⚠️ Leaving {current_key_identifier} after a server error ({error_code}) - no cooldown")
+                else:
+                    defer_batch_log(f"[THREAD-{thread_name}] ⚠️ Leaving {current_key_identifier} - no cooldown")
         # Mark the current key as rate limited (if we have one)
-        if current_key_index is not None and self._api_key_pool:
+        elif current_key_index is not None and self._api_key_pool:
             # A route that knows how long the limit lasts (authds/: a DeepSeek account mute) rests
             # this key for that long; the pool keeps serving with its other keys.
             retry_after = getattr(tls, 'rate_limit_retry_after', None)
@@ -6142,7 +6833,8 @@ class UnifiedClient:
         
         # Now force getting a new key
         # This will call _ensure_thread_client which will get a new key
-        defer_batch_log(f"[THREAD-{thread_name}] 🔄 Requesting new key after rate limit...")
+        defer_batch_log(f"[THREAD-{thread_name}] 🔄 Requesting new key after "
+                        f"{'rate limit' if error_code == 429 else 'error'}...")
         
         try:
             # Ensure we get a new client with a new key
@@ -6171,24 +6863,220 @@ class UnifiedClient:
         pool = self._get_active_key_pool()
         return getattr(pool, '_rate_limit_cache', None) if pool is not None else None
 
-    def _count_available_keys(self) -> int:
-        """Count how many keys are currently available"""
+    def _available_key_indexes(self) -> List[int]:
+        """Indexes of the active pool's keys that are enabled here and not resting."""
         pool = self._get_active_key_pool()
         if not self._multi_key_mode or not pool:
-            return 0
-        
-        count = 0
+            return []
+
+        indexes = []
         pool_cache = self._get_active_pool_rate_limit_cache()
         for i, key in enumerate(pool.keys):
             if key_enabled_for_context(key):
                 key_id = f"Key#{i+1} ({key.model})"
                 is_rate_limited = bool(pool_cache and pool_cache.is_rate_limited(key_id))
                 is_cooling = key.is_cooling_down  # Also check the key's own status
-                
+
                 if not is_rate_limited and not is_cooling:
-                    count += 1
-        return count
-        
+                    indexes.append(i)
+        return indexes
+
+    def _count_available_keys(self) -> int:
+        """Count how many keys are currently available"""
+        return len(self._available_key_indexes())
+
+    def _thread_key_index(self) -> Optional[int]:
+        """Pool index of the key this thread is sending with (None outside multi-key mode)."""
+        key_index = getattr(self._get_thread_local_client(), 'key_index', None)
+        return key_index if key_index is not None else getattr(self, 'current_key_index', None)
+
+    def _server_error_can_rotate(self) -> bool:
+        """Multi-key: another usable key can take a request that hit a server error, so a
+        provider's own retry loop hands the error up for rotation instead of resending it
+        on the same key (``_send_internal`` rotates, or backs off once every key failed)."""
+        if not self._multi_key_mode or getattr(self, '_disable_internal_retry', False):
+            return False
+        current = self._thread_key_index()
+        return any(i != current for i in self._available_key_indexes())
+
+    def _leaves_refinement_pool(self, error) -> bool:
+        """True when the Refinement pool _send_core put this request on has no key left: the error goes up
+        to _send_core, which moves on to the next eligible keys. Anywhere else the request keeps its own
+        error and backs off."""
+        return (
+            getattr(error, 'error_type', None) == 'no_keys'
+            and getattr(self, '_active_key_pool_scope', None) == 'GlossaryRefinementKey'
+            and bool(getattr(self._get_thread_local_client(), 'can_leave_glossary_refinement_pool', False))
+        )
+
+    def _rotate_key_after_server_error(self, tried_keys: set, error_code: Optional[int] = None) -> bool:
+        """Multi-key: move this request to a key it has not tried yet, at once and without resting
+        the failed key (a server error is no rate limit). ``tried_keys`` holds the keys that
+        failed this request; False means every usable key did: the caller backs off and the
+        next failure starts a new round."""
+        if not self._multi_key_mode or not self._get_active_key_pool():
+            return False
+        current = self._thread_key_index()
+        if current is not None:
+            tried_keys.add(current)
+        if not any(i not in tried_keys for i in self._available_key_indexes()):
+            tried_keys.clear()
+            return False
+        self._handle_rate_limit_for_thread(error_code=error_code)
+        # Other threads move the shared round-robin index: step past keys this request already tried
+        for _ in range(len(self._api_key_pool.keys)):
+            new_index = self._thread_key_index()
+            if (new_index is None or new_index not in tried_keys
+                    or not any(i not in tried_keys for i in self._available_key_indexes())):
+                break
+            self._handle_rate_limit_for_thread(error_code=None)
+        return True
+
+    # -- browser sign-in of the auth routes ------------------------------
+
+    #: route -> (name, hint of a failed sign-in); their token stores open the sign-in themselves
+    _SIGN_IN_ROUTES = {
+        'authgpt': ('AuthGPT', "Make sure you have a ChatGPT Plus/Pro subscription and try again."),
+        'authcd': ('AuthCD', "Make sure you have a Claude Pro/Max subscription and try again."),
+        'authgem-vertex': ('AuthGem-Vertex', "Make sure you have a Google account and try again."),
+        'authgrok': ('AuthGrok', "Sign in to xAI in the browser (Google sign-in is supported) "
+                                 "and make sure the account can use Grok."),
+        'authnan': ('NanoGPT', "Sign in to NanoGPT in the browser and try again."),
+    }
+
+    def _sign_in_route(self, model: str):
+        """(route, account id, token store) of a model whose account signs in through the browser, or
+        None (an API key, an account pool, a web chat that handles its own login)."""
+        match = re.match(r'^(authgpt|authcd|authgem-vertex|authgrok|authnan)(\d{0,4})(?:/|$)', str(model or ''), re.I)
+        if not match:
+            return None
+        route, digits = match.group(1).lower(), match.group(2)
+        if route in ('authgrok', 'authnan') and digits and int(digits) == 0:
+            return None  # the pool of all signed-in accounts never opens a sign-in
+        if route == 'authnan':
+            account_id = int(digits or 0)
+            return (route, account_id, _authnan_auth.get_store(account_id)) if _authnan_auth is not None else None
+        get_store, get_store_by_id, saved_id = {
+            'authgpt': (_authgpt_get_store, _authgpt_get_store_by_id, '_authgpt_account_id'),
+            'authcd': (_authcd_get_store, _authcd_get_store_by_id, '_authcd_account_id'),
+            'authgem-vertex': (_authgem_get_store, _authgem_get_store_by_id, '_authgem_account_id'),
+            'authgrok': (_authgrok_get_store, _authgrok_get_store_by_id, '_authgrok_account_id'),
+        }[route]
+        account_id = int(digits) if digits else (getattr(self, saved_id, None) or 0)
+        if account_id and get_store_by_id is not None:
+            return route, account_id, get_store_by_id(account_id)
+        return (route, 0, get_store()) if get_store is not None else None
+
+    def _sign_in_scope(self):
+        """Sign-ins opened inside this block end with this request: any Stop, its own timeout, a newer run."""
+        return oauth_session.sign_in_scope(lambda: self._should_abort_retry() or self._is_stale_request_run(), print)
+
+    def _may_open_sign_in(self) -> bool:
+        """Whether a route may open its browser sign-in while it sends. Not in a key pool, where another
+        entry can work (:meth:`_ensure_signed_in` decides), nor for a fallback key with others after it."""
+        return not getattr(self, '_multi_key_mode', False) and getattr(self, '_sign_in_allowed', True)
+
+    def _sign_in_error(self, route: str, account_id: Optional[int], exc: Exception) -> UnifiedClientError:
+        """The error of a request whose account has no usable sign-in: final, a retry would only ask again."""
+        name, hint = self._SIGN_IN_ROUTES[route]
+        account = f" (Account #{account_id})" if account_id else ""
+        if isinstance(exc, oauth_session.SignInCancelled) or self._should_abort_retry():
+            return UnifiedClientError(f"{name}{account}: sign-in cancelled, translation stopped by user",
+                                      error_type="cancelled")
+        error = UnifiedClientError(f"{name}{account} authentication failed: {exc}\n{hint}", error_type="auth_error")
+        error.sign_in_failed = True
+        error.sign_in_reported = isinstance(exc, oauth_session.SignInFailed)  # the log already says so
+        return error
+
+    def _missing_sign_in(self, model: str, auto_login: bool) -> Optional[UnifiedClientError]:
+        """None when *model*'s account is signed in (or needs no sign-in), else the request's error."""
+        route = self._sign_in_route(model)
+        if route is None:
+            return None
+        name, account_id, store = route
+        try:
+            store.get_valid_access_token(auto_login=auto_login)
+        except Exception as exc:
+            return self._sign_in_error(name, account_id, exc)
+        return None
+
+    def _ensure_signed_in(self) -> None:
+        """Have this request's account signed in before it is queued and announced as an API call.
+
+        In a key pool an entry without a usable sign-in passes the request to the next one. Only when
+        no entry works the browser sign-in opens, for the first of them: the same account for every
+        request, so all of them wait for one sign-in."""
+        with self._sign_in_scope(), request_schedule.WAITER.other_wait():
+            if not self._multi_key_mode or not self._get_active_key_pool():
+                error = self._missing_sign_in(self._get_active_request_model(), self._may_open_sign_in())
+                if error is not None:
+                    raise error
+                return
+            signed_out = {}  # pool index -> model
+            asked = False
+            while True:
+                model = self._get_active_request_model()
+                error = self._missing_sign_in(model, False)
+                if error is None:
+                    return
+                if error.error_type == "cancelled":
+                    raise error
+                signed_out[self._thread_key_index() or 0] = model
+                if any(i not in signed_out for i in self._available_key_indexes()):
+                    print(f"🔑 {self._get_active_request_key_identifier() or model}: its account is not signed in; "
+                          "using the next key of the pool")
+                    if self._rotate_key_after_server_error(set(signed_out)):
+                        continue
+                    raise error
+                if self._resting_key_indexes(signed_out):
+                    error.error_type = "rate_limit"  # a working entry comes back after its cooldown
+                    raise error
+                if asked:
+                    raise error
+                asked = True
+                error = self._missing_sign_in(signed_out[min(signed_out)], True)
+                if error is not None:
+                    raise error
+                signed_out.clear()
+
+    def _resting_key_indexes(self, excluded) -> List[int]:
+        """Enabled pool keys outside *excluded* that only rest for a while (not muted for the session)."""
+        available = self._available_key_indexes()
+        return [i for i, key in enumerate(self._get_active_key_pool().keys)
+                if i not in excluded and i not in available and key_enabled_for_context(key)
+                and getattr(key, 'cooldown', 60) != float('inf')]
+
+    #: request context -> the switches of the key pools that send it instead of the main keys
+    _CONTEXT_POOL_SWITCHES = {
+        'glossary': ('USE_GLOSSARY_KEYS',),
+        'refinement': ('USE_GLOSSARY_REFINEMENT_KEYS',),
+        'image_scan': ('USE_VISION_KEYS', 'USE_QA_SCAN_KEYS'),
+        'image_translation': ('USE_INPAINTER_KEYS', 'USE_VISION_KEYS', 'USE_QA_SCAN_KEYS'),
+    }
+
+    def check_sign_in(self, log=print, context: Optional[str] = None) -> bool:
+        """At the start of a run, before its work is queued: an account that needs a browser sign-in asks
+        for it now (a key pool only when none of its entries can work). False, with the reason in *log*,
+        when the run cannot send anything."""
+        if any(_key_pool_env(switch, '0') == '1' for switch in self._CONTEXT_POOL_SWITCHES.get(context, ())):
+            return True  # another key pool sends this run's requests
+        pool = self._get_active_key_pool() if self._multi_key_mode else None
+        models = [key.model for key in pool.keys if key_enabled_for_context(key, context)] if pool else [self.model]
+        error = None
+        with self._sign_in_scope():
+            for model in models:
+                error = self._missing_sign_in(model, not pool)
+                if error is None or error.error_type == "cancelled":
+                    break
+            else:
+                if pool and models:
+                    error = self._missing_sign_in(models[0], True)
+        if error is None:
+            return True
+        if error.error_type != "cancelled":
+            log(f"❌ {error}")
+        return False
+
     def _mark_key_success(self):
         """Mark the current key as successful (thread-safe)"""
         # Check both instance and class-level cancellation
@@ -6261,7 +7149,7 @@ class UnifiedClient:
         """Apply custom endpoint configuration if needed"""
         if re.match(r'^authnan\d{0,4}/', self._get_active_request_model(), re.I):
             return
-        if (str(getattr(self, 'model', '') or '').lower().startswith('ollamapull/')
+        if (str(getattr(self, 'model', '') or '').lower().startswith(('ollamapull/', 'koboldpull/'))
                 or self._local_openai_route(getattr(self, 'model', ''))):
             return
         if getattr(self, 'client_type', None) == 'custom_openai' or self._get_custom_prefix_route_for_model(getattr(self, 'model', '')):
@@ -6308,7 +7196,7 @@ class UnifiedClient:
         """Apply individual key endpoint if configured (multi-key mode) - works independently of global toggle"""
         if re.match(r'^authnan\d{0,4}/', self._get_active_request_model(), re.I):
             return
-        if (str(getattr(self, 'model', '') or '').lower().startswith('ollamapull/')
+        if (str(getattr(self, 'model', '') or '').lower().startswith(('ollamapull/', 'koboldpull/'))
                 or self._local_openai_route(getattr(self, 'model', ''))):
             return
         # Check if this key has an individual endpoint enabled AND configured
@@ -6828,13 +7716,38 @@ class UnifiedClient:
         return False
 
     def _image_output_mode_enabled(self) -> bool:
-        """Return True when image output is enabled for this client/request."""
+        """Return True when image output is enabled for this client/request.
+
+        ``_force_image_output_mode`` (a custom image edit's own client) always asks for an image.
+        ``_text_output_only`` (the manga translator's clients) never takes the main tab's Output
+        mode from the environment: its requests are read as text."""
         try:
+            if bool(getattr(self, '_force_video_output_mode', False)):
+                return False   # a video client (Interactive Images GIF mode) asks for a clip, never a still
             if bool(getattr(self, '_force_image_output_mode', False)):
                 return True
+            if bool(getattr(self, '_text_output_only', False)):
+                return False
         except Exception:
             pass
         return os.getenv("ENABLE_IMAGE_OUTPUT_MODE", "0") == "1"
+
+    def _video_output_mode_enabled(self) -> bool:
+        """Return True when the main tab's Output mode is video for this client/request.
+
+        A ``_text_output_only`` client (the manga translator's) never takes it, as with image
+        output; a video model still switches to video by its name where the caller checks that.
+        ``_force_video_output_mode`` (the Interactive Images GIF client) always asks for a video; its duration,
+        resolution and aspect ratio are the client's own (``_forced_video_*``), so they never race with other
+        requests over the process environment."""
+        try:
+            if bool(getattr(self, '_force_video_output_mode', False)):
+                return True
+            if bool(getattr(self, '_text_output_only', False)):
+                return False
+        except Exception:
+            pass
+        return os.getenv("ENABLE_VIDEO_OUTPUT_MODE", "0") == "1"
 
     def _get_image_output_resolution(self, default: str = "1K") -> str:
         try:
@@ -6845,6 +7758,22 @@ class UnifiedClient:
             pass
         return os.getenv("IMAGE_OUTPUT_RESOLUTION", default)
 
+    @staticmethod
+    def _authnan_image_size(requested: Any) -> str:
+        """NanoGPT ``size`` for an authnan/ image request, never below 2K.
+
+        NanoGPT takes a tier ('1k', '2k', '4k') or a pixel size there. Tiers and
+        pixel sizes under 2K (and 'auto') become '2k'; larger ones are kept."""
+        value = str(requested or '').strip().lower()
+        tier = re.fullmatch(r'(\d+(?:\.\d+)?)\s*k', value)
+        if tier:
+            number = float(tier.group(1))
+            return f"{int(number)}k" if number > 2 else '2k'
+        pixels = re.fullmatch(r'(\d+)\s*[x*]\s*(\d+)', value)
+        if pixels and max(int(pixels.group(1)), int(pixels.group(2))) >= 2048:
+            return value
+        return '2k'
+
     def _get_image_output_aspect_ratio(self, default: str = "auto") -> str:
         try:
             value = getattr(self, '_forced_image_output_aspect_ratio', None)
@@ -6853,6 +7782,92 @@ class UnifiedClient:
         except Exception:
             pass
         return os.getenv("IMAGE_OUTPUT_ASPECT_RATIO", default)
+
+    @staticmethod
+    def _is_official_openai_images_base(base_url: str) -> bool:
+        """True for official OpenAI (api.openai.com) and Azure OpenAI hosts; any other base URL is custom."""
+        try:
+            from urllib.parse import urlsplit
+            value = str(base_url or '').strip()
+            if value and '://' not in value:
+                value = 'https://' + value
+            host = (urlsplit(value).hostname or '').lower()
+        except Exception:
+            return False
+        return (
+            host == 'api.openai.com'
+            or host.endswith('.openai.azure.com')
+            or host.endswith('.cognitiveservices.azure.com')
+        )
+
+    @classmethod
+    def _model_uses_custom_image_endpoint(cls, model: str) -> bool:
+        """True when ``model``'s image requests go to a custom endpoint: a custom prefix route, or an
+        OpenAI model while the custom OpenAI base URL is on (and is not official OpenAI)."""
+        try:
+            value = str(model or '').strip()
+            if not value:
+                return False
+            route = cls._get_custom_prefix_route_for_model(value)
+            if route:
+                return not cls._is_official_openai_images_base(route.get('routing', ''))
+            base = os.getenv('OPENAI_CUSTOM_BASE_URL', '').strip()
+            if os.getenv('USE_CUSTOM_OPENAI_ENDPOINT', '0') == '1' and base and not cls._is_official_openai_images_base(base):
+                return cls._provider_from_model_name(value) == 'openai' or value.lower().startswith('dall-e')
+        except Exception:
+            return False
+        return False
+
+    @staticmethod
+    def _image_size_for_aspect(aspect_ratio: Any, resolution: Any = '1K', max_side: int = 2048) -> str:
+        """``WIDTHxHEIGHT`` for an aspect ratio ('3:4') at a resolution tier ('1K', '2K', '4K', or a side in
+        pixels): the tier's square area in that shape, sides rounded to multiples of 16, scaled down so the
+        longer side is at most ``max_side`` (most OpenAI-compatible servers take 64-2048). '' for 'auto' or
+        an unreadable ratio."""
+        import math
+        ratio = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)\s*', str(aspect_ratio or ''))
+        if not ratio:
+            return ''
+        width_part, height_part = float(ratio.group(1)), float(ratio.group(2))
+        if width_part <= 0 or height_part <= 0:
+            return ''
+        text = str(resolution or '').strip().lower()
+        tier = re.fullmatch(r'(\d+(?:\.\d+)?)\s*k', text)
+        if tier:
+            side = float(tier.group(1)) * 1024
+        elif re.fullmatch(r'\d+', text):
+            side = float(text)
+        else:
+            side = 1024.0
+        shape = width_part / height_part
+        width = side * math.sqrt(shape)
+        height = side / math.sqrt(shape)
+        longest = max(width, height)
+        if max_side and longest > max_side:
+            width, height = width * max_side / longest, height * max_side / longest
+
+        def _side(value):
+            value = int(round(value / 16)) * 16
+            if max_side:
+                value = min(value, int(max_side) // 16 * 16)
+            return max(64, value)
+
+        return f"{_side(width)}x{_side(height)}"
+
+    @staticmethod
+    def _is_image_size_error(status_code: int, error_text: Any) -> bool:
+        """True when an images request was rejected for its ``size`` value (not the image files): such an
+        error is not a sign that the server takes only one reference image."""
+        if status_code == 413:
+            return False
+        text = str(error_text or '').lower()
+        return bool(re.search(r'\bsize\b', text)) and 'file' not in text and 'payload' not in text
+
+    def _custom_images_endpoint_memory(self, kind: str) -> set:
+        """Base URLs (lower case) of custom image servers found without /images/edits (``'no_edits'``) or
+        taking one image only (``'one_image'``); kept on this client so later requests skip the failing one."""
+        memory = self.__dict__.setdefault('_custom_images_endpoint_limits', {})
+        return memory.setdefault(kind, set())
 
     def _suppress_custom_image_edit_endpoint(self) -> bool:
         try:
@@ -6984,6 +7999,7 @@ class UnifiedClient:
             'manga_ocr',
             'image_ocr',
             'vision_ocr',
+            'subtitle_ocr',
             'image_scan',
             'qa_truncation',
             'truncation',
@@ -7343,32 +8359,19 @@ class UnifiedClient:
         logger.info(f"[{thread_name}] Cleanup complete")
     
     def __del__(self):
-        """Destructor — only performs aggressive cleanup when a stop flag is active.
+        """Destructor — closes this client's own HTTP clients when a stop flag is active.
 
-        During normal parallel operation, GC can fire at any time on any thread.
-        Closing class-level _active_streams / shared clients here would kill
-        sibling threads' active sockets (WinError 10038).  Only do it when the
-        user actually requested a stop.
+        GC can fire at any time on any thread, long after the stop: a stopped
+        run's client can be freed in the middle of the next run. Closing the
+        class-level _active_streams here would kill that run's sockets
+        (WinError 10038, Errno 9); the stop itself closes them (hard_cancel_all).
         """
         try:
             self._in_cleanup = True
 
-            # Only tear down shared resources if a stop was explicitly requested.
+            # Only tear down HTTP clients if a stop was explicitly requested.
             if not (self._cancelled or os.environ.get('TRANSLATION_CANCELLED') == '1'):
                 return
-
-            # Close all active streaming responses
-            try:
-                with self._active_streams_lock:
-                    streams = list(self._active_streams)
-                for stream in streams:
-                    try:
-                        if hasattr(stream, 'close'):
-                            stream.close()
-                    except Exception:
-                        pass
-            except Exception:
-                pass
 
             # Close HTTP clients
             try:
@@ -7754,7 +8757,7 @@ class UnifiedClient:
         """Send one request through a dedicated pool without mutating this shared client.
 
         ``send_fn(temp_client)`` replaces the chat send for non-chat calls
-        (Audio / TTS) that still need the pool's key selection and rotation.
+        (Audio / TTS, Transcription) that still need the pool's key selection and rotation.
 
         Vision/OCR workers often share a UnifiedClient instance. The older
         dedicated-pool override swapped self.api_key/self.model for the duration
@@ -7770,17 +8773,35 @@ class UnifiedClient:
         self._refresh_rotation_settings_from_environment()
 
         max_attempts = max(1, len(getattr(pool, 'keys', []) or []))
+        # Transcription and subtitle pictures go on to the next entry after any failure (the entries are different
+        # services), as the Rust app does: ``failed`` entries are out for this request; a rate-limited one rests once
+        # and comes back.
+        failover = context in ('transcription', 'subtitle_ocr')
+        failed, rested = set(), set()
+        if context == 'subtitle_ocr':   # entries whose model can't read pictures, or that Settings didn't choose
+            import subtitle_ocr
+            failed.update(subtitle_ocr.unusable_entries(pool.keys, self._subtitle_ocr_model))
+            if len(failed) == len(pool.keys):
+                raise UnifiedClientError(
+                    subtitle_ocr.no_entry_message(self._subtitle_ocr_model) if key_prefix == 'VisionKey'
+                    else subtitle_ocr.vision_refusal(pool.keys[0].model), error_type="no_keys")
+        no_text, unfinished = None, False   # subtitle pictures: an entry saw no text; one did not finish with the picture
+        if failover:
+            max_attempts *= 2
         last_error = None
         for _attempt in range(max_attempts):
             if self._is_stop_requested():
                 raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
             # ⏳ Request Queue: every usable key of this pool in its window -> wait before sending
             self._wait_for_request_queue(pool=pool, request_id=request_id)
+            if failover and not self._wait_for_a_resting_key(pool, failed, label):
+                break
 
             try:
                 key_info = pool.get_key_for_request(
                     force_rotation=getattr(self, '_force_rotation', True),
                     rotation_frequency=getattr(self, '_rotation_frequency', 1),
+                    **({'exclude': failed} if failover else {}),
                 ) if hasattr(pool, 'get_key_for_request') else pool.get_key_for_thread(
                     force_rotation=False,
                     rotation_frequency=getattr(self, '_rotation_frequency', 1),
@@ -7788,6 +8809,8 @@ class UnifiedClient:
             except Exception as exc:
                 raise UnifiedClientError(f"{label} key pool selection failed: {exc}", error_type="no_keys")
             if not key_info:
+                if failover:
+                    continue  # another part has just taken the free key's turn
                 raise UnifiedClientError(f"{label} key pool has no available keys", error_type="no_keys")
 
             key_entry, key_idx = key_info[0], key_info[1]
@@ -7800,6 +8823,7 @@ class UnifiedClient:
 
             import copy as _copy
             temp = _copy.copy(self)
+            temp._failed_key_indexes = failed
             temp._thread_local = threading.local()
             temp._model_lock = threading.RLock()
             temp._sequential_send_lock = threading.Lock()
@@ -7825,7 +8849,14 @@ class UnifiedClient:
             temp._active_key_pool_scope = key_prefix
             temp._active_key_pool_expected_pool = pool
             temp._force_image_output_mode = getattr(self, '_force_image_output_mode', False)
+            temp._text_output_only = getattr(self, '_text_output_only', False)
             temp._forced_image_output_resolution = getattr(self, '_forced_image_output_resolution', None)
+            temp._forced_image_output_aspect_ratio = getattr(self, '_forced_image_output_aspect_ratio', None)
+            temp._force_video_output_mode = getattr(self, '_force_video_output_mode', False)
+            temp._forced_video_duration = getattr(self, '_forced_video_duration', None)
+            temp._forced_video_resolution = getattr(self, '_forced_video_resolution', None)
+            temp._forced_video_aspect_ratio = getattr(self, '_forced_video_aspect_ratio', None)
+            temp._video_log = getattr(self, '_video_log', None)
             temp._suppress_custom_image_edit_endpoint = getattr(self, '_suppress_custom_image_edit_endpoint', False)
             temp._disable_internal_retry = getattr(self, '_disable_internal_retry', False)
             # Carry the QA truncation delay override onto the dedicated temp
@@ -7890,6 +8921,13 @@ class UnifiedClient:
                 if getattr(temp, 'current_key_use_individual_endpoint', False) and getattr(temp, 'current_key_azure_endpoint', None):
                     temp.client_type = 'openai'
                     temp._apply_individual_key_endpoint_if_needed()
+                elif context in ('tts', 'transcription'):
+                    # Speech and transcription speak plain HTTP (_dispatch_tts_request, _dispatch_transcription):
+                    # any model id works (inworld-tts-2, whisper-1, ...), also ones no chat SDK route knows.
+                    try:
+                        temp._setup_client()
+                    except ValueError:
+                        pass
                 else:
                     temp._setup_client()
                 try:
@@ -7910,6 +8948,8 @@ class UnifiedClient:
                         request_id=request_id,
                         image_data=image_data,
                     )
+                    if context == 'subtitle_ocr' and not self._picture_text(result):
+                        no_text = result
                 try:
                     pool.mark_key_success(key_idx)
                 except Exception:
@@ -7925,11 +8965,17 @@ class UnifiedClient:
                     )
                 except Exception:
                     pass
+                if no_text is result:
+                    failed.add(key_idx)   # the next entry looks at the picture too
+                    continue
                 return result
             except Exception as exc:
                 last_error = exc
+                details = getattr(exc, 'details', None)
+                if getattr(exc, 'error_type', None) == 'prohibited_content' or (
+                        isinstance(details, dict) and details.get('unfinished')):
+                    unfinished = True
                 try:
-                    details = getattr(exc, 'details', None)
                     retry_after = details.get('retry_after_seconds') if isinstance(details, dict) else None
                     if self._is_rate_limit_error(exc):
                         retry_after = self._server_retry_after(exc) or retry_after
@@ -7937,7 +8983,20 @@ class UnifiedClient:
                                         cooldown=retry_after)
                 except Exception:
                     pass
-                if not self._is_rate_limit_error(exc):
+                if failover:
+                    error_type = getattr(exc, 'error_type', None)
+                    # "Use an API key instead" starts the request again with the API entries, once
+                    if error_type == 'cancelled' or (
+                            error_type == 'use_api' and self.__class__._transcription_backend != 'api'):
+                        raise
+                    may_rest = self._is_rate_limit_error(exc) if context == 'subtitle_ocr' else (
+                        isinstance(details, dict) and details.get('other_key_free'))
+                    if may_rest and key_idx not in rested:
+                        rested.add(key_idx)
+                    else:
+                        failed.add(key_idx)
+                    print(f"⚠️ {label} with {temp.model} failed: {exc}")
+                elif not self._is_rate_limit_error(exc):
                     raise
             finally:
                 try:
@@ -7945,17 +9004,29 @@ class UnifiedClient:
                 except Exception:
                     pass
 
+        if no_text is not None and not unfinished:
+            return no_text   # every entry that answered saw no text
         if last_error:
             raise last_error
         raise UnifiedClientError(f"{label} key pool has no available keys", error_type="no_keys")
 
+    def _wait_for_a_resting_key(self, pool, failed, label) -> bool:
+        """Wait until a key of ``pool`` outside ``failed`` (indexes) can be used; False when none is left."""
+        while True:
+            wait = pool.seconds_until_ready(failed)
+            if not wait:
+                return wait is not None
+            print(f"⏳ {label}: every key is resting, waiting {wait:.0f}s")
+            if not self._sleep_with_cancel(wait, 0.1):
+                raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+
     def activate_refinement_key_pool_for_batch(self):
         """Bind the refinement key pool for a whole batch without per-request override locking."""
-        if os.getenv('USE_GLOSSARY_REFINEMENT_KEYS', '0') != '1':
+        if _key_pool_env('USE_GLOSSARY_REFINEMENT_KEYS', '0') != '1':
             return None
         refinement_pool = self.__class__._glossary_refinement_key_pool
         if not refinement_pool or not getattr(refinement_pool, 'keys', []):
-            refinement_keys_json = os.getenv('GLOSSARY_REFINEMENT_API_KEYS', '[]')
+            refinement_keys_json = _key_pool_env('GLOSSARY_REFINEMENT_API_KEYS', '[]')
             if refinement_keys_json != '[]':
                 try:
                     refinement_keys_list = json.loads(refinement_keys_json)
@@ -8008,12 +9079,12 @@ class UnifiedClient:
     def _apply_truncation_retry_key_pool_override(self):
         """Temporarily route a RETRY_TRUNCATED attempt through the truncation-retry pool."""
         try:
-            if os.getenv('USE_TRUNCATION_RETRY_KEYS', '0') != '1':
+            if _key_pool_env('USE_TRUNCATION_RETRY_KEYS', '0') != '1':
                 return None, None
 
             truncation_pool = self.__class__._truncation_retry_key_pool
             if not truncation_pool or not getattr(truncation_pool, 'keys', []):
-                truncation_keys_json = os.getenv('TRUNCATION_RETRY_API_KEYS', '[]')
+                truncation_keys_json = _key_pool_env('TRUNCATION_RETRY_API_KEYS', '[]')
                 if truncation_keys_json != '[]':
                     try:
                         truncation_keys_list = json.loads(truncation_keys_json)
@@ -8207,8 +9278,8 @@ class UnifiedClient:
         }
         _vision_parallel_request = (
             context_norm in _vision_parallel_contexts
-            and (os.getenv('USE_VISION_KEYS', '0') == '1' or os.getenv('USE_QA_SCAN_KEYS', '0') == '1')
-        )
+            and (_key_pool_env('USE_VISION_KEYS', '0') == '1' or _key_pool_env('USE_QA_SCAN_KEYS', '0') == '1')
+        ) or context_norm == 'subtitle_ocr'   # "Pictures at once" says how many
         _qa_truncation_parallel_request = context_norm == 'qa_truncation'
         _serialize_send = (not batch_mode) and (not _vision_parallel_request) and (not _qa_truncation_parallel_request)
         watchdog_started = False
@@ -8231,7 +9302,7 @@ class UnifiedClient:
         _vision_override_lock_acquired = False
         _glossary_override_lock_acquired = False
         def _retry_without_glossary_refinement_pool(reason: str):
-            nonlocal _glossary_refinement_overridden, _dedicated_pool_state
+            nonlocal _glossary_refinement_overridden, _dedicated_pool_state, _serialize_send
             try:
                 print(f"[REFINEMENT KEYS] {reason}; falling back to the next eligible pool")
             except Exception:
@@ -8240,6 +9311,11 @@ class UnifiedClient:
             _dedicated_pool_state = None
             _glossary_refinement_overridden = False
             tls = self._get_thread_local_client()
+            tls.can_leave_glossary_refinement_pool = False
+            if _serialize_send:
+                # The request goes through _send_core again, which takes this (non-reentrant) lock itself
+                _serialize_send = False
+                self._sequential_send_lock.release()
             had_skip_flag = hasattr(tls, 'skip_glossary_refinement_pool_for_request')
             previous_skip = getattr(tls, 'skip_glossary_refinement_pool_for_request', False)
             tls.skip_glossary_refinement_pool_for_request = True
@@ -8339,9 +9415,9 @@ class UnifiedClient:
             # use that pool for full multi-key rotation (mirrors main multi-key mode).
 
             # METADATA KEY OVERRIDE: book title, metadata, TOC, and header translation.
-            if context_norm in ('book_title', 'metadata', 'batch_toc_translation', 'batch_header_translation') and os.getenv('USE_METADATA_KEYS', '0') == '1':
+            if context_norm in ('book_title', 'metadata', 'batch_toc_translation', 'batch_header_translation') and _key_pool_env('USE_METADATA_KEYS', '0') == '1':
                 try:
-                    metadata_keys = json.loads(os.getenv('METADATA_API_KEYS', '[]') or '[]')
+                    metadata_keys = json.loads(_key_pool_env('METADATA_API_KEYS', '[]') or '[]')
                     if not metadata_keys:
                         raise UnifiedClientError("Metadata key pool is enabled for this context but has no keys; refusing fallback to another pool", error_type="no_keys")
                     with self.__class__._metadata_pool_lock:
@@ -8390,9 +9466,9 @@ class UnifiedClient:
                     print(f"[METADATA KEYS] Failed to apply override: {e}")
             
             # AI TRUNCATION DETECTION KEY OVERRIDE: qa_truncation can use its own pool before normal fallback.
-            if context_norm == 'qa_truncation' and os.getenv('USE_AI_TRUNCATION_DETECTION_KEYS', '0') == '1':
+            if context_norm == 'qa_truncation' and _key_pool_env('USE_AI_TRUNCATION_DETECTION_KEYS', '0') == '1':
                 try:
-                    ai_keys = json.loads(os.getenv('AI_TRUNCATION_DETECTION_API_KEYS', '[]') or '[]')
+                    ai_keys = json.loads(_key_pool_env('AI_TRUNCATION_DETECTION_API_KEYS', '[]') or '[]')
                     if not ai_keys:
                         raise UnifiedClientError("AI truncation detection key pool is enabled for this context but has no keys; refusing fallback to another pool", error_type="no_keys")
                     with self.__class__._ai_truncation_detection_pool_lock:
@@ -8431,11 +9507,11 @@ class UnifiedClient:
                     print(f"[AI TRUNCATION DETECTION KEYS] Failed to apply override: {e}")
 
             # ROLLING SUMMARY KEY OVERRIDE: generated memory summaries can use an isolated pool.
-            if not _qa_scan_overridden and context_norm == 'summary' and os.getenv('USE_ROLLING_SUMMARY_KEYS', '0') == '1':
+            if not _qa_scan_overridden and context_norm == 'summary' and _key_pool_env('USE_ROLLING_SUMMARY_KEYS', '0') == '1':
                 try:
                     rolling_summary_pool = self.__class__._rolling_summary_key_pool
                     if not rolling_summary_pool or not getattr(rolling_summary_pool, 'keys', []):
-                        rolling_summary_keys_json = os.getenv('ROLLING_SUMMARY_API_KEYS', '[]')
+                        rolling_summary_keys_json = _key_pool_env('ROLLING_SUMMARY_API_KEYS', '[]')
                         if rolling_summary_keys_json != '[]':
                             try:
                                 rolling_summary_keys_list = json.loads(rolling_summary_keys_json)
@@ -8497,13 +9573,20 @@ class UnifiedClient:
                         raise
                     print(f"[ROLLING SUMMARY KEYS] Failed to apply rolling summary key override: {e}")
 
+            # Subtitle pictures while Vision Keys is off: the rotating main keys, each checked and tried like an entry of
+            # that pool
+            if context_norm == 'subtitle_ocr' and not self._vision_keys_on() and self._main_key_pool():
+                return self._send_with_isolated_dedicated_key(
+                    self._main_key_pool(), None, 'Main keys', 'MainKey', messages, temperature, max_tokens,
+                    max_completion_tokens, context, image_data=image_data, request_id=request_id)
+
             # VISION KEY OVERRIDE: shared pool for vision OCR/image scans.
-            _vision_key_contexts = {'truncation', 'image_scan', 'image_ocr', 'vision_ocr', 'manga_ocr', 'image_translation'}
+            _vision_key_contexts = {'truncation', 'image_scan', 'image_ocr', 'vision_ocr', 'manga_ocr', 'subtitle_ocr', 'image_translation'}
             _is_qa_scan_context = context_norm in _vision_key_contexts or (not context and 'truncation' in threading.current_thread().name.lower())
             if not _qa_scan_overridden and _is_qa_scan_context:
                 try:
-                    vision_keys_flag = os.getenv('USE_VISION_KEYS', '0')
-                    legacy_qa_keys_flag = os.getenv('USE_QA_SCAN_KEYS', '0')
+                    vision_keys_flag = _key_pool_env('USE_VISION_KEYS', '0')
+                    legacy_qa_keys_flag = _key_pool_env('USE_QA_SCAN_KEYS', '0')
                     use_qa_scan_keys = vision_keys_flag == '1' or legacy_qa_keys_flag == '1'
                     if not use_qa_scan_keys:
                         if not getattr(self.__class__, '_qa_scan_env_warned', False):
@@ -8513,8 +9596,8 @@ class UnifiedClient:
                         qa_scan_pool = self.__class__._qa_scan_key_pool
                         if not qa_scan_pool or not getattr(qa_scan_pool, 'keys', []):
                             # Fallback: try loading from env var
-                            vision_keys_json = os.getenv('VISION_API_KEYS')
-                            legacy_qa_keys_json = os.getenv('QA_SCAN_API_KEYS', '[]')
+                            vision_keys_json = _key_pool_env('VISION_API_KEYS')
+                            legacy_qa_keys_json = _key_pool_env('QA_SCAN_API_KEYS', '[]')
                             qa_scan_keys_json = (
                                 vision_keys_json
                                 if vision_keys_json and vision_keys_json != '[]'
@@ -8705,11 +9788,11 @@ class UnifiedClient:
             _uses_image_gen_edit_keys = self._uses_image_gen_edit_key_context(context)
             if not _qa_scan_overridden and _uses_image_gen_edit_keys:
                 try:
-                    use_inpainter_keys = os.getenv('USE_INPAINTER_KEYS', '0') == '1'
+                    use_inpainter_keys = _key_pool_env('USE_INPAINTER_KEYS', '0') == '1'
                     if use_inpainter_keys:
                         inpainter_pool = self.__class__._inpainter_key_pool
                         if not inpainter_pool or not getattr(inpainter_pool, 'keys', []):
-                            inpainter_keys_json = os.getenv('INPAINTER_API_KEYS', '[]')
+                            inpainter_keys_json = _key_pool_env('INPAINTER_API_KEYS', '[]')
                             if inpainter_keys_json != '[]':
                                 try:
                                     inpainter_keys_list = json.loads(inpainter_keys_json)
@@ -8768,7 +9851,7 @@ class UnifiedClient:
             context_norm = str(context or '').strip().lower().replace(' ', '_').replace('-', '_')
             if not _qa_scan_overridden and not _inpainter_overridden and context_norm in ('refinement', 'glossary_refinement'):
                 try:
-                    use_refinement_keys = os.getenv('USE_GLOSSARY_REFINEMENT_KEYS', '0') == '1'
+                    use_refinement_keys = _key_pool_env('USE_GLOSSARY_REFINEMENT_KEYS', '0') == '1'
                     try:
                         tls = self._get_thread_local_client()
                         skip_refinement_pool = bool(getattr(tls, 'skip_glossary_refinement_pool_for_request', False))
@@ -8777,7 +9860,7 @@ class UnifiedClient:
                     if use_refinement_keys and not skip_refinement_pool:
                         refinement_pool = self.__class__._glossary_refinement_key_pool
                         if not refinement_pool or not getattr(refinement_pool, 'keys', []):
-                            refinement_keys_json = os.getenv('GLOSSARY_REFINEMENT_API_KEYS', '[]')
+                            refinement_keys_json = _key_pool_env('GLOSSARY_REFINEMENT_API_KEYS', '[]')
                             if refinement_keys_json != '[]':
                                 try:
                                     refinement_keys_list = json.loads(refinement_keys_json)
@@ -8825,6 +9908,7 @@ class UnifiedClient:
                                 print("[REFINEMENT KEYS] Enabled, but no available refinement keys; falling back to the next eligible pool")
                             if _dedicated_pool_state:
                                 _glossary_refinement_overridden = True
+                                self._get_thread_local_client().can_leave_glossary_refinement_pool = True
                                 _original_api_key = _dedicated_pool_state['api_key']
                                 _original_model = _dedicated_pool_state['model']
                                 _original_multi_key_mode = _dedicated_pool_state['multi_key_mode']
@@ -8850,13 +9934,13 @@ class UnifiedClient:
                 and (context_norm in ('glossary', 'glossary_refinement') or (not context and 'Glossary' in threading.current_thread().name))
             ):
                 try:
-                    use_glossary_keys = os.getenv('USE_GLOSSARY_KEYS', '0') == '1'
+                    use_glossary_keys = _key_pool_env('USE_GLOSSARY_KEYS', '0') == '1'
                     if use_glossary_keys:
                         # Try in-memory glossary keys first (set by GUI)
                         glossary_pool = self.__class__._glossary_key_pool
                         if not glossary_pool or not getattr(glossary_pool, 'keys', []):
                             # Fallback: try loading from env var
-                            glossary_keys_json = os.getenv('GLOSSARY_API_KEYS', '[]')
+                            glossary_keys_json = _key_pool_env('GLOSSARY_API_KEYS', '[]')
                             if glossary_keys_json != '[]':
                                 try:
                                     glossary_keys_list = json.loads(glossary_keys_json)
@@ -9018,6 +10102,8 @@ class UnifiedClient:
                     
                     except UnifiedClientError as e:
                         last_error = e
+                        if e.error_type == "no_keys" and _glossary_refinement_overridden:
+                            return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
                         
                         # Handle rate limit errors with key rotation
                         if e.error_type == "rate_limit" or self._is_rate_limit_error(e):
@@ -9099,6 +10185,8 @@ class UnifiedClient:
                 else:
                     return self._send_image_internal(messages, image_data, temperature, max_tokens, max_completion_tokens, context, retry_reason=None, request_id=request_id)
         finally:
+            if _glossary_refinement_overridden:
+                self._get_thread_local_client().can_leave_glossary_refinement_pool = False
             # Restore original key/model and pool if we overrode them for a dedicated context
             if _glossary_overridden or _glossary_refinement_overridden or _qa_scan_overridden or _inpainter_overridden or _rolling_summary_overridden:
                 if _original_api_key is not None:
@@ -9214,6 +10302,9 @@ class UnifiedClient:
         # global OpenAI-compatible endpoint is configured elsewhere.
         if str(getattr(self, 'model', '') or '').lower().startswith('ollamapull/'):
             self.client_type = 'ollamapull'
+            return
+        if str(getattr(self, 'model', '') or '').lower().startswith('koboldpull/'):
+            self.client_type = 'koboldpull'
             return
         local_route = self._local_openai_route(getattr(self, 'model', ''))
         if local_route:
@@ -9617,7 +10708,7 @@ class UnifiedClient:
                     print(f"[DEBUG] Using default Google credentials: {os.path.basename(google_creds)}")
                 
                 with self._model_lock:
-                    self.gemini_client = genai.Client(api_key=api_key_snapshot)
+                    self.gemini_client = new_gemini_api_client(api_key_snapshot)
                 if hasattr(tls, 'model'):
                     tls.gemini_configured = True
                     tls.gemini_api_key = api_key_snapshot
@@ -9752,7 +10843,7 @@ class UnifiedClient:
             except Exception:
                 _ctx = ''
                 _scope = ''
-            if _ctx not in ('manga_ocr', 'vision_ocr', 'image_ocr', 'image_scan') and _scope not in ('VisionKey', 'ImageGenEditKey'):
+            if _ctx not in ('manga_ocr', 'vision_ocr', 'subtitle_ocr', 'image_ocr', 'image_scan') and _scope not in ('VisionKey', 'ImageGenEditKey'):
                 logger.info("Vertex AI Model Garden will initialize on demand")
         
         elif self.client_type == 'authgpt':
@@ -10171,6 +11262,33 @@ class UnifiedClient:
             self.last_actual_key_identifier = key_id
         return model_name
 
+    def _record_served_model(self, model):
+        """The request on this thread is answered by *model*, not the one it asked for (a route
+        that learns this after sending, such as authgem/): record it as the request's actual model
+        (same key) and refresh the progress rows already marked in progress for it."""
+        model_name = str(model or "").strip()
+        if not model_name:
+            return None
+        if model_name == str(get_current_thread_actual_request_model() or "").strip():
+            return model_name
+        key_id = get_current_thread_actual_request_key_identifier()
+        self._remember_actual_request_model(model_name, key_id)
+        try:
+            self._get_thread_local_client().last_served_request_model = model_name
+        except Exception:
+            pass
+        notify_actual_model_changed(model_name, get_current_thread_actual_request_key_identifier())
+        return model_name
+
+    def _served_model_or(self, model):
+        """*model* (a fallback client's requested model), or the model that served this thread's
+        request when the route reported another one."""
+        try:
+            served = getattr(self._get_thread_local_client(), "last_served_request_model", None)
+        except Exception:
+            served = None
+        return served or model
+
     def get_last_actual_request_model(self):
         """Return the last concrete per-key model used by this client instance."""
         try:
@@ -10192,18 +11310,33 @@ class UnifiedClient:
         return getattr(self, "last_actual_key_identifier", None) or getattr(self, "key_identifier", None)
 
     @route_key_context
-    def text_to_speech(self, text: str, output_path: str, voice: Optional[str] = None, audio_format: Optional[str] = None) -> str:
+    def text_to_speech(self, text: str, output_path: str, voice: Optional[str] = None, audio_format: Optional[str] = None,
+                       instructions: Optional[str] = None) -> str:
         """Generate speech audio from text and write it to output_path.
 
         Supports OpenAI-compatible /audio/speech endpoints, including local
         FastAPI servers such as http://localhost:8000/v1/audio/speech. Google
         AI Studio/Gemini API keys use Gemini native TTS by default; Google
         Cloud TTS is available only when explicitly requested.
+
+        ``instructions``: a speaking direction (Text to Speech Reasoning) sent as the voice's style
+        instructions where the route takes one (koboldpull/ KoboldCpp voices, OpenAI-compatible
+        /audio/speech); the other routes ignore it.
         """
         text = text or ""
         if not text.strip():
             raise UnifiedClientError("TTS input text is empty", error_type="validation")
 
+        def synthesize(client, request_id, pool_key_active):
+            return client._dispatch_tts_request(text, output_path, voice, audio_format, request_id,
+                                                pool_key_active=pool_key_active, instructions=instructions)
+
+        return self._run_audio_request("tts", "TTS", os.path.basename(output_path) or "audio", synthesize)
+
+    def _run_audio_request(self, context, name, item, call):
+        """One speech or transcription request (``context``: ``tts`` / ``transcription``) with the life of a normal
+        send: delays, Stop, watchdog, statistics, and a key of its dedicated pool when that is on.
+        ``call(client, request_id, pool_key_active)`` sends it with the client's current key."""
         batch_mode = os.getenv("BATCH_TRANSLATION", "0") == "1"
         watchdog_started = False
         request_id = None
@@ -10220,79 +11353,364 @@ class UnifiedClient:
                 self._cancelled = True
                 raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
             if os.environ.get("GRACEFUL_STOP") == "1":
-                raise UnifiedClientError("Graceful stop active - not starting new TTS call", error_type="cancelled")
+                raise UnifiedClientError(f"Graceful stop active - not starting new {name} call", error_type="cancelled")
 
             request_id = str(uuid.uuid4())[:8]
-            label = f"TTS {os.path.basename(output_path) or 'audio'}"
+            label = f"{name} {item}"
             try:
                 tls = self._get_thread_local_client()
                 tls.current_request_id = request_id
                 tls.current_request_label = label
-                tls.current_request_context = "tts"
+                tls.current_request_context = context
             except Exception:
                 pass
 
-            _api_watchdog_started("tts", model=getattr(self, "model", None), request_id=request_id, label=label, queued=True)
+            _api_watchdog_started(context, model=getattr(self, "model", None), request_id=request_id, label=label, queued=True)
             watchdog_started = True
 
-            # TTS must participate in multi-key/per-key-delay setup just like
+            # Audio must participate in multi-key/per-key-delay setup just like
             # translation calls. Without this, it can skip key rotation and the
             # individual key's API call delay.
-            if getattr(self, "_multi_key_mode", False) and os.getenv("USE_TTS_KEYS", "0") != "1":
-                self._ensure_thread_client()
-                _api_watchdog_update_model(getattr(self, "model", None), request_id)
+            pool, key_list = getattr(self, f"_resolve_{context}_key_pool")()
+            if pool is None and getattr(self, "_multi_key_mode", False):
+                if context == "transcription" and self._main_key_pool():
+                    pool = self._main_key_pool()  # the main keys, with the Transcription pool's failover
+                else:
+                    self._ensure_thread_client()
+                    _api_watchdog_update_model(getattr(self, "model", None), request_id)
 
-            tts_pool, tts_key_list = self._resolve_tts_key_pool()
-            if tts_pool is None:
-                # ⏳ Request Queue (main key / main pool): wait before synthesizing
+            if pool is None:
+                # ⏳ Request Queue (main key / main pool): wait before sending
                 self._wait_for_request_queue(request_id=request_id)
-            if tts_pool is not None:
-                # Isolated one-shot client per call: batch TTS workers keep
+                result = call(self, request_id, False)
+            else:
+                # Isolated one-shot client per call: batch workers keep
                 # running in parallel instead of serializing on a shared
                 # key override.
                 result = self._send_with_isolated_dedicated_key(
-                    tts_pool,
-                    tts_key_list,
-                    'TTS',
-                    'TTSKey',
+                    pool,
+                    key_list,
+                    name,
+                    f'{name}Key',
                     None,
-                    context='tts',
+                    context=context,
                     request_id=request_id,
-                    send_fn=lambda temp: temp._dispatch_tts_request(
-                        text, output_path, voice, audio_format, request_id,
-                        pool_key_active=True,
-                    ),
+                    send_fn=lambda temp: call(temp, request_id, True),
                 )
-            else:
-                result = self._dispatch_tts_request(text, output_path, voice, audio_format, request_id)
 
-            self._track_stats("tts", True, None, time.time() - start_time)
+            self._track_stats(context, True, None, time.time() - start_time)
             self._mark_key_success()
             self._update_stagger_timestamp()
             return result
         except Exception as exc:
-            self._track_stats("tts", False, exc, time.time() - start_time)
+            self._track_stats(context, False, exc, time.time() - start_time)
             raise
         finally:
             if watchdog_started:
-                _api_watchdog_finished("tts", model=getattr(self, "model", None), request_id=request_id)
+                _api_watchdog_finished(context, model=getattr(self, "model", None), request_id=request_id)
             if not batch_mode:
                 self._sequential_send_lock.release()
 
+    @route_key_context
+    def transcribe_audio(self, path: str, language: Optional[str] = None, prompt: Optional[str] = None,
+                         glossary_terms=(), start=0.0):
+        """The speech in the audio file ``path`` as timed cues (``transcription_core.Cue``, counted from the file's
+        start; ``transcription_core.merge_parts`` joins the parts of a longer recording).
+
+        ``language``: the spoken language as a code or name, empty to detect it. ``prompt``: the text of the
+        "Transcription" prompt profile (None: the built-in one); ``glossary_terms`` fills its placeholder. A service
+        without times raises instead of returning untimed text. With streaming on, the lines are shown in the log as they
+        come; ``start``: where the file starts in the whole recording, in seconds, for the times shown there.
+        """
+        import transcription_core
+        template = transcription_core.DEFAULT_PROMPT if prompt is None else prompt
+
+        def transcribe(client, request_id, pool_key_active):
+            return client._dispatch_transcription(path, language or "", template, glossary_terms, request_id,
+                                                  pool_key_active, start)
+
+        item = os.path.basename(path)
+        try:
+            return self._run_audio_request("transcription", "Transcription", item, transcribe)
+        except UnifiedClientError as exc:
+            if exc.error_type != "use_api":
+                raise
+        # The GPU question was answered with "Use an API key instead": the rest of this run too.
+        print("🎙️ Transcription: using the API entries of Transcription Keys")
+        self.__class__.set_transcription_backend("api")
+        return self._run_audio_request("transcription", "Transcription", item, transcribe)
+
+    @route_key_context
+    def read_subtitle_picture(self, picture: bytes, system_prompt: str, user_prompt: str, key_model: str = "") -> str:
+        """The text in one subtitle picture (PNG bytes), read by the next entry of Vision Keys that can (``key_model``:
+        only the entries of that model), or by the main keys while the pool is off. The two prompts are sent as they
+        are."""
+        import subtitle_ocr
+        self._subtitle_ocr_model = key_model
+        if not self._vision_keys_on() and not self._main_key_pool():
+            refusal = subtitle_ocr.vision_refusal(self.model)
+            if refusal:
+                raise UnifiedClientError(refusal, error_type="validation")
+        return self._picture_text(self.send_image(
+            subtitle_ocr.messages(system_prompt, user_prompt), picture, context='subtitle_ocr'))
+
+    #: The model of the Vision Keys entries that read subtitle pictures; "" for every entry.
+    _subtitle_ocr_model = ""
+
+    @staticmethod
+    def _vision_keys_on() -> bool:
+        return '1' in (_key_pool_env('USE_VISION_KEYS', '0'), _key_pool_env('USE_QA_SCAN_KEYS', '0'))
+
+    def _main_key_pool(self):
+        """The main keys as a pool while they rotate (Multi-Key mode), else None."""
+        return self._api_key_pool if self._multi_key_mode and getattr(self._api_key_pool, "keys", None) else None
+
+    @staticmethod
+    def _picture_text(result) -> str:
+        """The text of a subtitle picture's answer, "" for one without text; an unfinished or refused one is a
+        failure."""
+        import subtitle_ocr
+        try:
+            return subtitle_ocr.answer(result)
+        except subtitle_ocr.OcrError as exc:
+            raise UnifiedClientError(f"The picture was not read: {exc}", error_type="api_error",
+                                     details={"unfinished": isinstance(exc, subtitle_ocr.Unfinished)}) from exc
+
+    @staticmethod
+    def _is_picture_without_text(context, finish_reason, response=None) -> bool:
+        """An empty answer to this request means that the subtitle picture has no text: the model ended by itself (not
+        with "Empty response = safety filter" turned on, which counts every empty answer as a block)."""
+        if context != 'subtitle_ocr' or os.getenv('DISABLE_EMPTY_SAFETY_HEURISTIC', '1') != '1':
+            return False
+        import subtitle_ocr
+        return subtitle_ocr.finished(finish_reason) and not getattr(response, 'error_details', None)
+
+    def _dispatch_transcription(self, path, language, template, glossary_terms, request_id, pool_key_active, start=0.0):
+        """Transcribe one file with this client's current key."""
+        import transcription_core
+        endpoint = ""
+        if pool_key_active and getattr(self, "current_key_use_individual_endpoint", False):
+            endpoint = str(getattr(self, "current_key_azure_endpoint", None) or "")
+        try:
+            route = transcription_core.pick_route(self.model, endpoint, os.getenv("GROQ_API_URL", ""))
+        except transcription_core.TranscriptionError as exc:
+            raise UnifiedClientError(str(exc), error_type="validation") from exc
+        api_key = "" if self.api_key == "dummy-key-for-dedicated-endpoint" else str(self.api_key or "")
+        # Multi-instance: never another instance's key (every transcription request passes here)
+        self._refuse_foreign_key(api_key)
+
+        self._apply_api_call_stagger()
+        if os.environ.get("GRACEFUL_STOP") == "1":
+            raise UnifiedClientError("Graceful stop active - not starting new Transcription call", error_type="cancelled")
+        if self._should_abort_retry():
+            self._cancelled = True
+            raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+        _api_watchdog_mark_in_flight(request_id, getattr(self, "model", None))
+
+        with open(path, "rb") as source:
+            audio = source.read()
+        print(f"🎙️ [{threading.current_thread().name}] Transcription route={route.kind} model={self.model} "
+              f"audio={len(audio) / 1e6:.1f} MB")
+        live = None   # shows finished lines in the log
+        if self._stream_logging_enabled(self._streaming_enabled()):
+            def live(cues):
+                for cue in cues:
+                    print(transcription_core.spoken_line(cue, start))
+        try:
+            if route.kind == "gemini":
+                instructions = transcription_core.render_prompt(template, language, glossary_terms)
+                return self._transcribe_gemini(route, api_key, audio, instructions, live)
+            fields = transcription_core.request_fields(
+                route, language, transcription_core.whisper_hint(template, glossary_terms))
+            if route.kind == "koboldpull":
+                return self._transcribe_koboldpull(route, path, audio, fields, live)
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            data = self._transcription_post(route.url, headers, data=fields,
+                                            files={"file": (os.path.basename(path), audio, "audio/wav")})
+            cues = transcription_core.parse_response(data, route.model)
+            if live:   # these services answer a part at once
+                live(cues)
+            return cues
+        except transcription_core.TranscriptionError as exc:
+            raise UnifiedClientError(str(exc), error_type="api_error") from exc
+
+    def _transcribe_koboldpull(self, route, path, audio, fields, live=None):
+        """Whisper in the managed KoboldCpp (koboldpull/): installed on first use, after asking. On a phone without the
+        address of a KoboldCpp it runs inside the app. KoboldCpp only answers a whole file, so with ``live`` it gets the
+        part in short pieces."""
+        import koboldpull
+        import transcription_core
+        import video_media
+
+        def heard(segment):
+            live(transcription_core.parse_response({"segments": [segment]}))
+
+        try:
+            with koboldpull.transcription_turn(self._should_abort_retry):
+                if koboldpull.on_device():
+                    told = dict(fields)
+                    return transcription_core.parse_response(koboldpull.transcribe_here(
+                        route.model, path, language=told.get("language", ""), hint=told.get("prompt", ""),
+                        should_stop=self._should_abort_retry, heard=heard if live else None), route.model)
+                url = koboldpull.ensure_ready(route.model, "stt", should_stop=self._should_abort_retry)
+                found = []
+                try:
+                    for start, end, sound in video_media.wav_pieces(path) if live else [(0.0, None, audio)]:
+                        data = self._transcription_post(
+                            f"{url}/v1/audio/transcriptions", {}, timeout=(10, self._koboldpull_read_timeout()),
+                            data=fields, files={"file": (os.path.basename(path), sound, "audio/wav")})
+                        cues = transcription_core.parse_response(data, route.model)
+                        found.append((start, end, cues))
+                        if live:
+                            live(transcription_core.merge_parts(found[-1:]))
+                        spoken = video_media.language_code(data.get("language")) if cues else ""
+                        if spoken and "language" not in dict(fields):   # one language for the whole part
+                            fields = fields + [("language", spoken)]
+                except UnifiedClientError as exc:
+                    if exc.error_type == "cancelled" and not koboldpull.remote_url():
+                        koboldpull.stop_server()   # it would go on with a part nobody waits for
+                    raise
+        except koboldpull.KoboldPullUseApi as exc:
+            raise UnifiedClientError(str(exc), error_type="use_api") from exc
+        except koboldpull.KoboldPullCancelled as exc:
+            raise UnifiedClientError(str(exc), error_type="cancelled") from exc
+        except koboldpull.KoboldPullError as exc:
+            raise UnifiedClientError(str(exc), error_type="api_error") from exc
+        except transcription_core.TranscriptionError as exc:
+            raise transcription_core.TranscriptionError(
+                f"{exc} KoboldCpp gives times from version 1.127 with a Whisper .bin model (--transcribemodel).") from exc
+        return found[0][2] if len(found) == 1 else transcription_core.merge_parts(found)
+
+    def _transcribe_gemini(self, route, api_key, audio, instructions, live=None):
+        """Gemini listens to the audio and writes the timed lines the prompt asks for (approximate timing); ``live`` gets
+        them while it writes."""
+        import transcription_core
+        if not api_key:
+            raise UnifiedClientError("Gemini transcription needs a Gemini API key", error_type="validation")
+        method = "streamGenerateContent?alt=sse" if live else "generateContent"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{route.model}:{method}"
+        parts = [{"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(audio).decode("ascii")}}]
+        if instructions:
+            parts.append({"text": instructions})
+        data = self._transcription_post(url, {"x-goog-api-key": api_key}, json={"contents": [{"parts": parts}]},
+                                        read=live and (lambda response: self._read_gemini_lines(response, live)))
+        candidates = data.get("candidates") or []
+        candidate = candidates[0] if candidates else {}
+        reason = str(candidate.get("finishReason") or (data.get("promptFeedback") or {}).get("blockReason") or "")
+        if reason not in ("", "STOP"):   # a cut-off or refused answer would leave part of the audio without subtitles
+            raise UnifiedClientError(f"{route.model} did not finish the transcription ({reason})", error_type="api_error")
+        return transcription_core.parse_lines(self._gemini_answer_text(candidate), route.model)
+
+    @staticmethod
+    def _gemini_answer_text(candidate) -> str:
+        return "".join(str(part.get("text") or "") for part in (candidate.get("content") or {}).get("parts") or ()
+                       if not part.get("thought"))
+
+    def _read_gemini_lines(self, response, live):
+        """Read a streamed Gemini answer, give ``live`` each finished line, and leave the whole answer in ``response`` as if
+        it had come at once. An answer that ends early is a lost connection."""
+        import transcription_core
+        if response.status_code != 200:
+            return
+        lines, whole = transcription_core.LiveLines(), {}
+        for raw in response.iter_lines():
+            if self._is_force_stop_requested():
+                return
+            if not raw.startswith(b"data:"):
+                continue
+            data = json.loads(raw[5:])
+            if data.get("error"):
+                raise ConnectionError(str((data["error"] or {}).get("message") or data["error"]))
+            if data.get("promptFeedback"):
+                whole["promptFeedback"] = data["promptFeedback"]
+            for candidate in (data.get("candidates") or [])[:1]:
+                whole["reason"] = candidate.get("finishReason") or whole.get("reason")
+                live(lines.feed(self._gemini_answer_text(candidate)))
+        if not whole.get("reason") and not whole.get("promptFeedback"):
+            raise ConnectionError("the answer ended early")
+        live(lines.feed("", last=True))
+        candidate = {"finishReason": whole.pop("reason", None), "content": {"parts": [{"text": lines.text}]}}
+        response._content = json.dumps({**whole, "candidates": [candidate]}).encode()
+
+    def _transcription_post(self, url, headers, timeout=None, read=None, **body):
+        """POST one transcription request and return its JSON; retried after a 429, a server error or a lost
+        connection. ``body``: ``requests`` arguments (``json`` or ``data`` with ``files``); ``read(response)`` reads a
+        streamed answer."""
+        timeout = timeout or self._get_tts_timeout()
+        max_retries = max(1, self._get_max_retries())
+        for attempt in range(max_retries):
+            last = attempt >= max_retries - 1
+            response = None
+            try:
+                response = self._audio_post(url, headers, timeout, "Transcription", read=read, **body)
+                if response.status_code in (200, 201):
+                    data = response.json()
+                    if isinstance(data, dict):
+                        return data
+                    raise UnifiedClientError("Transcription: the server sent no JSON object", error_type="api_error")
+                problem = f"HTTP {response.status_code}: {self._audio_error_text(response)}"
+            except UnifiedClientError:
+                raise
+            except Exception as exc:
+                problem = str(exc)
+            status = response.status_code if response is not None else None
+            retry = status in (None, 200, 201, 408, 429) or status >= 500
+            given_up = getattr(self, "_failed_key_indexes", ())
+            other_key_free = status == 429 and self._multi_key_mode and any(
+                index != self.current_key_index and index not in given_up and key.is_available()
+                for index, key in enumerate(getattr(self._api_key_pool, "keys", None) or ()))
+            if last or not retry or other_key_free:   # the pool rests this key and takes the free one
+                raise UnifiedClientError(
+                    f"Transcription failed: {problem}", http_status=status,
+                    error_type="rate_limit" if status == 429 else "api_error",
+                    details={"retry_after_seconds": self._server_retry_after(response=response),
+                             "other_key_free": other_key_free} if status == 429 else None)
+            wait = min(2 ** attempt + random.uniform(0, 1), 30)
+            if status == 429:
+                wait = self._respect_retry_after_wait(wait, response=response, label="Transcription")
+            print(f"⏳ Transcription failed ({problem[:200]}), retrying in {wait:.1f}s")
+            if not self._sleep_with_cancel(wait, 0.1):
+                raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+
+    @staticmethod
+    def _audio_error_text(response) -> str:
+        """The message of a speech or transcription server's error answer."""
+        text = response.text[:500]
+        try:
+            data = response.json()
+        except Exception:
+            return text
+        if not isinstance(data, dict):
+            return text
+        error = data.get("error")
+        if isinstance(error, dict):
+            return str(error.get("message", text))
+        return str(error or data.get("detail") or data.get("message") or text)
+
     def _dispatch_tts_request(self, text, output_path, voice, audio_format, request_id,
-                              pool_key_active=False):
+                              pool_key_active=False, instructions=None):
         """Pick the TTS backend and synthesize with this client's current key."""
         # With an Audio / TTS pool key active, that key and its model win over
         # the global GOOGLE_*/TTS_MODEL environment defaults.
         self._tts_pool_key_active = bool(pool_key_active)
         try:
-            return self._dispatch_tts_request_inner(text, output_path, voice, audio_format, request_id)
+            return self._dispatch_tts_request_inner(text, output_path, voice, audio_format, request_id,
+                                                    instructions=instructions)
         finally:
             self._tts_pool_key_active = False
 
-    def _dispatch_tts_request_inner(self, text, output_path, voice, audio_format, request_id):
+    def _dispatch_tts_request_inner(self, text, output_path, voice, audio_format, request_id, instructions=None):
+        instructions = str(instructions or '').strip()
         provider = os.getenv("TTS_PROVIDER", "").lower().strip()
         pool_key_active = bool(getattr(self, "_tts_pool_key_active", False))
+        if pool_key_active:
+            # The pool entry's own provider / voice win over the global TTS settings.
+            entry_provider = str(getattr(self, "current_key_tts_provider", "") or "").lower().strip()
+            if entry_provider:
+                provider = entry_provider
+            entry_voice = str(getattr(self, "current_key_tts_voice", "") or "").strip()
+            if entry_voice:
+                voice = entry_voice
         model_name = (
             ("" if pool_key_active else os.getenv("TTS_MODEL", "")) or self.model or "tts-1"
         ).strip() or "tts-1"
@@ -10311,6 +11729,8 @@ class UnifiedClient:
                 or os.getenv("GEMINI_API_KEY")
                 or (self.api_key if str(self.api_key or "").startswith("AIza") else "")
             )
+        # Multi-instance: never another instance's key (every TTS request passes here)
+        self._refuse_foreign_key(self.api_key, google_key)
 
         # Match normal HTTP lifecycle: obey SEND_INTERVAL_SECONDS/per-key
         # delay and transition watchdog from queued -> in-flight only when
@@ -10328,10 +11748,23 @@ class UnifiedClient:
         # Google Cloud Text-to-Speech OAuth credentials, so route them to Gemini.
         google_cloud_requested = provider in ("google_cloud", "google-cloud", "cloud_tts", "google_cloud_tts") or model_l.startswith(("google-tts", "google/cloud-tts"))
         gemini_requested = provider in ("google", "gemini", "google_ai", "google-ai", "google_tts", "gemini_tts") or model_l.startswith(("gemini-", "models/gemini-"))
-        if google_cloud_requested:
+        inworld_requested = provider in tts_core.TTS_PROVIDER_INWORLD or model_l.startswith("inworld-")
+        openai_forced = provider in tts_core.TTS_PROVIDER_OPENAI
+        if model_l.startswith('koboldpull/'):
+            print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=koboldpull model={model_name} chars={len(text):,}")
+            result = self._text_to_speech_koboldpull(text, output_path, model_name, voice, instructions=instructions)
+        elif provider in tts_core.TTS_PROVIDER_HALGAKOS_LOCAL:
+            print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=halgakos-local model={model_name} chars={len(text):,}")
+            import tts_voice_setup
+            result = tts_voice_setup.local_voice_module().synthesize(
+                text, output_path, model_id=model_name, voice=voice, audio_format=audio_format)
+        elif inworld_requested:
+            print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=inworld model={model_name} chars={len(text):,}")
+            result = self._text_to_speech_inworld(text, output_path, voice=voice, audio_format=audio_format, model=model_name)
+        elif google_cloud_requested:
             print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=google_cloud model={model_name} chars={len(text):,}")
             result = self._text_to_speech_google_cloud(text, output_path, voice=voice, audio_format=audio_format)
-        elif (
+        elif not openai_forced and (
             gemini_requested
             or (google_key and not explicit_openai_endpoint and not (use_custom_endpoint and custom_base_url))
         ):
@@ -10339,10 +11772,12 @@ class UnifiedClient:
             result = self._text_to_speech_gemini(text, output_path, voice=voice, audio_format=audio_format)
         else:
             print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=openai-compatible model={model_name} chars={len(text):,}")
-            result = self._text_to_speech_openai_compatible(text, output_path, voice=voice, audio_format=audio_format)
+            result = self._text_to_speech_openai_compatible(text, output_path, voice=voice, audio_format=audio_format,
+                                                            instructions=instructions)
         return result
 
-    def _text_to_speech_openai_compatible(self, text: str, output_path: str, voice: Optional[str] = None, audio_format: Optional[str] = None) -> str:
+    def _text_to_speech_openai_compatible(self, text: str, output_path: str, voice: Optional[str] = None, audio_format: Optional[str] = None,
+                                          instructions: Optional[str] = None) -> str:
         endpoint = (os.getenv("OPENAI_TTS_ENDPOINT") or "").strip()
         custom_base_url = (os.getenv("OPENAI_CUSTOM_BASE_URL") or "").strip()
         use_custom_endpoint = os.getenv("USE_CUSTOM_OPENAI_ENDPOINT", "0") == "1"
@@ -10380,7 +11815,8 @@ class UnifiedClient:
 
         headers = {"Content-Type": "application/json"}
         api_key = self.api_key or os.getenv("OPENAI_API_KEY") or os.getenv("API_KEY") or ""
-        if api_key:
+        if api_key and api_key != 'dummy-key-for-dedicated-endpoint':
+            # (a keyless local server gets no Authorization header at all)
             headers["Authorization"] = f"Bearer {api_key}"
 
         payload = {
@@ -10392,6 +11828,8 @@ class UnifiedClient:
             payload["voice"] = voice
         else:
             print(f"🔊 [{threading.current_thread().name}] TTS voice omitted for local/custom endpoint")
+        if instructions:   # Text to Speech Reasoning's speaking direction (gpt-4o-mini-tts style instructions)
+            payload["instructions"] = str(instructions)
 
         timeout = self._get_tts_timeout()
         max_retries = self._get_max_retries()
@@ -10413,17 +11851,7 @@ class UnifiedClient:
                         raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                     continue
                 if resp.status_code not in (200, 201):
-                    err = resp.text[:500]
-                    try:
-                        data = resp.json()
-                        if isinstance(data, dict):
-                            if isinstance(data.get("error"), dict):
-                                err = data.get("error", {}).get("message", err)
-                            else:
-                                err = data.get("error") or data.get("detail") or data.get("message") or err
-                    except Exception:
-                        pass
-                    err_text = str(err)
+                    err = err_text = self._audio_error_text(resp)
                     if "voice" in err_text.lower() and not os.getenv("TTS_VOICE", "").strip():
                         err = f"{err_text} Set TTS_VOICE / TTS Voice File to a voice file or speaker name your local server recognizes."
                     raise UnifiedClientError(f"TTS API error ({resp.status_code}): {err}", error_type="api_error", http_status=resp.status_code)
@@ -10495,6 +11923,127 @@ class UnifiedClient:
                     raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
         raise UnifiedClientError("TTS request failed", error_type="api_error")
 
+    INWORLD_TTS_URL = "https://api.inworld.ai/tts/v1/voice"
+    _INWORLD_ENCODINGS = {"mp3": "MP3", "wav": "LINEAR16", "flac": "FLAC", "ogg": "OGG_OPUS", "opus": "OGG_OPUS"}
+
+    def _text_to_speech_inworld(self, text: str, output_path: str, voice: Optional[str] = None,
+                                audio_format: Optional[str] = None, model: Optional[str] = None) -> str:
+        """Inworld TTS: POST /tts/v1/voice with ``Authorization: Basic <key as given>``.
+
+        The text is split under Inworld's 2,000 UTF-16-unit request limit (1,800 used) and the MP3 parts are
+        joined. The voice id comes from the pool entry / TTS voice setting; nothing is hidden-defaulted."""
+        api_key = str(self.api_key or "").strip()
+        if not api_key or api_key == 'dummy-key-for-dedicated-endpoint':
+            raise UnifiedClientError("Inworld TTS needs an API key (the Base64 key from the Inworld portal).",
+                                     error_type="validation")
+        if not getattr(self, "_tts_pool_key_active", False) and not self._looks_like_inworld_key(api_key):
+            # no Audio / TTS pool key: this is the main translation key (OpenAI, Gemini ...); never send it to Inworld
+            raise UnifiedClientError("Inworld TTS needs an Inworld API key: add it to the Audio / TTS key pool "
+                                     "(the main translation key is not sent to Inworld).", error_type="validation")
+        voice = (voice or os.getenv("TTS_VOICE", "") or "").strip()
+        if not voice:
+            raise UnifiedClientError("Inworld TTS needs a voice id (set it on the TTS key or in the TTS voice setting).",
+                                     error_type="validation")
+        model_id = str(model or self.model or "").strip()
+        if not model_id.lower().startswith("inworld-"):
+            model_id = "inworld-tts-2"
+        fmt = (audio_format or os.getenv("TTS_AUDIO_FORMAT", "mp3") or "mp3").lower().strip()
+        encoding = self._INWORLD_ENCODINGS.get(fmt, "MP3")
+        endpoint = (os.getenv("INWORLD_TTS_ENDPOINT") or self.INWORLD_TTS_URL).strip()
+        auth = api_key if api_key.lower().startswith("basic ") else f"Basic {api_key}"
+        headers = {"Content-Type": "application/json", "Authorization": auth}
+        pieces = tts_core.split_tts_text(text, tts_core.INWORLD_CHUNK_UNITS)
+        if not pieces:
+            raise UnifiedClientError("TTS input text is empty", error_type="validation")
+        if len(pieces) > 1 and encoding != "MP3":
+            # WAV / FLAC / OGG parts each carry their own header: joining them would corrupt the file.
+            raise UnifiedClientError(
+                f"Inworld TTS: this text needs {len(pieces)} requests and only MP3 parts can be joined; "
+                f"set the audio format to mp3 for long text.", error_type="validation")
+        timeout = self._get_tts_timeout()
+        max_retries = self._get_max_retries()
+        os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+        blobs = []
+        for piece in pieces:
+            payload = {
+                "text": piece,
+                "voiceId": voice,
+                "modelId": model_id,
+                "audioConfig": {"audioEncoding": encoding, "sampleRateHertz": 24000},
+            }
+            blobs.append(self._inworld_post_piece(endpoint, payload, headers, timeout, max_retries))
+        if self._is_force_stop_requested():
+            raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+        data = tts_core.join_mp3(blobs) if encoding == "MP3" else b"".join(blobs)
+        with open(output_path, "wb") as f:
+            f.write(data)
+        print(f"🔊 [{threading.current_thread().name}] Inworld TTS received {len(data):,} bytes in {len(pieces)} request(s)")
+        return output_path
+
+    @staticmethod
+    def _looks_like_inworld_key(api_key) -> bool:
+        """An Inworld portal key: Base64 of ``id:secret`` (optionally with a ``Basic `` prefix)."""
+        text = str(api_key or "").strip()
+        if text.lower().startswith("basic "):
+            text = text[6:].strip()
+        try:
+            decoded = base64.b64decode(text, validate=True)
+        except Exception:
+            return False
+        return b":" in decoded
+
+    def _inworld_post_piece(self, endpoint, payload, headers, timeout, max_retries):
+        # at least one request, whatever the retry setting (0 = no retries, not no request)
+        max_retries = max(1, int(max_retries or 0))
+        for attempt in range(max_retries):
+            try:
+                if self._should_abort_retry():
+                    raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+                resp = self._tts_post_json(endpoint, payload, headers, timeout)
+                if resp.status_code == 429 and attempt < max_retries - 1:
+                    wait = self._respect_retry_after_wait(min(2 ** attempt + random.uniform(0, 1), 30), response=resp, label='TTS')
+                    print(f"⏳ Inworld TTS rate-limited, retrying in {wait:.1f}s")
+                    if not self._sleep_with_cancel(wait, 0.1):
+                        raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+                    continue
+                if resp.status_code not in (200, 201):
+                    err = (resp.text or "")[:500]
+                    try:
+                        body = resp.json()
+                        if isinstance(body, dict):
+                            nested = body.get("error")
+                            err = body.get("message") or (nested.get("message") if isinstance(nested, dict) else nested) or err
+                    except Exception:
+                        pass
+                    raise UnifiedClientError(f"Inworld TTS API error ({resp.status_code}): {err}",
+                                             error_type="api_error", http_status=resp.status_code)
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = None
+                holder = body if isinstance(body, dict) else {}
+                if isinstance(holder.get("result"), dict):
+                    holder = holder["result"]
+                content = holder.get("audioContent")
+                if not content:
+                    raise UnifiedClientError("Inworld TTS returned no audioContent", error_type="api_error",
+                                             http_status=resp.status_code)
+                try:
+                    return base64.b64decode(content)
+                except Exception as exc:
+                    raise UnifiedClientError(f"Inworld TTS audioContent was not valid base64: {exc}", error_type="api_error")
+            except UnifiedClientError:
+                raise
+            except Exception as exc:
+                if self._should_abort_retry():
+                    raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+                if attempt >= max_retries - 1:
+                    raise UnifiedClientError(f"Inworld TTS request failed after {max_retries} attempts: {exc}", error_type="api_error")
+                wait = min(2 ** attempt + random.uniform(0, 1), 30)
+                if not self._sleep_with_cancel(wait, 0.1):
+                    raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+        raise UnifiedClientError("Inworld TTS request failed", error_type="api_error")
+
     def _get_tts_timeout(self):
         """Inherit the same HTTP timeout settings used by regular API calls."""
         try:
@@ -10513,10 +12062,15 @@ class UnifiedClient:
         return self._is_stop_requested()
 
     def _tts_post_json(self, url: str, payload: dict, headers: dict, timeout):
-        """POST JSON for TTS with immediate client-side force-stop.
+        """POST JSON for TTS with immediate client-side force-stop."""
+        return self._audio_post(url, headers, timeout, "TTS", json=payload)
+
+    def _audio_post(self, url, headers, timeout, name, read=None, **body):
+        """POST a speech / transcription request (``body``: json, or data and files) with immediate client-side
+        force-stop. ``read(response)`` reads a streamed answer in the helper thread.
 
         requests.post() can block inside socket I/O even after another thread
-        closes a shared Session. For TTS we run the blocking call in a daemon
+        closes a shared Session. For audio we run the blocking call in a daemon
         helper and poll the force-stop flag here; on force stop we close the
         request session and return cancellation immediately.
         """
@@ -10548,7 +12102,10 @@ class UnifiedClient:
 
         def _send():
             try:
-                result["response"] = session.post(url, json=payload, headers=headers, timeout=timeout)
+                response = session.post(url, headers=headers, timeout=timeout, **body, **({"stream": True} if read else {}))
+                if read:
+                    read(response)
+                result["response"] = response
             except Exception as exc:
                 result["exception"] = exc
             finally:
@@ -10563,7 +12120,8 @@ class UnifiedClient:
                 except Exception:
                     pass
 
-        sender = threading.Thread(target=_send, name=f"{threading.current_thread().name}-TTSHTTP", daemon=True)
+        sender = threading.Thread(target=contextvars.copy_context().run, args=(_send,),
+                                  name=f"{threading.current_thread().name}-{name}HTTP", daemon=True)
         sender.start()
 
         wait_started = time.time()
@@ -10578,7 +12136,7 @@ class UnifiedClient:
             now = time.time()
             if now >= next_wait_log:
                 print(
-                    f"🔊 [{threading.current_thread().name}] Waiting for TTS HTTP response "
+                    f"🔊 [{threading.current_thread().name}] Waiting for {name} HTTP response "
                     f"({now - wait_started:.0f}s elapsed)"
                 )
                 next_wait_log = now + 10.0
@@ -10749,6 +12307,7 @@ class UnifiedClient:
         if context is None:
             context = 'image_translation' if is_image_request else 'translation'
         self.context = context or 'translation'
+        self._get_thread_local_client().redaction_context = self.context
 
         # Ensure request_id is always set so watchdog/payload metadata stays consistent,
         # even if _send_internal is called directly (not via _send_core).
@@ -10790,6 +12349,7 @@ class UnifiedClient:
         
         # Handle refactored mode with disabled internal retry
         if getattr(self, '_disable_internal_retry', False):
+            self._ensure_signed_in()
             t0 = time.time()
             
             # For image requests, prepare messages with embedded image
@@ -10916,7 +12476,8 @@ class UnifiedClient:
         internal_retries = self._get_max_retries()
         base_delay = 5  # Base delay for exponential backoff
         rate_limit_retry_count = 0  # Track single-key rate-limit backoffs in this send
-        
+        server_error_tried_keys = set()  # Multi-key: keys that failed this send in the current round
+
         # Track if we've tried main key for prohibited content
         main_key_attempted = False
         
@@ -10957,6 +12518,8 @@ class UnifiedClient:
                     self._cancelled = True
                     raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                 
+                self._ensure_signed_in()
+
                 # For image requests, prepare messages with embedded image BEFORE validation
                 if image_data:
                     messages = self._prepare_image_messages(messages, image_data)
@@ -11089,7 +12652,7 @@ class UnifiedClient:
                             and not getattr(response, "content", "").strip()
                             and self._normalize_finish_reason(getattr(response, "finish_reason", None)) in ("error", "incomplete", "length")
                         )
-                        if not _empty_unified_response:
+                        if not (_empty_unified_response or self._is_picture_without_text(context, finish_reason, response)):
                             # Log the response structure for debugging
                             self._save_failed_request(messages, "Extraction failed", context, response)
                         
@@ -11200,6 +12763,13 @@ class UnifiedClient:
                         failure_reason='error',
                     ), 'error'
 
+                # A subtitle picture without text: an answer like any other
+                if is_empty_response and self._is_picture_without_text(context, original_finish, response):
+                    self._track_stats(context, True, None, time.time() - start_time)
+                    self._mark_key_success()
+                    self._attach_usage_to_last_payload(usage)
+                    return "", 'stop'
+
                 # Handle empty responses
                 if is_empty_response:
                     is_likely_safety_filter = self._detect_safety_filter(messages, extracted_content, finish_reason, response, getattr(self, 'client_type', 'unknown'))
@@ -11226,8 +12796,8 @@ class UnifiedClient:
                         # Try glossary keys if context is glossary (independent of multi-key mode toggle)
                         if not getattr(self, '_is_retry_client', False):
                             context_norm = str(context or '').strip().lower().replace(' ', '_').replace('-', '_')
-                            use_glossary_keys = os.getenv('USE_GLOSSARY_KEYS', '0') == '1'
-                            use_refinement_keys = os.getenv('USE_GLOSSARY_REFINEMENT_KEYS', '0') == '1'
+                            use_glossary_keys = _key_pool_env('USE_GLOSSARY_KEYS', '0') == '1'
+                            use_refinement_keys = _key_pool_env('USE_GLOSSARY_REFINEMENT_KEYS', '0') == '1'
                             should_try_context_keys = (
                                 (context_norm == 'glossary' and use_glossary_keys)
                                 or (context_norm == 'glossary_refinement' and (use_refinement_keys or use_glossary_keys))
@@ -11257,7 +12827,7 @@ class UnifiedClient:
                                         print(f"❌ {retry_pool_label.title()} key retry failed: {gk_err}")
                             
                             # Try fallback keys directly (independent of multi-key mode toggle)
-                            use_fallback_keys = os.getenv('USE_FALLBACK_KEYS', '0') == '1'
+                            use_fallback_keys = _key_pool_env('USE_FALLBACK_KEYS', '0') == '1'
                             if use_fallback_keys:
                                 print(f"[FALLBACK DIRECT] Safety filter detected - trying fallback keys")
                                 try:
@@ -11329,7 +12899,8 @@ class UnifiedClient:
                     self._attach_usage_to_last_payload(usage)
                     return self._finalize_empty_response(messages, context, response, extracted_content or "", finish_reason, getattr(self, 'client_type', 'unknown'), req_type, start_time)
 
-                                
+                extracted_content, finish_reason = self._trim_forced_truncation(extracted_content, finish_reason, context)
+
                 # Track success
                 self._track_stats(context, True, None, time.time() - start_time)
                 
@@ -11396,11 +12967,11 @@ class UnifiedClient:
                             allowed_attempts = min(truncation_retry_attempts, attempts_remaining)
 
                             def _isolated_truncation_retry_pool():
-                                if os.getenv("BATCH_TRANSLATION", "0") != "1" or os.getenv('USE_TRUNCATION_RETRY_KEYS', '0') != '1':
+                                if os.getenv("BATCH_TRANSLATION", "0") != "1" or _key_pool_env('USE_TRUNCATION_RETRY_KEYS', '0') != '1':
                                     return None, None
                                 truncation_pool = self.__class__._truncation_retry_key_pool
                                 if not truncation_pool or not getattr(truncation_pool, 'keys', []):
-                                    truncation_keys_json = os.getenv('TRUNCATION_RETRY_API_KEYS', '[]')
+                                    truncation_keys_json = _key_pool_env('TRUNCATION_RETRY_API_KEYS', '[]')
                                     if truncation_keys_json != '[]':
                                         try:
                                             truncation_keys_list = json.loads(truncation_keys_json)
@@ -11594,7 +13165,7 @@ class UnifiedClient:
                 if extracted_content:
                     extracted_content_str = str(extracted_content).strip()
                     is_image_mode = self._image_output_mode_enabled()
-                    is_video_mode = os.environ.get('ENABLE_VIDEO_OUTPUT_MODE') == '1'
+                    is_video_mode = self._video_output_mode_enabled()
                     # Fallback: auto-detect from model name when env vars aren't explicitly set
                     effective_model = getattr(self, 'model', '') or ''
                     # Skip image auto-detect if this thread is in vision-only scan mode
@@ -11622,6 +13193,9 @@ class UnifiedClient:
                                 
                                 # Decide output directory (try config output directory, then CWD/Generated_Media)
                                 out_dir_base = os.environ.get('OUTPUT_DIRECTORY', '')
+                                if getattr(self, '_force_video_output_mode', False) and getattr(self, 'output_dir', None):
+                                    # a GIF client: its own output folder, never the process setting / cwd
+                                    out_dir_base = self.output_dir
                                 if not out_dir_base:
                                     out_dir_base = os.path.join(os.getcwd(), 'Generated_Media')
                                 os.makedirs(out_dir_base, exist_ok=True)
@@ -11720,8 +13294,16 @@ class UnifiedClient:
                         logger.info(f"Propagating cancellation to caller (Error: {e})")
                     # Re-raise so send_with_interrupt can handle it
                     raise
-                if e.error_type == "no_keys" and _glossary_refinement_overridden:
-                    return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
+                if getattr(e, "key_refused", False):
+                    raise  # another instance's key (_refuse_foreign_key): no retry with it, the caller moves on
+                if getattr(e, "sign_in_failed", False):
+                    if e.error_type == "auth_error" and self._multi_key_mode and attempt < internal_retries - 1:
+                        continue  # refused while sending: _ensure_signed_in moves on to the next entry
+                    if not getattr(e, "sign_in_reported", False):
+                        print(f"UnifiedClient error: {e}")
+                    raise
+                if self._leaves_refinement_pool(e):
+                    raise  # _send_core sends it again with the next eligible keys
                 
                 # For usage-limit messages, show without the "UnifiedClient error:" prefix.
                 # For all other errors (including other AuthGPT errors), keep the prefix.
@@ -11753,6 +13335,11 @@ class UnifiedClient:
                     print("OpenCode Antigravity setup/authentication error - not retrying")
                     raise
 
+                # antigravity/: Google ended the account's sign-in (expired or revoked).
+                if self.client_type == "antigravity" and e.error_type == "auth_error":
+                    print("Antigravity Google sign-in expired - sign in again; not retrying")
+                    raise
+
                 if self.client_type == "opencode-zen" and e.error_type == "config_error":
                     print("OpenCode Zen model/setup error - choose an available free model; not retrying")
                     raise
@@ -11776,6 +13363,19 @@ class UnifiedClient:
 
                 if self.client_type == "autharena" and e.error_type in ("auth_error", "config_error"):
                     print("Arena setup/authentication error - use Arena Login before retrying")
+                    raise
+
+                # DeepSeek web (authds/): a missing sign-in or browser does not appear through backoff
+                # (each retry opened DeepSeek again and saved the request as a failed payload).
+                if self.client_type == "authds" and e.error_type in ("auth_error", "config_error"):
+                    print("DeepSeek (authds/) sign-in/setup error - sign in to DeepSeek first; not retrying")
+                    raise
+
+                # Gemini app (authgem/): no Google sign-in, a model the account's plan lacks, or its
+                # Google Login browser held by another Glossarion.
+                if self.client_type == "authgem" and e.error_type in ("auth_error", "config_error",
+                                                                      "model_unavailable", "browser_error"):
+                    print("Gemini app (authgem/) sign-in/model/browser error - not retrying")
                     raise
 
                 if self._should_retry_with_image_request_quality(context, e) and attempt < internal_retries - 1:
@@ -11916,8 +13516,8 @@ class UnifiedClient:
                                     return res_content, res_fr
                     
                     # Try glossary keys if context is glossary (independent of multi-key mode toggle)
-                    use_glossary_keys = os.getenv('USE_GLOSSARY_KEYS', '0') == '1'
-                    use_refinement_keys = os.getenv('USE_GLOSSARY_REFINEMENT_KEYS', '0') == '1'
+                    use_glossary_keys = _key_pool_env('USE_GLOSSARY_KEYS', '0') == '1'
+                    use_refinement_keys = _key_pool_env('USE_GLOSSARY_REFINEMENT_KEYS', '0') == '1'
                     should_try_context_keys = (
                         (context_norm == 'glossary' and use_glossary_keys)
                         or (context_norm == 'glossary_refinement' and (use_refinement_keys or use_glossary_keys))
@@ -11946,7 +13546,7 @@ class UnifiedClient:
                                 print(f"❌ {retry_pool_label.title()} key retry failed: {gk_err}")
                     
                     # Try fallback keys directly (independent of multi-key mode toggle)
-                    use_fallback_keys = os.getenv('USE_FALLBACK_KEYS', '0') == '1'
+                    use_fallback_keys = _key_pool_env('USE_FALLBACK_KEYS', '0') == '1'
                     if use_fallback_keys:
                         print(f"[FALLBACK DIRECT] Using fallback keys for prohibited content retry")
                         try:
@@ -11969,26 +13569,24 @@ class UnifiedClient:
                 http_status = getattr(e, 'http_status', None)
                 retryable_errors = ["500", "502", "503", "504", "api_error", "internal server error", "bad gateway", "service unavailable", "gateway timeout"]
                 
-                if (getattr(e, "error_type", None) == "api_error" or
+                if (getattr(e, "error_type", None) != "endpoint_not_found" and (
+                    getattr(e, "error_type", None) == "api_error" or
                     http_status in [500, 502, 503, 504] or
-                    any(err in error_str for err in retryable_errors)):
+                    any(err in error_str for err in retryable_errors))):
                     if attempt < internal_retries - 1:
-                        # In multi-key mode, try rotating keys before backing off
-                        if self._multi_key_mode and attempt > 0:  # Only after first attempt
+                        # In multi-key mode, move to a key this request has not tried before backing off
+                        if self._multi_key_mode:
                             try:
                                 print(f"🔄 Server error ({http_status or 'API error'}) - attempting key rotation (multi-key mode)")
-                                self._handle_rate_limit_for_thread()
-                                print(f"🔄 Server error retry: Key rotation completed, retrying immediately...")
-                                time.sleep(1)  # Brief pause after key rotation
-                                continue  # Retry with new key immediately
+                                if self._rotate_key_after_server_error(server_error_tried_keys, http_status or 500):
+                                    print(f"🔄 Server error retry: Key rotation completed, retrying immediately...")
+                                    self._last_retry_error_type = f'{http_status or 500}_server_error'
+                                    continue  # Retry with new key immediately
+                                print(f"🔄 Server error ({http_status or 'API error'}) - every key failed this request, backing off")
                             except Exception as rotation_error:
                                 print(f"❌ Key rotation failed during server error: {rotation_error}")
-                                if (
-                                    _glossary_refinement_overridden
-                                    and isinstance(rotation_error, UnifiedClientError)
-                                    and getattr(rotation_error, "error_type", None) == "no_keys"
-                                ):
-                                    return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
+                                if self._leaves_refinement_pool(rotation_error):
+                                    raise  # _send_core sends it again with the next eligible keys
                                 # Fall back to normal exponential backoff
                         
                         # Exponential backoff with jitter
@@ -12049,7 +13647,8 @@ class UnifiedClient:
                 
                 # If we get here, this is the last attempt or a non-retryable error
                 # Save failed request and return fallback only if we've exhausted retries
-                if attempt >= internal_retries - 1:
+                if attempt >= internal_retries - 1 or getattr(e, "error_type", None) == "endpoint_not_found":
+                    # (a custom prefix 404 is final: the endpoint search already ran, same 404 is never retried)
                     print(
                         f"❌ Final attempt failed; global retries exhausted after "
                         f"{internal_retries} attempt(s). Returning finish_reason='error' "
@@ -12234,22 +13833,20 @@ class UnifiedClient:
                 retryable_server_errors = ["500", "502", "503", "504", "internal server error", "bad gateway", "service unavailable", "gateway timeout"]
                 if any(err in error_str for err in retryable_server_errors):
                     if attempt < internal_retries - 1:
-                        # In multi-key mode, try rotating keys before backing off
-                        if self._multi_key_mode and attempt > 0:  # Only after first attempt
+                        # In multi-key mode, move to a key this request has not tried before backing off
+                        if self._multi_key_mode:
                             try:
                                 print(f"🔄 Unexpected server error - attempting key rotation (multi-key mode)")
-                                self._handle_rate_limit_for_thread()
-                                print(f"🔄 Unexpected server error retry: Key rotation completed, retrying immediately...")
-                                time.sleep(0.1)  # Brief pause after key rotation
-                                continue  # Retry with new key immediately
+                                server_status = self._extract_http_status_from_exception(e)
+                                if self._rotate_key_after_server_error(server_error_tried_keys, server_status or 500):
+                                    print(f"🔄 Unexpected server error retry: Key rotation completed, retrying immediately...")
+                                    self._last_retry_error_type = f'{server_status or 500}_server_error'
+                                    continue  # Retry with new key immediately
+                                print(f"🔄 Unexpected server error - every key failed this request, backing off")
                             except Exception as rotation_error:
                                 print(f"❌ Key rotation failed during unexpected server error: {rotation_error}")
-                                if (
-                                    _glossary_refinement_overridden
-                                    and isinstance(rotation_error, UnifiedClientError)
-                                    and getattr(rotation_error, "error_type", None) == "no_keys"
-                                ):
-                                    return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
+                                if self._leaves_refinement_pool(rotation_error):
+                                    raise  # _send_core sends it again with the next eligible keys
                                 # Fall back to normal exponential backoff
                         
                         # Exponential backoff with jitter
@@ -12269,22 +13866,18 @@ class UnifiedClient:
                 transient_errors = ["connection reset", "connection aborted", "connection error", "network error", "timeout", "timed out"]
                 if any(err in error_str for err in transient_errors):
                     if attempt < internal_retries - 1:
-                        # In multi-key mode, try rotating keys for network issues
-                        if self._multi_key_mode and attempt > 0:  # Only after first attempt
+                        # In multi-key mode, move to a key this request has not tried for network issues
+                        if self._multi_key_mode:
                             try:
                                 print(f"🔄 Transient error - attempting key rotation (multi-key mode)")
-                                self._handle_rate_limit_for_thread()
-                                print(f"🔄 Transient error retry: Key rotation completed, retrying immediately...")
-                                time.sleep(0.1)  # Brief pause after key rotation
-                                continue  # Retry with new key immediately
+                                if self._rotate_key_after_server_error(server_error_tried_keys):
+                                    print(f"🔄 Transient error retry: Key rotation completed, retrying immediately...")
+                                    continue  # Retry with new key immediately
+                                print(f"🔄 Transient error - every key failed this request, backing off")
                             except Exception as rotation_error:
                                 print(f"❌ Key rotation failed during transient error: {rotation_error}")
-                                if (
-                                    _glossary_refinement_overridden
-                                    and isinstance(rotation_error, UnifiedClientError)
-                                    and getattr(rotation_error, "error_type", None) == "no_keys"
-                                ):
-                                    return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
+                                if self._leaves_refinement_pool(rotation_error):
+                                    raise  # _send_core sends it again with the next eligible keys
                                 # Fall back to normal exponential backoff
                         
                         # Use a slightly less aggressive backoff for transient errors
@@ -12315,22 +13908,18 @@ class UnifiedClient:
                         failure_reason='error',
                     ), 'error'
                 else:
-                    # In multi-key mode, try rotating keys before short backoff
-                    if self._multi_key_mode and attempt > 0:  # Only after first attempt
+                    # In multi-key mode, move to a key this request has not tried before short backoff
+                    if self._multi_key_mode:
                         try:
                             print(f"🔄 Other error - attempting key rotation (multi-key mode)")
-                            self._handle_rate_limit_for_thread()
-                            print(f"🔄 Other error retry: Key rotation completed, retrying immediately...")
-                            time.sleep(0.1)  # Brief pause after key rotation
-                            continue  # Retry with new key immediately
+                            if self._rotate_key_after_server_error(server_error_tried_keys):
+                                print(f"🔄 Other error retry: Key rotation completed, retrying immediately...")
+                                continue  # Retry with new key immediately
+                            print(f"🔄 Other error - every key failed this request, backing off")
                         except Exception as rotation_error:
                             print(f"❌ Key rotation failed during other error: {rotation_error}")
-                            if (
-                                _glossary_refinement_overridden
-                                and isinstance(rotation_error, UnifiedClientError)
-                                and getattr(rotation_error, "error_type", None) == "no_keys"
-                            ):
-                                return _retry_without_glossary_refinement_pool("Refinement pool unavailable or exhausted")
+                            if self._leaves_refinement_pool(rotation_error):
+                                raise  # _send_core sends it again with the next eligible keys
                             # Fall back to normal exponential backoff
                     
                     # For other unexpected errors, try again with a short delay
@@ -12373,9 +13962,20 @@ class UnifiedClient:
         # their output routing and stop behavior on that temporary client.
         if getattr(self, '_force_image_output_mode', False):
             temp_client._force_image_output_mode = True
+        if getattr(self, '_text_output_only', False):
+            temp_client._text_output_only = True
         forced_resolution = getattr(self, '_forced_image_output_resolution', None)
         if forced_resolution:
             temp_client._forced_image_output_resolution = forced_resolution
+        forced_aspect_ratio = getattr(self, '_forced_image_output_aspect_ratio', None)
+        if forced_aspect_ratio:
+            temp_client._forced_image_output_aspect_ratio = forced_aspect_ratio
+        if getattr(self, '_force_video_output_mode', False):
+            temp_client._force_video_output_mode = True
+            temp_client._forced_video_duration = getattr(self, '_forced_video_duration', None)
+            temp_client._forced_video_resolution = getattr(self, '_forced_video_resolution', None)
+            temp_client._forced_video_aspect_ratio = getattr(self, '_forced_video_aspect_ratio', None)
+            temp_client._video_log = getattr(self, '_video_log', None)
         if self._should_suppress_custom_image_edit_endpoint():
             temp_client._suppress_custom_image_edit_endpoint = True
         if getattr(self, '_ignore_graceful_stop', False):
@@ -12487,8 +14087,8 @@ class UnifiedClient:
         
         # CHECK: Multi-key mode is already verified above via self._multi_key_mode
         # DO NOT gate main-GUI-key retry on fallback toggle; only use toggle for additional fallback keys
-        use_fallback_keys = os.getenv('USE_FALLBACK_KEYS', '0') == '1'
-        use_main_key_fb = os.getenv('USE_MAIN_KEY_FALLBACK', '1') == '1'
+        use_fallback_keys = _key_pool_env('USE_FALLBACK_KEYS', '0') == '1'
+        use_main_key_fb = _key_pool_env('USE_MAIN_KEY_FALLBACK', '1') == '1'
         
         # CHECK: Verify we have the necessary attributes (fall back to env if missing)
         main_api_key = getattr(self, 'original_api_key', None) or os.getenv("API_KEY") or os.getenv("OPENAI_API_KEY")
@@ -12511,7 +14111,7 @@ class UnifiedClient:
                     'model': main_model,
                     'label': 'MAIN GUI KEY'
                 })
-            fallback_keys_json = os.getenv('FALLBACK_KEYS', '[]')
+            fallback_keys_json = _key_pool_env('FALLBACK_KEYS', '[]')
             if use_fallback_keys and fallback_keys_json != '[]':
                 try:
                     configured_fallbacks = json.loads(fallback_keys_json)
@@ -12649,6 +14249,7 @@ class UnifiedClient:
 
                     # Mark this client as a retry client to prevent recursive fallbacks
                     temp_client._is_retry_client = True
+                    temp_client._sign_in_allowed = idx + 1 == max_attempts  # else the next key takes over
                     # Disable internal retries for fallback attempts to avoid getting stuck
                     temp_client._max_retries = 0
                     temp_client.max_retries = 0
@@ -12805,7 +14406,7 @@ class UnifiedClient:
                             print(f"{log_prefix} ✅ SUCCESS! Got content of length: {len(content)}, finish_reason={finish_reason}")
                             self._save_response(content, response_name)
                             self._used_fallback_key = True
-                            self._remember_actual_request_model(fallback_model, f"{label} ({fallback_model})")
+                            self._remember_actual_request_model(temp_client._served_model_or(fallback_model), f"{label} ({fallback_model})")
                             # Release in-use claim (last_used already stamped before use)
                             if _api_call_delay > 0:
                                 with _fallback_key_lock:
@@ -12916,7 +14517,7 @@ class UnifiedClient:
         tls.tried_fallback_direct_per_request[request_id] = True
         
         # Check if fallback keys are enabled
-        use_fallback_keys = os.getenv('USE_FALLBACK_KEYS', '0') == '1'
+        use_fallback_keys = _key_pool_env('USE_FALLBACK_KEYS', '0') == '1'
         if not use_fallback_keys:
             print(f"[FALLBACK DIRECT] Fallback keys not enabled, skipping")
             # Clean up tracking since we're not actually trying
@@ -12924,7 +14525,7 @@ class UnifiedClient:
             return None
         
         # Load fallback keys from environment
-        fallback_keys_json = os.getenv('FALLBACK_KEYS', '[]')
+        fallback_keys_json = _key_pool_env('FALLBACK_KEYS', '[]')
         if fallback_keys_json == '[]':
             print(f"[FALLBACK DIRECT] No fallback keys configured")
             # Clean up tracking since we're not actually trying
@@ -13051,6 +14652,7 @@ class UnifiedClient:
                     # CRITICAL: Mark this client as a retry client BEFORE setup to prevent recursive fallback
                     # This flag tells _send_internal to NOT attempt fallback keys if it hits prohibited content
                     temp_client._is_retry_client = True
+                    temp_client._sign_in_allowed = idx + 1 == max_attempts  # else the next key takes over
                     
                     # NOTE: Do NOT propagate _per_key_api_delay to temp_client here.
                     # We already waited for the cooldown above, so _apply_api_call_stagger
@@ -13180,7 +14782,7 @@ class UnifiedClient:
                             print(f"✅ Fallback key {idx+1} succeeded! Got {len(content)} chars")
                             # Mark that a fallback key was used
                             self._used_fallback_key = True
-                            self._remember_actual_request_model(fallback_model, f"FALLBACK KEY ({fallback_model})")
+                            self._remember_actual_request_model(temp_client._served_model_or(fallback_model), f"FALLBACK KEY ({fallback_model})")
                             # Release in-use claim and update last_used timestamp
                             if _api_call_delay > 0:
                                 with _fallback_key_lock:
@@ -13288,17 +14890,17 @@ class UnifiedClient:
             skip_refinement_keys = False
         use_refinement_keys = (
             context_norm in ('refinement', 'glossary_refinement')
-            and os.getenv('USE_GLOSSARY_REFINEMENT_KEYS', '0') == '1'
+            and _key_pool_env('USE_GLOSSARY_REFINEMENT_KEYS', '0') == '1'
             and not skip_refinement_keys
         )
-        use_glossary_keys = os.getenv('USE_GLOSSARY_KEYS', '0') == '1'
+        use_glossary_keys = _key_pool_env('USE_GLOSSARY_KEYS', '0') == '1'
         if not use_refinement_keys and not use_glossary_keys:
             print(f"[GLOSSARY DIRECT] Glossary keys not enabled, skipping")
             del tls.tried_glossary_direct_per_request[request_id]
             return None
         
         # Load glossary keys from environment
-        glossary_keys_json = os.getenv('GLOSSARY_REFINEMENT_API_KEYS', '[]') if use_refinement_keys else os.getenv('GLOSSARY_API_KEYS', '[]')
+        glossary_keys_json = _key_pool_env('GLOSSARY_REFINEMENT_API_KEYS', '[]') if use_refinement_keys else _key_pool_env('GLOSSARY_API_KEYS', '[]')
         pool_label = "refinement" if use_refinement_keys else "glossary"
         if glossary_keys_json == '[]':
             print(f"[GLOSSARY DIRECT] No {pool_label} keys configured")
@@ -13346,6 +14948,7 @@ class UnifiedClient:
                     # CRITICAL: Mark this client as a retry client BEFORE setup to prevent recursive fallback
                     temp_client._is_retry_client = True
                     
+                    temp_client._sign_in_allowed = idx + 1 == max_attempts  # else the next key takes over
                     # CRITICAL: Disable retries for glossary keys - they should only try once
                     temp_client._max_retries = 1
                     temp_client._retry_count = 0
@@ -13434,7 +15037,7 @@ class UnifiedClient:
                             if len(content.strip()) >= min_len:
                                 print(f"✅ [GLOSSARY DIRECT {idx+1}] Success with {gk_model}")
                                 self._remember_actual_request_model(
-                                    gk_model,
+                                    temp_client._served_model_or(gk_model),
                                     f"GLOSSARY REFINEMENT KEY ({gk_model})"
                                     if use_refinement_keys
                                     else f"GLOSSARY KEY ({gk_model})",
@@ -14162,8 +15765,8 @@ class UnifiedClient:
             else:
                 return "[IMAGE TRANSLATION FAILED]"
                 
-        elif context in ('manga', 'manga_ocr'):
-            # Manga regions should stay empty when an API request fails.
+        elif context in ('manga', 'manga_ocr', 'subtitle_ocr'):
+            # Manga regions and subtitle pictures should stay empty when an API request fails.
             return ""
             
         elif context == 'metadata':
@@ -15238,6 +16841,9 @@ class UnifiedClient:
                     cleaned_messages.append(cleaned_msg)
                 
                 # Write the payload (with cleaned messages)
+                anti_duplicate = self._anti_duplicate_snapshot((request_params or {}).get('temperature'))
+                if anti_duplicate.get('sent'):
+                    request_params = {**(request_params or {}), **anti_duplicate['sent']}
                 with open(filepath, 'w', encoding='utf-8') as f:
                     json.dump({
                         'model': getattr(self, 'model', None),
@@ -15249,8 +16855,7 @@ class UnifiedClient:
                         'timestamp': datetime.now().isoformat(),
                         'debug': debug_info,
                         'request_params': request_params,
-                        'anti_duplicate': self._anti_duplicate_snapshot(
-                            (request_params or {}).get('temperature')),
+                        'anti_duplicate': anti_duplicate,
                         'key_identifier': getattr(self, 'key_identifier', None),
                         'retry_info': {
                             'reason': retry_reason,
@@ -15260,6 +16865,7 @@ class UnifiedClient:
                     }, f, indent=2, ensure_ascii=False)
                 try:
                     tls = self._get_thread_local_client()
+                    tls.last_payload_path = filepath
                     if hasattr(tls, 'last_system_to_user_merge'):
                         tls.last_system_to_user_merge = None
                 except Exception:
@@ -15278,7 +16884,8 @@ class UnifiedClient:
     _LOGISTICS_ANTI_DUPLICATE = (
         ("TOP_P", 1.0), ("MIN_P", 0.0), ("TOP_K", 0), ("FREQUENCY_PENALTY", 0.0), ("PRESENCE_PENALTY", 0.0),
         ("REPETITION_PENALTY", 1.0), ("CANDIDATE_COUNT", 1), ("CUSTOM_STOP_SEQUENCES", ""),
-        ("LOGIT_BIAS_ENABLED", "0"),
+        ("LOGIT_BIAS_ENABLED", "0"), ("BLOCK_OTHER_SCRIPTS", "0"), ("SCRIPT_BAN_ALLOW_KAOMOJI", "0"),
+        ("SCRIPT_BAN_WHITELIST_SOURCE", "0"),
     )
 
     def _anti_duplicate_snapshot(self, temperature=None):
@@ -15304,11 +16911,35 @@ class UnifiedClient:
         snapshot["settings"] = settings
         try:
             sent = dict(self._get_anti_duplicate_params(temperature, log=False))
+            sent.update(self._get_anti_duplicate_endpoint_params(getattr(self, "client_type", None)) or {})
             sent.update(self._get_anti_duplicate_min_p_params(getattr(self, "client_type", None)) or {})
             snapshot["sent"] = sent
         except Exception:
             pass
         return snapshot
+
+    def _record_anti_duplicate_sent(self, sent):
+        """Correct this thread's saved payload to what the request really sends. It is saved before the
+        route is known (responses API, local endpoint), so its snapshot can only estimate that."""
+        try:
+            path = getattr(self._get_thread_local_client(), 'last_payload_path', None)
+            if not path or not os.path.exists(path):
+                return
+            with open(path, 'r', encoding='utf-8') as f:
+                payload = json.load(f)
+            snapshot = payload.get('anti_duplicate')
+            if not isinstance(snapshot, dict) or not snapshot.get('enabled') or snapshot.get('sent') == sent:
+                return
+            params = {k: v for k, v in (payload.get('request_params') or {}).items()
+                      if k not in (snapshot.get('sent') or {})}
+            payload['request_params'] = {**params, **sent}
+            snapshot['sent'] = dict(sent)
+            temp_path = f"{path}.tmp"
+            with open(temp_path, 'w', encoding='utf-8') as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+            os.replace(temp_path, path)
+        except Exception as e:
+            logger.debug(f"Could not update the payload's anti-duplicate parameters: {e}")
 
     def _record_logistics(self, payload_path, request_params, retry_reason=None):
         """One compact line per request in logs/Logistics.json (api_logistics; desktop only): API key,
@@ -15775,9 +17406,9 @@ class UnifiedClient:
     def _suppress_http_logs(self):
         """Suppress HTTP and API logging during cancellation"""
         import logging
-        # Suppress httpx logs (used by OpenAI client)
-        httpx_logger = logging.getLogger('httpx')
-        httpx_logger.setLevel(logging.CRITICAL)
+        # Suppress httpx / httpx2 logs (httpx2: the OpenAI, Anthropic, Mistral and Gemini SDKs)
+        for _name in _HTTP_CLIENT_LOGGER_NAMES:
+            logging.getLogger(_name).setLevel(logging.CRITICAL)
         
         # Suppress OpenAI client logs
         openai_logger = logging.getLogger('openai')
@@ -15804,9 +17435,9 @@ class UnifiedClient:
     def _reset_http_logs(self):
         """Reset HTTP and API logging levels for new operations"""
         import logging
-        # Reset httpx logs back to INFO
-        httpx_logger = logging.getLogger('httpx')
-        httpx_logger.setLevel(logging.INFO)
+        # Reset httpx / httpx2 logs back to INFO
+        for _name in _HTTP_CLIENT_LOGGER_NAMES:
+            logging.getLogger(_name).setLevel(logging.INFO)
         
         # Reset OpenAI client logs back to INFO
         openai_logger = logging.getLogger('openai')
@@ -15914,26 +17545,14 @@ class UnifiedClient:
 
         response = None
         try:
-            try:
-                from google.cloud import aiplatform
-            except ImportError:
-                # Glossarion Mobile (U9 Tier B): google-cloud-aiplatform needs protobuf<7 and cannot
-                # be installed next to the app's protobuf 7. Nothing below uses it (or vertexai):
-                # Vertex Gemini runs through google-genai and Vertex Claude through
-                # anthropic.AnthropicVertex, both REST + google-auth. Desktop keeps the error.
-                if not _is_mobile_runtime():
-                    raise
-                aiplatform = None
+            # No google-cloud-aiplatform / vertexai here (desktop and mobile alike): Vertex Gemini
+            # runs through google-genai (vertexai=True) and Vertex Claude through
+            # anthropic.AnthropicVertex, both REST + google-auth. aiplatform 2.x requires
+            # google-genai<3, so it is no longer installed.
             from google.oauth2 import service_account
             from google.auth.transport.requests import Request
             import google.auth.transport.requests
-            try:
-                import vertexai
-            except ImportError:
-                if not _is_mobile_runtime():
-                    raise
-                vertexai = None
-            
+
             # Get logger
             logger = logging.getLogger(__name__)
             
@@ -15975,8 +17594,9 @@ class UnifiedClient:
             if not project_id:
                 raise ValueError("Project ID not found in credentials file")
             
-            # Parse model name
-            model_name = self.model
+            # Parse model name (this thread's own key's: self.model can be another rotating key's)
+            request_model = self._get_active_request_model()
+            model_name = request_model
             if model_name.startswith('vertex_ai/'):
                 model_name = model_name[10:]  # Remove "vertex_ai/" prefix
             elif model_name.startswith('vertex/'):
@@ -15988,7 +17608,6 @@ class UnifiedClient:
                 try:
                     from anthropic import AnthropicVertex
                     import anthropic
-                    import httpx
                 except ImportError:
                     raise UnifiedClientError("Anthropic SDK not installed. Run: pip install anthropic")
                 
@@ -16037,8 +17656,19 @@ class UnifiedClient:
                     "max_tokens": max_tokens,
                 }
                 if temperature is not None:
-                    kwargs["temperature"] = temperature
-                
+                    # anthropic 1.x removed temperature/top_p/top_k from messages.create (TypeError),
+                    # and its API version 2026-10-21 answers them with a 400 on every client.
+                    try:
+                        import inspect as _inspect
+                        _accepts_temperature = 'temperature' in _inspect.signature(client.messages.create).parameters
+                    except (TypeError, ValueError):
+                        _accepts_temperature = True
+                    if _accepts_temperature:
+                        kwargs["temperature"] = temperature
+                    elif not is_stop_requested():
+                        print(f"ℹ️ Vertex Claude: temperature not sent (anthropic {getattr(anthropic, '__version__', '?')} "
+                              "and API version 2026-10-21 no longer accept sampling parameters)")
+
                 if system_prompt:
                     kwargs["system"] = system_prompt
                 
@@ -16054,9 +17684,11 @@ class UnifiedClient:
                 try:
                     message = client.messages.create(**kwargs)
                     
-                except httpx.HTTPStatusError as e:
-                    # Handle HTTP status errors from the Anthropic SDK
-                    status_code = e.response.status_code if hasattr(e.response, 'status_code') else 0
+                except anthropic.APIStatusError as e:
+                    # HTTP status errors from the Anthropic SDK (it runs on httpx2 since 1.0,
+                    # so no httpx exception reaches this point)
+                    status_code = getattr(e, 'status_code', 0) or (
+                        e.response.status_code if hasattr(e.response, 'status_code') else 0)
                     error_body_raw = e.response.text if hasattr(e.response, 'text') else str(e)
                     # Sanitize HTML from error body for cleaner logs (no limit to see full error)
                     error_body = _sanitize_for_log(error_body_raw, limit=None)
@@ -16226,18 +17858,28 @@ class UnifiedClient:
                 from google.genai import types
                 
                 # Create Vertex AI client using google-genai SDK
-                vertex_genai_client = genai.Client(
+                vertex_genai_client = track_genai_client(genai.Client(
                     vertexai=True,
                     project=project_id,
                     location=location
-                )
+                ))
                 
+                # The system prompt goes as a native system_instruction where the model takes one (Gemma < 4,
+                # image models and image output keep it as INSTRUCTIONS text in a user turn, as before)
+                _vertex_system_instruction, _vertex_messages = '', messages
+                try:
+                    _vertex_image_out = bool(self._image_output_mode_enabled())
+                except Exception:
+                    _vertex_image_out = False
+                if supports_native_system_instruction(model_name, image_output=_vertex_image_out):
+                    _vertex_system_instruction, _vertex_messages = split_system_messages(messages)
+
                 # Format messages - convert to google-genai format
                 contents = []
-                for msg_idx, msg in enumerate(messages):
+                for msg_idx, msg in enumerate(_vertex_messages):
                     role = msg.get('role', 'user')
                     content = msg.get('content', '')
-                    
+
                     # Debug logging (commented out)
                     # if not self._is_stop_requested():
                     #     print(f"   Debug: Message {msg_idx}: role={role}, content type={type(content).__name__}")
@@ -16322,10 +17964,10 @@ class UnifiedClient:
                 _force_vision = getattr(threading.current_thread(), '_force_vision_mode', False)
                 if _force_vision or self._is_vision_input_only_context():
                     enable_image_output = False
-                elif self._is_image_gen_model(self.model):
+                elif self._is_image_gen_model(request_model):
                     enable_image_output = True
                     if not self._is_stop_requested():
-                        print(f"[ImageGen] Image output mode auto-enabled for {self.model}")
+                        print(f"[ImageGen] Image output mode auto-enabled for {request_model}")
                 elif enable_image_output and not self._is_stop_requested():
                     print(f"[ImageGen] Image output mode enabled for {model_name}")
                 
@@ -16390,7 +18032,7 @@ class UnifiedClient:
                     top_p_raw = self._get_anti_duplicate_env("TOP_P", "")
                     if top_p_raw:
                         top_p = float(top_p_raw)
-                        if top_p < 1.0:
+                        if 0 < top_p < 1.0:
                             config_params["top_p"] = top_p
                     top_k_raw = self._get_anti_duplicate_env("TOP_K", "")
                     if top_k_raw:
@@ -16413,29 +18055,8 @@ class UnifiedClient:
                 # gemini-3.1-flash-image-preview and non-image models support it fine.
                 _vertex_pro_image = enable_image_output and 'gemini-3-pro-image-preview' in _model_lower_vertex
                 if _supports_thinking_vertex and not _vertex_pro_image:
-                    # Thinking budget (Gemini 2.x)
-                    try:
-                        _thinking_budget_v = int(os.getenv("THINKING_BUDGET", "-1"))
-                    except Exception:
-                        _thinking_budget_v = -1
-                    if os.getenv("ENABLE_GEMINI_THINKING", "1") == "0":
-                        _thinking_budget_v = 0
-
-                    # Thinking level (Gemini 3)
-                    _thinking_level_v = (os.getenv("GEMINI_THINKING_LEVEL", "high") or "high").strip().lower()
-                    if _thinking_level_v not in ("minimal", "low", "medium", "high"):
-                        _thinking_level_v = "high"
-
-                    # Gemini 3 Pro (non-flash) does not accept thinking_level=minimal
-                    if ("gemini-3" in _model_lower_vertex
-                            and "pro" in _model_lower_vertex
-                            and "flash" not in _model_lower_vertex
-                            and _thinking_level_v == "minimal"):
-                        _thinking_level_v = "low"
-
-                    # Gemini 2.5 Pro cannot fully disable thinking (budget=0 → error)
-                    if "gemini-2.5-pro" in _model_lower_vertex and _thinking_budget_v == 0:
-                        _thinking_budget_v = 128
+                    # Thinking level (Gemini 3) and budget (Gemini 2.x), as the native route sends them
+                    _thinking_level_v, _thinking_budget_v = gemini_request_thinking(_model_lower_vertex)
 
                     # Emit thought parts in the response when the user has
                     # enabled thinking streaming (mirrors _send_gemini).
@@ -16481,8 +18102,15 @@ class UnifiedClient:
                         except Exception as _tc_err2:
                             print(f"⚠️ Could not build Vertex ThinkingConfig: {_tc_err2}")
 
+                if _vertex_system_instruction and not enable_image_output:
+                    config_params["system_instruction"] = _vertex_system_instruction
+                elif _vertex_system_instruction:
+                    # image output was switched on after the turns were built: the system prompt goes back in front
+                    contents.insert(0, types.Content(role='user', parts=[types.Part(
+                        text=f"INSTRUCTIONS: {_vertex_system_instruction}")]))
                 if uses_gemini_thinking_level(model_name):
                     omit_gemini_legacy_parameters(config_params, model_name)
+                self._apply_gemini_long_decode(config_params, model_name, _requested_max, route="Vertex AI")
                 generation_config = types.GenerateContentConfig(**config_params)
                 
                 # Configure safety settings using google-genai SDK
@@ -16649,7 +18277,8 @@ class UnifiedClient:
 
                     # Canonical FinishReason buckets (matches google-genai
                     # types.FinishReason enum names, case-sensitive).
-                    _FR_LENGTH = {'MAX_TOKENS'}
+                    # CONTINUATION: a Gemini 4 hop ended at 65,536 tokens with Long Decode off
+                    _FR_LENGTH = {'MAX_TOKENS', 'CONTINUATION'}
                     _FR_BLOCK = {
                         # Content-safety terminations — all treated as a block.
                         'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT',
@@ -16731,7 +18360,7 @@ class UnifiedClient:
                                 if finish_reason != 'length':
                                     finish_reason = 'length'
                                     if not _vertex_fr_logged['length']:
-                                        print("✂️ Vertex finish_reason=MAX_TOKENS — output truncated; upstream truncation retry may trigger")
+                                        print(f"✂️ Vertex finish_reason={fr_name} — output truncated; upstream truncation retry may trigger")
                                         _vertex_fr_logged['length'] = True
                                 continue
                             if fr_name in _FR_OTHER_ERROR:
@@ -16858,6 +18487,8 @@ class UnifiedClient:
                                 finish_reason='length',
                                 raw_response=response
                             )
+                        if self._is_picture_without_text(self.context, finish_reason):
+                            return UnifiedResponse(content="", finish_reason='stop', raw_response=response)
                         raise UnifiedClientError(
                             "Empty response from Vertex AI Gemini - likely safety filter",
                             error_type="prohibited_content"
@@ -17381,7 +19012,9 @@ class UnifiedClient:
         IMPORTANT: This function also updates messages in-place to store reconstructed
         Content objects back in _raw_content_object so they get saved in payloads.
         """
-        from vertexai.generative_models import Content, Part
+        # google.genai types (the vertexai package is gone): Part.from_text takes text=,
+        # Part.from_bytes replaces vertexai's Part.from_data, thought_signature is bytes.
+        from google.genai.types import Content, Part
         import base64
         
         content_list = []
@@ -17396,7 +19029,7 @@ class UnifiedClient:
                 for p in msg.get('parts') or []:
                     if isinstance(p, dict):
                         if 'text' in p and p['text']:
-                            parts.append(Part.from_text(p['text']))
+                            parts.append(Part.from_text(text=p['text']))
                         elif 'thought_signature' in p and p['thought_signature']:
                             ts = p['thought_signature']
                             if isinstance(ts, dict) and ts.get('_type') == 'bytes' and ts.get('data'):
@@ -17412,7 +19045,7 @@ class UnifiedClient:
                 else:
                     # fallback to text if parts empty
                     text_val = msg.get('content') or '.'
-                    content_list.append(Content(role='model', parts=[Part.from_text(text_val)]))
+                    content_list.append(Content(role='model', parts=[Part.from_text(text=text_val)]))
 
             # For assistant messages with _raw_content_object, reconstruct Content with thought signatures
             elif role == 'assistant' and '_raw_content_object' in msg:
@@ -17420,7 +19053,7 @@ class UnifiedClient:
                 
                 # If it's already a Content object, use it directly
                 if hasattr(raw_obj, 'parts') and hasattr(raw_obj, 'role'):
-                    # This is the actual Vertex AI Content object - use it as-is
+                    # This is the actual google-genai Content object - use it as-is
                     content_list.append(raw_obj)
                 elif isinstance(raw_obj, dict) and 'parts' in raw_obj:
                     # It's a serialized dict from history
@@ -17434,7 +19067,7 @@ class UnifiedClient:
                         assistant_content = '.'
                     content_list.append(Content(
                         role='model',
-                        parts=[Part.from_text(assistant_content)]
+                        parts=[Part.from_text(text=assistant_content)]
                     ))
                     # NOTE: We keep the raw_obj in messages[msg_idx]['_raw_content_object'] as-is
                     # so the thought_signature appears in the payload file
@@ -17445,7 +19078,7 @@ class UnifiedClient:
                         fallback_content = '.'
                     content_list.append(Content(
                         role='model',
-                        parts=[Part.from_text(fallback_content)]
+                        parts=[Part.from_text(text=fallback_content)]
                     ))
             # For user messages, always create new Content
             elif role == 'user':
@@ -17457,7 +19090,7 @@ class UnifiedClient:
                         user_content = '.'
                     content_list.append(Content(
                         role='user',
-                        parts=[Part.from_text(user_content)]
+                        parts=[Part.from_text(text=user_content)]
                     ))
                 elif isinstance(user_content, list):
                     # Content is a list of parts (e.g., with images)
@@ -17468,7 +19101,7 @@ class UnifiedClient:
                             if p.get('type') == 'text' and 'text' in p:
                                 text_val = p['text']
                                 if isinstance(text_val, str) and text_val.strip():
-                                    parts_list.append(Part.from_text(text_val))
+                                    parts_list.append(Part.from_text(text=text_val))
                             elif p.get('type') == 'image_url':
                                 # Handle image parts
                                 image_url = p.get('image_url', {})
@@ -17498,13 +19131,13 @@ class UnifiedClient:
                                                 image_bytes = base64.b64decode(base64_data)
                                                 image_bytes, mime_type = self._coerce_nanogpt_input_image_to_webp(image_bytes, mime_type)
                                                 # Create image part
-                                                parts_list.append(Part.from_data(data=image_bytes, mime_type=mime_type))
+                                                parts_list.append(Part.from_bytes(data=image_bytes, mime_type=mime_type))
                                         except Exception as e:
                                             print(f"   ⚠️ Failed to decode image for Vertex AI: {e}")
                     
                     # If no parts were added, add a default text part
                     if not parts_list:
-                        parts_list.append(Part.from_text('.'))
+                        parts_list.append(Part.from_text(text='.'))
                     
                     content_list.append(Content(
                         role='user',
@@ -17514,7 +19147,7 @@ class UnifiedClient:
                     # Unknown type, use minimal default
                     content_list.append(Content(
                         role='user',
-                        parts=[Part.from_text('.')]
+                        parts=[Part.from_text(text='.')]
                     ))
             # For system messages, include as user (Gemini handles system context naturally)
             elif role == 'system':
@@ -17524,7 +19157,7 @@ class UnifiedClient:
                     system_content = '.'
                 content_list.append(Content(
                     role='user',
-                    parts=[Part.from_text(system_content)]
+                    parts=[Part.from_text(text=system_content)]
                 ))
         
         return content_list
@@ -17556,6 +19189,14 @@ class UnifiedClient:
         
         return converted
 
+    @staticmethod
+    def _effort_with_note(sent: str, default: str = 'medium') -> str:
+        """The GPT effort a request sends, with the one that is set when the model does not take that one:
+        ``high, lowered from xhigh``."""
+        configured = ((os.getenv('GPT_EFFORT', default) or default) if os.getenv('ENABLE_GPT_THINKING', '0') == '1'
+                      else 'off')
+        return f"{sent}{effort_change_note(configured, sent)}"
+
     def _get_thinking_status_label(self) -> str:
         """Return a ' (…)' suffix describing the current model's thinking
         configuration, for use in the 'API call in progress' logs.
@@ -17568,6 +19209,8 @@ class UnifiedClient:
           - Anthropic                   → extended thinking (budget or adaptive effort)
           - Other wrapper prefixes      → '' (authgpt*, authza*, antigravity, za/)
           - Anything else               → ''
+        A level or effort that is not the one that is set, because the model does not take that one, names
+        both: ' (thinking level: high, lowered from xhigh)'.
         Returns an empty string when nothing should be displayed.
         """
         try:
@@ -17601,12 +19244,12 @@ class UnifiedClient:
         if model_lower.startswith('authgrok'):
             reasoning = self._get_authgrok_reasoning_param()
             effort = str(reasoning.get('effort', 'high') or 'high')
-            return f" (reasoning_effort: {effort})"
+            return f" (reasoning_effort: {self._effort_with_note(effort, 'high')})"
 
         if model_lower.startswith('authgpt'):
             reasoning = self._get_authgpt_reasoning_param()
             effort = str(reasoning.get('effort', 'none') or 'none')
-            return f" (reasoning_effort: {effort})"
+            return f" (reasoning_effort: {self._effort_with_note(effort)})"
 
         # Non-Gemini wrapper-auth prefixes: suppress thinking info entirely.
         _suppress_prefixes = ('authgpt', 'authgrok', 'authza', 'authcd', 'ocagy', 'antigravity', 'za/')
@@ -17628,18 +19271,12 @@ class UnifiedClient:
                     is_gemini_3 = self._is_gemini_3_model()
                 except Exception:
                     is_gemini_3 = uses_gemini_thinking_level(model_lower)
+            level, budget = gemini_request_thinking(_model_for_detect)
             if is_gemini_3:
-                level = (os.getenv('GEMINI_THINKING_LEVEL', 'high') or 'high').strip().lower()
-                if level not in ('minimal', 'low', 'medium', 'high'):
-                    level = 'high'
-                return f" (thinking level: {level})"
+                # an image model gets no thinking settings at all: nothing was lowered
+                note = effort_change_note(configured_gemini_thinking_level(), level) if self._supports_thinking() else ''
+                return f" (thinking level: {level}{note})"
             # Gemini 2.x / Gemma: budget-based
-            try:
-                budget = int(os.getenv("THINKING_BUDGET", "-1"))
-            except Exception:
-                budget = -1
-            if os.getenv("ENABLE_GEMINI_THINKING", "1") == "0":
-                budget = 0
             if budget == 0:
                 return " (thinking disabled)"
             if budget == -1:
@@ -17658,7 +19295,8 @@ class UnifiedClient:
                 effort = (os.getenv('ANTHROPIC_EFFORT', 'high') or 'high').strip().lower()
                 if effort not in ('low', 'medium', 'high', 'xhigh', 'max'):
                     effort = 'high'
-                return f" (extended thinking: adaptive, effort={effort})"
+                note = effort_change_note(os.getenv('ANTHROPIC_EFFORT', 'high'), effort)
+                return f" (extended thinking: adaptive, effort={effort}{note})"
             try:
                 budget = int(os.getenv('ANTHROPIC_THINKING_BUDGET', '10000'))
             except Exception:
@@ -17673,23 +19311,30 @@ class UnifiedClient:
             if self._opencode_thinking_disabled(model_for_detect):
                 return " (thinking disabled)"
             effort = self._get_openai_compatible_reasoning_effort('opencode', model_lower)
-            return f" (reasoning_effort: {effort})" if effort else ""
+            return f" (reasoning_effort: {self._effort_with_note(effort)})" if effort else ""
 
         _openai_prefixes = ('gpt', 'o1', 'o3', 'o4', 'codex', 'chatgpt')
         if model_lower.startswith(('or/', 'openrouter/')) or any(model_lower.startswith(p) for p in _openai_prefixes):
-            if os.getenv('ENABLE_GPT_THINKING', '0') != '1':
-                return ""
-            if model_lower.startswith(('or/', 'openrouter/')):
-                reasoning = self._openrouter_reasoning_fields(exclude=False)
-                if 'max_tokens' in reasoning:
-                    return f" (reasoning tokens: {reasoning['max_tokens']:,})"
-                if 'effort' in reasoning:
-                    return f" (effort: {reasoning['effort']})"
-                return " (thinking enabled)"
-            effort = (os.getenv('GPT_EFFORT', 'medium') or 'medium').strip().lower()
-            if effort not in ('none', 'low', 'medium', 'high', 'xhigh', 'max'):
-                effort = 'medium'
-            return f" (effort: {effort})"
+            request = {'model': model_lower, 'reasoning_effort': 'none'}
+            if os.getenv('ENABLE_GPT_THINKING', '0') == '1':
+                if model_lower.startswith(('or/', 'openrouter/')):
+                    reasoning = self._openrouter_reasoning_fields(exclude=False)
+                    if 'max_tokens' in reasoning:
+                        return f" (reasoning tokens: {reasoning['max_tokens']:,})"
+                    if 'effort' not in reasoning:
+                        return " (thinking enabled)"
+                    effort = reasoning['effort']
+                else:
+                    effort = (os.getenv('GPT_EFFORT', 'medium') or 'medium').strip().lower()
+                    if effort not in ('none', 'low', 'medium', 'high', 'xhigh', 'max'):
+                        effort = 'medium'
+                request['reasoning_effort'] = effort
+                normalize_none_effort(request)
+            else:
+                normalize_none_effort(request)     # GPT-6 cannot turn reasoning off: it is sent low
+                if request['reasoning_effort'] == 'none':
+                    return ""
+            return f" (effort: {self._effort_with_note(request['reasoning_effort'])})"
 
         return ""
 
@@ -17712,6 +19357,7 @@ class UnifiedClient:
             'glossary_refinement',
             'manga_ocr',
             'vision_ocr',
+            'subtitle_ocr',
             'image_ocr',
             'image_scan',
             'image_translation',
@@ -17947,7 +19593,7 @@ class UnifiedClient:
         # (Skip for authgem, AuthZA, native gemini, Antigravity, vertex/ providers,
         # and all SDK-routed providers — they emit this after their own setup
         # so the "API call in progress" line appears right before the POST.)
-        _model_lower = getattr(self, 'model', '').lower()
+        _model_lower = self._get_active_request_model().lower()
         _is_authgem = _model_lower.startswith('authgem')
         _is_authnd = _model_lower.startswith('authnd')
         _is_autharena = _model_lower.startswith('autharena')
@@ -18356,6 +20002,11 @@ class UnifiedClient:
             status = resp.status_code
             if status in expected_status:
                 return resp
+            if status == 404:
+                not_found_error = self._custom_prefix_not_found_error(provider, 404, url)
+                if not_found_error is not None:
+                    resp.close()
+                    raise not_found_error
             if (status in (401, 429)
                     and re.match(r'^authnan\d{0,4}/', self._get_active_request_model(), re.I)
                     and url.startswith('https://nano-gpt.com/')):
@@ -18371,6 +20022,14 @@ class UnifiedClient:
                 print(f"🌡️ {provider}: {payload_model} returned HTTP 400 mentioning temperature; retrying without it (cached for this session)")
                 resp.close()
                 # A compatibility repair is allowed even with one configured attempt.
+                return self._http_request_with_retries(
+                    method, url, headers=headers, json=json,
+                    expected_status=expected_status, max_retries=max_retries - attempt,
+                    provider_name=provider_name, use_session=use_session,
+                    _reasoning_retried=_reasoning_retried,
+                )
+            if self._repair_refused_flex(json, provider, status, resp.text):
+                resp.close()
                 return self._http_request_with_retries(
                     method, url, headers=headers, json=json,
                     expected_status=expected_status, max_retries=max_retries - attempt,
@@ -18505,6 +20164,13 @@ class UnifiedClient:
                     )
                 raise UnifiedClientError(f"{provider} rate limit: {_sanitize_for_log(resp.text, 300)}", error_type="rate_limit", http_status=429,
                                          details={"retry_after_seconds": server_wait} if server_wait is not None else None)
+
+            # Multi-key: another key takes the request (_send_internal rotates); no retry on this key
+            if status in (500, 502, 503, 504) and attempt < max_retries - 1 and self._server_error_can_rotate():
+                print(f"{provider} {status} - handing the request to another key (multi-key mode)")
+                resp_text = _sanitize_for_log(resp.text, 300)
+                resp.close()
+                raise UnifiedClientError(f"{provider} API error: {status} - {resp_text}", http_status=status)
 
             # Transient server errors with optional Retry-After
             if status in (500, 502, 503, 504) and attempt < max_retries - 1:
@@ -19338,6 +21004,67 @@ class UnifiedClient:
             return {'standard': 'default', 'fast': 'priority'}.get(choice, choice)
         return None
 
+    # Models that refused service_tier=flex this session: (provider, model) -> the tier they get
+    # instead ('default', or None once the server refused that too and no tier is sent at all).
+    _flex_refused_models = {}
+    _flex_refused_lock = threading.Lock()
+
+    @staticmethod
+    def _flex_refusal_key(payload, provider: str):
+        return str(provider or '').split(' ')[0].lower(), str(payload.get('model') or '').lower()
+
+    @classmethod
+    def _skip_refused_flex(cls, payload, provider: str) -> None:
+        """Send a model that refused flex before without it."""
+        if not isinstance(payload, dict) or payload.get('service_tier') != 'flex':
+            return
+        key = cls._flex_refusal_key(payload, provider)
+        if key not in cls._flex_refused_models:
+            return
+        tier = cls._flex_refused_models[key]
+        if tier:
+            payload['service_tier'] = tier
+        else:
+            payload.pop('service_tier')
+
+    @classmethod
+    def _repair_refused_flex(cls, payload, provider: str, status, error) -> bool:
+        """True when the server refused the tier and ``payload`` was changed for another try.
+
+        flex becomes the normal tier; if the error comes back, the tier is left out.
+        "No flex capacity right now" (HTTP 429, flex_unavailable) is not a refusal.
+        """
+        if not isinstance(payload, dict) or 'service_tier' not in payload:
+            return False
+        error = str(error)
+        exact = re.search(r'does not support service_tier\s*=\s*flex', error, re.I)
+        if not exact and (status != 400 or not re.search(r'service_?tier|\bflex\b', error, re.I)):
+            return False
+        key = cls._flex_refusal_key(payload, provider)
+        sent = payload['service_tier']
+        note = ''
+        with cls._flex_refused_lock:  # batch mode: several threads are refused at once
+            known = key in cls._flex_refused_models
+            if sent == 'flex':
+                if not known:
+                    # Leaving the tier out would use the project's own one, so name the normal
+                    # tier wherever 'default' is a value the provider takes.
+                    cls._flex_refused_models[key] = (
+                        'default' if key[0] in ('openai', 'nanogpt', 'openrouter') else None)
+                    note = ('does not support the flex tier. '
+                            'Sending it at the normal tier (normal price) for this session.')
+                cls._skip_refused_flex(payload, provider)
+            elif sent == 'default' and known:
+                if cls._flex_refused_models[key]:
+                    cls._flex_refused_models[key] = None
+                    note = 'refused the tier again. Sending it with no service tier for this session.'
+                payload.pop('service_tier')
+            else:
+                return False
+        if note:
+            print(f"💲 [{key[0]}] {payload.get('model')} {note}")
+        return True
+
     @staticmethod
     def _is_openai_or_gemini_service_tier_model(model: str) -> bool:
         """Limit aggregator tier requests to OpenAI and Gemini chat models."""
@@ -19640,9 +21367,11 @@ class UnifiedClient:
         elif provider == "openrouter":
             headers['X-Safe-Mode'] = 'false'
 
-    def _build_anthropic_payload(self, formatted_messages: list, temperature: Optional[float], max_tokens: int, anti_dupe_params: dict, system_message: Optional[str] = None) -> dict:
+    def _build_anthropic_payload(self, formatted_messages: list, temperature: Optional[float], max_tokens: int, anti_dupe_params: dict, system_message: Optional[str] = None, model: Optional[str] = None) -> dict:
+        # The thinking settings follow the model of this request; self.model can be another rotating key's
+        request_model = model or self._get_active_request_model()
         data = {
-            "model": self._get_active_request_model(),
+            "model": request_model,
             "messages": formatted_messages,
             "max_tokens": max_tokens,
             **(anti_dupe_params or {})
@@ -19659,15 +21388,15 @@ class UnifiedClient:
                 thinking_blocked = False
                 try:
                     with self.__class__._thinking_unsupported_lock:
-                        if self.model in self.__class__._thinking_unsupported_models:
+                        if request_model in self.__class__._thinking_unsupported_models:
                             thinking_blocked = True
                 except Exception:
                     pass
                 if thinking_blocked:
-                    print(f"🧠 Thinking not supported on {self.model}, skipping")
+                    print(f"🧠 Thinking not supported on {request_model}, skipping")
                     return data
                 
-                model_lower = (self.model or '').lower()
+                model_lower = request_model.lower()
                 force_adaptive = os.getenv('ANTHROPIC_FORCE_ADAPTIVE', '0') == '1'
                 # Models that use adaptive thinking with output_config effort:
                 # every Claude model after 4.6 (adaptive only) plus opus/sonnet 4.6
@@ -19679,7 +21408,7 @@ class UnifiedClient:
                 if not claude_requires_adaptive_thinking(model_lower):
                     try:
                         with self.__class__._adaptive_unsupported_lock:
-                            if self.model in self.__class__._adaptive_unsupported_models:
+                            if request_model in self.__class__._adaptive_unsupported_models:
                                 adaptive_blocked = True
                     except Exception:
                         pass
@@ -19691,7 +21420,7 @@ class UnifiedClient:
                 # - adaptive_blocked: model doesn't support adaptive, fall through to standard
                 use_adaptive = (is_adaptive_model or force_adaptive) and not adaptive_blocked
                 if adaptive_blocked and (is_adaptive_model or force_adaptive):
-                    print(f"🧠 Adaptive thinking not supported on {self.model}, using standard extended thinking")
+                    print(f"🧠 Adaptive thinking not supported on {request_model}, using standard extended thinking")
                 
                 if use_adaptive:
                     data["thinking"] = {"type": "adaptive"}
@@ -19842,9 +21571,9 @@ class UnifiedClient:
         if client is None:
             timeout_obj = None
             try:
-                if httpx is not None:
+                if _openai_http_module() is not None:
                     connect, read = self._get_timeouts()
-                    timeout_obj = httpx.Timeout(connect=connect, read=read, write=read, pool=connect)
+                    timeout_obj = _openai_timeout(connect=connect, read=read, write=read, pool=connect)
                 else:
                     # Fallback: use read timeout as a single float
                     _, read = self._get_timeouts()
@@ -19881,10 +21610,65 @@ class UnifiedClient:
                 pass
         return client
     
+    def _refuse_foreign_key(self, *keys):
+        """Multi-instance backstop: under a key scope (``instance_plan.key_scope``) no request goes
+        out with a key that belongs to another instance only, or, inside an instance >= 2, with the
+        main GUI key (instance 1's), whichever path picked it (rotation, a fallback, the main-key
+        retry, a dedicated pool, a hand-built client); the request fails instead. No scope: nothing
+        is looked up."""
+        scope = _key_scope()
+        if scope is None:
+            return
+        for key in keys:
+            owners = _foreign_key_owners(key)
+            if owners:
+                label = str(getattr(self, 'key_identifier', None) or 'its API key')
+                owner_text = ", ".join(str(number) for number in owners)
+                error = UnifiedClientError(
+                    f"Instance {scope} refused to send {label}: that key belongs to instance {owner_text}",
+                    error_type="no_keys",
+                )
+                error.key_refused = True  # never retried with the same key (_send_internal)
+                raise error
+
     def _get_response(self, messages, temperature, max_tokens, max_completion_tokens, response_name, request_id: Optional[str] = None) -> UnifiedResponse:
+        """Auto Redaction around every request: placeholders go out, the listed words come back."""
+        context = getattr(self._get_thread_local_client(), 'redaction_context', None) or getattr(self, 'context', None)
+        messages, redaction = auto_redaction.redact_messages(messages, context)
+        if redaction is None:
+            return self._get_response_unredacted(messages, temperature, max_tokens, max_completion_tokens, response_name, request_id)
+        if redaction.count:
+            print(f"🖍️ Auto Redaction: {redaction.count} match(es) sent as placeholders")
+        try:
+            response = self._get_response_unredacted(messages, temperature, max_tokens, max_completion_tokens, response_name, request_id)
+        except Exception as exc:
+            self._restore_redacted_error(exc, redaction)
+            raise
+        reply = getattr(response, 'content', None)
+        if isinstance(reply, str) and reply:
+            if redaction.count and str(context or '').lower() in ('translation', 'refinement'):
+                missing, total = redaction.missing_from(auto_redaction.last_user_text(messages), reply)
+                if missing:
+                    print(f"⚠️ Auto Redaction: {missing} of {total} redacted word(s) did not come back in the reply")
+            response.content = redaction.restore(reply)
+        if getattr(response, 'raw_content_object', None) is not None:
+            auto_redaction.restore_raw_reply(response.raw_content_object, redaction)
+        return response
+
+    def _restore_redacted_error(self, exc, redaction):
+        """A stream that broke off hands over the text it had: with the real words."""
+        details = getattr(exc, 'details', None)
+        for holder in (details, getattr(exc, '__dict__', None)):
+            if isinstance(holder, dict):
+                for key, value in list(holder.items()):
+                    if isinstance(value, str):
+                        holder[key] = redaction.restore(value)
+
+    def _get_response_unredacted(self, messages, temperature, max_tokens, max_completion_tokens, response_name, request_id: Optional[str] = None) -> UnifiedResponse:
         """Retry one temperature-related HTTP 400, then keep it off for this model."""
         try:
-            return self._get_response_once(messages, temperature, max_tokens, max_completion_tokens, response_name, request_id)
+            with self._sign_in_scope():
+                return self._get_response_once(messages, temperature, max_tokens, max_completion_tokens, response_name, request_id)
         except Exception as exc:
             status = self._extract_http_status_from_exception(exc)
             response = getattr(exc, 'response', None)
@@ -19898,7 +21682,8 @@ class UnifiedClient:
                 raise
             remember_temperature_rejection(model)
             print(f"🌡️ {model} returned HTTP 400 mentioning temperature; retrying without it (cached for this session)")
-            return self._get_response_once(messages, None, max_tokens, max_completion_tokens, response_name, request_id)
+            with self._sign_in_scope():
+                return self._get_response_once(messages, None, max_tokens, max_completion_tokens, response_name, request_id)
 
     def _get_response_once(self, messages, temperature, max_tokens, max_completion_tokens, response_name, request_id: Optional[str] = None) -> UnifiedResponse:
         """Route to appropriate AI provider and get response.
@@ -19938,12 +21723,16 @@ class UnifiedClient:
             if not hasattr(self, 'client_type'):
                 self.client_type = None
 
+        # Multi-instance: never another instance's key (every chat / image request passes here)
+        self._refuse_foreign_key(self.api_key, getattr(self._get_thread_local_client(), 'api_key', None))
+
         # Most providers are ready to send at this point. AuthND still needs a
         # browser token and AuthZA still needs a healthy local proxy, so those
         # routes claim their watchdog row inside their provider handler. For
         # every other route, claim before changing progress to In Progress.
         try:
             tls = self._get_thread_local_client()
+            tls.last_served_request_model = None
             self._remember_actual_request_model()
             deferred_provider_boundary = {'authnd', 'authza', 'autharena', 'authds', 'authchatgpt'}
             active_model_lower = str(
@@ -20071,10 +21860,11 @@ class UnifiedClient:
         handlers = {
             'openai': self._send_openai,
             'ollamapull': self._send_ollamapull,
+            'koboldpull': self._send_koboldpull,
             'ollama': self._send_openai_provider_router,
             'lmstudio': self._send_openai_provider_router,
             'local': self._send_openai_provider_router,
-            'custom_openai': self._send_openai_provider_router,
+            'custom_openai': self._send_custom_openai_with_endpoint_discovery,
             'gemini': self._send_gemini,
             'deepseek': self._send_openai_provider_router,  # Consolidated
             'anthropic': self._send_anthropic,
@@ -20144,17 +21934,17 @@ class UnifiedClient:
         handler = handlers.get(actual_provider)
         
         # Force Native Anthropic Format: route Claude models to native handler
+        native_anthropic_model = self._get_active_request_model()
         if (os.getenv('FORCE_NATIVE_ANTHROPIC', '0') == '1'
-                and hasattr(self, 'model') and self.model
-                and 'claude' in self.model.lower()
+                and 'claude' in native_anthropic_model.lower()
                 and actual_provider != 'anthropic'):
             # Strip provider prefix (e.g. 'eh/') — Anthropic-native endpoint expects bare model name
-            if '/' in self.model and not self.model.startswith('claude'):
-                orig_model = self.model
-                self.model = self.model.split('/', 1)[1]
-                logger.info(f"Force Native Anthropic: routing {orig_model} → {self.model} to Anthropic handler")
+            if '/' in native_anthropic_model and not native_anthropic_model.startswith('claude'):
+                orig_model = native_anthropic_model
+                native_anthropic_model = native_anthropic_model.split('/', 1)[1]
+                logger.info(f"Force Native Anthropic: routing {orig_model} → {native_anthropic_model} to Anthropic handler")
             else:
-                logger.info(f"Force Native Anthropic: routing {self.model} to Anthropic handler")
+                logger.info(f"Force Native Anthropic: routing {native_anthropic_model} to Anthropic handler")
             handler = self._send_anthropic
         
         if not handler:
@@ -20178,11 +21968,11 @@ class UnifiedClient:
             # Always use Gemini handler for Gemini models, regardless of transport
             logger.debug(f"Routing to Gemini handler (actual provider: {actual_provider}, client_type: {self.client_type})")
             return self._send_gemini(messages, temperature, max_tokens, response_name)
-        elif actual_provider == 'ollamapull':
+        elif actual_provider in ('ollamapull', 'koboldpull'):
             return handler(messages, temperature, max_tokens, response_name)
         elif handler == self._send_anthropic and os.getenv('FORCE_NATIVE_ANTHROPIC', '0') == '1':
-            # Force Native Anthropic: dispatch with Anthropic signature (4 args, no max_completion_tokens)
-            return handler(messages, temperature, max_tokens, response_name)
+            # Force Native Anthropic: dispatch with Anthropic signature (no max_completion_tokens)
+            return handler(messages, temperature, max_tokens, response_name, model_override=native_anthropic_model)
         elif actual_provider == 'nvidia' and os.getenv('USE_NVIDIA_HTTP', '0') == '1':
             # Optional direct HTTP path for NVIDIA NIM if SDK path stalls
             return self._send_nvidia_http(messages, temperature, max_tokens, response_name)
@@ -20208,6 +21998,8 @@ class UnifiedClient:
             return 'authnan'
         if str(model_snapshot or '').lower().startswith('ollamapull/'):
             return 'ollamapull'
+        if str(model_snapshot or '').lower().startswith('koboldpull/'):
+            return 'koboldpull'
         local_route = self._local_openai_route(model_snapshot)
         if local_route:
             return local_route[1]
@@ -20439,11 +22231,15 @@ class UnifiedClient:
         if env_stream is not None:
             return str(env_stream).strip().lower() not in ("", "0", "false", "no", "off")
         try:
-            if bool(getattr(self, 'config', {}).get('enable_streaming', False)):
+            if bool(getattr(self, 'config', {}).get('enable_streaming', True)):
                 return True
         except Exception:
             pass
         return bool(getattr(self, 'enable_streaming_var', False))
+
+    def _must_stream_to_stay_connected(self, provider: str) -> bool:
+        """Providers whose chat is requested as a stream even with the streaming toggle off."""
+        return provider == 'nanogpt'
 
     def _stream_logging_enabled(self, use_streaming: bool) -> bool:
         if not use_streaming:
@@ -20636,8 +22432,9 @@ class UnifiedClient:
             return True
         return False
 
-    def _get_anti_duplicate_params(self, temperature, log_key=None, log=True):
-        """Get user-configured anti-duplicate parameters from GUI settings"""
+    def _get_anti_duplicate_params(self, temperature, log_key=None, log=True, provider=None, is_local_endpoint=False):
+        """Get user-configured anti-duplicate parameters from GUI settings. ``provider`` / ``is_local_endpoint``:
+        where this request really goes, which ``client_type`` alone does not say (``lmstudio/``, a custom URL)."""
         # Check if user enabled anti-duplicate
         if self._get_anti_duplicate_env("ENABLE_ANTI_DUPLICATE", "0") != "1":
             return {}
@@ -20651,25 +22448,26 @@ class UnifiedClient:
         # Apply parameters based on provider capabilities
         params = {}
         
-        if self.client_type in ['openai', 'custom_openai', 'deepseek', 'groq', 'electronhub', 'openrouter', 'opencode', 'nvidia', 'authnd']:
+        if (self.client_type in ['openai', 'custom_openai', 'deepseek', 'groq', 'electronhub', 'openrouter', 'opencode', 'nvidia', 'authnd']
+                or self._anti_duplicate_own_server(provider, is_local_endpoint)):
             # OpenAI-compatible providers
             if frequency_penalty > 0:
                 params["frequency_penalty"] = frequency_penalty
             if presence_penalty > 0:
                 params["presence_penalty"] = presence_penalty
-            if top_p < 1.0:
+            if 0 < top_p < 1.0:  # the slider's OFF is 0: the server's own setting applies
                 params["top_p"] = top_p
                 
         elif self.client_type == 'gemini':
             # Gemini supports both top_p and top_k
-            if top_p < 1.0:
+            if 0 < top_p < 1.0:  # the slider's OFF is 0: the server's own setting applies
                 params["top_p"] = top_p
             if top_k > 0:
                 params["top_k"] = top_k
                 
         elif self.client_type == 'anthropic':
             # Claude supports top_p and top_k
-            if top_p < 1.0:
+            if 0 < top_p < 1.0:  # the slider's OFF is 0: the server's own setting applies
                 params["top_p"] = top_p
             if top_k > 0:
                 params["top_k"] = top_k
@@ -20705,7 +22503,7 @@ class UnifiedClient:
                 return True
         except Exception:
             pass
-        if is_local_endpoint:
+        if self._anti_duplicate_own_server(provider, is_local_endpoint):
             return True
         provider = str(provider or getattr(self, "client_type", "") or "").strip().lower()
         return provider in {
@@ -20719,9 +22517,53 @@ class UnifiedClient:
             "fireworks",
         }
 
+    def _anti_duplicate_custom_endpoint_active(self, provider=None):
+        """A request going to the user's own OpenAI-compatible URL; such requests still report provider 'openai'."""
+        provider = str(provider or getattr(self, "client_type", "") or "").strip().lower()
+        if provider == "custom_openai":
+            return True
+        if provider != "openai" or os.getenv("USE_CUSTOM_OPENAI_ENDPOINT", "0") != "1":
+            return False
+        custom_base_url = os.getenv("OPENAI_CUSTOM_BASE_URL", os.getenv("OPENAI_API_BASE", "")).strip().rstrip("/")
+        return bool(custom_base_url) and custom_base_url != "https://api.openai.com/v1"
+
+    def _anti_duplicate_own_server(self, provider=None, is_local_endpoint=False):
+        """The request goes to a local or custom endpoint (by URL, a custom endpoint or an ``lmstudio/`` style
+        prefix) or OpenRouter, which take every sampling setting; only official APIs have their own lists."""
+        name = str(provider or getattr(self, "client_type", "") or "").strip().lower()
+        return bool(is_local_endpoint or name == "openrouter" or name in self._LOCAL_OPENAI_PROVIDERS
+                    or self._anti_duplicate_custom_endpoint_active(name))
+
+    def _get_anti_duplicate_endpoint_params(self, provider=None, is_local_endpoint=False):
+        """top_k, the repetition penalty and a top_p of 1 for local and custom endpoints and OpenRouter.
+        Official APIs reject the first two; a local server would apply its own preset without top_p."""
+        if self._get_anti_duplicate_env("ENABLE_ANTI_DUPLICATE", "0") != "1":
+            return {}
+        if not self._anti_duplicate_own_server(provider, is_local_endpoint):
+            return {}
+        try:
+            top_p = float(self._get_anti_duplicate_env("TOP_P", "1.0") or 1.0)
+            top_k = int(float(self._get_anti_duplicate_env("TOP_K", "0") or 0))
+            repetition_penalty = float(self._get_anti_duplicate_env("REPETITION_PENALTY", "1.0") or 1.0)
+        except (TypeError, ValueError):
+            return {}
+        params = {}
+        if top_p >= 1.0:
+            params["top_p"] = 1.0
+        if top_k > 0:
+            params["top_k"] = top_k
+        if repetition_penalty != 1.0:
+            params["repetition_penalty"] = repetition_penalty
+            if is_local_endpoint:  # llama.cpp and LM Studio's name for it
+                params["repeat_penalty"] = repetition_penalty
+        omit_claude_sampling_parameters(params, self._get_active_request_model())
+        if uses_gemini_thinking_level(self._get_active_request_model()):
+            omit_gemini_legacy_parameters(params, self._get_active_request_model())
+        return params
+
     def _log_anti_duplicate_applied(self, params, log_key=None):
-        """Log anti-duplicate params once per request."""
-        if not params:
+        """Log what this request really sends, once per request, and what it leaves out."""
+        if self._get_anti_duplicate_env("ENABLE_ANTI_DUPLICATE", "0") != "1":
             return
         should_log = True
         if log_key:
@@ -20736,16 +22578,23 @@ class UnifiedClient:
             except Exception:
                 pass
         if should_log:
-            if "min_p" not in params and float(self._get_anti_duplicate_env("MIN_P", "0.0") or 0) > 0:
-                params = {**params, "min_p": float(self._get_anti_duplicate_env("MIN_P", "0.0"))}
-            if "top_k" not in params and int(float(self._get_anti_duplicate_env("TOP_K", "0") or 0)) > 0:
-                params = {**params, "top_k": int(float(self._get_anti_duplicate_env("TOP_K", "0")))}
-            if "frequency_penalty" not in params and float(self._get_anti_duplicate_env("FREQUENCY_PENALTY", "0.0") or 0) > 0:
-                params = {**params, "frequency_penalty": float(self._get_anti_duplicate_env("FREQUENCY_PENALTY", "0.0"))}
-            if "presence_penalty" not in params and float(self._get_anti_duplicate_env("PRESENCE_PENALTY", "0.0") or 0) > 0:
-                params = {**params, "presence_penalty": float(self._get_anti_duplicate_env("PRESENCE_PENALTY", "0.0"))}
-            applied_kv = ", ".join([f"{k}={params[k]:g}" if isinstance(params[k], float) else f"{k}={params[k]}" for k in params.keys()])
-            logger.info(f"🧩 Anti-duplicate applied: {applied_kv}")
+            params = params or {}
+            if params:
+                applied_kv = ", ".join([f"{k}={params[k]:g}" if isinstance(params[k], float) else f"{k}={params[k]}" for k in params.keys()])
+                logger.info(f"🧩 Anti-duplicate applied: {applied_kv}")
+            left_out = []
+            for key, name, neutral in (("TOP_P", "top_p", 1.0), ("MIN_P", "min_p", 0.0), ("TOP_K", "top_k", 0.0),
+                                       ("FREQUENCY_PENALTY", "frequency_penalty", 0.0),
+                                       ("PRESENCE_PENALTY", "presence_penalty", 0.0),
+                                       ("REPETITION_PENALTY", "repetition_penalty", 1.0)):
+                try:
+                    value = float(self._get_anti_duplicate_env(key, neutral) or neutral)
+                except (TypeError, ValueError):
+                    continue
+                if value != neutral and name not in params and not (key == "TOP_P" and value <= 0):
+                    left_out.append(f"{name}={value:g}")
+            if left_out:
+                logger.info(f"🧩 Anti-duplicate not sent on this route: {', '.join(left_out)}")
 
     def _get_anti_duplicate_prefix(self) -> str:
         """Resolve which anti-duplicate namespace to use based on request context."""
@@ -20782,11 +22631,11 @@ class UnifiedClient:
         base_url = os.getenv("ELECTRONHUB_API_URL", "https://api.electronhub.ai/v1")
         
         # Store original model name for error messages and restoration
-        original_model = self.model
+        original_model = self._get_active_request_model()
         
         # Strip the ElectronHub prefix from the model name
         # This is critical - ElectronHub expects the model name WITHOUT the prefix
-        actual_model = self.model
+        actual_model = original_model
         
         # Define prefixes to strip (in order of likelihood)
         electronhub_prefixes = ['eh/', 'electronhub/', 'electron/']
@@ -21292,7 +23141,8 @@ class UnifiedClient:
                         content = "[CONTENT BLOCKED BY OPENAI]"
                     else:
                         print(f"Empty content with finish_reason: {finish_reason}")
-                        content = f"[EMPTY - Reason: {finish_reason}]"
+                        if not self._is_picture_without_text(self.context, finish_reason):
+                            content = f"[EMPTY - Reason: {finish_reason}]"
                 
                 # Get finish reason (with fallback)
                 finish_reason = getattr(choice, 'finish_reason', 'stop')
@@ -21473,7 +23323,19 @@ class UnifiedClient:
         def check_cancel():
             if self._is_stop_requested():
                 raise UnifiedClientError("Operation cancelled", error_type="cancelled")
-        return call_with_reasoning_retry(lambda payload: create(**payload), call_kwargs, print, check_cancel)
+        def send(payload):
+            self._skip_refused_flex(payload, provider)
+            while True:  # ends: each repair changes the tier, flex -> normal -> none
+                try:
+                    return create(**payload)
+                except Exception as exc:
+                    if not self._repair_refused_flex(
+                        payload, provider, self._extract_http_status_from_exception(exc),
+                        getattr(exc, 'body', None) or str(exc),
+                    ):
+                        raise
+                    check_cancel()
+        return call_with_reasoning_retry(send, call_kwargs, print, check_cancel)
 
     def _create_chat_completion_with_token_repair(self, create, call_kwargs: dict, provider: str):
         """Retry a rejected Chat Completions request once with the required token field."""
@@ -21536,12 +23398,7 @@ class UnifiedClient:
             level = (os.getenv('GEMINI_THINKING_LEVEL', 'high') or 'high').strip().lower()
             if level == 'none':
                 return None
-            if level not in ('minimal', 'low', 'medium', 'high'):
-                level = 'high'
-
-            # Gemini 3 Pro variants do not accept the minimal level.
-            if 'pro' in model_lower and 'flash' not in model_lower and level == 'minimal':
-                level = 'low'
+            level = gemini_thinking_level(model_lower, level)
             return {
                 "thinking_level": level.upper(),
                 "include_thoughts": True,
@@ -21563,12 +23420,27 @@ class UnifiedClient:
             thinking_config["include_thoughts"] = True
         return thinking_config
 
-    def _supports_thinking(self) -> bool:
-        """Check if the current Gemini model supports thinking parameter"""
-        if not self.model:
+    def _apply_gemini_long_decode(self, config_params, model_name, max_output_tokens, route="Gemini") -> bool:
+        """Set ``automatic_continuation`` in a GenerateContentConfig dict from the Long Decode
+        setting (GEMINI_LONG_DECODE, see gemini_policy.gemini_long_decode). google-genai 3
+        continues by default, so Off sends False explicitly: a Gemini 4 answer then stops after
+        one 65,536-token hop (finish reason CONTINUATION, handled as truncation) as before."""
+        if types is None or 'automatic_continuation' not in getattr(types.GenerateContentConfig, 'model_fields', {}):
             return False
-        
-        model_lower = self.model.lower()
+        if config_params.get('automatic_continuation') is not None:
+            return bool(config_params['automatic_continuation'])  # per-key custom parameter wins
+        enabled, reason = gemini_long_decode(model_name, max_output_tokens)
+        config_params['automatic_continuation'] = bool(enabled)
+        if enabled and not self._is_stop_requested():
+            print(f"🧵 {route} Long Decode on for {model_name}: {reason}; "
+                  f"the SDK continues past 65,536 output tokens (max_output_tokens={max_output_tokens})")
+        return enabled
+
+    def _supports_thinking(self) -> bool:
+        """Check if this thread's Gemini model supports thinking parameter"""
+        model_lower = self._get_active_request_model().lower()
+        if not model_lower:
+            return False
         
         # Image generation models don't support thinking parameters
         if 'image' in model_lower:
@@ -21972,6 +23844,18 @@ class UnifiedClient:
                 error_type="configuration",
             ) from exc
 
+        # google-genai 3.0 disabled GenerateVideos for the Gemini Developer API ("only supported
+        # in Gemini Enterprise Agent Platform mode"); it raises before any request. Say so once
+        # instead of letting the retry layer repeat it. Vertex clients still generate.
+        api_client = getattr(client, "_api_client", None)
+        if api_client is not None and not getattr(api_client, "vertexai", False):
+            raise UnifiedClientError(
+                f"Veo ({model_name}) is not available on the Gemini Developer API with google-genai 3: "
+                "Google serves Veo video generation only on Vertex AI. Use a gemini-omni video model "
+                "for the Gemini API, or a Vertex AI Veo model.",
+                error_type="configuration",
+            )
+
         prompt, image_bytes, image_mime = self._gemini_video_request_parts(messages, image_base64)
         input_image = None
         if image_bytes:
@@ -21986,12 +23870,21 @@ class UnifiedClient:
         config = gemini_types.GenerateVideosConfig(**config_values) if config_values else None
         print(f"🎬 Veo: submitting long-running video generation ({model_name})")
         try:
-            operation = client.models.generate_videos(
-                model=model_name,
-                prompt=prompt,
-                image=input_image,
-                config=config,
-            )
+            source_cls = getattr(gemini_types, "GenerateVideosSource", None)
+            if source_cls is not None:
+                # prompt=/image= are deprecated since google-genai 2.14 (removed in the next major).
+                operation = client.models.generate_videos(
+                    model=model_name,
+                    source=source_cls(prompt=prompt, image=input_image),
+                    config=config,
+                )
+            else:
+                operation = client.models.generate_videos(
+                    model=model_name,
+                    prompt=prompt,
+                    image=input_image,
+                    config=config,
+                )
             poll_interval = self._gemini_video_poll_interval()
             started_at = time.monotonic()
             while not bool(self._response_field(operation, "done", False)):
@@ -22038,16 +23931,14 @@ class UnifiedClient:
             tls = self._get_thread_local_client()
         except Exception:
             tls = None
-        client = getattr(tls, "gemini_client", None) if tls is not None else None
-        if client is None:
-            client = getattr(self, "gemini_client", None)
+        client = self._thread_gemini_client(tls, api_key)
         if client is None:
             if genai is None:
                 raise UnifiedClientError(
                     "The google-genai package is required for Gemini video generation",
                     error_type="configuration",
                 )
-            client = genai.Client(api_key=api_key)
+            client = new_gemini_api_client(api_key)
             if tls is not None:
                 tls.gemini_client = client
 
@@ -22065,22 +23956,34 @@ class UnifiedClient:
             error_type="validation",
         )
 
+    def _thread_gemini_client(self, tls, api_key: str):
+        """The Gemini SDK client to send this thread's request with (None when there is none yet). With rotating
+        keys ``_setup_client`` can store the client of the key another thread took in the meantime: then this
+        thread gets a client of its own key."""
+        client = getattr(tls, "gemini_client", None) if tls is not None else None
+        if client is None:
+            client = getattr(self, "gemini_client", None)
+        if (client is not None and getattr(self, '_multi_key_mode', False)
+                and not gemini_client_has_key(client, api_key)):
+            client = new_gemini_api_client(api_key)
+            if tls is not None:
+                tls.gemini_client = client
+        return client
+
     def _get_gemini_native_client(self, api_key: str):
         """Reuse the request-local Gemini SDK client for native media calls."""
         try:
             tls = self._get_thread_local_client()
         except Exception:
             tls = None
-        client = getattr(tls, "gemini_client", None) if tls is not None else None
-        if client is None:
-            client = getattr(self, "gemini_client", None)
+        client = self._thread_gemini_client(tls, api_key)
         if client is None:
             if genai is None:
                 raise UnifiedClientError(
                     "The google-genai package is required for Gemini media generation",
                     error_type="configuration",
                 )
-            client = genai.Client(api_key=api_key)
+            client = new_gemini_api_client(api_key)
             if tls is not None:
                 tls.gemini_client = client
         return client
@@ -22340,9 +24243,7 @@ class UnifiedClient:
             request_tls = None
         if self._is_local_cancel_requested():
             raise UnifiedClientError("Operation cancelled by caller", error_type="cancelled")
-        request_gemini_client = getattr(request_tls, 'gemini_client', None) if request_tls is not None else None
-        if request_gemini_client is None:
-            request_gemini_client = getattr(self, 'gemini_client', None)
+        request_gemini_client = self._thread_gemini_client(request_tls, request_api_key)
 
         model_for_route = request_model.lower()
         if model_for_route.startswith('vertex/') or '@' in model_for_route:
@@ -22401,53 +24302,33 @@ class UnifiedClient:
         disable_safety_env = os.getenv("DISABLE_GEMINI_SAFETY", "0")
         disable_safety = disable_safety_env in ("1", "true", "True", "TRUE")
         
-        # Get thinking budget from environment
-        thinking_budget = int(os.getenv("THINKING_BUDGET", "-1"))
-        
-        # Check if thinking is explicitly disabled
-        if os.getenv("ENABLE_GEMINI_THINKING", "1") == "0":
-            thinking_budget = 0
-        
-        # Get thinking level for Gemini 3 (minimal/low/medium/high)
-        thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "high").lower()
+        # Thinking level (Gemini 3 and later) and budget (Gemini 2.5) this model is sent for the settings
         model_lower = request_model.lower() if request_model else ""
+        thinking_level, thinking_budget = gemini_request_thinking(model_lower)
 
-        # Normalize unexpected values defensively
-        if thinking_level not in ("minimal", "low", "medium", "high"):
-            thinking_level = "high"
-
-        # If user tries to disable thinking via budget=0, map to the lowest supported level per model
-        # Skip warning if caller already set thinking_level=minimal (e.g. QA scanner disable_thinking)
-        if self._is_gemini_3_model() and thinking_budget == 0 and thinking_level != "minimal":
-            if "flash" in model_lower:
-                thinking_level = "minimal"
-                if not getattr(self.__class__, '_gemini3_flash_thinking_alert_shown', False) and not self._is_stop_requested():
-                    print(f"   ⚠️ {self.model} does not support disabled thinking; using minimal instead of 0")
-                    self.__class__._gemini3_flash_thinking_alert_shown = True
-            else:
-                thinking_level = "low"
-                if not getattr(self.__class__, '_gemini3_pro_thinking_alert_shown', False) and not self._is_stop_requested():
-                    print(f"   ⚠️ {self.model} does not support disabled thinking; using low instead of 0")
-                    self.__class__._gemini3_pro_thinking_alert_shown = True
-            thinking_budget = -1  # avoid sending 0 budget for Gemini 3
-        elif self._is_gemini_3_model() and thinking_budget == 0 and thinking_level == "minimal":
-            thinking_budget = -1  # silently fix budget — caller already set minimal
-
-        # Gemini 2.5 Pro cannot disable thinking. A budget of 0 leads to API errors.
-        # Fallback to the minimum functional budget.
-        if "gemini-2.5-pro" in model_lower and thinking_budget == 0:
-            thinking_budget = 128
+        # Say once per model when it does not take what is set: thinking off, or a level it does not have
+        _set_level = configured_gemini_thinking_level()
+        if self._is_gemini_3_model():
+            _alert = ""
+            if _set_level == "off":
+                _alert = f"does not support disabled thinking; using {thinking_level} instead of 0"
+            elif _set_level != thinking_level and _set_level in all_thinking_levels():
+                _alert = f"does not support thinking_level={_set_level}; using {thinking_level}"
+            _alert_key = f"_gemini_level_alert_{_set_level}_{model_lower}"
+            if _alert and not getattr(self.__class__, _alert_key, False) and not self._is_stop_requested():
+                print(f"   ⚠️ {request_model} {_alert}")
+                setattr(self.__class__, _alert_key, True)
+        elif "gemini-2.5-pro" in model_lower and gemini_thinking_is_off(model_lower):
             if not self._is_stop_requested() and not getattr(self, '_gemini25_thinking_alert_shown', False):
                 print("   ⚠️ Gemini 2.5 Pro does not support disabled thinking; using minimal budget of 128 instead of 0")
                 self._gemini25_thinking_alert_shown = True
-        # Gemini 3.x Pro (non-flash) does not support thinking_level=minimal; coerce to low.
-        if "gemini-3" in model_lower and "pro" in model_lower and "flash" not in model_lower:
-            if thinking_level == "minimal":
-                thinking_level = "low"
-                if not getattr(self.__class__, '_gemini3_pro_minimal_alert_shown', False) and not self._is_stop_requested():
-                    print("   ⚠️ Gemini 3 Pro does not support thinking_level=minimal; falling back to low")
-                    self.__class__._gemini3_pro_minimal_alert_shown = True
-        
+
+        # A thinking_config in this key's custom request parameters is sent instead of the setting (native API)
+        key_thinking_config = self._active_request_parameters().get("thinking_config")
+        if not isinstance(key_thinking_config, dict) or use_openai_endpoint or use_grpc_transport:
+            key_thinking_config = {}
+        thinking_level = str(key_thinking_config.get("thinking_level") or thinking_level).lower()
+
         # Check if image output mode is enabled
         enable_image_output = self._image_output_mode_enabled()
         # Force enable for any model whose name indicates image generation
@@ -22465,6 +24346,14 @@ class UnifiedClient:
         # Check if this model supports thinking
         supports_thinking = self._supports_thinking()
         is_gemini_3 = self._is_gemini_3_model()
+
+        # The level as this request's log lines show it: with the one that is set when the model does not take that
+        # one. A key's own thinking_config is what was set; an image model gets no thinking settings, and neither
+        # does the OpenAI endpoint while thinking is off.
+        _level_note = "" if (key_thinking_config or (use_openai_endpoint and _set_level == "off")
+                             or not (supports_thinking or use_openai_endpoint)
+                             ) else effort_change_note(_set_level, thinking_level)
+        _level_status = f" (thinking level: {thinking_level}{_level_note})"
 
         # Normalize assistant/model messages to Gemini 3 model-role format (native endpoint only)
         if is_gemini_3:
@@ -22533,7 +24422,7 @@ class UnifiedClient:
             thinking_status = ""
             if supports_thinking or use_openai_endpoint:
                 if is_gemini_3:
-                    thinking_status = f" (thinking level: {thinking_level})"
+                    thinking_status = _level_status
                 elif thinking_budget == 0:
                     thinking_status = " (thinking disabled)"
                 elif thinking_budget == -1:
@@ -22573,6 +24462,10 @@ class UnifiedClient:
         if use_streaming and not self._is_stop_requested():
             print(f"🛰️ [gemini-native] Streaming ON (env={env_stream})")
         
+        # image_config fields the model rejected ("Aspect ratio is not enabled for this model"):
+        # left out of the following attempts, image output itself stays on
+        dropped_image_options = set()
+
         # Main attempt loop - SAME FOR BOTH ENDPOINTS
         while attempt < attempts:
             try:
@@ -22629,8 +24522,9 @@ class UnifiedClient:
                     # Call OpenAI-compatible endpoint
                     import threading as _thr
                     if not self._is_stop_requested():
-                        _think = self._get_thinking_status_label()
-                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={self.model}){_think}")
+                        _think = (_level_status if is_gemini_3
+                                  else self._get_thinking_status_label())
+                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
 
                     response = self._send_openai_compatible(
                         messages=messages,
@@ -22781,12 +24675,13 @@ class UnifiedClient:
                             except Exception:
                                 pass
                         try:
-                            self.grpc_gemini_client = GrpcGeminiClient(
+                            _own_grpc_client = GrpcGeminiClient(
                                 api_key=request_api_key,
                                 endpoint=grpc_ep
                             )
+                            self.grpc_gemini_client = _own_grpc_client
                             if request_tls is not None:
-                                request_tls.grpc_gemini_client = self.grpc_gemini_client
+                                request_tls.grpc_gemini_client = _own_grpc_client
                         except Exception as grpc_init_err:
                             print(f"⚠️ gRPC init failed: {grpc_init_err} — falling back to native SDK")
                             use_grpc_transport = False
@@ -22794,15 +24689,19 @@ class UnifiedClient:
                     
                     if use_grpc_transport and not self._is_stop_requested():
                         print(f"⚡ [gemini-grpc] Using raw gRPC transport (endpoint: {grpc_ep})")
+                        if gemini_long_decode(request_model, max_tokens)[0]:
+                            print("⚠️ [gemini-grpc] Long Decode not applied: the gRPC transport has no "
+                                  "continuation token; the answer stops after 65,536 output tokens")
                         import threading as _thr
-                        _think = self._get_thinking_status_label()
-                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={self.model}){_think}")
+                        _think = (_level_status if is_gemini_3
+                                  else self._get_thinking_status_label())
+                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
 
                     
                     try:
                         if use_streaming:
                             if not self._is_stop_requested():
-                                print(f"🛰️ [gemini-grpc] Stream start (model={self.model})")
+                                print(f"🛰️ [gemini-grpc] Stream start (model={request_model})")
                             grpc_response = grpc_gemini_client.generate_content_stream(
                                 model=request_model,
                                 messages=messages,
@@ -22868,20 +24767,28 @@ class UnifiedClient:
                     # Native Gemini API call
                     import threading as _thr
                     if not self._is_stop_requested():
-                        _think = self._get_thinking_status_label()
-                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={self.model}){_think}")
+                        _think = (_level_status if is_gemini_3
+                                  else self._get_thinking_status_label())
+                        print(f"📤 [{_thr.current_thread().name}] API call in progress (model={request_model}){_think}")
+
+                    # The system prompt goes as a native system_instruction where the model takes one; the turns
+                    # below are then built from the other messages only (Gemma < 4 and image output keep the
+                    # system prompt as text in the first user turn, as before)
+                    native_system_instruction, content_messages = '', messages
+                    if supports_native_system_instruction(request_model, image_output=enable_image_output):
+                        native_system_instruction, content_messages = split_system_messages(messages)
 
                     # Prepare content based on whether we have images
                     contents = []
-                    has_raw_objects = any(msg.get('_raw_content_object') for msg in messages)
-                    
+                    has_raw_objects = any(msg.get('_raw_content_object') for msg in content_messages)
+
                     if has_images:
                         # Handle image content
-                        contents = self._prepare_gemini_image_content(messages, image_base64)
+                        contents = self._prepare_gemini_image_content(content_messages, image_base64)
                     elif has_raw_objects:
                         # Handle raw objects (thought signatures) for Gemini 3
                         # We need to construct contents list respecting the raw objects
-                        for msg in messages:
+                        for msg in content_messages:
                             role = msg['role']
                             content = msg.get('content', '')  # Content might be omitted when we have raw_obj
                             raw_obj = msg.get('_raw_content_object')
@@ -23042,13 +24949,16 @@ class UnifiedClient:
                                     contents.append({'role': 'model', 'parts': [{'text': content}]})
                     else:
                         # text-only: use formatted prompt
-                        formatted_prompt = self._format_prompt(messages, style='gemini')
+                        formatted_prompt = self._format_prompt(content_messages, style='gemini')
                         # CRITICAL: Ensure contents is a list, not a string!
                         if isinstance(formatted_prompt, str):
                             # If _format_prompt returned a string, wrap it in proper message format
                             contents = [{'role': 'user', 'parts': [{'text': formatted_prompt}]}]
                         else:
                             contents = formatted_prompt
+                    if native_system_instruction:
+                        generation_config_params["system_instruction"] = native_system_instruction
+                    self._apply_gemini_long_decode(generation_config_params, request_model, max_tokens)
                     # Only add thinking_config if the model supports it
                     if supports_thinking:
                         # Create thinking config separately
@@ -23077,9 +24987,10 @@ class UnifiedClient:
                             )
                         
                         # Create generation config with thinking_config as a parameter
+                        if key_thinking_config:
+                            thinking_config = {"include_thoughts": include_thoughts, **key_thinking_config}
                         generation_config = types.GenerateContentConfig(
-                            thinking_config=thinking_config,
-                            **generation_config_params
+                            **{**generation_config_params, "thinking_config": thinking_config}
                         )
                     else:
                         # Create generation config without thinking_config
@@ -23101,23 +25012,20 @@ class UnifiedClient:
                         # Get aspect ratio from environment variable (optional)
                         aspect_ratio = self._get_image_output_aspect_ratio("auto")
                         
-                        # Create image config - only include aspect_ratio if explicitly set
-                        if aspect_ratio != "auto":
-                            image_config = types.ImageConfig(
-                                aspect_ratio=aspect_ratio,
-                                image_size=image_resolution
-                            )
-                            if not self._is_stop_requested():
-                                print(f"   🖼️ Image config: aspect_ratio={aspect_ratio}, resolution={image_resolution}")
-                        else:
-                            # Don't specify aspect ratio - let Gemini auto-detect
-                            image_config = types.ImageConfig(
-                                image_size=image_resolution
-                            )
-                            if not self._is_stop_requested():
-                                print(f"   🖼️ Image config: aspect_ratio=auto, resolution={image_resolution}")
-                        
-                        generation_config.image_config = image_config
+                        # Create image config - only include aspect_ratio if explicitly set,
+                        # and neither field once the model has rejected it
+                        image_config_fields = {}
+                        if aspect_ratio != "auto" and 'aspect_ratio' not in dropped_image_options:
+                            image_config_fields['aspect_ratio'] = aspect_ratio
+                        if 'image_size' not in dropped_image_options:
+                            image_config_fields['image_size'] = image_resolution
+                        if not self._is_stop_requested():
+                            _ar_label = image_config_fields.get('aspect_ratio') or (
+                                "not sent" if 'aspect_ratio' in dropped_image_options else "auto")
+                            _res_label = image_config_fields.get('image_size') or "not sent"
+                            print(f"   🖼️ Image config: aspect_ratio={_ar_label}, resolution={_res_label}")
+                        if image_config_fields:
+                            generation_config.image_config = types.ImageConfig(**image_config_fields)
                     
                     # Add safety settings to config if they exist
                     if safety_settings:
@@ -23134,7 +25042,7 @@ class UnifiedClient:
                         provider_finish_reason = None
                         if use_streaming:
                             if not self._is_stop_requested():
-                                print(f"🛰️ [gemini-native] Stream start (model={self.model})")
+                                print(f"🛰️ [gemini-native] Stream start (model={request_model})")
                             stream = request_gemini_client.models.generate_content_stream(
                                 model=request_model,
                                 contents=contents,
@@ -23324,7 +25232,9 @@ class UnifiedClient:
                                     finish_reason = 'stop'
                                 elif fr_name in ('FINISH_REASON_UNSPECIFIED', 'NONE'):
                                     continue
-                                elif fr_name == 'MAX_TOKENS':
+                                elif fr_name in ('MAX_TOKENS', 'CONTINUATION'):
+                                    # CONTINUATION: a Gemini 4 hop ended at 65,536 tokens and Long
+                                    # Decode is off (or the SDK stopped continuing): truncated.
                                     finish_reason = 'length'
                                 elif fr_name == 'MALFORMED_FUNCTION_CALL':
                                     finish_reason = 'malformed_function_call'
@@ -23616,6 +25526,12 @@ class UnifiedClient:
                 raise
                 
             except Exception as e:
+                # A force / immediate stop cuts the connection under the SDK (hard_cancel_all):
+                # the transport error it raises is the cancellation, not a failed attempt.
+                if self._is_stop_requested():
+                    if not self._is_local_cancel_requested():
+                        self._cancelled = True
+                    raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                 raw_err = str(e)
                 # Keep full raw error details for debugging/output files
                 error_details[f'attempt_{attempt+1}'] = raw_err
@@ -23672,8 +25588,20 @@ class UnifiedClient:
                             raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                         continue
                 
-                # Check if aspect ratio/image output is not supported for this model
-                if ("aspect ratio" in error_str or "image_config" in error_str or "response_modalities" in error_str) and "not" in error_str and ("enabled" in error_str or "supported" in error_str):
+                # A rejected image_config field (aspect ratio / image size): leave out only that
+                # field and keep image output on, else an image request can never return an image
+                rejected_image_options = self._gemini_rejected_image_options(error_str) if enable_image_output else ()
+                newly_rejected = [name for name in rejected_image_options if name not in dropped_image_options]
+                if newly_rejected:
+                    dropped_image_options.update(newly_rejected)
+                    _labels = {'aspect_ratio': 'aspect ratio', 'image_size': 'image size'}
+                    print(f"   ⚠️ {request_model} does not accept the "
+                          f"{' and '.join(_labels[name] for name in newly_rejected)} setting - "
+                          f"retrying without it (image output stays on)")
+                    continue
+
+                # Image output itself is not supported for this model
+                if self._gemini_rejects_image_output(error_str):
                     print(f"   ⚠️ Model doesn't support image output mode - disabling for this request")
                     # Disable image output for this attempt and retry
                     enable_image_output = False
@@ -23683,6 +25611,13 @@ class UnifiedClient:
                             raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
                         continue
                 
+                # Multi-key: a server error goes to another key (_send_internal rotates); no retry on this key
+                if (attempt < attempts - 1
+                        and self._extract_http_status_from_exception(e) in (500, 502, 503, 504)
+                        and self._server_error_can_rotate()):
+                    print("   🔄 Server error - handing the request to another key (multi-key mode)")
+                    raise
+
                 # For other errors, we might want to retry
                 if attempt < attempts - 1:
                     attempt += 1
@@ -23753,10 +25688,10 @@ class UnifiedClient:
                         base_url_override=None, model_override=None) -> UnifiedResponse:
         """Send request to Anthropic API"""
         max_retries = self._get_max_retries()
-        request_model = model_override or self.model
+        request_model = model_override or self._get_active_request_model()
         
         headers = {
-            "X-API-Key": self.api_key,
+            "X-API-Key": self._get_active_request_api_key(),
             "Content-Type": "application/json",
             "anthropic-version": "2023-06-01",
             # Disable response compression so SSE events stream in real-time.
@@ -23793,14 +25728,8 @@ class UnifiedClient:
         if anti_dupe_min_p_params:
             anti_dupe_params = {**anti_dupe_params, **anti_dupe_min_p_params}
         self._log_anti_duplicate_applied(anti_dupe_params, response_name)
-        original_model = self.model
-        if model_override:
-            self.model = request_model
-        try:
-            data = self._build_anthropic_payload(formatted_messages, temperature, max_tokens, anti_dupe_params, system_message)
-        finally:
-            if model_override:
-                self.model = original_model
+        data = self._build_anthropic_payload(formatted_messages, temperature, max_tokens, anti_dupe_params,
+                                             system_message, model=request_model)
         
         # Determine Anthropic API URL in priority order:
         # 1. User-configured ANTHROPIC_BASE_URL (from custom endpoint field)
@@ -24912,6 +26841,12 @@ class UnifiedClient:
                 print(f"🔄 Custom endpoint enabled: Overriding {provider} endpoint")
                 print(f"   New endpoint: {custom_base_url}")
                 base_url = custom_base_url
+                custom_endpoint_type = self._custom_openai_base_endpoint_type()
+                if custom_endpoint_type != '/chat/completions':
+                    return self._send_by_custom_endpoint_type(
+                        messages, temperature, max_tokens, response_name, custom_endpoint_type,
+                        str(custom_base_url).rstrip('/'), effective_model, full_model=effective_model,
+                    )
                 
                 # Check if it's Azure
                 if '.azure.com' in custom_base_url or '.cognitiveservices' in custom_base_url:
@@ -24974,7 +26909,7 @@ class UnifiedClient:
             image_edit_enabled = (not self._should_suppress_custom_image_edit_endpoint()) and os.getenv('USE_CUSTOM_IMAGE_EDIT_ENDPOINT', '1' if image_edit_base_url else '0') == '1'
             output_mode_needs_image_endpoint = (
                 self._image_output_mode_enabled()
-                or os.getenv("ENABLE_VIDEO_OUTPUT_MODE", "0") == "1"
+                or self._video_output_mode_enabled()
                 or self._is_image_gen_model(effective_model)
                 or self._is_video_gen_model(effective_model)
             )
@@ -25140,29 +27075,31 @@ class UnifiedClient:
 
                     timeout_obj = None
                     try:
-                        if httpx is not None:
+                        if _openai_http_module() is not None:
                             connect, read = self._get_timeouts()
                             if provider == 'local' and read is not None and self._is_on_device_endpoint(base_url):
                                 # the on-device engine answers only after loading the model and after the
                                 # requests queued ahead of this one: no short read timeout there (a
                                 # desktop ollama / lmstudio / llama-server keeps the configured timeout)
                                 read = max(float(read), self._LOCAL_MIN_READ_TIMEOUT)
-                            timeout_obj = httpx.Timeout(connect=connect, read=read, write=read, pool=connect)
+                            timeout_obj = _openai_timeout(connect=connect, read=read, write=read, pool=connect)
                         else:
                             _, read = self._get_timeouts()
                             timeout_obj = float(read) if read is not None else None
                     except Exception:
                         timeout_obj = None
 
-                    # Isolate httpx connection pool: single connection, no keepalive.
+                    # Isolate the connection pool: single connection, no keepalive.
                     # Each per-attempt client gets its own pool so closing one client
                     # cannot destroy sockets belonging to a sibling parallel stream.
                     # This prevents WinError 10038 on Windows during parallel OCR.
+                    # httpx2 for openai 3+, httpx before (_openai_http_module), matching timeout_obj.
                     try:
-                        if httpx is not None:
-                            _http_client = httpx.Client(
+                        _sdk_http = _openai_http_module()
+                        if _sdk_http is not None:
+                            _http_client = _sdk_http.Client(
                                 timeout=timeout_obj,
-                                limits=httpx.Limits(
+                                limits=_sdk_http.Limits(
                                     max_connections=1,
                                     max_keepalive_connections=0,
                                     keepalive_expiry=0,
@@ -25217,11 +27154,16 @@ class UnifiedClient:
                     is_gemini_endpoint = provider == "gemini-openai" or effective_model.lower().startswith('gemini')
                     
                     # Get user-configured anti-duplicate parameters
-                    anti_dupe_params = self._get_anti_duplicate_params(temperature, log_key=None, log=False)
+                    anti_dupe_params = self._get_anti_duplicate_params(temperature, log_key=None, log=False, provider=provider,
+                                                                       is_local_endpoint=is_local_endpoint)
                     anti_dupe_min_p_params = self._get_anti_duplicate_min_p_params(
                         provider,
                         is_local_endpoint=is_local_endpoint,
                     )
+                    anti_dupe_min_p_params = {
+                        **self._get_anti_duplicate_endpoint_params(provider, is_local_endpoint=is_local_endpoint),
+                        **anti_dupe_min_p_params,
+                    }
 
                     # Enforce fixed temperature for o-series (e.g., GPT-5) to avoid 400s
                     req_temperature = temperature
@@ -25347,6 +27289,7 @@ class UnifiedClient:
                             params["max_completion_tokens"] = norm_max_completion_tokens
                         elif norm_max_tokens is not None:
                             params["max_tokens"] = norm_max_tokens
+                        params.update(self._logit_bias_params(provider, effective_model, base_url, messages=messages))
 
                     if (req_temperature is None or self._temperature_parameter_disabled()
                             or model_rejects_temperature(effective_model)):
@@ -25356,13 +27299,12 @@ class UnifiedClient:
                     extra_body = {}
                     if anti_dupe_min_p_params and not use_responses_api:
                         extra_body.update(anti_dupe_min_p_params)
-                    self._log_anti_duplicate_applied(
-                        {
-                            **(anti_dupe_params if not use_responses_api else {}),
-                            **(anti_dupe_min_p_params if not use_responses_api else {}),
-                        },
-                        response_name,
-                    )
+                    anti_dupe_sent = {
+                        **(anti_dupe_params if not use_responses_api else {}),
+                        **(anti_dupe_min_p_params if not use_responses_api else {}),
+                    }
+                    self._log_anti_duplicate_applied(anti_dupe_sent, response_name)
+                    self._record_anti_duplicate_sent(anti_dupe_sent)
                     enable_ds_env = os.getenv('ENABLE_DEEPSEEK_THINKING', '1') == '1'
                     is_chutes_thinking_endpoint = str(base_url or '').rstrip('/') == 'https://llm.chutes.ai/v1'
                     
@@ -25446,7 +27388,9 @@ class UnifiedClient:
                                     label = "Chutes" if is_chutes_thinking_endpoint else "DeepSeek"
                                     if _is_ds_v4 and enable_ds:
                                         self._debug_log(
-                                            f"🧠 [{label}:{tname}] thinking=ENABLED + reasoning_effort={_ds_effort} (model={effective_model})"
+                                            f"🧠 [{label}:{tname}] thinking=ENABLED + reasoning_effort={_ds_effort}"
+                                            f"{effort_change_note(os.getenv('DEEPSEEK_EFFORT', 'high'), _ds_effort)}"
+                                            f" (model={effective_model})"
                                         )
                                     else:
                                         self._debug_log(
@@ -25532,7 +27476,7 @@ class UnifiedClient:
                     
                     # Check if image/video output mode is enabled
                     enable_image_output = self._image_output_mode_enabled()
-                    enable_video_output = os.getenv("ENABLE_VIDEO_OUTPUT_MODE", "0") == "1"
+                    enable_video_output = self._video_output_mode_enabled()
 
                     # Force enable for any model whose name indicates image generation
                     # but NOT if this thread is in vision-only scan mode
@@ -25649,6 +27593,7 @@ class UnifiedClient:
                     if extra_body:
                         call_kwargs["extra_body"] = extra_body
                     self._add_request_parameters_to_sdk_kwargs(call_kwargs, key_request_parameters)
+                    self._skip_refused_flex(call_kwargs, provider)
                     omit_claude_sampling_parameters(call_kwargs, effective_model)
                     if uses_gemini_thinking_level(effective_model):
                         omit_gemini_legacy_parameters(call_kwargs, effective_model)
@@ -25667,6 +27612,11 @@ class UnifiedClient:
                     use_streaming = self._streaming_enabled()
                     # Streaming log toggle (must be defined before streaming extraction)
                     log_stream = self._stream_logging_enabled(use_streaming)
+                    # NanoGPT disconnects a request that has received nothing for 340 s (seen through httpx, the
+                    # transport here; not through requests). With the toggle off it still streams, so data keeps
+                    # arriving, and the text is only collected: log_stream stays off.
+                    if self._must_stream_to_stay_connected(provider) and not use_responses_api:
+                        use_streaming = True
                     if use_streaming:
                         call_kwargs["stream"] = True
                         if provider == 'openai' and self._is_gpt6_model_name(effective_model) and not use_responses_api:
@@ -25808,16 +27758,19 @@ class UnifiedClient:
                                 details={"provider": provider, "source": "openai_compatible_sdk"},
                             )
                         context_auto_adjust_succeeded = False
-                        if (not context_retry_done) and ("maximum context length" in err_l or "max context length" in err_l):
+                        context_info = context_length_error_info(sdk_err)
+                        if (not context_retry_done) and context_info is not None:
                             try:
                                 import re
 
-                                m_ctx = re.search(r"maximum context length is\s+(\d+)\s+tokens", err_str, re.IGNORECASE)
+                                max_ctx = context_info["max_context"]
                                 # Try a few common variants for the input token count
                                 m_in = (
                                     re.search(r"\((\d+)\s+of\s+(?:text\s+)?input", err_str, re.IGNORECASE)
                                     or re.search(r"\((\d+)\s+in\s+the\s+messages", err_str, re.IGNORECASE)
                                     or re.search(r"\((\d+)\s+in\s+the\s+prompt", err_str, re.IGNORECASE)
+                                    # NanoGPT: "Estimated input tokens: 8745" / 'input_tokens': 8745
+                                    or re.search(r"\binput[_ ]tokens?['\"]?\s*[:=]\s*([\d,]+)", err_str, re.IGNORECASE)
                                 )
 
                                 # Fallback for providers (e.g. SambaNova) that only report total tokens
@@ -25825,14 +27778,13 @@ class UnifiedClient:
                                 #   "your messages resulted in 164545 tokens"
                                 #   "requested about 72559 tokens"
                                 in_tokens_fallback = None
-                                if m_ctx and not m_in:
+                                if max_ctx and not m_in:
                                     m_total = (
                                         re.search(r"resulted\s+in\s+(\d+)\s+tokens", err_str, re.IGNORECASE)
                                         or re.search(r"requested\s+(?:about\s+)?(\d+)\s+tokens", err_str, re.IGNORECASE)
                                     )
                                     if m_total:
                                         total_requested = int(m_total.group(1))
-                                        max_ctx_val = int(m_ctx.group(1))
                                         # Infer input tokens: total_requested - current output limit
                                         # If no output limit was set, the entire overage is from input
                                         current_out = None
@@ -25861,9 +27813,8 @@ class UnifiedClient:
                                             # alone exceed the context window. Use total as input estimate.
                                             in_tokens_fallback = total_requested
 
-                                if m_ctx and (m_in or in_tokens_fallback is not None):
-                                    max_ctx = int(m_ctx.group(1))
-                                    in_tokens = int(m_in.group(1)) if m_in else in_tokens_fallback
+                                if max_ctx and (m_in or in_tokens_fallback is not None):
+                                    in_tokens = _positive_token_count(m_in.group(1)) if m_in else in_tokens_fallback
 
                                     # Determine which token parameter we are using
                                     token_key = None
@@ -26225,7 +28176,12 @@ class UnifiedClient:
 
                         _check_cancel_during_stream()
                         
+                        repeat_watch = self._repeat_watch(messages, base_url)
                         for event in _iter_stream_events():
+                            if repeat_watch is not None and repeat_watch.feed_parts(text_parts):
+                                self._note_forced_truncation(repeat_watch)
+                                finish_reason = 'length'
+                                break
                             _check_cancel_during_stream()
                             try:
                                 event_usage = event.get('usage') if isinstance(event, dict) else getattr(event, 'usage', None)
@@ -26366,8 +28322,11 @@ class UnifiedClient:
                                             # first non-thought delta from the Gemini OpenAI endpoint
                                             if delta_content and isinstance(delta_content, str):
                                                 delta_content = delta_content.replace("</thought>", "").replace("<thought>", "")
-                                                if not delta_content.strip():
+                                                if not delta_content:
                                                     delta_content = None  # was ONLY the tag, skip
+                                                # Whitespace-only deltas are output too: local models often
+                                                # emit a newline or separator as its own token. Dropping it
+                                                # joins glossary entries and words in streamed responses.
 
                                         # Detect <think>...</think> inline reasoning tags
                                         # Models like Liquid LFM, QwQ, etc. embed thinking in content
@@ -27106,6 +29065,7 @@ class UnifiedClient:
                             if request_service_tier:
                                 body['service_tier'] = request_service_tier
                             body.update(key_request_parameters)
+                            self._skip_refused_flex(body, provider)
                             self._log_openrouter_chat_options(effective_model, body)
                             # Make HTTP request
                             endpoint = "/chat/completions"
@@ -27226,6 +29186,9 @@ class UnifiedClient:
                         if local_error:
                             raise UnifiedClientError(local_error, error_type="local_request_error",
                                                      http_status=http_status)
+                        not_found_error = self._custom_prefix_not_found_error(provider, http_status)
+                        if not_found_error is not None:
+                            raise not_found_error
 
                         # If graceful stop is active, do not schedule any further API calls (including retries).
                         # Graceful stop is different from force-stop: it lets in-flight calls finish, but blocks new ones.
@@ -27521,7 +29484,8 @@ class UnifiedClient:
                 elif self._get_openai_compatible_thinking_disabled(provider, effective_model):
                     data.setdefault("thinking", {"type": "disabled"})
             
-            anti_dupe_params = self._get_anti_duplicate_params(temperature, log_key=None, log=False)
+            anti_dupe_params = self._get_anti_duplicate_params(temperature, log_key=None, log=False, provider=provider,
+                                                               is_local_endpoint=is_local_endpoint)
             if provider == 'openai' and use_responses_api:
                 effort = self._get_openai_compatible_reasoning_effort(provider, effective_model)
                 if effort:
@@ -27534,16 +29498,20 @@ class UnifiedClient:
                 provider,
                 is_local_endpoint=is_local_endpoint,
             )
+            anti_dupe_min_p_params = {
+                **self._get_anti_duplicate_endpoint_params(provider, is_local_endpoint=is_local_endpoint),
+                **anti_dupe_min_p_params,
+            }
             if not use_responses_api:
                 data.update(anti_dupe_params)
                 data.update(anti_dupe_min_p_params)
-            self._log_anti_duplicate_applied(
-                {
-                    **(anti_dupe_params if not use_responses_api else {}),
-                    **(anti_dupe_min_p_params if not use_responses_api else {}),
-                },
-                response_name,
-            )
+                data.update(self._logit_bias_params(provider, effective_model, base_url, messages=messages))
+            anti_dupe_sent = {
+                **(anti_dupe_params if not use_responses_api else {}),
+                **(anti_dupe_min_p_params if not use_responses_api else {}),
+            }
+            self._log_anti_duplicate_applied(anti_dupe_sent, response_name)
+            self._record_anti_duplicate_sent(anti_dupe_sent)
 
             # Apply safety flags
             self._apply_openai_safety(provider, disable_safety, data, headers)
@@ -27552,6 +29520,7 @@ class UnifiedClient:
             if provider == 'nanogpt' and endpoint == '/chat/completions':
                 data.update(self._nanogpt_chat_reasoning_fields(effective_model))
             data.update(key_request_parameters)
+            self._skip_refused_flex(data, provider)
             if provider == 'nanogpt' and endpoint == '/chat/completions':
                 self._log_nanogpt_chat_options(effective_model, data)
             elif provider == 'openrouter' and endpoint == '/chat/completions':
@@ -27734,11 +29703,19 @@ class UnifiedClient:
             use_custom_endpoint = os.getenv('USE_CUSTOM_OPENAI_ENDPOINT', '0') == '1'
             if custom_base_url and use_custom_endpoint:
                 base_url = custom_base_url
+                endpoint_type = self._custom_openai_base_endpoint_type()
+                is_azure_base = '.azure.com' in custom_base_url or '.cognitiveservices' in custom_base_url
+                if endpoint_type != '/chat/completions' and not is_azure_base:
+                    return self._send_by_custom_endpoint_type(
+                        messages, temperature, max_tokens if not max_completion_tokens else max_completion_tokens,
+                        response_name, endpoint_type, str(base_url).rstrip('/'), self._get_active_request_model(),
+                        full_model=self._get_active_request_model(),
+                    )
             else:
                 base_url = 'https://api.openai.com/v1'
 
         # Detect image-generation model by name OR by ENABLE_IMAGE_OUTPUT_MODE flag
-        _image_in_name = self._is_image_gen_model(self.model or '')
+        _image_in_name = self._is_image_gen_model(self._get_active_request_model())
         _image_flag    = self._image_output_mode_enabled()
         # Don't auto-detect from name if this thread is in vision-only scan mode
         _force_vision = getattr(threading.current_thread(), '_force_vision_mode', False)
@@ -27750,8 +29727,11 @@ class UnifiedClient:
                 or os.getenv('OPENAI_IMAGE_EDIT_BASE_URL', '')
             ).strip()
             image_endpoint_enabled = (not self._should_suppress_custom_image_edit_endpoint()) and os.getenv('USE_CUSTOM_IMAGE_EDIT_ENDPOINT', '1' if image_base_url else '0') == '1'
+            custom_endpoint = None
             if image_endpoint_enabled and image_base_url:
                 base_url = image_base_url
+                # the separate custom image edit endpoint (manga image edit) keeps the official request rules
+                custom_endpoint = False
             if not self._is_stop_requested():
                 reason = 'model name' if _image_in_name else 'ENABLE_IMAGE_OUTPUT_MODE flag'
                 print(f"\U0001f5bc\ufe0f [OpenAI] Image generation detected ({reason}) \u2013 routing to images API")
@@ -27759,6 +29739,7 @@ class UnifiedClient:
                 messages=messages,
                 base_url=base_url,
                 response_name=response_name,
+                custom_endpoint=custom_endpoint,
             )
 
         # For OpenAI, we need to handle max_completion_tokens properly
@@ -27941,7 +29922,8 @@ class UnifiedClient:
             error_type='api_error',
         )
 
-    def _send_openai_images_api(self, messages, base_url, response_name, model_override=None) -> UnifiedResponse:
+    def _send_openai_images_api(self, messages, base_url, response_name, model_override=None,
+                                custom_endpoint=None) -> UnifiedResponse:
         """Call OpenAI Images API for GPT image models (gpt-image-1, chatgpt-image-latest, dall-e-3, etc.).
 
         If the messages contain an embedded input image (base64 image_url part from
@@ -27950,6 +29932,13 @@ class UnifiedClient:
 
         If no input image is found, falls back to POST /v1/images/generations
         for pure text-to-image generation.
+
+        ``custom_endpoint`` (None = any base URL other than official OpenAI / Azure OpenAI): a custom
+        prefix route or custom OpenAI base URL. There every attached image is sent to /images/edits
+        whatever the model is named (one as ``image``, several as repeated ``image[]``, OpenAI's
+        documented field), ``size`` also comes from the image output aspect ratio and resolution, the
+        app's own timeout settings apply, and a server that has no /images/edits or takes only one
+        image gets a fallback with a warning naming how many references were not used.
         """
         import requests as _req
         import io as _io
@@ -27966,6 +29955,9 @@ class UnifiedClient:
                 or lower_base.startswith('[')
             ) else 'https://'
             base_url = scheme + base_url
+        if custom_endpoint is None:
+            custom_endpoint = not self._is_official_openai_images_base(base_url)
+        custom_endpoint = bool(custom_endpoint)
 
         # Strip any routing prefix (nan/, eh/, etc.) – keep bare model name
         effective_model = str(model_name or '').strip()
@@ -27979,10 +29971,9 @@ class UnifiedClient:
                 effective_model = effective_model[len(pfx):]
                 break
 
-        # ── Extract prompt and input image from messages ─────────────────────
+        # ── Extract prompt and input images from messages ────────────────────
         prompt = ''
-        input_image_b64 = None   # raw base64 string (no data: prefix)
-        input_image_mime = None   # e.g. "image/png"
+        input_images = []   # [(mime, raw base64 string without the data: prefix)] in message order
 
         for msg in reversed(messages):
             if msg.get('role') == 'user':
@@ -27995,17 +29986,19 @@ class UnifiedClient:
                             continue
                         if part.get('type') == 'text' and not prompt:
                             prompt = part.get('text', '')
-                        elif part.get('type') == 'image_url' and input_image_b64 is None:
+                        elif part.get('type') == 'image_url' and (custom_endpoint or not input_images):
                             img_url = part.get('image_url', {})
                             url_str = img_url.get('url', '') if isinstance(img_url, dict) else str(img_url)
                             if url_str.startswith('data:'):
                                 # data:<mime>;base64,<data>
                                 try:
                                     header, b64_data = url_str.split(',', 1)
-                                    input_image_mime = header.split(';')[0].replace('data:', '')
-                                    input_image_b64 = b64_data
+                                    input_images.append((header.split(';')[0].replace('data:', ''), b64_data))
                                 except Exception:
                                     pass
+                            elif custom_endpoint and url_str and not self._is_stop_requested():
+                                print(f"⚠️ [OpenAI Images] a reference image given as a URL is not sent "
+                                      f"(only embedded images are uploaded): {url_str[:80]}")
                 break
 
         if not prompt:
@@ -28028,7 +30021,16 @@ class UnifiedClient:
         else:
             default_size = 'auto'
 
-        image_size = os.getenv('OPENAI_IMAGE_SIZE', default_size)
+        if custom_endpoint:
+            # an explicit OPENAI_IMAGE_SIZE wins; else the image output aspect ratio + resolution
+            image_size = (
+                os.getenv('OPENAI_IMAGE_SIZE', '').strip()
+                or self._image_size_for_aspect(self._get_image_output_aspect_ratio('auto'),
+                                               self._get_image_output_resolution('1K'))
+                or default_size
+            )
+        else:
+            image_size = os.getenv('OPENAI_IMAGE_SIZE', default_size)
         image_n    = int(os.getenv('OPENAI_IMAGE_N', '1'))
 
         if is_gpt_image:
@@ -28039,18 +30041,120 @@ class UnifiedClient:
             image_quality = None  # dall-e-2 has no quality param
 
         # ── Decide endpoint: /images/edits (has input image) vs /images/generations ──
-        has_input_image = input_image_b64 is not None
-        use_edits = has_input_image and (is_gpt_image or is_dalle2)  # dall-e-3 doesn't support edits
-
-        if use_edits:
-            url = f"{base_url.rstrip('/')}/images/edits"
+        total_refs = len(input_images)
+        base_key = base_url.rstrip('/').lower()
+        if custom_endpoint:
+            sent_images = list(input_images)
+            if total_refs and base_key in self._custom_images_endpoint_memory('no_edits'):
+                if not self._is_stop_requested():
+                    print(f"⚠️ [OpenAI Images] {base_url} has no /images/edits: {total_refs} reference "
+                          f"image(s) were not used; sending /images/generations with the text only")
+                sent_images = []
+            elif total_refs > 1 and base_key in self._custom_images_endpoint_memory('one_image'):
+                if not self._is_stop_requested():
+                    print(f"⚠️ [OpenAI Images] {base_url} takes one image: {total_refs - 1} reference "
+                          f"image(s) were not used; sending the first one")
+                sent_images = sent_images[:1]
+            use_edits = bool(sent_images)
+            try:
+                connect_timeout, read_timeout = self._get_timeouts()
+            except Exception:
+                connect_timeout, read_timeout = 10.0, None
+            edits_timeout = generations_timeout = (connect_timeout, read_timeout)
         else:
-            url = f"{base_url.rstrip('/')}/images/generations"
+            sent_images = input_images[:1]
+            has_input_image = bool(sent_images)
+            use_edits = has_input_image and (is_gpt_image or is_dalle2)  # dall-e-3 doesn't support edits
+            edits_timeout, generations_timeout = 300, 180
 
-        # Auth header (Content-Type is set automatically for multipart)
-        headers = {
-            'Authorization': f'Bearer {self.api_key}',
-        }
+        def _endpoint_url(edits):
+            return f"{base_url.rstrip('/')}/images/edits" if edits else f"{base_url.rstrip('/')}/images/generations"
+
+        url = _endpoint_url(use_edits)
+
+        def _post(edits, images):
+            # Auth header (Content-Type is set automatically for multipart)
+            headers = {
+                'Authorization': f'Bearer {self.api_key}',
+            }
+            request_url = _endpoint_url(edits)
+            if edits:
+                # ── /images/edits: multipart/form-data with the image file(s) ──
+                ext_map = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif'}
+                uploads = []
+                for index, (image_mime, image_b64) in enumerate(images):
+                    image_bytes = base64.b64decode(image_b64)
+                    mime = image_mime or 'image/png'
+                    ext = ext_map.get(image_mime, 'png')
+                    name = f'input.{ext}' if len(images) == 1 else f'input{index + 1}.{ext}'
+                    uploads.append((name, image_bytes, mime))
+
+                if not self._is_stop_requested():
+                    total_kb = sum(len(item[1]) for item in uploads) / 1024
+                    mimes = ', '.join(sorted({item[2] for item in uploads}))
+                    count = f"{len(uploads)} images, " if len(uploads) > 1 else ''
+                    print(f"\U0001f5bc\ufe0f [OpenAI Images Edit] {effective_model} | size={image_size} | input={count}{total_kb:.0f}KB ({mimes})")
+
+                if custom_endpoint:
+                    field = 'image' if len(uploads) == 1 else 'image[]'
+                    files = [(field, (name, _io.BytesIO(data), mime)) for name, data, mime in uploads]
+                else:
+                    name, data, mime = uploads[0]
+                    files = {
+                        'image': (name, _io.BytesIO(data), mime),
+                    }
+                form_data: dict = {
+                    'model':  effective_model,
+                    'prompt': prompt,
+                    'n':      str(image_n),
+                }
+                # size
+                if image_size and image_size != 'auto':
+                    form_data['size'] = image_size
+                elif is_gpt_image:
+                    form_data['size'] = 'auto'
+                elif is_dalle:
+                    form_data['size'] = '1024x1024'
+
+                # quality (GPT-image only)
+                if image_quality:
+                    form_data['quality'] = image_quality
+
+                return _req.post(request_url, headers=headers, data=form_data, files=files, timeout=edits_timeout)
+
+            # ── /images/generations: JSON payload (no input image) ──
+            headers['Content-Type'] = 'application/json'
+            payload: dict = {
+                'model':  effective_model,
+                'prompt': prompt,
+                'n':      image_n,
+            }
+            # size
+            if image_size and image_size != 'auto':
+                payload['size'] = image_size
+            elif is_gpt_image:
+                payload['size'] = 'auto'
+            elif is_dalle:
+                payload['size'] = '1024x1024'
+            # quality
+            if image_quality:
+                payload['quality'] = image_quality
+            # response_format: ONLY for DALL-E; GPT-image series rejects this parameter
+            if is_dalle:
+                payload['response_format'] = 'url'
+
+            if not self._is_stop_requested():
+                print(f"\U0001f5bc\ufe0f [OpenAI Images] {effective_model} | size={payload.get('size','auto')} | n={image_n}")
+
+            return _req.post(request_url, json=payload, headers=headers, timeout=generations_timeout)
+
+        def _error_text(resp):
+            err = resp.text[:500]
+            try:
+                err = resp.json().get('error', {}).get('message', err)
+            except Exception:
+                pass
+            return err
 
         max_retries = self._get_max_retries()
         for attempt in range(max_retries):
@@ -28058,65 +30162,38 @@ class UnifiedClient:
                 if self._is_stop_requested():
                     raise UnifiedClientError('Operation cancelled by user', error_type='cancelled')
 
-                if use_edits:
-                    # ── /images/edits: multipart/form-data with image file ──
-                    image_bytes = base64.b64decode(input_image_b64)
+                resp = _post(use_edits, sent_images)
 
-                    # Determine file extension from MIME
-                    ext_map = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif'}
-                    ext = ext_map.get(input_image_mime, 'png')
-                    mime = input_image_mime or 'image/png'
+                if (
+                    custom_endpoint and use_edits and len(sent_images) > 1
+                    and resp.status_code in (400, 413, 415, 422)
+                    and not self._is_image_size_error(resp.status_code, _error_text(resp))
+                ):
+                    # several images rejected: the first one only (the single-image ``image`` field)
+                    print(f"⚠️ [OpenAI Images] {url} rejected {len(sent_images)} images "
+                          f"(HTTP {resp.status_code}: {_error_text(resp)}): {total_refs - 1} reference image(s) "
+                          f"were not used; retrying with the first one")
+                    sent_images = sent_images[:1]
+                    if self._is_stop_requested():
+                        raise UnifiedClientError('Operation cancelled by user', error_type='cancelled')
+                    resp = _post(use_edits, sent_images)
+                    if resp.status_code in (200, 201):
+                        # remembered only once one image worked: later requests send one at once
+                        self._custom_images_endpoint_memory('one_image').add(base_key)
 
-                    if not self._is_stop_requested():
-                        print(f"\U0001f5bc\ufe0f [OpenAI Images Edit] {effective_model} | size={image_size} | input={len(image_bytes)/1024:.0f}KB ({mime})")
-
-                    files = {
-                        'image': (f'input.{ext}', _io.BytesIO(image_bytes), mime),
-                    }
-                    form_data: dict = {
-                        'model':  effective_model,
-                        'prompt': prompt,
-                        'n':      str(image_n),
-                    }
-                    # size
-                    if image_size and image_size != 'auto':
-                        form_data['size'] = image_size
-                    elif is_gpt_image:
-                        form_data['size'] = 'auto'
-                    elif is_dalle:
-                        form_data['size'] = '1024x1024'
-
-                    # quality (GPT-image only)
-                    if image_quality:
-                        form_data['quality'] = image_quality
-
-                    resp = _req.post(url, headers=headers, data=form_data, files=files, timeout=300)
-                else:
-                    # ── /images/generations: JSON payload (no input image) ──
-                    headers['Content-Type'] = 'application/json'
-                    payload: dict = {
-                        'model':  effective_model,
-                        'prompt': prompt,
-                        'n':      image_n,
-                    }
-                    # size
-                    if image_size and image_size != 'auto':
-                        payload['size'] = image_size
-                    elif is_gpt_image:
-                        payload['size'] = 'auto'
-                    elif is_dalle:
-                        payload['size'] = '1024x1024'
-                    # quality
-                    if image_quality:
-                        payload['quality'] = image_quality
-                    # response_format: ONLY for DALL-E; GPT-image series rejects this parameter
-                    if is_dalle:
-                        payload['response_format'] = 'url'
-
-                    if not self._is_stop_requested():
-                        print(f"\U0001f5bc\ufe0f [OpenAI Images] {effective_model} | size={payload.get('size','auto')} | n={image_n}")
-
-                    resp = _req.post(url, json=payload, headers=headers, timeout=180)
+                if custom_endpoint and use_edits and resp.status_code in (404, 405):
+                    # no /images/edits on this server: a text-only /images/generations request
+                    print(f"⚠️ [OpenAI Images] {base_url} has no /images/edits (HTTP {resp.status_code}): "
+                          f"{total_refs} reference image(s) were not used; sending /images/generations "
+                          f"with the text only")
+                    use_edits, sent_images = False, []
+                    url = _endpoint_url(False)
+                    if self._is_stop_requested():
+                        raise UnifiedClientError('Operation cancelled by user', error_type='cancelled')
+                    resp = _post(use_edits, sent_images)
+                    if resp.status_code in (200, 201):
+                        # remembered only once /images/generations worked (a wrong base URL fails both)
+                        self._custom_images_endpoint_memory('no_edits').add(base_key)
 
                 if resp.status_code == 429:
                     wait = self._respect_retry_after_wait(min(2 ** attempt + random.uniform(0, 1), 30), response=resp, label='OpenAI Images')
@@ -28126,13 +30203,8 @@ class UnifiedClient:
                     continue
 
                 if resp.status_code not in (200, 201):
-                    err = resp.text[:500]
-                    try:
-                        err = resp.json().get('error', {}).get('message', err)
-                    except Exception:
-                        pass
                     raise UnifiedClientError(
-                        f'OpenAI Images API error ({resp.status_code}): {err}',
+                        f'OpenAI Images API error ({resp.status_code}): {_error_text(resp)}',
                         error_type='api_error',
                     )
 
@@ -28156,7 +30228,9 @@ class UnifiedClient:
 
                 if not self._is_stop_requested():
                     endpoint_label = 'Edit' if use_edits else 'Generated'
-                    print(f"\u2705 [OpenAI Images] {endpoint_label} {len(urls)} image(s)")
+                    refs_note = (f" from {len(sent_images)} reference image(s)"
+                                 if custom_endpoint and use_edits else '')
+                    print(f"\u2705 [OpenAI Images] {endpoint_label} {len(urls)} image(s){refs_note}")
 
                 return UnifiedResponse(
                     content=content_out,
@@ -28218,13 +30292,9 @@ class UnifiedClient:
             else:
                 store = _authgpt_get_store()
                 acct_label = ""
-            access_token = store.get_valid_access_token(auto_login=True)
+            access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
         except Exception as exc:
-            raise UnifiedClientError(
-                f"AuthGPT{acct_label if 'acct_label' in dir() else ''} authentication failed: {exc}\n"
-                "Make sure you have a ChatGPT Plus/Pro subscription and try again.",
-                error_type="auth_error"
-            )
+            raise self._sign_in_error('authgpt', account_id, exc) from exc
 
         # Send the request through the ChatGPT backend adapter
         max_retries = self._get_max_retries()
@@ -28232,24 +30302,24 @@ class UnifiedClient:
         last_error = None
         label = f"AuthGPT{acct_label}" if 'acct_label' in dir() and acct_label else "AuthGPT"
         print(f"🔐 {label}: Sending request via Codex API (model={actual_model})")
+        # Image output: the Codex backend runs the Responses image_generation tool
+        # (generate, or edit the input image) and returns the image as base64.
+        image_output = self._authgpt_image_output(actual_model)
 
         def _relogin_after_unauthorized(rejected_token: str) -> str:
-            print(f"🔐 {label}: 401 received – opening browser login…")
+            print(f"🔐 {label}: 401 received, the session is no longer accepted")
             try:
                 recover = getattr(store, 'recover_from_unauthorized', None)
                 if callable(recover):
                     return recover(
                         rejected_access_token=rejected_token,
-                        auto_login=True,
+                        auto_login=self._may_open_sign_in(),
                     )
                 # Compatibility for custom/older token stores.
                 store.clear_tokens()
-                return store.get_valid_access_token(auto_login=True)
+                return store.get_valid_access_token(auto_login=self._may_open_sign_in())
             except Exception as login_exc:
-                raise UnifiedClientError(
-                    f"{label}: Session expired and re-login failed: {login_exc}",
-                    error_type="auth_error",
-                ) from login_exc
+                raise self._sign_in_error('authgpt', account_id, login_exc) from login_exc
 
         for attempt in range(max_retries):
             # Check stop flag before each attempt
@@ -28306,9 +30376,12 @@ class UnifiedClient:
                     log_fn=print,
                     connect_timeout=_connect_timeout,
                     reasoning=authgpt_reasoning,
+                    image_output=image_output,
                 )
 
-                content = result.get("content", "")
+                images = result.pop("images", None)  # bytes stay out of raw_response (saved as JSON)
+                content = self._chat_route_reply(result.get("content", ""), images, image_output is not None,
+                                                 response_name, label)
                 finish_reason = result.get("finish_reason", "stop")
                 usage = result.get("usage")
 
@@ -28485,7 +30558,8 @@ class UnifiedClient:
             slot_id, candidate_store = account_candidates[candidate_position % len(account_candidates)]
             candidate_position += 1
             current_candidate = (slot_id, candidate_store)
-            access_token = candidate_store.get_valid_access_token(auto_login=not pool_mode)
+            access_token = candidate_store.get_valid_access_token(
+                auto_login=not pool_mode and self._may_open_sign_in())
             if pool_mode:
                 try:
                     account_info = candidate_store.account_info
@@ -28502,14 +30576,8 @@ class UnifiedClient:
         try:
             _select_candidate()
         except Exception as exc:
-            if not pool_mode:
-                account_label = f" (Account #{account_id})" if account_id else ""
-                raise UnifiedClientError(
-                    f"AuthGrok{account_label} authentication failed: {exc}\n"
-                    "Sign in to xAI in the browser (Google sign-in is supported) "
-                    "and make sure the account can use Grok.",
-                    error_type="auth_error",
-                )
+            if not pool_mode or isinstance(exc, oauth_session.SignInCancelled):
+                raise self._sign_in_error('authgrok', account_id, exc) from exc
             last_error = exc
             last_error_type = "auth_error"
             attempt += 1
@@ -28619,12 +30687,14 @@ class UnifiedClient:
                     refreshed_candidates.add(candidate_key)
                     try:
                         access_token = store.get_valid_access_token(
-                            auto_login=not pool_mode,
+                            auto_login=not pool_mode and self._may_open_sign_in(),
                             force_refresh=True,
                         )
                         print(f"🔄 {label}: OAuth token refreshed; retrying request…")
                         continue
                     except Exception as refresh_exc:
+                        if not pool_mode or isinstance(refresh_exc, oauth_session.SignInCancelled):
+                            raise self._sign_in_error('authgrok', slot_id, refresh_exc) from refresh_exc
                         if pool_mode:
                             last_error = refresh_exc
                             last_error_type = "auth_error"
@@ -28724,13 +30794,9 @@ class UnifiedClient:
             else:
                 store = _authcd_get_store()
                 acct_label = ""
-            access_token = store.get_valid_access_token(auto_login=True)
+            access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
         except Exception as exc:
-            raise UnifiedClientError(
-                f"AuthCD{acct_label if 'acct_label' in dir() else ''} authentication failed: {exc}\n"
-                "Make sure you have a Claude Pro/Max subscription and try again.",
-                error_type="auth_error"
-            )
+            raise self._sign_in_error('authcd', account_id, exc) from exc
 
         max_retries = self._get_max_retries()
         last_error = None
@@ -28815,10 +30881,10 @@ class UnifiedClient:
                 if "401" in error_str and attempt == 0:
                     print("\U0001f504 AuthCD: 401 received, attempting token refresh\u2026")
                     try:
-                        access_token = store.get_valid_access_token(auto_login=True)
+                        access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
                         continue
-                    except Exception:
-                        pass
+                    except Exception as login_exc:
+                        raise self._sign_in_error('authcd', account_id, login_exc) from login_exc
 
                 # On 429, surface rate limit
                 if "429" in error_str:
@@ -28931,20 +30997,23 @@ class UnifiedClient:
 
     def _authgem_retry_loop(self, send_fn, label: str, actual_model: str,
                             messages, temperature, max_tokens,
-                            store=None) -> UnifiedResponse:
+                            store=None, response_name=None) -> UnifiedResponse:
         """Common retry / error-handling loop for all AuthGem variants.
 
         Parameters
         ----------
         send_fn : callable
             The actual send function to call on each attempt.
-            Signature: send_fn(attempt) -> Dict with content/finish_reason/usage.
+            Signature: send_fn(attempt) -> Dict with content/finish_reason/usage
+            (and "images" for an image reply).
         label : str
             Human-readable label for log messages (e.g. "AuthGem", "AuthGem-Key").
         actual_model : str
             Bare model name (after prefix stripping).
         store : AuthGemTokenStore or None
             If provided, 401 errors will trigger a token refresh from this store.
+        response_name : str or None
+            Names the saved file of an image reply, as on the other image routes.
         """
         max_retries = self._get_max_retries()
         last_error = None
@@ -28961,6 +31030,10 @@ class UnifiedClient:
             try:
                 if _authgem_reset_cancel is not None:
                     _authgem_reset_cancel()
+                # authgem/'s web pages are gemini_free tabs and check its flag too: an earlier (graceful)
+                # Stop must not cancel this attempt (a hard stop keeps both set)
+                if _search_gemini_reset_cancel is not None:
+                    _search_gemini_reset_cancel()
 
                 result = send_fn(attempt)
 
@@ -28973,8 +31046,12 @@ class UnifiedClient:
                         error_type="prohibited_content"
                     )
 
+                content = result.get("content", "")
+                images = result.pop("images", None)  # bytes stay out of raw_response (saved as JSON)
+                if images:
+                    content = self._save_route_image(images[0], response_name)
                 return UnifiedResponse(
-                    content=result.get("content", ""),
+                    content=content,
                     finish_reason=result.get("finish_reason", "stop"),
                     usage=result.get("usage"),
                     raw_response=result,
@@ -28982,6 +31059,12 @@ class UnifiedClient:
 
             except RuntimeError as exc:
                 error_str = str(exc)
+
+                # authgem/ errors a retry cannot fix: no Google sign-in, a model the plan lacks,
+                # a prompt the route cannot send, its browser held by another Glossarion.
+                if (_AuthGemWebError is not None and isinstance(exc, _AuthGemWebError)
+                        and exc.kind in ("auth_error", "config_error", "model_unavailable", "browser_error")):
+                    raise UnifiedClientError(f"{label}: {error_str}", error_type=exc.kind)
 
                 # Stream cancelled
                 if "stream cancelled" in error_str.lower() or "cancelled" in error_str.lower():
@@ -29006,15 +31089,12 @@ class UnifiedClient:
                 if "401" in error_str and attempt == 0 and store is not None:
                     print(f"🔄 {label}: 401 received, attempting token refresh…")
                     try:
-                        access_token_holder[0] = store.get_valid_access_token(auto_login=True)
+                        access_token_holder[0] = store.get_valid_access_token(auto_login=self._may_open_sign_in())
                         continue
-                    except Exception:
-                        pass
+                    except Exception as login_exc:
+                        raise self._sign_in_error('authgem-vertex', store._account_id, login_exc) from login_exc
 
-                # 403 — verification or permissions issue; reset Code Assist
-                # setup so the next attempt re-runs loadCodeAssist.
-                # Only reset Code Assist state for authgem/ — NOT for authgem-vertex/,
-                # because that would wipe the GUI-selected GCP project.
+                # 403 — verification or permissions issue (OAuth routes): refresh the token.
                 if "403" in error_str:
                     # If verification is required, abort immediately — don't retry
                     if "verif" in error_str.lower():
@@ -29022,15 +31102,13 @@ class UnifiedClient:
                             f"{label}: Account verification required. Complete it in your browser, then retry.",
                             error_type="auth",
                         )
-                    if _reset_code_assist_setup is not None and label != "AuthGem-Vertex":
-                        _reset_code_assist_setup()
                     if store is not None and attempt < max_retries - 1:
                         print(f"🔄 {label}: 403 received, resetting setup and refreshing token…")
                         try:
-                            access_token_holder[0] = store.get_valid_access_token(auto_login=True)
+                            access_token_holder[0] = store.get_valid_access_token(auto_login=self._may_open_sign_in())
                             continue
-                        except Exception:
-                            pass
+                        except Exception as login_exc:
+                            raise self._sign_in_error('authgem-vertex', store._account_id, login_exc) from login_exc
 
                 # 429 rate limit
                 if "429" in error_str:
@@ -29095,42 +31173,120 @@ class UnifiedClient:
 
         raise UnifiedClientError(f"{label} request failed after {max_retries} attempts: {last_error}", error_type="api_error")
 
+    def _route_wants_image_output(self, actual_model: str) -> bool:
+        """Whether a chat route that can return an image (AuthGem, AuthGPT) asks for one.
+
+        Same rule as the native Gemini route: never in a vision-only scan, always
+        for an image model, otherwise when image output mode is on."""
+        if getattr(threading.current_thread(), '_force_vision_mode', False) or self._is_vision_input_only_context():
+            return False
+        if self._is_image_gen_model(actual_model):
+            if not self._is_stop_requested():
+                print(f"[ImageGen] Image output mode auto-enabled for {actual_model}")
+            return True
+        return self._image_output_mode_enabled()
+
+    def _authgem_image_output(self, actual_model: str):
+        """Image-reply options for an AuthGem request, or None for a text reply."""
+        if not self._route_wants_image_output(actual_model):
+            return None
+        return {
+            "size": self._get_image_output_resolution("1K"),
+            "aspect_ratio": self._get_image_output_aspect_ratio("auto"),
+        }
+
+    # Request contexts whose reply is read as text even inside an image-output run.
+    _AUTHGPT_TEXT_ONLY_CONTEXTS = frozenset({
+        'glossary', 'glossary_refinement', 'refinement', 'review', 'summary', 'metadata', 'book_title',
+        'batch_toc_translation', 'batch_header_translation', 'qa_truncation', 'truncation',
+    })
+
+    def _authgpt_image_output(self, actual_model: str):
+        """image_generation tool options for an AuthGPT (Codex) request, or None for a text reply.
+
+        Size comes from OPENAI_IMAGE_SIZE (the OpenAI images route's setting) or else
+        the image output aspect ratio; quality from OPENAI_IMAGE_QUALITY.
+
+        The tool is forced (tool_choice), so the text steps an image-output run also
+        makes (image glossary, rolling summary, metadata...) never get it: Gemini can
+        still answer those in text, the Codex image tool would answer with a picture."""
+        context = current_key_context()
+        if context in self._AUTHGPT_TEXT_ONLY_CONTEXTS:
+            if self._image_output_mode_enabled() and not self._is_stop_requested():
+                print(f"🎨 AuthGPT: {context} request is text-only; the image tool is not offered")
+            return None
+        if not self._route_wants_image_output(actual_model):
+            return None
+        size = os.getenv('OPENAI_IMAGE_SIZE', '').strip().lower()
+        if not size:
+            ratio = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)\s*',
+                                 str(self._get_image_output_aspect_ratio("auto") or ''))
+            size = 'auto'
+            if ratio:
+                width, height = float(ratio.group(1)), float(ratio.group(2))
+                size = '1024x1024' if width == height else ('1536x1024' if width > height else '1024x1536')
+        return {
+            "size": size,
+            "quality": os.getenv('OPENAI_IMAGE_QUALITY', 'auto').strip().lower() or 'auto',
+            "output_format": "png",
+        }
+
+    def _save_route_image(self, image: dict, response_name) -> str:
+        """Saves a chat route's image reply (AuthGem, AuthGPT) like the native Gemini route
+        and returns its [GENERATED_IMAGE:path] marker."""
+        filepath = self._save_web_chat_image(image, response_name)
+        try:
+            tls = self._get_thread_local_client()
+            tls._last_generated_image_bytes = image['data']
+            tls._last_generated_image_path = filepath
+        except Exception:
+            pass
+        return f"[GENERATED_IMAGE:{filepath}]"
+
+    def _chat_route_reply(self, content: str, images, image_requested: bool, response_name, label: str) -> str:
+        """The content a ChatGPT route (authgpt/, AuthChatGPT) returns when its reply may carry images.
+
+        A request that asked for an image gets the saved image's [GENERATED_IMAGE:path] marker. A request
+        that asked for text keeps the text even when the reply also carries an image (ChatGPT can run its
+        image tool on its own): a text caller (manga region JSON, glossary...) cannot read a picture."""
+        if not images:
+            return content
+        if image_requested:
+            return self._save_route_image(images[0], response_name)
+        if not self._is_stop_requested():
+            print(f"🎨 {label}: the reply also carried an image, but this request asked for text; "
+                  f"the text reply is kept ({len(content or '')} chars)")
+        return content
+
     # ------------------------------------------------------------------
-    # authgem/  →  Google AI Studio  +  OAuth Bearer token
+    # authgem/  →  the Gemini app (gemini.google.com)  +  Google session cookies
     # ------------------------------------------------------------------
 
     def _send_authgem(self, messages, temperature, max_tokens, response_name) -> UnifiedResponse:
-        """Send request via Google AI Studio using OAuth (no GCP project needed).
+        """Send a request through the Gemini app with the Google Login's session cookies.
 
-        Model names prefixed with 'authgem/' or 'authgemN/' (e.g. authgem2/gemini-2.5-flash).
-        Numbered variants use a separate Google account per slot.
+        Model names are the app's picker entries: authgem/auto, authgem/gemini-4-hydrogen,
+        authgem/gemini-4-neon, authgem/gemini-4-carbon. The app has one signed-in Google
+        account, so numbered prefixes (authgem2/...) use the same sign-in. Temperature and
+        output-token limits do not apply: the Gemini app has no such settings.
+
+        An image request (image output mode, the image key pool, an image model name) returns the
+        picture the Gemini app drew. The app picks its size and shape, so the output resolution and
+        aspect ratio settings do not apply either.
         """
-        if not AUTHGEM_AVAILABLE or _authgem_get_store is None or _authgem_send_aistudio is None:
+        if not AUTHGEM_AVAILABLE or _authgem_send_web is None:
             raise UnifiedClientError(
                 "AuthGem is not available. Ensure 'authgem_auth.py' exists under src/.",
                 error_type="config_error"
             )
 
         request_model = self._get_active_request_model()
-        actual_model = self._strip_authgem_prefix(request_model)
-        account_id = self._extract_authgem_account_id(request_model)
-        if account_id is None:
-            account_id = getattr(self, '_authgem_account_id', None)
-
-        try:
-            if _authgem_get_store_by_id is not None and account_id:
-                store = _authgem_get_store_by_id(account_id)
-                acct_label = f" (Account #{account_id})"
-            else:
-                store = _authgem_get_store()
-                acct_label = ""
-            access_token = store.get_valid_access_token(auto_login=True)
-        except Exception as exc:
-            raise UnifiedClientError(
-                f"AuthGem{acct_label if 'acct_label' in dir() else ''} authentication failed: {exc}\n"
-                "Make sure you have a Google account and try again.",
-                error_type="auth_error"
-            )
+        match = re.match(r'^authgem\d{0,4}/(.*)$', str(request_model or ''), re.IGNORECASE | re.DOTALL)
+        actual_model = (match.group(1) if match else '').strip() or 'auto'
+        label = "AuthGem"
+        # the text steps of an image-output run (glossary, summary, metadata...) read text
+        wants_image = (current_key_context() not in self._AUTHGPT_TEXT_ONLY_CONTEXTS
+                       and self._route_wants_image_output(actual_model))
 
         _http_tuning_on = os.getenv("ENABLE_HTTP_TUNING", "0") == "1"
         _connect_timeout = float(os.getenv("CONNECT_TIMEOUT", "30")) if _http_tuning_on else None
@@ -29141,26 +31297,35 @@ class UnifiedClient:
             except (ValueError, TypeError):
                 pass
 
-        label = f"AuthGem{acct_label}" if 'acct_label' in dir() and acct_label else "AuthGem"
-        print(f"\U0001f510 {label}: Sending request via Gemini CLI (model={actual_model})")
+        print(f"\U0001f510 {label}: Sending request via the Gemini app (model={actual_model})")
 
-        # Mutable token holder so retry loop can refresh it
-        token = [access_token]
+        # The Gemini app may answer with another model than the one asked for: record the one that
+        # answers (under the request's own authgemN/ prefix) as this request's actual model.
+        prefix_match = re.match(r'^(authgem\d{0,4}/)', str(request_model or ''), re.IGNORECASE)
+        model_prefix = prefix_match.group(1) if prefix_match else 'authgem/'
+
+        def _record_served(served_model):
+            served_name = str(served_model or '').strip().split('/', 1)[-1]
+            if served_name:
+                self._record_served_model(f"{model_prefix}{served_name}")
 
         def _do_send(attempt):
-            return _authgem_send_aistudio(
-                access_token=token[0],
+            return _authgem_send_web(
                 messages=messages,
                 model=actual_model,
-                temperature=temperature,
-                max_tokens=max_tokens,
                 timeout=_read_timeout,
                 log_fn=print,
                 connect_timeout=_connect_timeout,
-                account_id=account_id or 0,
+                on_served_model=_record_served,
+                image_output=wants_image,
             )
 
-        return self._authgem_retry_loop(_do_send, label, actual_model, messages, temperature, max_tokens, store=store)
+        response = self._authgem_retry_loop(_do_send, label, actual_model, messages, temperature, max_tokens,
+                                            store=None, response_name=response_name)
+        raw = getattr(response, 'raw_response', None)
+        if isinstance(raw, dict) and raw.get('served_model'):
+            _record_served(raw['served_model'])
+        return response
 
     # ------------------------------------------------------------------
     # authgem-key/  →  Google AI Studio  +  API key (no OAuth)
@@ -29200,6 +31365,7 @@ class UnifiedClient:
                 pass
 
         print(f"🔑 AuthGem-Key: Sending request to AI Studio (model={actual_model})")
+        image_output = self._authgem_image_output(actual_model)
 
         def _do_send(attempt):
             return _authgem_send_aistudio_key(
@@ -29211,9 +31377,11 @@ class UnifiedClient:
                 timeout=_read_timeout,
                 log_fn=print,
                 connect_timeout=_connect_timeout,
+                image_output=image_output,
             )
 
-        return self._authgem_retry_loop(_do_send, "AuthGem-Key", actual_model, messages, temperature, max_tokens)
+        return self._authgem_retry_loop(_do_send, "AuthGem-Key", actual_model, messages, temperature, max_tokens,
+                                        response_name=response_name)
 
     # ------------------------------------------------------------------
     # authgem-vertex/  →  Vertex AI  +  OAuth Bearer token (GCP project required)
@@ -29245,13 +31413,9 @@ class UnifiedClient:
             else:
                 store = _authgem_get_store()
                 acct_label = ""
-            access_token = store.get_valid_access_token(auto_login=True)
+            access_token = store.get_valid_access_token(auto_login=self._may_open_sign_in())
         except Exception as exc:
-            raise UnifiedClientError(
-                f"AuthGem-Vertex authentication failed: {exc}\n"
-                "Make sure you have a Google account and try again.",
-                error_type="auth_error"
-            )
+            raise self._sign_in_error('authgem-vertex', account_id, exc) from exc
 
         _http_tuning_on = os.getenv("ENABLE_HTTP_TUNING", "0") == "1"
         _connect_timeout = float(os.getenv("CONNECT_TIMEOUT", "30")) if _http_tuning_on else None
@@ -29266,6 +31430,7 @@ class UnifiedClient:
         print(f"\U0001f510 {label}: Sending request to Vertex AI (model={actual_model})")
 
         token = [access_token]
+        image_output = self._authgem_image_output(actual_model)
 
         def _do_send(attempt):
             return _authgem_send_vertex(
@@ -29278,22 +31443,29 @@ class UnifiedClient:
                 log_fn=print,
                 connect_timeout=_connect_timeout,
                 account_id=account_id or 0,
+                image_output=image_output,
             )
 
-        return self._authgem_retry_loop(_do_send, label, actual_model, messages, temperature, max_tokens, store=store)
+        return self._authgem_retry_loop(_do_send, label, actual_model, messages, temperature, max_tokens,
+                                        store=store, response_name=response_name)
 
     def _send_ollamapull(self, messages, temperature, max_tokens, response_name) -> UnifiedResponse:
         """Use the managed local Ollama server and its native chat API."""
         from ollamapull import (
-            OllamaPullCancelled, OllamaPullError, chat, ensure_ready,
-            native_model_name,
+            OllamaPullCancelled, OllamaPullError, capture_cancel_generation, chat, ensure_ready,
+            is_cancel_generation_cancelled, native_model_name,
         )
 
         model = self._get_active_request_model()
+        # A hard stop ends this request for good: the stop flags are cleared when the next run starts, and a
+        # request that was still blocked then must not wake up in that run (hard_cancel_all advances it).
+        cancel_generation = capture_cancel_generation()
         try:
             native_model_name(model)  # Give an actionable error for an empty prefix.
 
             def hard_stopped() -> bool:
+                if is_cancel_generation_cancelled(cancel_generation):
+                    return True
                 if os.environ.get('TRANSLATION_CANCELLED') == '1':
                     return True
                 # The GUI's stop callback becomes true for both stop modes.
@@ -29310,9 +31482,6 @@ class UnifiedClient:
                     or os.environ.get('GRACEFUL_STOP_COMPLETED') == '1'
                 ) and not getattr(self, '_ignore_graceful_stop', False)
 
-            # The GUI forwards this logger into its run log, so an automatic
-            # first-use model pull has visible progress outside the settings
-            # dialog as well.
             try:
                 tls = self._get_thread_local_client()
                 request_label = getattr(tls, 'current_request_label', None) or 'request'
@@ -29324,11 +31493,9 @@ class UnifiedClient:
                 threading.current_thread().name, request_label, request_context,
                 native_model_name(model),
             )
-            ensure_ready(
-                model,
-                progress=lambda message: logger.info("Ollama: %s", message),
-                should_stop=stopped_before_chat,
-            )
+            # No progress callback: ollamapull prints its setup lines (install, update, server start, pull) and
+            # the run log shows what is printed, so logging them here as well showed every line twice.
+            ensure_ready(model, should_stop=stopped_before_chat)
             if stopped_before_chat():
                 raise OllamaPullCancelled("Ollama request stopped before chat began")
             use_streaming = self._streaming_enabled()
@@ -29341,18 +31508,27 @@ class UnifiedClient:
                 with self._active_streams_lock:
                     self._active_streams.discard(response)
 
+            ban_scripts, ban_exempt = self._script_ban_request(messages, request_context)
+            repeat_watch = self._repeat_watch(messages)
             result = chat(
                 model, messages, temperature=temperature, max_tokens=max_tokens,
-                stream=use_streaming,
+                stream=use_streaming, ban_scripts=ban_scripts, ban_exempt_chars=ban_exempt, repeat_watch=repeat_watch,
+                allow_kaomoji=self._script_ban_allow_kaomoji(),
                 log_stream=self._stream_logging_enabled(use_streaming),
                 log_thinking=self._stream_thinking_logging_enabled(),
                 progress=lambda message: logger.info("Ollama: %s", message),
                 # Once /api/chat starts, graceful stop must allow its response
-                # to finish; only a hard stop may close the active stream.
+                # to finish; only a hard stop may close the active stream. The
+                # wait for the model before that ends on either stop.
                 should_stop=hard_stopped,
+                stop_before_send=stopped_before_chat,
                 on_response_open=register,
                 on_response_close=unregister,
+                # The app's own timeout settings; with both off a request waits for Ollama without a limit.
+                timeout=self._get_timeouts(),
             )
+            if repeat_watch is not None and repeat_watch.fired:
+                self._note_forced_truncation(repeat_watch)
             return UnifiedResponse(
                 content=result['content'], finish_reason=result['finish_reason'],
                 usage=result['usage'], raw_response=result['raw_response'],
@@ -29361,6 +31537,49 @@ class UnifiedClient:
             raise UnifiedClientError(str(exc), error_type='cancelled') from exc
         except OllamaPullError as exc:
             raise UnifiedClientError(str(exc), error_type='api_error') from exc
+
+    def _text_to_speech_koboldpull(self, text, output_path, model_name, voice=None, instructions=None) -> str:
+        """Speak through the managed KoboldCpp (koboldpull/): it installs KoboldCpp and the voice model on first use,
+        after asking (koboldpull.set_confirm), and always writes WAV. ``instructions``: the speaking direction
+        (Text to Speech Reasoning), KoboldCpp's ``instructions`` field."""
+        import koboldpull
+        try:
+            return koboldpull.speech(
+                model_name, text, output_path, voice=str(voice or '').strip(),
+                instructions=str(instructions or '').strip(),
+                should_stop=lambda: self._is_stop_requested() or os.environ.get('TRANSLATION_CANCELLED') == '1',
+                timeout=self._koboldpull_read_timeout())
+        except koboldpull.KoboldPullCancelled as exc:
+            raise UnifiedClientError(str(exc), error_type='cancelled') from exc
+        except koboldpull.KoboldPullError as exc:
+            raise UnifiedClientError(str(exc), error_type='api_error') from exc
+
+    def _koboldpull_read_timeout(self):
+        """The app's read timeout when its timeouts are on, else no limit (a CPU can take minutes per clip)."""
+        try:
+            timeouts = self._get_timeouts()
+            read = timeouts[1] if isinstance(timeouts, (tuple, list)) else timeouts
+            return float(read) if read else None
+        except Exception:
+            return None
+
+    def _send_koboldpull(self, messages, temperature, max_tokens, response_name) -> UnifiedResponse:
+        """Image generation on the managed KoboldCpp (koboldpull/): its OpenAI-compatible /v1/images API."""
+        import koboldpull
+        model = self._get_active_request_model()
+        try:
+            # Install / server start / model load: nothing is sent yet, so any Stop (graceful too) ends it.
+            url = koboldpull.ensure_ready(model, 'image', should_stop=self._should_abort_retry)
+        except koboldpull.KoboldPullCancelled as exc:
+            raise UnifiedClientError(str(exc), error_type='cancelled') from exc
+        except koboldpull.KoboldPullError as exc:
+            raise UnifiedClientError(str(exc), error_type='api_error') from exc
+        _repo, file, quant = koboldpull.parse_model(model)
+        return self._send_openai_images_api(
+            messages=messages, base_url=url + '/v1', response_name=response_name,
+            model_override=os.path.splitext(os.path.basename(file))[0] if file else quant,
+            custom_endpoint=True,
+        )
 
     def _send_opencode_zen(self, messages, temperature, max_tokens, response_name) -> UnifiedResponse:
         """Send one request through the OpenCode CLI for free-tier Zen models (ocz/)."""
@@ -29642,7 +31861,8 @@ class UnifiedClient:
             result = send_message_stream(messages, model, temperature, max_tokens,
                                          timeout=self.request_timeout, account_id=slot,
                                          cancel_generation=generation, log_fn=print,
-                                         before_send_callback=provider_started, progress_label=progress_label)
+                                         before_send_callback=provider_started, progress_label=progress_label,
+                                         should_stop=self._should_abort_retry)
             return UnifiedResponse(content=result["content"],
                                    finish_reason=self._normalize_finish_reason(result["finish_reason"]),
                                    usage=result.get("usage"), raw_response=result)
@@ -29652,7 +31872,7 @@ class UnifiedClient:
                 raise
             partial = bool(getattr(exc, "partial_response", False))
             status = getattr(exc, "http_status", None)
-            if is_cancel_generation_cancelled(generation):
+            if is_cancel_generation_cancelled(generation) or getattr(exc, "cancelled", False):
                 kind = "cancelled"
             elif partial or status is None:
                 kind = "autharena_stream_error"
@@ -29690,6 +31910,20 @@ class UnifiedClient:
             else None
         )
 
+        def antigravity_hard_stopped() -> bool:
+            # Stop Now, or a hard stop of this request's generation. Graceful
+            # stop does not count: the send crossed its provider boundary before
+            # this handler ran, so its first attempt runs to the end and is saved.
+            if self._is_stop_requested() or os.environ.get('TRANSLATION_CANCELLED') == '1':
+                return True
+            try:
+                return bool(
+                    _antigravity_generation_cancelled is not None
+                    and _antigravity_generation_cancelled(antigravity_cancel_generation)
+                )
+            except Exception:
+                return False
+
         def antigravity_operation_cancelled() -> bool:
             if self._should_abort_retry():
                 return True
@@ -29701,9 +31935,16 @@ class UnifiedClient:
             except Exception:
                 return False
 
-        if antigravity_operation_cancelled():
-            if _antigravity_cancel_stream is not None:
+        def abort_in_flight_streams_on_hard_stop() -> None:
+            # The Antigravity cancel event is process-wide: setting it ends the
+            # in-flight streams of every worker. Graceful stop only holds back
+            # this request; calls already running finish and are saved. Only a
+            # hard stop (Stop Now) aborts them.
+            if self._is_stop_requested() and _antigravity_cancel_stream is not None:
                 _antigravity_cancel_stream()
+
+        if antigravity_hard_stopped():
+            abort_in_flight_streams_on_hard_stop()
             raise UnifiedClientError(
                 "Antigravity: Translation stopped by user",
                 error_type="cancelled",
@@ -29734,18 +31975,27 @@ class UnifiedClient:
                 "Connecting to Antigravity proxy..."
             )
 
-        # Auto-launch the proxy if it's not running
+        # Auto-launch the proxy if it's not running. Nothing has been sent yet,
+        # so any Stop (graceful too) ends this wait: it is not an in-flight call.
         if _antigravity_ensure_running is not None:
-            proxy_status = _antigravity_ensure_running(log_fn=print)
+            proxy_status = _antigravity_ensure_running(
+                log_fn=print,
+                should_stop=antigravity_operation_cancelled,
+            )
+            if proxy_status.get("cancelled") or antigravity_operation_cancelled():
+                abort_in_flight_streams_on_hard_stop()
+                raise UnifiedClientError(
+                    "Antigravity: Translation stopped by user",
+                    error_type="cancelled",
+                )
             if not proxy_status.get("running"):
                 error_msg = proxy_status.get("error", "Proxy is not running.")
                 raise UnifiedClientError(
                     f"Antigravity proxy could not be started: {error_msg}",
                     error_type="config_error"
                 )
-        if antigravity_operation_cancelled():
-            if _antigravity_cancel_stream is not None:
-                _antigravity_cancel_stream()
+        if antigravity_hard_stopped():
+            abort_in_flight_streams_on_hard_stop()
             raise UnifiedClientError(
                 "Antigravity: Translation stopped by user",
                 error_type="cancelled",
@@ -29781,11 +32031,10 @@ class UnifiedClient:
 
 
         for attempt in range(max_retries):
-            # Retry attempts must stop for both immediate and graceful Stop.
-            if antigravity_operation_cancelled():
-                # Also signal the antigravity cancel event so any in-flight stream aborts
-                if _antigravity_cancel_stream is not None:
-                    _antigravity_cancel_stream()
+            # Retry attempts must stop for both immediate and graceful Stop;
+            # the first attempt only for an immediate one.
+            if antigravity_operation_cancelled() if attempt else antigravity_hard_stopped():
+                abort_in_flight_streams_on_hard_stop()
                 raise UnifiedClientError(
                     "Antigravity: Translation stopped by user",
                     error_type="cancelled"
@@ -29803,9 +32052,8 @@ class UnifiedClient:
                 # Never clear Antigravity's process-wide cancel event from a
                 # worker. Recheck immediately before the POST so a Stop racing
                 # request setup cannot launch another retry.
-                if antigravity_operation_cancelled():
-                    if _antigravity_cancel_stream is not None:
-                        _antigravity_cancel_stream()
+                if antigravity_operation_cancelled() if attempt else antigravity_hard_stopped():
+                    abort_in_flight_streams_on_hard_stop()
                     raise UnifiedClientError(
                         "Antigravity: Translation stopped by user",
                         error_type="cancelled",
@@ -29814,9 +32062,8 @@ class UnifiedClient:
                 # This request keeps the generation captured when it entered
                 # the provider. A new translation may clear the shared event,
                 # but it cannot make this older operation valid again.
-                if antigravity_operation_cancelled():
-                    if _antigravity_cancel_stream is not None:
-                        _antigravity_cancel_stream()
+                if antigravity_operation_cancelled() if attempt else antigravity_hard_stopped():
+                    abort_in_flight_streams_on_hard_stop()
                     raise UnifiedClientError(
                         "Antigravity: Translation stopped by user",
                         error_type="cancelled",
@@ -29832,6 +32079,7 @@ class UnifiedClient:
                     log_stream=log_stream,
                     account_id=account_id,
                     cancel_generation=antigravity_cancel_generation,
+                    should_stop=antigravity_operation_cancelled,
                 )
 
                 content = result.get("content", "")
@@ -29873,6 +32121,11 @@ class UnifiedClient:
                         "Antigravity: Translation stopped by user",
                         error_type="cancelled",
                     )
+
+                # Google ended the account's sign-in (refresh token expired or
+                # revoked): only a new sign-in helps, so never retry it.
+                if getattr(exc, "login_expired", False):
+                    raise UnifiedClientError(error_str, error_type="auth_error")
 
                 # Avoid a nested provider retry. The outer scheduler owns the
                 # cooldown wait and the next visible retry count.
@@ -29965,11 +32218,13 @@ class UnifiedClient:
         )
 
     def _send_search_gemini(self, messages, temperature, max_tokens, response_name) -> UnifiedResponse:
-        """Send request through Google Search's browser-backed Gemini/Search route.
+        """Send request to google.com AI Mode through a browser page.
 
-        Model names should be prefixed with 'search/' (currently search/gemini).
-        This route does not use an API key; gemini_free.py opens Google Search in
-        a Qt WebEngine helper process and extracts the rendered page text.
+        Model names are prefixed with 'search/': search/gemini is AI Mode's own choice
+        ("Auto"), search/gemini-<name> an entry of its model menu (search/gemini-4-carbon).
+        This route does not use an API key; gemini_free.py opens google.com in AI Mode
+        (a Qt WebEngine helper process, or the signed-in Chrome/Edge profile after Google
+        Login), attaches the text and images as files and reads the answer from the page.
         """
         if not SEARCH_GEMINI_AVAILABLE or _search_gemini_send is None:
             raise UnifiedClientError(
@@ -30000,7 +32255,7 @@ class UnifiedClient:
                 "Gemini Free: Translation stopped by user",
                 error_type="cancelled"
             )
-        print(f"🔎 Gemini Free: Sending request via Google Search AI Mode UI route (model={actual_model})")
+        print(f"🔎 Gemini Free: Sending request to google.com AI Mode (model={actual_model})")
         try:
             tls = self._get_thread_local_client()
             _label = getattr(tls, 'current_request_label', None) or 'request'
@@ -30087,6 +32342,13 @@ class UnifiedClient:
                         f"Gemini Free blocked by Google verification: {error_str}",
                         error_type="auth_error"
                     )
+                # Pages of Google's that need the user, and answers a new attempt cannot fix
+                # (gemini_free.AIModeError.kind): reported at once instead of retried.
+                error_kind = str(getattr(exc, "kind", "") or "")
+                if error_kind in ("consent", "sign_in"):
+                    raise UnifiedClientError(f"Gemini Free: {error_str}", error_type="auth_error")
+                if error_kind in ("unavailable", "too_long", "incomplete"):
+                    raise UnifiedClientError(f"Gemini Free: {error_str}", error_type="config_error")
                 if (
                     "generation failure" in error_str.lower()
                     or "content wasn't generated" in error_str.lower()
@@ -30328,10 +32590,9 @@ class UnifiedClient:
                 cancel_check=cancelled, before_send_callback=before_send,
                 on_delta=stream_delta, on_thinking=stream_thinking, log_fn=print, **(extra or {}),
             )
-            content = result['content']
             images = result.pop('images', None)  # bytes stay out of raw_response (saved as JSON)
-            if images:
-                content = f"[GENERATED_IMAGE:{self._save_web_chat_image(images[0], response_name)}]"
+            content = self._chat_route_reply(result['content'], images, bool((extra or {}).get('image_output')),
+                                             response_name, label)
             return UnifiedResponse(content=content, finish_reason=result['finish_reason'],
                                    usage=result.get('usage'), raw_response=result)
         except route_error as exc:
@@ -30749,6 +33010,7 @@ class UnifiedClient:
         )
 
         # Send the request through the account's local OpenAI-compatible proxy.
+        signed_in_since = time.monotonic()  # a login completed after this one's credential was read counts
         max_retries = self._get_max_retries()
         last_error = None
         label = f"AuthZA{acct_label}" if acct_label else "AuthZA"
@@ -30796,16 +33058,27 @@ class UnifiedClient:
                 error_type="config_error",
             )
         try:
+            # Nothing has been sent yet: any Stop ends the proxy start / login wait.
             proxy_status = _authza_ensure_running(
                 log_fn=print,
                 account_id=proxy_account_id,
                 auto_login=True,
+                should_stop=authza_operation_cancelled,
             )
         except Exception as exc:
-            raise UnifiedClientError(
+            error = UnifiedClientError(
                 f"AuthZA GLM proxy could not be started: {exc}",
                 error_type="config_error",
-            ) from exc
+            )
+            error.sign_in_failed = error.sign_in_reported = isinstance(exc, oauth_session.SignInFailed)
+            raise error from exc
+        if proxy_status.get("cancelled"):
+            if _authza_cancel_stream is not None:
+                _authza_cancel_stream()
+            raise UnifiedClientError(
+                "AuthZA: Translation stopped by user",
+                error_type="cancelled",
+            )
         if not proxy_status.get("running"):
             error_msg = proxy_status.get("error", "Proxy is not running.")
             raise UnifiedClientError(
@@ -31025,18 +33298,25 @@ class UnifiedClient:
 
                 # The selected upstream credential can expire or be revoked.
                 if "401" in error_str or "403" in error_str or "expired" in error_lower:
-                    print(f"🔄 {label}: Z.AI credential rejected — re-opening browser login…")
+                    print(f"🔄 {label}: Z.AI credential rejected")
                     try:
-                        if _authza_open_login is None:
+                        if _authza_renew_login is None:
                             raise RuntimeError("GLM proxy login helper is unavailable")
-                        _authza_open_login(log_fn=print, account_id=proxy_account_id)
+                        _authza_renew_login(log_fn=print, account_id=proxy_account_id,
+                                            should_stop=authza_operation_cancelled, since=signed_in_since)
+                        signed_in_since = time.monotonic()
                         print(f"✅ {label}: Re-login successful, retrying request…")
                         continue
                     except Exception as relogin_exc:
-                        raise UnifiedClientError(
+                        if authza_operation_cancelled():
+                            raise UnifiedClientError("AuthZA: Translation stopped by user",
+                                                     error_type="cancelled") from relogin_exc
+                        error = UnifiedClientError(
                             f"AuthZA{acct_label}: Z.AI credential was rejected and re-login failed: {relogin_exc}",
                             error_type="auth_error"
                         )
+                        error.sign_in_failed = True
+                        raise error from relogin_exc
 
                 # 400 Bad Request: retry with staggered delay
                 if "400" in error_str or "bad request" in error_lower:
@@ -31132,11 +33412,12 @@ class UnifiedClient:
                 if self._should_abort_retry() or _authnan_auth.is_cancelled():
                     raise UnifiedClientError('NanoGPT request cancelled', error_type='cancelled')
                 try:
-                    key = store.get_valid_access_token(auto_login=not pool_mode)
+                    key = store.get_valid_access_token(auto_login=not pool_mode and self._may_open_sign_in())
                 except Exception as exc:
                     if self._should_abort_retry() or _authnan_auth.is_cancelled():
                         raise UnifiedClientError('NanoGPT sign-in cancelled', error_type='cancelled') from exc
                     last_error = UnifiedClientError(f'NanoGPT account #{account_id}: {exc}', error_type='auth_error')
+                    last_error.sign_in_failed = not pool_mode
                     if pool_mode:
                         break
                     raise last_error from exc
@@ -31165,12 +33446,15 @@ class UnifiedClient:
                         raise
                     if status == 401:
                         try:
-                            store.recover_from_unauthorized(key, auto_login=not pool_mode and not recovered)
+                            store.recover_from_unauthorized(
+                                key, auto_login=not pool_mode and not recovered and self._may_open_sign_in())
                         except Exception as login_exc:
                             if self._should_abort_retry() or _authnan_auth.is_cancelled():
                                 raise UnifiedClientError('NanoGPT sign-in cancelled', error_type='cancelled') from login_exc
                             if not pool_mode:
-                                raise UnifiedClientError(f'NanoGPT reauthentication failed: {login_exc}', error_type='auth_error', http_status=401) from login_exc
+                                error = UnifiedClientError(f'NanoGPT reauthentication failed: {login_exc}', error_type='auth_error', http_status=401)
+                                error.sign_in_failed = True
+                                raise error from login_exc
                         if pool_mode or recovered:
                             break
                         recovered = True
@@ -31205,7 +33489,7 @@ class UnifiedClient:
 
         # Read the user's output mode selection (env vars are synced in real-time
         # by _set_output_mode whenever the radio button changes).
-        enable_video_output = os.getenv("ENABLE_VIDEO_OUTPUT_MODE", "0") == "1"
+        enable_video_output = self._video_output_mode_enabled()
         enable_image_output = self._image_output_mode_enabled()
 
         # Auto-detect generative models by name so routing is correct
@@ -31496,8 +33780,18 @@ class UnifiedClient:
         if not prompt:
             prompt = "Generate an image"
 
-        image_size = os.getenv("NANOGPT_IMAGE_SIZE", "1024x1024")
-        image_path = '/api/v1/images/generations' if re.match(r'^authnan\d{0,4}/', self._get_active_request_model(), re.I) else '/v1/images/generations'
+        is_authnan = bool(re.match(r'^authnan\d{0,4}/', self._get_active_request_model(), re.I))
+        if is_authnan:
+            # The subscription models answer 400 below 2K ("supports 1K or 2K
+            # resolution" for "1024x1024"), so authnan/ always asks for 2K or more.
+            image_size = self._authnan_image_size(
+                getattr(self, '_forced_image_output_resolution', None)
+                or os.getenv("NANOGPT_IMAGE_SIZE")
+                or self._get_image_output_resolution("1K")
+            )
+        else:
+            image_size = os.getenv("NANOGPT_IMAGE_SIZE", "1024x1024")
+        image_path = '/api/v1/images/generations' if is_authnan else '/v1/images/generations'
         url = f"{base_url}{image_path}"
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -31757,6 +34051,28 @@ class UnifiedClient:
 
         return {}
 
+    #: The resolutions NanoGPT video accepts; a taller or shorter choice from the shared list (240p ... 2160p)
+    #: is clamped to the nearest one with a log line, never sent as is.
+    _NANOGPT_VIDEO_RESOLUTIONS = ("360p", "480p", "720p", "1080p")
+
+    @classmethod
+    def _clamp_nanogpt_video_resolution(cls, value) -> str:
+        text = str(value or "").strip().lower()
+        if text in cls._NANOGPT_VIDEO_RESOLUTIONS:
+            return text
+        digits = re.sub(r"\D", "", text)
+        wanted = 2160 if text == "4k" else (int(digits) if digits else 720)
+        nearest = min(cls._NANOGPT_VIDEO_RESOLUTIONS, key=lambda item: (abs(int(item[:-1]) - wanted), int(item[:-1])))
+        return nearest
+
+    def _video_note(self, text) -> None:
+        """A route note: into the Interactive Images log when a GIF run set one on this client, else the console."""
+        sink = getattr(self, '_video_log', None)
+        try:
+            (sink or print)(text)
+        except Exception:
+            print(text)
+
     def _send_nanogpt_video(self, messages, model, base_url, api_key, response_name) -> UnifiedResponse:
         """POST /api/generate-video on nano-gpt.com, then poll until COMPLETED.
 
@@ -31768,6 +34084,15 @@ class UnifiedClient:
         # Extract text prompt from messages (ignore image_url parts — video source
         # is too large for JSON; we extract metadata from the local file instead)
         prompt = ""
+        reference_image = ""   # a GIF client's reference picture goes along as the image-to-video input
+        if getattr(self, '_force_video_output_mode', False):
+            for msg in reversed(messages):
+                if msg.get("role") == "user" and isinstance(msg.get("content"), list):
+                    for part in msg["content"]:
+                        if isinstance(part, dict) and part.get("type") == "image_url":
+                            reference_image = str((part.get("image_url") or {}).get("url") or "")
+                            break
+                    break
         for msg in reversed(messages):
             if msg.get("role") == "user":
                 content = msg.get("content", "")
@@ -31783,9 +34108,16 @@ class UnifiedClient:
         if not prompt:
             prompt = "Generate a video"
 
-        duration     = os.getenv("NANOGPT_VIDEO_DURATION", "60s")
-        aspect_ratio = os.getenv("NANOGPT_VIDEO_ASPECT_RATIO", "16:9")
-        resolution   = os.getenv("NANOGPT_VIDEO_RESOLUTION", "720p")
+        # the client's own values first (Interactive Images GIF mode), then the process environment (Video mode)
+        duration     = getattr(self, '_forced_video_duration', None) or os.getenv("NANOGPT_VIDEO_DURATION", "60s")
+        aspect_ratio = getattr(self, '_forced_video_aspect_ratio', None) or os.getenv("NANOGPT_VIDEO_ASPECT_RATIO", "16:9")
+        resolution   = getattr(self, '_forced_video_resolution', None) or os.getenv("NANOGPT_VIDEO_RESOLUTION", "720p")
+        # the shared list (240p ... 2160p) of both the GIF client and the Video output mode: the nearest one NanoGPT
+        # offers is used (the four it offered before pass unchanged)
+        clamped = self._clamp_nanogpt_video_resolution(resolution)
+        if clamped != str(resolution).strip().lower():
+            self._video_note(f"⚠️ NanoGPT video: resolution {resolution} is not offered, using {clamped}")
+        resolution = clamped
 
         gen_url    = f"{base_url}/api/generate-video"
         # Poll URL per NanoGPT spec: /api/generate-video/status?runId=...&modelSlug=...
@@ -31801,6 +34133,11 @@ class UnifiedClient:
             "aspect_ratio": aspect_ratio,
             "resolution":   resolution,
         }
+
+        if reference_image:
+            # shrunk like the NanoGPT image route's inputs: a 2K / 4K reference would exceed the request size limit
+            payload["imageDataUrl"] = self._shrink_nanogpt_image_data_url(reference_image)
+            self._video_note("🖼 NanoGPT video: the reference image is sent as the clip's first frame (image-to-video)")
 
         # If there's a source video file, extract its metadata so the API has
         # videoDuration / videoResolution without us embedding the huge file.
@@ -32035,6 +34372,80 @@ class UnifiedClient:
             raw_response=json_resp,
         )
 
+    def _custom_openai_base_endpoint_type(self) -> str:
+        """The Endpoint Type of the custom OpenAI base URL (Other Settings, ``OPENAI_CUSTOM_ENDPOINT_TYPE``):
+        the custom prefix route choices, normalized the same way; '/chat/completions' (today's requests) when
+        the custom endpoint is off or has no URL."""
+        if os.getenv('USE_CUSTOM_OPENAI_ENDPOINT', '0') != '1' or not os.getenv('OPENAI_CUSTOM_BASE_URL', '').strip():
+            return '/chat/completions'
+        return self._normalize_custom_prefix_endpoint_type(os.getenv('OPENAI_CUSTOM_ENDPOINT_TYPE', '/chat/completions'))
+
+    def _send_by_custom_endpoint_type(self, messages, temperature, max_tokens, response_name, endpoint_type,
+                                      base_url, effective_model, full_model='', custom_endpoint=None) -> UnifiedResponse:
+        """Send to ``base_url`` the request an Endpoint Type other than /chat/completions stands for: a custom
+        prefix route of that type, or the custom OpenAI base URL with that type (``custom_endpoint`` as in
+        ``_send_openai_images_api``)."""
+        if endpoint_type == '/{model_id}':
+            if '/' not in effective_model and '/' in str(full_model or ''):
+                effective_model = str(full_model or '').strip()
+            return self._send_fal_model_api(
+                messages=messages,
+                base_url=base_url,
+                response_name=response_name,
+                model_override=effective_model,
+            )
+        if endpoint_type in ('/images/generations', '/images/edits'):
+            # input images -> /images/edits (every reference), none -> /images/generations
+            if self._is_fal_model_base_url(base_url):
+                raise UnifiedClientError(
+                    "fal.ai native endpoints use Endpoint Type /{model_id}. "
+                    "Choose /{model_id} from the custom prefix dropdown for queue.fal.run/fal.run routes.",
+                    error_type='validation',
+                )
+            return self._send_openai_images_api(
+                messages=messages,
+                base_url=base_url,
+                response_name=response_name,
+                model_override=effective_model,
+                custom_endpoint=custom_endpoint,
+            )
+        if endpoint_type == '/v1/messages':
+            img_b64 = self._extract_first_image_base64(messages)
+            if img_b64:
+                return self._send_anthropic_image(
+                    messages=messages,
+                    image_base64=img_b64,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_name=response_name,
+                    base_url_override=base_url,
+                    model_override=effective_model,
+                )
+            return self._send_anthropic(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_name=response_name,
+                base_url_override=base_url,
+                model_override=effective_model,
+            )
+        if endpoint_type == '/v1/ocr':
+            return self._send_mistral_ocr_api(
+                messages=messages,
+                base_url=base_url,
+                response_name=response_name,
+                model_override=effective_model,
+            )
+        return self._send_custom_openai_path_api(
+            messages=messages,
+            base_url=base_url,
+            endpoint_path=endpoint_type,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_name=response_name,
+            model_override=effective_model,
+        )
+
     def _send_custom_openai_path_api(
         self,
         messages,
@@ -32047,7 +34458,7 @@ class UnifiedClient:
     ) -> UnifiedResponse:
         """Send an OpenAI-chat-shaped payload to a user-defined endpoint path."""
         endpoint_path = self._normalize_custom_prefix_endpoint_type(endpoint_path)
-        if endpoint_path in ('/chat/completions', '/images/generations', '/v1/messages', '/v1/ocr', '/{model_id}'):
+        if endpoint_path in ('/chat/completions', '/images/generations', '/images/edits', '/v1/messages', '/v1/ocr', '/{model_id}'):
             raise UnifiedClientError(
                 f"Internal routing error: preset endpoint {endpoint_path} reached generic custom path sender.",
                 error_type="validation",
@@ -32083,6 +34494,29 @@ class UnifiedClient:
             usage=usage,
             raw_response=json_resp,
         )
+
+    def _send_custom_openai_with_endpoint_discovery(self, *args, **kwargs) -> UnifiedResponse:
+        """Custom prefix request; a 404 searches the real endpoint once (custom_endpoint_discovery)."""
+        try:
+            return self._send_openai_provider_router(*args, **kwargs)
+        except Exception as exc:
+            if self._extract_http_status_from_exception(exc) != 404 or self._is_stop_requested():
+                raise
+            try:
+                route = self._get_custom_prefix_route_for_model(getattr(self, 'model', ''))
+                if not route:
+                    raise exc
+                from custom_endpoint_discovery import handle_not_found_route
+                new_base = handle_not_found_route(
+                    route.get('prefix', ''), route.get('routing', ''),
+                    route.get('endpoint_type', '/chat/completions'), getattr(self, 'api_key', '') or '',
+                )
+            except Exception:
+                new_base = None
+            if not new_base:
+                raise exc
+        # The route now points at the found base (the environment was rewritten): one retry.
+        return self._send_openai_provider_router(*args, **kwargs)
 
     def _send_openai_provider_router(self, messages, temperature, max_tokens, max_completion_tokens_or_response_name=None, response_name=None) -> UnifiedResponse:
         """Generic router for many OpenAI-compatible providers to reduce wrapper duplication."""
@@ -32125,64 +34559,10 @@ class UnifiedClient:
                     response_name=response_name,
                     model_override=effective_model,
                 )
-            if endpoint_type == '/{model_id}':
-                if '/' not in effective_model and '/' in str(getattr(self, 'model', '') or ''):
-                    effective_model = str(getattr(self, 'model', '') or '').strip()
-                return self._send_fal_model_api(
-                    messages=messages,
-                    base_url=base_url,
-                    response_name=response_name,
-                    model_override=effective_model,
-                )
-            if endpoint_type == '/images/generations':
-                if self._is_fal_model_base_url(base_url):
-                    raise UnifiedClientError(
-                        "fal.ai native endpoints use Endpoint Type /{model_id}. "
-                        "Choose /{model_id} from the custom prefix dropdown for queue.fal.run/fal.run routes.",
-                        error_type='validation',
-                    )
-                return self._send_openai_images_api(
-                    messages=messages,
-                    base_url=base_url,
-                    response_name=response_name,
-                    model_override=effective_model,
-                )
-            if endpoint_type == '/v1/messages':
-                img_b64 = self._extract_first_image_base64(messages)
-                if img_b64:
-                    return self._send_anthropic_image(
-                        messages=messages,
-                        image_base64=img_b64,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        response_name=response_name,
-                        base_url_override=base_url,
-                        model_override=effective_model,
-                    )
-                return self._send_anthropic(
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    response_name=response_name,
-                    base_url_override=base_url,
-                    model_override=effective_model,
-                )
-            if endpoint_type == '/v1/ocr':
-                return self._send_mistral_ocr_api(
-                    messages=messages,
-                    base_url=base_url,
-                    response_name=response_name,
-                    model_override=effective_model,
-                )
             if endpoint_type != '/chat/completions':
-                return self._send_custom_openai_path_api(
-                    messages=messages,
-                    base_url=base_url,
-                    endpoint_path=endpoint_type,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    response_name=response_name,
-                    model_override=effective_model,
+                return self._send_by_custom_endpoint_type(
+                    messages, temperature, max_tokens, response_name, endpoint_type, base_url, effective_model,
+                    full_model=str(getattr(self, 'model', '') or ''),
                 )
             return self._send_openai_compatible(
                 messages=messages,
@@ -32254,7 +34634,7 @@ class UnifiedClient:
         
         # xAI multi-agent models need the Responses API (/v1/responses)
         # instead of chat completions (/v1/chat/completions)
-        effective_model = self.model
+        effective_model = self._get_active_request_model()
         if provider == 'xai' and 'multi-agent' in effective_model.lower():
             return self._send_xai_responses_api(
                 messages=messages,
@@ -32848,7 +35228,7 @@ class UnifiedClient:
     def _send_anthropic_image(self, messages, image_base64, temperature, max_tokens, response_name,
                               base_url_override=None, model_override=None) -> UnifiedResponse:
         """Send image request to Anthropic API"""
-        request_model = model_override or self.model
+        request_model = model_override or self._get_active_request_model()
         mime_type = "image/jpeg"
         try:
             image_bytes = base64.b64decode(str(image_base64 or "").split(',', 1)[-1], validate=False)
@@ -32858,7 +35238,7 @@ class UnifiedClient:
             pass
 
         headers = {
-            "X-API-Key": self.api_key,
+            "X-API-Key": self._get_active_request_api_key(),
             "Content-Type": "application/json",
             "anthropic-version": "2023-06-01"
         }
@@ -33491,7 +35871,7 @@ class UnifiedClient:
                 raise UnifiedClientError("DeepL API key not found. Set DEEPL_API_KEY environment variable or configure in settings.")
             
             # Initialize DeepL translator
-            translator = deepl.Translator(deepl_api_key)
+            translator = deepl.DeepLClient(deepl_api_key)  # deepl 2.0 removed Translator
             
             # Extract ONLY user content to translate - ignore AI system prompts
             text_to_translate = ""
@@ -34000,6 +36380,8 @@ def set_stop_flag(value: bool = True):
     """
     global global_stop_flag
     global_stop_flag = bool(value)
+    if not value:
+        oauth_session.forget_sign_in_failures()
     try:
         from authds_auth import cancel_stream as ds_cancel, reset_cancel as ds_reset
         ds_cancel() if value else ds_reset()

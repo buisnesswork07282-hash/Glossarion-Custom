@@ -315,6 +315,10 @@ def test_every_old_module_name_still_imports():
                     names.add(sub.name)
                 elif isinstance(sub, ast.Assign):
                     names |= {t.id for t in sub.targets if isinstance(t, ast.Name)}
+    # 2026-11-02: the approved OPF href edit adds this import to the frozen text, where the method
+    # was; the method lives in async_batch_core now, so the live module has no use for it.
+    names.discard("unquote")
+    names.discard("auto_redaction")  # 2026-12-30: likewise, the Auto Redaction edits
     optional = {"genai": core.HAS_GEMINI, "anthropic": core.HAS_ANTHROPIC, "openai": core.HAS_OPENAI}
     for name in sorted(names):
         if name in optional and not optional[name]:
@@ -660,6 +664,13 @@ REQUEST_GOLDENS = {
         GEMINI_REQUEST("0001_c1", "INSTRUCTIONS: SYS\n\nUSER: <p>하나</p>", 0.3, 4096),
         GEMINI_REQUEST("0002_c2", "INSTRUCTIONS: SYS\n\nUSER:   <p>둘</p>  \n\nASSISTANT: ", 0.5, 8192)]},
 }
+_LEVEL_MODEL = "gemini-3.1-flash-lite"      # takes a level; a budget (0 = off) is for Gemini 2.5 and earlier
+REQUEST_GOLDENS[(_LEVEL_MODEL, (("THINKING_BUDGET", "0"), ("GEMINI_THINKING_LEVEL", "high")))] = {"requests": [
+    GEMINI_REQUEST("0001_c1", "INSTRUCTIONS: SYS\n\nUSER: <p>하나</p>", 0.3, 4096, {"thinking": {"level": "high"}}),
+    GEMINI_REQUEST("0002_c2", "INSTRUCTIONS: SYS\n\nUSER:   <p>둘</p>  \n\nASSISTANT: ", 0.5, 8192,
+                   {"thinking": {"level": "high"}})]}
+for _req in REQUEST_GOLDENS[(_LEVEL_MODEL, (("THINKING_BUDGET", "0"), ("GEMINI_THINKING_LEVEL", "high")))]["requests"]:
+    _req["generateContentRequest"]["model"] = "models/" + _LEVEL_MODEL
 for _req in REQUEST_GOLDENS[("gemini-2.5-flash", (("THINKING_BUDGET", "2048"), ("GEMINI_THINKING_LEVEL", "high"),
                                                   ("DISABLE_GEMINI_SAFETY", "true")))]["requests"]:
     _req["generateContentRequest"]["safetySettings"] = SAFETY

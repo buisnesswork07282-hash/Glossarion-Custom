@@ -131,7 +131,7 @@ def test_no_altstore_source_or_checksums_support():
     """The AltStore source and the checksums file came only from the removed release job."""
     assert not hasattr(up, "altstore_links") and not hasattr(up, "ALTSTORE_SOURCE_ASSET")
     fields = set(up.MobileDownloads.__dataclass_fields__)
-    assert fields == {"platform", "apk", "other_apks", "ipa", "ipa_signed"}
+    assert fields == {"platform", "apk", "other_apks", "ipa", "ipa_signed", "desktop"}  # desktop: Flet Mini
     # an old release that still carries those files next to the desktop ones offers nothing
     release = _desktop_release()
     release["assets"] += [_asset("altstore-source.json", 900), _asset(f"{PREFIX}_mobile_SHA256SUMS.txt", 400)]
@@ -192,7 +192,7 @@ def github(monkeypatch):
     """Scripted GitHub: ``github.latest`` is the /releases/latest payload (or an exception)."""
     import requests
 
-    state = types.SimpleNamespace(latest=_mobile_release(), calls=[])
+    state = types.SimpleNamespace(latest=_mobile_release(), history=None, calls=[])
 
     def get(url, headers=None, timeout=None, **kwargs):
         state.calls.append(url)
@@ -201,7 +201,8 @@ def github(monkeypatch):
         if url.endswith("/releases/latest"):
             return state.latest if isinstance(state.latest, _Response) else _Response(state.latest)
         if "per_page=" in url:
-            return _Response([state.latest] if isinstance(state.latest, dict) else [])
+            history = state.history if state.history is not None else [state.latest]
+            return _Response([row for row in history if isinstance(row, dict)])
         raise AssertionError(url)
 
     monkeypatch.setattr(requests, "get", get)
@@ -286,6 +287,15 @@ def test_service_current_desktop_only_and_errors(tmp_path, github, capsys):
 # ---------------------------------------------------------------------------
 # the screen (fake context) and the feature
 # ---------------------------------------------------------------------------
+
+def test_updater_finds_an_installable_release_behind_desktop_only_latest(tmp_path, github):
+    github.latest = {**_desktop_release(), "tag_name": "v9.15.1"}
+    github.history = [github.latest, _mobile_release()]
+    service = up.UpdateService(None, "9.14.0", platform="android", arch="arm64")
+    result = service.check(manual=True)
+    assert result.tag == "v9.15.0" and result.download_asset.abi == "arm64-v8a"
+    assert service.checker.latest_release["tag_name"] == result.tag
+
 
 class _Ctx:
     def __init__(self):
@@ -401,7 +411,7 @@ def test_screen_check_skip_startup_and_links():
     assert "Glossarion v9.15.0" in texts and "Released 2026-10-09" in texts
     assert any(t.startswith("Download APK (arm64-v8a, 150 MB)") for t in texts)
     assert any(k.startswith("updates-skip-") for k in card_keys) and any(k.startswith("updates-notes-") for k in card_keys)
-    apk_button = next(c for c in card.content.controls if str(getattr(c, "key", "")).startswith("updates-apk-"))
+    apk_button = next(c for c in card.content.content.controls if str(getattr(c, "key", "")).startswith("updates-apk-"))
     apk_button.on_click(None)
     assert opened == [GH + f"{PREFIX}_Android_arm64-v8a.apk"]
 
@@ -431,7 +441,7 @@ def test_screen_ios_and_desktop_only_rows():
     assert any(t.startswith("Unsigned IPA (") for t in texts) and any(t.startswith("Signed IPA (") for t in texts)
     assert not any("AltStore" in t or "SideStore" in t for t in texts)
     assert "This release has no file for this device." not in texts
-    ipa_tile = next(c for c in screen.release_holder.content.content.controls
+    ipa_tile = next(c for c in screen.release_holder.content.content.content.controls
                     if str(getattr(c, "key", "")).startswith("updates-ipa-") and "signed" not in str(c.key))
     ipa_tile.on_click(None)
     assert opened == [GH + f"{PREFIX}_iOS_unsigned.ipa"]
@@ -494,6 +504,24 @@ def test_feature_routes_and_startup_check(monkeypatch):
         assert message == "Glossarion v9.15.0 is available." and label == "View"
         action()
         assert notes[-1] == ("nav", screens.ROUTE)
+
+        app, notes = _fake_app()
+        service = _FakeService(_result())
+        downloads = []
+
+        async def download(asset):
+            downloads.append(asset)
+
+        async def adopt(asset):
+            assert asset == service.result.download_asset
+
+        installer = types.SimpleNamespace(adopt=adopt, download=download)
+        feature = await screens.UpdatesFeature.install(app, service=service, startup_delay=0, installer=installer)
+        await feature.startup_check()
+        _, label, action = notes[0]
+        assert label == "Update"
+        await action()
+        assert downloads == [service.result.download_asset] and notes[-1] == ("nav", screens.ROUTE)
 
         # no notification when the release has no file for this device, or the user turned it off
         for result_, startup in ((_result("android", _desktop_release()), True), (_result(), False)):
@@ -569,6 +597,9 @@ def test_updates_page_renders_on_the_real_app(app_env, caplog):
             assert isinstance(screen, UpdatesScreen) and feature.screens_built == ["settings.updates"]
             await screen.check_now()  # the session serialises the re-rendered card
             assert service.checks == [True] and screen.release_holder.content is not None
+            await app.navigate(build_route("settings.section", {"section": "other.context"}))
+            assert isinstance(app.shell.top_screen, UpdatesScreen)
+            assert app.shell.top_screen.title == "App updates"
             await asyncio.sleep(0.2)
             errors = [r for r in caplog.records if r.levelno >= 40 and r.name.startswith("glossarion")]
             assert not errors, [r.getMessage() for r in errors]

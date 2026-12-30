@@ -1150,7 +1150,7 @@ def _headless_child(fixtures, sandbox, out_path):
         attachment = dts.normalize_attachment_record(attachment)
         store.title_chat_from_text(session, attachment["name"] if attachment else text)
         session["messages"].append(
-            ("user_file", attachment["name"], attachment["path"], attachment["size"], text, "user")
+            ("user_file", attachment["name"], attachment["path"], attachment["size"], text, "system")
             if attachment else ("user", text))
         manual = case.get("manual_source")
         if manual is not None:
@@ -1336,13 +1336,12 @@ def golden_view(observations):
 
 def capture_golden():
     """Run the BASE_SHA dialog probe and store its synthetic observations as ``GOLDEN_PATH``."""
-    data = subprocess.run(["git", "show", f"{BASE_SHA}:src/translator_gui.py"], env=oracle_git_environment(), cwd=str(REPO_ROOT),
-                          capture_output=True, check=True, timeout=120).stdout
+    legacy_text = _legacy_tg_text(runnable=True)
     root = Path(tempfile.mkdtemp(prefix="dtprobe_"))  # same prefix (path length) as the test run
     try:
         legacy_dir = root / "legacy_tg"
         legacy_dir.mkdir()
-        (legacy_dir / "translator_gui.py").write_bytes(data)
+        (legacy_dir / "translator_gui.py").write_text(legacy_text, encoding="utf-8")
         if (SRC / "Halgakos.ico").exists():
             shutil.copy2(SRC / "Halgakos.ico", legacy_dir / "Halgakos.ico")
         build_fixtures(root / "fixtures")
@@ -1430,7 +1429,16 @@ MOVED_STREAM = (
 )
 #: Split into data builders + card formatters (checked by behaviour, not text).
 SPLIT_BUILDERS = ("_build_attachment_action_card", "_build_attachment_extraction_summary")
-NEW_STORE_METHODS = ("_attachment_card_actions", "_init_chat_sessions", "_prepare_direct_text_input")
+NEW_STORE_METHODS = ("_attachment_card_actions", "_init_chat_sessions", "_prepare_direct_text_input", "_video_result_files")
+#: 2026-12-22: a video or audio attachment's result is the subtitles of its languages (video_subtitle_job)
+VIDEO_RESULT_EDIT = (
+    '    """Find the final translated artifact created inside the scoped temp root."""\n',
+    '    """Find the final translated artifact created inside the scoped temp root."""\n'
+    "    # a video or audio input: the subtitles of the first finished language (the card lists every file)\n"
+    "    media_files = ChatStoreMixin._video_result_files(self._temp_root)\n"
+    "    if media_files:\n"
+    "        self._expected_output = media_files[0]\n"
+    "        return self._expected_output\n")
 #: Mobile-only knobs of _prepare_direct_text_input (U3 Integrate); the defaults are the dialog's
 #: behaviour: ``mkdtemp(dir=None)`` is the OS temp dir and no extra type is passed through.
 MOBILE_PREPARE_KNOBS = ("_DIRECT_TEXT_TEMP_PARENT", "_EXTRA_PASS_THROUGH_EXTENSIONS")
@@ -1453,6 +1461,17 @@ RUN_ENV_KNOB_EDITS = (
 
 #: hotfix 5 (emulator repro of the owner's "translated, but no EPUB"): a link that spells the moved folder another
 #: way (Android /data/user/0/<pkg>, a link to /data/data/<pkg>; the migrate resolves its source) moves too
+#: _attachment_output_subfolder: the naming rule became ``direct_text_store.attachment_workspace_name``, so the mobile
+#: Library can tell a chat's spelling of a raw file's stem (mobile tests_host/test_split_workspace.py).
+ATTACHMENT_NAME_EDITS = (
+    ("        import re\n"
+     "\n"
+     "        source_stem = os.path.splitext(\n",
+     "        source_stem = os.path.splitext(\n"),
+    ("        safe_stem = re.sub(r'[<>:\"/\\\\|?*\\x00-\\x1f]', '_', source_stem)\n"
+     "        safe_stem = safe_stem.rstrip(\" .\")[:120] or \"Attachment\"\n",
+     "        safe_stem = attachment_workspace_name(source_stem)\n"),
+)
 RELOCATE_REALPATH_EDITS = (
     ('        """Keep response links valid after an attachment workspace is moved."""\n'
      "        source_folder = os.path.abspath(source_folder)\n"
@@ -1583,6 +1602,18 @@ U7_DIALOG_EDITS = {
 }
 
 
+#: 9.15.27: the Attached-text prompt role defaults to System, not User (owner request), applied to the
+#: pinned dialog so the parity tiers compare against the new default.
+ATTACHMENT_ROLE_DEFAULT_EDITS = (
+    ("            translator.config.get('direct_text_attachment_prompt_role', 'user')\n"
+     "            or 'user'\n",
+     "            translator.config.get('direct_text_attachment_prompt_role', 'system')\n"
+     "            or 'system'\n"),
+    ("                self.attachment_prompt_role_combo.currentData() or 'user',\n",
+     "                self.attachment_prompt_role_combo.currentData() or 'system',\n"),
+)
+
+
 def _apply_u7_dialog_edits(name, text):
     for old, new in U7_DIALOG_EDITS.get(name, ()):
         assert text.count(_dedent4(old)) == 1, (name, old[:80])
@@ -1594,7 +1625,7 @@ def _src_text(module):
     return (SRC / f"{module}.py").read_bytes().decode("utf-8-sig").replace("\r\n", "\n")
 
 
-def _legacy_tg_text():
+def _legacy_tg_text(*, runnable=False):
     try:
         data = subprocess.run(["git", "show", f"{BASE_SHA}:src/translator_gui.py"], env=oracle_git_environment(), cwd=str(REPO_ROOT),
                               capture_output=True, check=True, timeout=120).stdout
@@ -1602,7 +1633,15 @@ def _legacy_tg_text():
         import pytest
 
         pytest.skip(f"git show {BASE_SHA[:12]}:src/translator_gui.py unavailable: {exc}")
-    return data.decode("utf-8-sig").replace("\r\n", "\n")
+    text = data.decode("utf-8-sig").replace("\r\n", "\n")
+    for old, new in ATTACHMENT_ROLE_DEFAULT_EDITS:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    if runnable:
+        return text
+    from parity.approved_changes import shared_subtitle_lists
+
+    return shared_subtitle_lists(text)
 
 
 def _class_node(tree, name):
@@ -1639,8 +1678,15 @@ def _expected_move(name, legacy_text):
     text = legacy_text
     if name in MOVED_STORE:
         text = text.replace("_InputOutputDialog.", "ChatStoreMixin.")
+    if name == "_discover_generated_output":
+        assert text.count(VIDEO_RESULT_EDIT[0]) == 1
+        text = text.replace(*VIDEO_RESULT_EDIT)
     if name == "_effective_run_glossary_path":
         for old, new in RUN_ENV_KNOB_EDITS:
+            assert text.count(_dedent4(old)) == 1, old
+            text = text.replace(_dedent4(old), _dedent4(new))
+    if name == "_attachment_output_subfolder":
+        for old, new in ATTACHMENT_NAME_EDITS:
             assert text.count(_dedent4(old)) == 1, old
             text = text.replace(_dedent4(old), _dedent4(new))
     if name == "_relocate_session_attachment_paths":
@@ -1883,7 +1929,7 @@ def _probe_results():
     if cached is not None:
         return cached
     pytest.importorskip("PySide6")
-    legacy_text = _legacy_tg_text()
+    legacy_text = _legacy_tg_text(runnable=True)
     root = Path(tempfile.mkdtemp(prefix="dtprobe_"))
     try:
         legacy_dir = root / "legacy_tg"

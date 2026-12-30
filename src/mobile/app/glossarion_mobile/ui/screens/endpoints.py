@@ -47,8 +47,8 @@ log = logging.getLogger("glossarion.endpoints")
 
 #: (title, keys) in the order of the desktop section.
 ENDPOINT_SECTIONS = (
-    ("Custom OpenAI endpoint", ("use_custom_openai_endpoint", "openai_base_url", "azure_api_version",
-                                "override_gemma_for_custom_endpoint")),
+    ("Custom OpenAI endpoint", ("use_custom_openai_endpoint", "openai_base_url", "openai_endpoint_type",
+                                "azure_api_version", "override_gemma_for_custom_endpoint")),
     ("Gemini custom endpoint", ("use_gemini_openai_endpoint", "gemini_openai_endpoint")),
     ("Anthropic custom endpoint", ("force_native_anthropic", "anthropic_base_url")),
     ("Custom image edit endpoint", ("use_custom_image_edit_endpoint", "custom_image_edit_endpoint")),
@@ -342,22 +342,16 @@ class EndpointsScreen(Screen):  # type: ignore[misc,valid-type]
         return ft.Container(content=ft.Row(chips, wrap=True, spacing=6, run_spacing=4),
                             padding=ft.Padding.only(left=12, right=12, bottom=6))
 
-    def _secret_field(self, key: str, tile: Any) -> "ft.Control":
-        """Secrets: the masked KeyField (eye · paste · copy) under the tile, writing the same key."""
-        from glossarion_mobile.ui.screens.key_editor import KeyField
-
-        def save(value: str) -> None:
-            if value:
-                tile.apply(value)
-            elif self.ctx.store.has(key):
-                self.ctx.store.unset(key)
-                tile.refresh()
-
-        current = self.ctx.store.get(key, "") or ""
-        field = KeyField(value=str(current), label=tile.label, on_change=save, read_clipboard=self.read_clipboard,
-                         copy_text=self.copy_text, test_reason="Use Test connection")
+    def _secret_field(self, key: str, tile: Any) -> None:
+        """Secrets: the SecretTile's own KeyField (eye · Save · Copy); its Test is this page's Test connection."""
+        field = getattr(tile, "key_field", None)
+        if field is None:
+            return
+        if self.copy_text is not None and field.copy_text is None:
+            field.copy_text = self.copy_text
+            field.copy_button.disabled = False
+        field.test_button.tooltip = "Use Test connection"
         self.secret_fields[key] = field
-        return ft.Container(content=field, padding=ft.Padding.only(left=12, right=12, bottom=8))
 
     def quick_paste(self, tile: Any, value: str) -> bool:
         """A quick-paste chip. Override API Endpoint follows the desktop pastes / Clear
@@ -399,8 +393,8 @@ class EndpointsScreen(Screen):  # type: ignore[misc,valid-type]
                 if tile is None:
                     continue
                 children.append(tile.control)
-                if tile.kind == "secret" and tile.editable:
-                    children.append(self._secret_field(key, tile))
+                if tile.kind == "secret":
+                    self._secret_field(key, tile)
                 dep = self.dependency.get(key)
                 if dep is not None:
                     children.append(ft.Container(content=ReasonChip(reason=dep[0], detail=dep[1]),

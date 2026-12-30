@@ -50,13 +50,23 @@ from glossarion_mobile.ui.chat.header import narrow_header
 from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components.dialogs import change_views
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
-from glossarion_mobile.ui.responsive import Layout, SizeClass, layout_for
+from glossarion_mobile.ui.components import content_width, flow_row
+from glossarion_mobile.ui.responsive import (
+    PANE_LIMITS,
+    Layout,
+    SizeClass,
+    clamp_pane_width,
+    layout_for,
+    pane_widths,
+    set_current_size_class,
+    set_pane_width,
+)
 from glossarion_mobile.ui.router import FULLSCREEN, HANDLED, ROOT, ROUTES_BY_NAME, SHEET, RouteMatch, parse_route
-from glossarion_mobile.ui.screens.base import SHIPPED_MILESTONES, Screen, build_screen_view
+from glossarion_mobile.ui.screens.base import SHIPPED_MILESTONES, Screen, build_screen_view, capped_body
 from glossarion_mobile.ui.shell.drawer import ChatDrawer
 from glossarion_mobile.ui.shell.job_strip import JobStrip
-from glossarion_mobile.ui.shell.side_panel import SidePanel
-from glossarion_mobile.ui.theme import HIT_TARGET
+from glossarion_mobile.ui.shell.side_panel import SidePanel, pane_resize_handle
+from glossarion_mobile.ui.theme import HIT_TARGET, pane_bgcolor
 
 __all__ = ["AppShell", "StackEntry"]
 
@@ -110,10 +120,18 @@ class AppShell:
         self.screen_factory = screen_factory
         self.on_back = on_back  # tablet main-area back button -> app pops and syncs the route
         self.layout: Layout = layout_for(getattr(page, "width", None) or 0, ts.effective(state))
+        set_current_size_class(self.layout.size_class)  # the density shared components are built with
         self.current: RouteMatch = parse_route("/")  # the chat-root route ("/" or "/chat/<cid>")
         self.stack: list[StackEntry] = []
         self.overlays: list[ft.View] = []
-        self.side_panel = SidePanel(on_change=self._on_side_panel_change)
+        self.side_panel = SidePanel(
+            width=self.layout.side_panel_width,
+            on_change=self._on_side_panel_change,
+            on_resize=lambda dx, x: self._drag_pane("side_panel", dx, x),
+            on_resize_end=self._save_pane_widths,
+            on_resize_reset=lambda: self._reset_pane("side_panel"),
+        )
+        self.prefs: Any = None  # the app's Prefs (``use_prefs``): dragged pane widths are kept there
         self.panel_screen: Optional[Screen] = None  # a screen shown in the SidePanel (job detail)
         self.text_probe = ts.TextScaleProbe()
         self.global_strip = JobStrip(on_open=lambda: None)
@@ -129,8 +147,10 @@ class AppShell:
         self._kept = False  # the root View holds back for a running job (what _sync_root_back last applied)
         self.drawer_box: Optional[ft.Container] = None
         self.sidebar: Optional[ft.Container] = None
+        self.sidebar_body: Optional[ft.SafeArea] = None
+        self.sidebar_handle: Optional[ft.GestureDetector] = None
         self.sidebar_strip_slot: Optional[ft.Container] = None
-        self.main_area: Optional[ft.Container] = None
+        self.main_area: Optional[ft.SafeArea] = None
         self.tablet_back_button = ft.IconButton(
             icon=ft.Icons.ARROW_BACK, tooltip="Back", on_click=self._on_tablet_back, size_constraints=HIT_TARGET
         )
@@ -202,7 +222,7 @@ class AppShell:
         """``page.on_media_change`` (system bars, navigation mode, rotation): re-fit the phone drawer
         box. True when its height changed (the keyboard alone never changes it)."""
         box = self.drawer_box
-        if box is None:
+        if box is None or box.height is None:
             return False
         height = self._drawer_height()
         if box.height == height:
@@ -289,11 +309,17 @@ class AppShell:
             self.sidebar = None
             self.main_area = None
             self.sidebar_strip_slot = None
-            self.drawer_box = ft.Container(content=self.drawer.content, height=self._drawer_height())
-            self.nav_drawer = ft.NavigationDrawer(
+            from glossarion_mobile.ui.components.drag_sheet import native_widget_class
+
+            native_drawer = native_widget_class(self.page, "NavigationDrawer")
+            # Mobile: Flutter owns the bounded safe area, without a scrolling outer list.
+            # The stock desktop/web client keeps its compatible sized-box fallback.
+            self.drawer_box = ft.Container(content=self.drawer.content, expand=True,
+                                           height=None if native_drawer else self._drawer_height())
+            self.nav_drawer = (native_drawer or ft.NavigationDrawer)(
                 controls=[self.drawer_box],
                 width=layout.drawer_width,
-                bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                bgcolor=pane_bgcolor(),
                 on_dismiss=self._on_drawer_dismiss,
             )
             self.drawer_open = False
@@ -309,20 +335,32 @@ class AppShell:
         self.nav_drawer = None
         self.drawer_box = None
         self.sidebar_strip_slot = ft.Container(content=None)
-        self.sidebar = ft.Container(
-            width=layout.sidebar_width,
-            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-            content=ft.SafeArea(
-                content=ft.Column(
-                    [ft.Container(content=self.drawer.content, expand=True), self.sidebar_strip_slot],
-                    spacing=0,
-                    expand=True,
-                ),
+        sidebar_body = ft.SafeArea(
+            content=ft.Column(
+                [ft.Container(content=self.drawer.content, expand=True), self.sidebar_strip_slot],
+                spacing=0,
                 expand=True,
             ),
+            expand=True,
         )
-        self.side_panel.set_pin_available(layout.size_class is SizeClass.WIDE)
-        self.main_area = ft.Container(expand=True, content=self._main_content())
+        # the right edge drags the sidebar wider or narrower (desktop windows and tablets)
+        self.sidebar_body = sidebar_body  # the drawer content + JobStrip slot (left of the drag handle)
+        self.sidebar_handle = pane_resize_handle(lambda dx, x: self._drag_pane("sidebar", dx, x),
+                                                 self._save_pane_widths, lambda: self._reset_pane("sidebar"))
+        self.sidebar = ft.Container(
+            width=layout.sidebar_width,
+            bgcolor=pane_bgcolor(),
+            content=ft.Row([sidebar_body, self.sidebar_handle], spacing=0, expand=True,
+                           vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+        )
+        self.side_panel.set_width(layout.side_panel_width)
+        self.side_panel.set_pin_available(layout.size_class.wide)
+        # Unlike a phone View, the tablet main pane has no Scaffold app bar or
+        # screen SafeArea. Keep its header and bottom actions clear of system
+        # bars (including a foldable's taskbar), even as panes/routes change.
+        # Descendant SafeAreas consume the remaining insets, so chat does not
+        # acquire a second navigation-bar gap.
+        self.main_area = ft.SafeArea(expand=True, content=self._main_content(), key="tablet-main-safe")
         self.root_view = ft.View(
             route="/",
             padding=0,
@@ -336,6 +374,10 @@ class AppShell:
                 )
             ],
         )
+
+    def main_width(self) -> float:
+        """``surface.main_width``: the main area on tablets and desktop windows, the window on phones."""
+        return self._main_available_width() if self.tablet else float(self.layout.width)
 
     def _main_available_width(self) -> float:
         width = self.layout.width - self.layout.sidebar_width
@@ -374,7 +416,8 @@ class AppShell:
                         spacing=4,
                     ),
                 ),
-                ft.Container(content=entry.screen.get_body(), expand=True),
+                ft.Container(content=capped_body(entry.screen, self._main_available_width(),
+                                                 self.layout.content_max_width), expand=True),
             ],
             spacing=0,
             expand=True,
@@ -390,11 +433,32 @@ class AppShell:
     def _entry_view(self, entry: StackEntry) -> ft.View:
         if entry.view is None:
             entry.footer = ft.Container(content=None)
-            view = build_screen_view(entry.screen, entry.route)
+            view = build_screen_view(entry.screen, entry.route, self.layout.width)
             safe = view.controls[0]
             safe.content = ft.Column([ft.Container(content=safe.content, expand=True), entry.footer], spacing=0, expand=True)
             entry.view = view
+            entry.screen.immersive_handler = lambda on, e=entry: self._immersive(e, on)
         return entry.view
+
+    def _immersive(self, entry: StackEntry, on: bool) -> None:
+        """``Screen.set_immersive`` on a phone: the View's app bar and the JobStrip slot go away while ``on``."""
+        view = entry.view
+        if view is None:
+            return
+        if on and view.appbar is not None:
+            entry.extra["appbar"] = view.appbar
+            view.appbar = None
+        elif not on and view.appbar is None and entry.extra.get("appbar") is not None:
+            view.appbar = entry.extra.pop("appbar")
+        else:
+            return
+        if entry.footer is not None:
+            entry.footer.visible = not on
+        try:
+            if getattr(view, "page", None) is not None:
+                view.update()
+        except Exception as exc:  # the View left the page meanwhile
+            log.debug("immersive update failed: %s", exc)
 
     def _install_views(self) -> None:
         views: list[ft.View] = [self.root_view]
@@ -551,13 +615,17 @@ class AppShell:
         pushed View pops; §7.2: a quick look returns to context). A link from outside the app
         (deep link, notification) goes on top only when its static parents are already on
         the stack. Re-opening a screen already on the stack -- the same route, or another
-        instance of it such as a second book -- returns to that depth first. The static chain
-        stays for an empty stack (cold deep links, the chat root), for top-level destinations
-        without parents (Library, Jobs, Glossaries, Tools, Settings) and for drawer
-        navigation (``show(reset=True)``).
+        instance of it such as a second book -- returns to that depth first. A screen opened
+        from the chat (``in_app`` with an empty stack: Progress from the chat's shortcuts, a
+        book from a chat card) goes on the stack alone, so Back returns to the chat and not
+        to the route's static parents (owner, 2026-11-14: Back from Progress showed Tools,
+        Back from a book showed the Library). The static chain stays for a link from outside
+        the app with an empty stack (cold deep links), for top-level destinations without
+        parents (Library, Jobs, Glossaries, Tools, Settings) and for drawer navigation
+        (``show(reset=True)``).
         """
         if not self.stack:
-            return None
+            return [] if in_app and len(wanted) >= 2 else None
         if match.presentation != FULLSCREEN:
             if len(wanted) < 2:
                 return None
@@ -659,6 +727,10 @@ class AppShell:
             # showing it again would reload a hidden page (the Book page under the Reader).
             if entry is new_stack[-1] or any(entry is new for new in created):
                 entry.screen.did_show()
+            else:  # covered by the new top: a screen holding app-wide state for itself gives it back
+                cover = getattr(entry.screen, "did_cover", None)
+                if callable(cover):
+                    cover()
         return changed
 
     def show_sheet(self, match: RouteMatch) -> InfoSheet:
@@ -682,7 +754,16 @@ class AppShell:
                 self._close_unpinned_panel()
             self.stack.pop().screen.dispose()
         self._install_views()
+        self._uncover_top()
         return self.current_route
+
+    def _uncover_top(self) -> None:
+        """The screen now on top was covered (``did_cover``) and is shown again by a pop."""
+        if self.overlays or not self.stack:
+            return
+        uncover = getattr(self.stack[-1].screen, "did_uncover", None)
+        if callable(uncover):
+            uncover()
 
     def pop_view(self, view: Any, *, keep_above: bool = False) -> str:
         """``page.on_view_pop``: drop ``view`` (and anything above it). ``keep_above``: drop only that
@@ -704,6 +785,7 @@ class AppShell:
                 elif self.stack:
                     self.stack.pop().screen.dispose()
         self._install_views()
+        self._uncover_top()
         return self.current_route
 
     def push_overlay(self, view: ft.View) -> None:
@@ -812,6 +894,7 @@ class AppShell:
         """The panel opened or closed: the main area is 380 dp narrower / wider."""
         if not self.tablet or self.main_area is None:
             return
+        content_width.refit(main=self._main_available_width())
         self.chat_view.apply_layout(self.chat_layout())
         self._sync_root_back()  # back closes an open panel first (UI_SPEC §1.6 rule 1)
         if self._top_panel_entry() is None:  # the chat is in the main area: re-centre its column
@@ -825,6 +908,79 @@ class AppShell:
                 self.root_view.update()
             except Exception:
                 pass
+
+    # ---- pane widths (drag handles) -------------------------------------------------------
+
+    #: the Prefs key holding the dragged widths ({"sidebar": dp, "side_panel": dp})
+    PANE_WIDTHS_PREF = "pane_widths"
+
+    def use_prefs(self, prefs: Any) -> None:
+        """The app's Prefs are ready: restore the pane widths the user dragged last time."""
+        self.prefs = prefs
+        saved = None
+        try:
+            saved = prefs.get(self.PANE_WIDTHS_PREF) if prefs is not None else None
+        except Exception:
+            log.exception("could not read the saved pane widths")
+        saved = saved if isinstance(saved, dict) else {}
+        for name in PANE_LIMITS:  # the widths are per app: forget another (earlier) app's in this process
+            value = saved.get(name)
+            set_pane_width(name, value if isinstance(value, (int, float)) and value > 0 else None)
+        self._apply_layout(layout_for(self.layout.width, self._effective_scale()))
+
+    def refresh_pane_colors(self) -> None:
+        """The accent changed (``appearance.apply_appearance``): the panes take ``theme.pane_bgcolor`` again (the
+        Gold palette's sidebar colour, or the cards' colour for the other accents)."""
+        color = pane_bgcolor()
+        footer = getattr(self.drawer, "footer", None)
+        for control in (self.sidebar, self.nav_drawer, self.side_panel.control, footer):
+            if control is not None and getattr(control, "bgcolor", None) != color:
+                control.bgcolor = color
+
+    def _sync_pane_widths(self) -> None:
+        """Size the sidebar and the SidePanel from the current layout."""
+        if self.sidebar is not None and self.sidebar.width != self.layout.sidebar_width:
+            self.sidebar.width = self.layout.sidebar_width
+            try:
+                self.sidebar.update()
+            except Exception:
+                pass
+        self.side_panel.set_width(self.layout.side_panel_width)
+
+    def _drag_pane(self, name: str, dx: float, x: Optional[float] = None) -> None:
+        """A drag handle moved: resize the pane live, inside its limits. ``x`` (the pointer's window x) puts the
+        pane's edge under the pointer; without it the pane grows by ``dx`` (the pointer's move to the right)."""
+        if not self.tablet:
+            return
+        sidebar = name == "sidebar"
+        current = self.layout.sidebar_width if sidebar else self.layout.side_panel_width
+        if x is not None:  # the sidebar starts at the window's left edge, the SidePanel ends at its right edge
+            wanted = x if sidebar else self.layout.width - x
+        else:
+            wanted = current + (dx if sidebar else -dx)
+        target = clamp_pane_width(name, wanted, self.layout.width)
+        if target == current:
+            return
+        set_pane_width(name, target)
+        self._relayout_panes()
+
+    def _reset_pane(self, name: str) -> None:
+        """Double click on a handle: the pane goes back to its default width."""
+        set_pane_width(name, None)
+        self._relayout_panes()
+        self._save_pane_widths()
+
+    def _relayout_panes(self) -> None:
+        # same size class: panes resize, capped bodies refit, the composer re-styles only if its column crossed a rule
+        self._apply_layout(layout_for(self.layout.width, self._effective_scale()))
+
+    def _save_pane_widths(self) -> None:
+        if self.prefs is None:
+            return
+        try:
+            self.prefs.set(self.PANE_WIDTHS_PREF, pane_widths())
+        except Exception:
+            log.exception("could not save the pane widths")
 
     # ---- resizing ------------------------------------------------------------------------
 
@@ -844,11 +1000,19 @@ class AppShell:
         return (new.compact_text, new.output_row) != (old.compact_text, old.output_row)
 
     def _apply_layout(self, new: Layout) -> bool:
+        changed = self._apply_class(new)
+        # capped screen bodies follow every resize, inside a class too (components.content_width)
+        content_width.refit(main=self._main_available_width() if self.tablet else self.layout.width,
+                            page=self.layout.width)
+        return changed
+
+    def _apply_class(self, new: Layout) -> bool:
         old = self.layout
-        if self.drawer_box is not None:
+        if self.drawer_box is not None and self.drawer_box.height is not None:
             self.drawer_box.height = self._drawer_height()
         if new.size_class is old.size_class:
             self.layout = new
+            self._sync_pane_widths()  # a desktop SidePanel follows the window; dragged widths stay in its limits
             if self.nav_drawer is not None:
                 self.nav_drawer.width = new.drawer_width
             chat = self.chat_layout()
@@ -862,6 +1026,8 @@ class AppShell:
                 self.chat_view.apply_layout(chat)
             return False
         self.layout = new
+        set_current_size_class(new.size_class)  # rebuilt panes get the new class's density
+        flow_row.reflow(new.size_class)  # chip rows wrap from the tablet class on, scroll sideways on phones
         if not new.persistent_sidebar:
             self.side_panel.close()  # phones have no SidePanel: its owner's on_close runs
         self.state.size_class.set(new.size_class)
@@ -871,9 +1037,9 @@ class AppShell:
         else:
             self.chat_view.apply_layout(self.chat_layout())
             if self.tablet:
-                self.sidebar.width = new.sidebar_width
-                self.side_panel.set_pin_available(new.size_class is SizeClass.WIDE)
-                if new.size_class is not SizeClass.WIDE and self.side_panel.pinned:
+                self._sync_pane_widths()
+                self.side_panel.set_pin_available(new.size_class.wide)
+                if not new.size_class.wide and self.side_panel.pinned:
                     self.side_panel.pinned = False
                 self.main_area.content = self._main_content()
             else:

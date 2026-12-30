@@ -1,3 +1,0 @@
-Trigger file for the isolated Android APK build. The source includes the v9.15.7-compatible held-wheel workaround and corrected RECORD retagging.
-
-Retest after fixing host checks: held-wheel tests, mobile-only environment isolation, and Qt/TGA fixture handling.

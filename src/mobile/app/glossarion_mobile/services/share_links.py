@@ -2,16 +2,17 @@
 
 What it does, and what it never does:
 
-* Every provider (``share_providers``: the transfer.it browser handoff, Gofile, Send end-to-end
-  encrypted, pixeldrain with the user's key) is **off** until the user turns it on in Settings ›
+* Every provider (the shared ``share_hosting*`` / ``google_drive_core`` modules in src/, also used by
+  the desktop Library: Litterbox (expires by itself), Gofile, Send end-to-end encrypted, the transfer.it
+  browser handoff, pixeldrain with the user's key) is **off** until the user turns it on in Settings ›
   Cloud sync & sharing and accepts its consent sheet (``consent_text``: the file leaves the phone,
   who can read it, what the service sees, how long it lasts). A new consent text (version) asks again.
 * Uploads happen only when the user taps (``upload``): never after a compile, never on launch,
-  never retried by themselves (the Gofile 429 rule in ``share_providers.gofile`` is the one
+  never retried by themselves (the Gofile 429 rule in ``share_hosting_gofile`` is the one
   exception the critic allows). transfer.it is a browser handoff (``start_handoff`` +
   ``add_pasted_link``): Glossarion makes no request to transfer.it.
-* Only book outputs qualify (``eligible``): EPUB/PDF/TXT/HTML/CBZ under the Library or Output
-  folders - never a config or key export, nothing from the data folder (config, Inbox).
+* Compiled book files under the Library or Output folders qualify, as do the workspace and raw
+  source ZIPs staged by the user's Migrate Job to PC action.
 * Before an upload the file is copied to a private snapshot in the app cache (hashing it on the
   way), so a compile that rewrites the EPUB meanwhile cannot tear the upload; the snapshot is
   removed afterwards (and stale ones at the next start).
@@ -46,15 +47,17 @@ import secrets as _secrets
 import shutil
 import threading
 import time
+import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Sequence
 
-from glossarion_mobile.services.share_providers import (
+from share_hosting import (  # shared with the desktop Library (was services.share_providers)
     PROVIDER_IDS,
     CancelToken,
     ConsentText,
     ProviderInfo,
+    SecretBox,
     ShareError,
     UploadResult,
     consent_text,
@@ -123,84 +126,8 @@ def _under(path: str, root: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-class SecretBox:
-    """``ENC:`` Fernet values with the app's ``api_key_encryption`` handler (SecureStorage key).
-
-    ``seal`` refuses (``ShareError('secrets_unavailable')``) instead of storing plain text when the
-    handler cannot really encrypt (no ``cryptography``, or the mobile keys were not installed), and
-    ``open`` refuses instead of returning a value it could not decrypt.
-    """
-
-    def __init__(self, *, ready: Optional[Callable[[], bool]] = None, handler: Any = None) -> None:
-        self._ready = ready
-        self._handler_override = handler
-        self._ok: Optional[bool] = None  # the encrypt/decrypt probe, run once (off the UI loop at load)
-
-    def _handler(self) -> Any:
-        if self._handler_override is not None:
-            return self._handler_override
-        import api_key_encryption  # shared; its key comes from the Keystore / Keychain on a phone
-
-        return api_key_encryption.get_handler()
-
-    def available(self) -> bool:
-        if self._ready is not None:
-            try:
-                if not self._ready():
-                    return False
-            except Exception:
-                return False
-        if self._ok:
-            return True
-        self._ok = self._probe()
-        return self._ok
-
-    def _probe(self) -> bool:
-        try:
-            handler = self._handler()
-        except Exception:
-            return False
-        cipher = getattr(handler, "cipher", None)
-        if cipher is None or type(cipher).__name__ != "Fernet":
-            return False
-        probe = "glossarion-share-probe"
-        try:
-            token = handler.encrypt_value(probe)
-            return isinstance(token, str) and token.startswith("ENC:") and token != probe \
-                and handler.decrypt_value(token) == probe
-        except Exception:
-            return False
-
-    def seal(self, value: str) -> str:
-        value = str(value)
-        if not self.available():
-            raise ShareError("secrets_unavailable", "Secure storage is not available on this phone, so Glossarion "
-                             "cannot keep share links or keys safely.")
-        token = self._handler().encrypt_value(value)
-        if not isinstance(token, str) or not token.startswith("ENC:") or token == value:
-            raise ShareError("secrets_unavailable", "Could not encrypt the value; nothing was saved.")
-        return token
-
-    def open(self, token: Any) -> str:
-        text = str(token or "")
-        if not text.startswith("ENC:"):
-            raise ShareError("secrets_unavailable", "A stored share-link value is not encrypted; it was ignored.")
-        if self._ready is not None and not self._ready():
-            raise ShareError("secrets_unavailable", "Secure storage is not ready yet.")
-        value = self._handler().decrypt_value(text)
-        if not isinstance(value, str) or value == text:
-            raise ShareError("secrets_unavailable", "A stored share-link value could not be decrypted (the app's "
-                             "keys changed).")
-        return value
-
-    def seal_json(self, value: Any) -> str:
-        return self.seal(json.dumps(value, separators=(",", ":"), sort_keys=True))
-
-    def open_json(self, token: Any) -> Any:
-        try:
-            return json.loads(self.open(token))
-        except ValueError:
-            raise ShareError("secrets_unavailable", "A stored share-link value is damaged.") from None
+# ``SecretBox`` lives in the shared ``share_hosting`` (the desktop Library seals its secrets the same
+# way); it is imported above and stays importable from here.
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +219,7 @@ class ProviderState:
     consented: bool  # the current consent version was accepted
     has_key: bool = False  # pixeldrain: an API key is saved
     reason: Optional[str] = None  # why it cannot be used right now (None: ready)
+    signed_in: bool = False  # Google Drive
 
     @property
     def id(self) -> str:
@@ -496,13 +424,18 @@ class ShareLinkService:
         is_busy: Optional[Callable[[str], bool]] = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        from glossarion_mobile.services.share_providers.transferit_handoff import TransferItHandoff
+        from google_drive_core import DriveOAuth
+        from share_hosting_transferit import TransferItHandoff
 
         self.store = ShareLinkStore(store_path)
         self.run_io = run_io or _to_thread
         self.post = post
         self.platform = platform
         self.native = native
+        self._drive_oauth = DriveOAuth()
+        self._drive_auth_lock = asyncio.Lock()
+        self._drive_token_lock = threading.Lock()
+        self._drive_access: Optional[tuple] = None
         self.secrets = secrets or SecretBox()
         self.allowed_roots = [r for r in (_norm(p) for p in allowed_roots if p) if r]
         base_cache = os.fspath(cache_dir) if cache_dir else os.path.join(os.fspath(Path(store_path).parent), "cache")
@@ -546,11 +479,12 @@ class ShareLinkService:
             view = getattr(service, "view", None)
             if not callable(view):
                 return False
+            from glossarion_mobile.services.jobs import pending_jobs
             from glossarion_mobile.ui.chat.attachments import job_writes_into
 
             current = view()
             folder = os.path.dirname(os.path.abspath(path))
-            snapshots = [getattr(current, "active", None), *getattr(current, "queue", ())]
+            snapshots = pending_jobs(current)  # every instance's running job, then the queue
             return any(job_writes_into(snap, folder) for snap in snapshots if snap is not None)
 
         async def run_in_thread(fn: Callable[..., Any], *args: Any) -> Any:
@@ -578,11 +512,14 @@ class ShareLinkService:
     def providers(self) -> dict:
         """The direct providers (built on first use)."""
         if self._providers is None:
-            from glossarion_mobile.services.share_providers.gofile import GofileProvider
-            from glossarion_mobile.services.share_providers.pixeldrain import PixeldrainProvider
-            from glossarion_mobile.services.share_providers.send_e2ee import SendProvider
+            from share_hosting_gofile import GofileProvider
+            from google_drive_core import GoogleDriveProvider
+            from share_hosting_litterbox import LitterboxProvider
+            from share_hosting_pixeldrain import PixeldrainProvider
+            from share_hosting_send import SendProvider
 
-            self._providers = {"gofile": GofileProvider(), "send": SendProvider(), "pixeldrain": PixeldrainProvider()}
+            self._providers = {"litterbox": LitterboxProvider(), "gofile": GofileProvider(), "send": SendProvider(),
+                               "pixeldrain": PixeldrainProvider(), "gdrive": GoogleDriveProvider()}
         return self._providers
 
     def subscribe(self, callback: Callable[[str], Any]) -> Callable[[], None]:
@@ -665,6 +602,7 @@ class ShareLinkService:
         except (TypeError, ValueError):
             consented = False
         has_key = bool((data.get("secrets") or {}).get("pixeldrain_key")) if info.needs_api_key else False
+        signed_in = provider_id == "gdrive" and bool((data.get("secrets") or {}).get("gdrive_grant"))
         reason = None
         if not enabled:
             reason = "Turn it on in Settings › Cloud sync & sharing"
@@ -672,12 +610,17 @@ class ShareLinkService:
             reason = "Read and accept what this service can see first"
         elif info.needs_api_key and not has_key:
             reason = f"Add your {info.label} API key in Settings › Cloud sync & sharing"
+        elif provider_id == "gdrive" and not signed_in:
+            reason = "Connect Google Drive in Settings › Cloud sync & sharing"
         elif info.direct and not self.secrets.available():
             reason = "Secure storage is not available on this phone"
-        return ProviderState(info, enabled, consented, has_key, reason)
+        return ProviderState(info, enabled, consented, has_key, reason, signed_in)
 
     def provider_states(self) -> list:
-        return [self.provider_state(pid) for pid in PROVIDER_IDS]
+        drive_available = (self.platform in ("android", "ios")
+                           and (self._providers is None or "gdrive" in self._providers))
+        return [self.provider_state(pid) for pid in PROVIDER_IDS
+                if pid != "gdrive" or drive_available]
 
     def consent_text(self, provider_id: str, path: Optional[str] = None, size: Optional[int] = None) -> ConsentText:
         return consent_text(provider_id, file_name=os.path.basename(path) if path else "", size=size)
@@ -733,7 +676,7 @@ class ShareLinkService:
         return bool((self.store.read().get("secrets") or {}).get("pixeldrain_key"))
 
     async def set_pixeldrain_key(self, key: str) -> ProviderState:
-        from glossarion_mobile.services.share_providers.pixeldrain import clean_api_key
+        from share_hosting_pixeldrain import clean_api_key
 
         clean = clean_api_key(key)
         await self.load()
@@ -767,6 +710,112 @@ class ShareLinkService:
                                                          None)[1])
         self._emit("providers")
 
+    async def _drive_native(self, arguments: dict) -> dict:
+        if self.platform not in ("android", "ios") or self.native is None:
+            raise ShareError("unsupported", "Google Drive sign-in is available on Android and iOS.")
+        result = await self.native.call("drive_authorize", arguments, default={})
+        result = result if isinstance(result, dict) else {}
+        if result.get("callback") or result.get("token"):
+            return result
+        error = result.get("error")
+        if error == "cancelled":
+            raise ShareError("cancelled", "Google Drive sign-in was cancelled.")
+        if error == "sign_in":
+            raise ShareError("sign_in", "Google Drive needs you to connect your account again.")
+        if error == "google_10":
+            raise ShareError("auth", "Google Drive does not recognize this Android build's signing certificate.")
+        if isinstance(error, str) and error.startswith("google_") and error[7:].isdigit():
+            raise ShareError("auth", f"Google Drive sign-in could not complete (Google error {error[7:]}).")
+        raise ShareError("auth", "Google Drive sign-in could not complete. Try again.")
+
+    async def connect_drive(self, *, for_sync: bool = False) -> ProviderState:
+        """Sign in to Google Drive (native). ``for_sync``: the Google Drive sync section asks (it showed its own
+        consent first), so the share-link site does not need to be on. One grant serves both."""
+        from google_drive_core import authorization_request
+
+        await self.load()
+        async with self._drive_auth_lock:
+            state = self.provider_state("gdrive")
+            if not for_sync and not (state.enabled and state.consented):
+                raise ShareError("consent", "Turn on Google Drive sharing and accept its terms first.")
+            if not self.secrets.available():
+                raise ShareError("secrets_unavailable", "Secure storage is unavailable.")
+            if state.signed_in:
+                return state
+            if self.platform == "ios":
+                arguments, nonce, verifier = authorization_request()
+                response = await self._drive_native(arguments)
+                grant = await self._io(self._drive_oauth.exchange, response["callback"], nonce, verifier)
+            else:
+                await self._drive_native({"interactive": True})
+                grant = "android"
+            await self._io(self.store.mutate, lambda data: data.setdefault("secrets", {}).update(
+                gdrive_grant=self.secrets.seal(grant)))
+            self._emit("providers")
+            return self.provider_state("gdrive")
+
+    async def disconnect_drive(self) -> None:
+        await self.load()
+        async with self._drive_auth_lock:
+            if self.uploading:
+                raise ShareError("busy", "Wait for the upload to finish or cancel it first.")
+            sealed = (self.store.read().get("secrets") or {}).get("gdrive_grant")
+            await self._io(self._clear_drive_grant, sealed)
+            if sealed and self.platform == "ios":
+                try:
+                    await self._io(lambda: self._drive_oauth.revoke(self.secrets.open(sealed)))
+                except ShareError:
+                    pass  # the local disconnect still takes effect
+
+    def _clear_drive_grant(self, sealed: Any) -> None:
+        def forget(data: dict) -> None:
+            entries = data.setdefault("secrets", {})
+            if entries.get("gdrive_grant") == sealed:
+                entries.pop("gdrive_grant", None)
+
+        self.store.mutate(forget)
+        self._emit("providers")
+
+    def _drive_token(self, sealed: Any, rejected: str) -> str:
+        def current() -> bool:
+            return bool(sealed and (self.store.read().get("secrets") or {}).get("gdrive_grant") == sealed)
+
+        if not current():
+            raise ShareError("sign_in", "Connect Google Drive in Settings › Cloud sync & sharing.")
+        try:
+            if self.platform == "ios":
+                token = self._drive_oauth.token(self.secrets.open(sealed), rejected)
+            elif self.platform == "android":
+                token = self._android_drive_token(sealed, rejected)
+            else:
+                raise ShareError("auth", "Google Drive sign-in is unavailable.")
+        except ShareError as exc:
+            if exc.code == "sign_in":
+                self._clear_drive_grant(sealed)
+            raise
+        if not current():
+            raise ShareError("sign_in", "Google Drive was disconnected.")
+        return token
+
+    def _android_drive_token(self, sealed: Any, rejected: str) -> str:
+        with self._drive_token_lock:
+            if self._drive_access is not None:
+                grant, token, expiry = self._drive_access
+                if grant == sealed and token != rejected and expiry > time.monotonic():
+                    return token
+            loop = self._loop
+            if loop is None or not loop.is_running():
+                raise ShareError("auth", "Google Drive sign-in is unavailable.")
+            pending = asyncio.run_coroutine_threadsafe(
+                self._drive_native({"interactive": False, "rejected_token": rejected}), loop)
+            try:
+                token = pending.result(timeout=35)["token"]
+            except TimeoutError:
+                pending.cancel()
+                raise ShareError("network", "Google Drive did not answer the authorization request.") from None
+            self._drive_access = (sealed, token, time.monotonic() + 2700)
+            return token
+
     def _credentials_blocking(self, provider_id: str) -> dict:
         secrets = self.store.read().get("secrets") or {}
         if provider_id == "gofile":
@@ -777,19 +826,22 @@ class ShareLinkService:
             if not key:
                 raise ShareError("no_key", "Add your pixeldrain API key in Settings › Cloud sync & sharing first.")
             return {"api_key": self.secrets.open(key)}
+        if provider_id == "gdrive":
+            sealed = secrets.get("gdrive_grant")
+            return {"access_token": lambda rejected: self._drive_token(sealed, rejected)}
         return {}
 
     # ---- Send defaults ----------------------------------------------------------------------------------
 
     def send_options(self) -> dict:
-        from glossarion_mobile.services.share_providers.send_e2ee import SendProvider
+        from share_hosting_send import SendProvider
 
         raw = self.store.read().get("send") or {}
         expire, downloads = SendProvider.options(raw)
         return {"expire": expire, "downloads": downloads}
 
     async def set_send_options(self, *, expire: Optional[int] = None, downloads: Optional[int] = None) -> dict:
-        from glossarion_mobile.services.share_providers.send_e2ee import SendProvider
+        from share_hosting_send import SendProvider
 
         await self.load()
         current = self.send_options()
@@ -804,11 +856,30 @@ class ShareLinkService:
         self._emit("providers")
         return self.send_options()
 
+    def litterbox_options(self) -> dict:
+        """``{"time": "1h" | "12h" | "24h" | "72h"}``: how long a Litterbox link lasts (72h by default)."""
+        from share_hosting_litterbox import LitterboxProvider
+
+        return {"time": LitterboxProvider.options(self.store.read().get("litterbox") or {})}
+
+    async def set_litterbox_options(self, *, time: Optional[str] = None) -> dict:
+        from share_hosting_litterbox import LitterboxProvider
+
+        await self.load()
+        if time is not None:
+            clean = LitterboxProvider.options({"time": time})
+            await self._io(self.store.mutate, lambda data: data.update(litterbox={"time": clean}))
+            self._emit("providers")
+        return self.litterbox_options()
+
     # ---- eligibility and preflight -----------------------------------------------------------------------
 
     def eligible(self, path: Any) -> bool:
         """A book output the user may share by link (no IO beyond path resolution)."""
         text = os.fspath(path) if path else ""
+        if text.lower().endswith(".zip"):
+            migration_root = os.path.join(self.snapshot_root, "migration")
+            return _under(_norm(os.path.realpath(text)), _norm(os.path.realpath(migration_root)))
         if not text or os.path.splitext(text)[1].lower() not in ELIGIBLE_EXTENSIONS:
             return False
         if not self.allowed_roots:
@@ -818,6 +889,55 @@ class ShareLinkService:
         except OSError:
             return False
         return any(_under(real, root) or _under(real, _norm(os.path.realpath(root))) for root in self.allowed_roots)
+
+    async def prepare_migration(self, workspace: str, raw: str) -> str:
+        """Stage a ZIP for the provider picker. The startup snapshot sweep removes it after this session."""
+        await self.load()
+        return await self._io(self._prepare_migration, workspace, raw)
+
+    def _prepare_migration(self, workspace: str, raw: str) -> str:
+        if not workspace or not os.path.isdir(workspace):
+            raise ShareError("missing_file", "This book has no output folder yet.")
+        if not raw or not os.path.isfile(raw):
+            raise ShareError("missing_file", "Re-link the raw source file before migrating this book.")
+        workspace = os.path.realpath(workspace)
+        raw = os.path.realpath(raw)
+        if self.allowed_roots and not any(_under(_norm(workspace), _norm(os.path.realpath(root)))
+                                          and _norm(workspace) != _norm(os.path.realpath(root))
+                                          for root in self.allowed_roots):
+            raise ShareError("not_allowed", "This folder is outside the app's book workspaces.")
+        progress = Path(workspace) / "translation_progress.json"
+
+        def check_workspace() -> Optional[int]:
+            if self.is_busy is not None and self.is_busy(str(progress)):
+                raise ShareError("busy", "Wait for this book's job to finish before migrating it.")
+            return progress.stat().st_mtime_ns if progress.is_file() else None
+
+        def walk_error(error: OSError) -> None:
+            raise error
+
+        signature = check_workspace()
+        name = os.path.basename(workspace)
+        staging = Path(self.snapshot_root) / "migration" / _secrets.token_hex(8)
+        target = staging / f"{name}.zip"
+        try:
+            staging.mkdir(parents=True)
+            with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=1, strict_timestamps=False) as archive:
+                for directory, subdirs, files in os.walk(workspace, onerror=walk_error):
+                    if any(os.path.islink(os.path.join(directory, item)) for item in (*subdirs, *files)):
+                        raise ShareError("not_allowed", "The output folder contains a symbolic link.")
+                    relative = Path(directory).relative_to(workspace)
+                    archive_dir = Path("Output") / name / relative
+                    archive.write(directory, archive_dir.as_posix())
+                    for file in files:
+                        archive.write(os.path.join(directory, file), (archive_dir / file).as_posix())
+                archive.write(raw, f"Raw/{os.path.basename(raw)}")
+            if signature != check_workspace():
+                raise ShareError("busy", "The book changed while its ZIP was being prepared. Try again.")
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        return str(target)
 
     def menu(self, path: Any) -> list:
         """``[(ProviderState, disabled_reason)]`` for a "Share file via link" menu on ``path``."""
@@ -841,6 +961,8 @@ class ShareLinkService:
             raise ShareError("not_allowed", "Only book files from the Library can be shared by link.")
         if state.info.needs_api_key and not state.has_key:
             raise ShareError("no_key", f"Add your {state.info.label} API key in Settings › Cloud sync & sharing first.")
+        if provider_id == "gdrive" and not state.signed_in:
+            raise ShareError("sign_in", "Connect Google Drive in Settings › Cloud sync & sharing.")
         if not self.secrets.available():
             raise ShareError("secrets_unavailable", "Secure storage is not available on this phone, so Glossarion "
                              "cannot keep share links or keys safely.")
@@ -987,6 +1109,8 @@ class ShareLinkService:
             opts = dict(options or {})
             if provider_id == "send":
                 opts = {**self.send_options(), **opts}
+            elif provider_id == "litterbox":
+                opts = {**self.litterbox_options(), **opts}
             provider = self.providers()[provider_id]
             hold = self._hold = _UploadHold(self.native, self.platform)
             try:
@@ -1102,7 +1226,7 @@ class ShareLinkService:
 
     async def add_pasted_link(self, text: str, *, path: Optional[str] = None, book: Optional[str] = None) -> ShareLink:
         """Save the transfer.it link the user pasted (validated) on the book."""
-        from glossarion_mobile.services.share_providers.transferit_handoff import parse_link
+        from share_hosting_transferit import parse_link
 
         await self.load()
         url = parse_link(text)

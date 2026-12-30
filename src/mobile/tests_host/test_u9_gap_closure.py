@@ -331,7 +331,7 @@ def test_notifications_page_is_shipped_and_requests_permissions():
     from glossarion_mobile.services.background import PREF_KEEP_SCREEN_ON
 
     assert prefs[PREF_KEEP_SCREEN_ON] is True
-    assert "30 seconds" in screen.get_body().controls[-1].content.controls[-1].value
+    assert "30 seconds" in screen.get_body().controls[-1].content.content.controls[-1].value
 
 
 @needs_flet
@@ -561,6 +561,7 @@ def test_sign_in_lines_of_every_provider_name_the_slot():
     assert sign_in_provider("🔄 AuthGem: No valid token found – starting browser login…") == "authgem"
     assert sign_in_provider("AuthGrok: sign in to Grok from Glossarion's Accounts screen (the app ...)") == "authgrok"
     assert sign_in_provider("🔄 AuthGPT: No valid token found – starting browser login…") == "authgpt"
+    assert sign_in_provider("🔐 AuthGPT: sign-in needed for account #2: your saved ChatGPT session has expired") == "authgpt"
     assert sign_in_provider("Translated chapter 3") is None
     assert "AuthGPT: Session expired" in SIGN_IN_MARKERS
     assert sign_in_event("authcd2/claude-sonnet-4", "authcd")["account_id"] == 2
@@ -620,23 +621,6 @@ def test_check_environment_runs_the_shared_methods_and_redacts():
     assert "U9_ENV_CHECK_PROBE" not in os.environ  # the check runs in the scoped process env
     assert redact_log_lines(["plain sk-secretsecret123 here"], ["sk-secretsecret123"])[0] == \
         "plain <REDACTED> (18 chars) here"
-
-
-@needs_flet
-def test_gemini_status_sheet_is_shared_by_accounts_and_the_model_sheet():
-    from glossarion_mobile.ui.screens.accounts import gemini_status_sheet, open_gemini_status
-
-    oauth = types.SimpleNamespace(open_url=lambda url: None,
-                                  gemini_status=lambda account: {"verified": False, "verification_url": "https://v",
-                                                                 "verification_message": "Verify your account"})
-    sheet = gemini_status_sheet(oauth, oauth.gemini_status(2), 2)
-    assert sheet.title == "Gemini #2 status" and "Verify your account" in sheet.body
-
-    async def io(fn, *args):
-        return fn(*args)
-
-    shown = asyncio.run(open_gemini_status(oauth, 0, io=io, page=None))
-    assert shown.title == "Gemini status"
 
 
 # ==========================================================================
@@ -876,7 +860,8 @@ def test_sdlxliff_tablet_side_list_and_size_class_switch():
     screen.select_piece(1)
     assert screen.piece_index == 1
     screen.apply_size_class(types.SimpleNamespace(persistent_sidebar=False))
-    assert screen.md is None and screen.root.content.content is screen.list_view and screen.piece_dropdown.visible
+    assert screen.md is None and screen.root.content.content is screen.page_frame and screen.piece_dropdown.visible
+    assert screen.page_frame.content is screen.list_view  # hotfix 3: a padded frame around the page column
 
 
 def test_manga_reason_chips_name_the_reason():

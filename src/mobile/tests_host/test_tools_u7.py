@@ -807,6 +807,9 @@ def test_real_retranslate_plan_then_job_resets_the_workspace(real_env):
     prog = json.loads((ws / "translation_progress.json").read_text(encoding="utf-8"))
     assert prog["chapters"]["1"]["status"] == "pending"
     assert prog["chapters"]["2"]["status"] == "qa_failed"  # untouched rows keep their state
+    # the reset row carries the mobile Retranslate mark (a merge with an older copy keeps it reset); the others not
+    assert prog["chapters"]["1"]["retranslate_reset_at"] == prog["chapters"]["1"]["last_updated"]
+    assert "retranslate_reset_at" not in prog["chapters"]["2"]
     assert not (ws / "response_ch001.html").exists() and (ws / "response_ch002.html").exists()
     assert set(_tree(ws)) == set(before_tree) - {"response_ch001.html"}
     assert ctx.results["retranslate_title"] == "Success"
@@ -820,6 +823,95 @@ def test_real_retranslate_plan_then_job_resets_the_workspace(real_env):
     vm = pm.plan_retranslation(service, view, [qa_row])
     assert "retained with translated targets cleared for manual editing" in vm.message
     retranslate_kind.discard(pm.retranslate_spec(service, book, vm).params["plan"])
+
+
+def test_real_progress_writes_are_refused_while_a_job_runs(real_env, tmp_path):
+    """Owner 2026-12-13 ("tie it to ... the FletUI job process"): while a job of any instance runs (a translation,
+    a glossary extraction, a QA scan...), the shared refusal stops every Progress Manager write: Retranslate, the row
+    actions, the image-folder writes and the glossary progress writes. Idle: they plan as before."""
+    if _real_core("progress_core", "progress_write_refusal") is None:
+        pytest.skip("progress_core.progress_write_refusal not in this tree")
+    import progress_core as real_pc
+    from glossarion_mobile.ui.library import progress_model as pm
+
+    refused = ("info", "Process Running", real_pc.PROCESS_RUNNING_MESSAGE)
+    service = real_env["service"]
+    ws = real_env["ws"]
+    jobs = types.SimpleNamespace(any_busy=False, busy=False)
+    service.jobs = jobs
+    asyncio.run(service.refresh())
+    book = service.snapshot.in_progress[0]
+    view = pm.load_progress_view(service, book)
+    done = next(r for r in view.rows if r.status == "completed")
+    qa_row = next(r for r in view.rows if r.status == "qa_failed")
+    before = _tree(ws), (ws / "translation_progress.json").read_bytes()
+    for kind in ("translation", "glossary", "qa_scan"):   # the job service only knows "a job runs"
+        jobs.any_busy = True
+        assert view.state.owner._is_any_process_running(), kind
+        assert pm.jobs_running(service) and pm.write_refusal(service) == refused
+        vm = pm.plan_retranslation(service, view, [done])
+        assert vm.mode == "refused" and vm.refusal == refused
+        for action in sorted(pm.WRITE_ACTIONS):
+            plan = pm.plan_action(service, view, action, [qa_row])
+            assert plan.refusal == real_pc.PROCESS_RUNNING_MESSAGE, action
+            assert plan.extra == {"refusal_title": "Process Running"} and not plan.targets
+        assert pm.plan_action(service, view, "do_not_skip", [qa_row]).refusal != real_pc.PROCESS_RUNNING_MESSAGE
+        image_view = pm.ImageFolderView(state={"folder_path": str(tmp_path)})
+        assert pm.image_folder_action(service, image_view, "delete", []) == ("Process Running",
+                                                                             real_pc.PROCESS_RUNNING_MESSAGE)
+        glossary = pm.GlossaryView(state=types.SimpleNamespace())
+        for action in ("mark_completed", "remove"):
+            assert pm.run_glossary_action(service, glossary, action, []) == {"changed": False, "refusal": refused}
+    assert (_tree(ws), (ws / "translation_progress.json").read_bytes()) == before   # nothing was written
+    jobs.any_busy = False
+    jobs.busy = True    # a service without any_busy would answer from busy; this one has any_busy (False)
+    assert not view.state.owner._is_any_process_running() and pm.write_refusal(service) is None
+    vm = pm.plan_retranslation(service, view, [done])
+    assert vm.mode == "retranslate" and vm.refusal is None
+    plan = pm.plan_action(service, view, "remove_qa", [qa_row])
+    assert plan.refusal is None and plan.count == 1
+    retranslate_kind.discard(pm.retranslate_spec(service, book, vm).params["plan"])
+
+
+@needs_flet
+def test_glossary_tab_write_actions_wait_while_a_job_runs():
+    """The Glossary tab's Mark as Completed / Remove from progress are off (the shared refusal as the reason) while a
+    job runs; the read-only footnote / summary stay available."""
+    real_pc = _real_core("progress_core", "progress_write_refusal")
+    if real_pc is None:
+        pytest.skip("progress_core.progress_write_refusal not in this tree")
+    from glossarion_mobile.ui.library import progress_model as pm
+    from glossarion_mobile.ui.library.glossary_tab import GlossaryTab
+
+    gpc = _module("glossary_progress_core", mark_glossary_completed=lambda m, t: {"changed": True},
+                  remove_glossary_progress=lambda m, t: {"changed": True},
+                  glossary_footnotes=lambda m, i: {}, write_glossary_summary=lambda m: ("", ""))
+    jobs = types.SimpleNamespace(any_busy=True)
+    service = FakeService({"glossary_progress_core": gpc, "progress_core": real_pc}, jobs=jobs)
+    tab = GlossaryTab.__new__(GlossaryTab)
+    tab.page = types.SimpleNamespace(service=service)
+    rows = [pm.GlossaryRowVM(key="gp-1", kind="chapter", status="failed", icon="❌", label="Failed", title="Ch.1")]
+    tab.view = pm.GlossaryView(path="Book_glossary_progress.json", rows=tuple(rows), state=object())
+    for action in ("mark_completed", "remove"):
+        assert tab._reason(action, rows) == real_pc.PROCESS_RUNNING_MESSAGE, action
+    assert tab._reason("footnote", rows) is None and tab._reason("summary", rows) is None
+    jobs.any_busy = False
+    assert tab._reason("mark_completed", rows) is None and tab._reason("remove", rows) is None
+
+    # An open bulk bar is rebuilt when the job state changes (every JobsView delivery calls
+    # sync_extract_button), so the buttons do not stay off after the job ends
+    synced = []
+    tab.extract_wait_reason = lambda view: None
+    tab.extract_button = types.SimpleNamespace(disabled=False, tooltip=None)
+    tab.ctx = types.SimpleNamespace(push=lambda *controls: None)
+    tab._sync_selection = lambda: synced.append(pm.jobs_running(service))
+    tab.selecting, tab.selected = True, {"gp-1"}
+    jobs.any_busy = True
+    tab.sync_extract_button(None)
+    tab.sync_extract_button(None)  # unchanged: no rebuild
+    jobs.any_busy = False
+    tab.sync_extract_button(None)
+    assert synced == [True, False]
 
 
 class InlineJobs:
@@ -896,8 +988,7 @@ def test_chapters_tab_retranslate_confirms_then_queues_the_job_and_shows_the_res
             await asyncio.sleep(0.02)
         assert not (ws / "response_ch001.html").exists()
         assert chapters.view.state.data.get("skip_cleanup") is True
-        title, message = chapters.last_message
-        assert title == "Success" and message.startswith("Successfully Deleted 1 files")
+        assert chapters.last_message is None  # the reset rows are the result: no "Success" box (owner 2026-11-18)
         statuses = {r.filename: r.status for r in chapters.rows if r.kind == "chapter"}
         assert statuses[completed.filename] in ("pending", "not_translated")
         screen.dispose()
@@ -1006,11 +1097,20 @@ def test_resolve_qa_prefers_the_llm_token_repair_like_the_desktop_menu(tmp_path)
     spec = pm.resolve_qa_spec(service, {"name": "Book"}, plan)
     assert spec.kind == "resolve_qa" and spec.inputs == (str(tmp_path / "Book.epub"),)
     assert spec.params["display_info"] == {"progress_key": "2", "output_file": "response_ch002.html"}
-    assert spec.params["label"] == "response_ch002.html" and spec.title == "Book · response_ch002.html"
+    # the job's label is the book, never a chapter file (mobile batch 9.15.11); the params keep the file
+    assert spec.params["label"] == "response_ch002.html" and spec.title == "Book"
     assert spec.params["request"]["actual_num"] == 2
     # neither an LLM-token issue nor a Partial.b request (source gone, issue cleared): refused
     pa.build_partial_b_request = lambda data, info: None
     assert pm.plan_action(service, view, "resolve_qa", [row]).refusal == "This chapter has no resolvable QA issue."
+
+    for kind in ("glossary_name_mismatch", "glossary_name_variant"):
+        marked = _row(output_file="response_ch002.html", info={"qa_issues_found": [f"{kind} (Wal → Val)"]})
+        pa.row_actions = lambda *_args: ["open_file"]
+        assert "resolve_qa" in pm.row_action_ids(service, view, marked)
+        names = pm.plan_action(service, view, "resolve_qa", [marked])
+        assert names.refusal is None and names.extra == {
+            "glossary_name_file": "response_ch002.html", "output_dir": str(out), "progress_path": "p.json"}
 
 
 def test_reset_tts_marks_skip_cleanup_like_the_desktop(tmp_path):
@@ -1095,6 +1195,25 @@ def test_real_image_folder_view_mark_skipped_and_delete(tmp_path, monkeypatch):
     empty.mkdir()
     gone = pm.load_image_folder_view(service, str(empty))
     assert gone.error_title == "Info" and gone.error.startswith("No translation output found for 'Nothing'.")
+
+
+def test_real_image_folder_view_lists_untranslated_images(tmp_path, monkeypatch):
+    folder, out = _image_workspace(tmp_path)
+    (out / "response_002_b.html").unlink()
+    monkeypatch.setenv("OUTPUT_DIRECTORY", str(tmp_path / "Output"))
+    monkeypatch.chdir(tmp_path)
+    service = _image_service(tmp_path)
+    from glossarion_mobile.ui.library import progress_model as pm
+
+    view = pm.load_image_folder_view(service, str(folder))
+    assert [(i.kind, i.status, i.title, i.label) for i in view.items] == [
+        ("translated", "completed", "📄 Image 001 | a", "✅ Completed"),
+        ("pending", "not_translated", "🖼️ b.png", "⬜ Not Translated"),
+        ("cover", "skipped", "🖼️ Cover | cover.png", "⏭️ Skipped (cover)")]
+    assert view.items[1].path == str(folder / "b.png")  # the thumbnail: the source image
+    # Delete Selected on it keeps the source image (nothing on disk to delete)
+    pm.image_folder_action(service, view, "delete", [view.items[1]])
+    assert (folder / "b.png").read_bytes() == b"\x89PNGb"
 
 
 def test_image_folder_confirmations_match_the_desktop_view():
@@ -1301,9 +1420,14 @@ def test_chapters_tab_resolve_qa_runs_a_partial_b_job_unless_busy(tmp_path, u7_k
         tab.view = view
         jobs.busy = True
         assert await tab.run_action("resolve_qa", [row]) is None
+        # owner 2026-12-13: the shared refusal text (progress_core.PROCESS_RUNNING_MESSAGE), any job
         assert tab.last_message == ("Process Running",
-                                    "Wait for the current translation or glossary process to finish first.")
+                                    "Wait for the running job to finish (or stop it) first. "
+                                    "It saves its own copy of the progress and would undo this change.")
         jobs.busy = False
+        jobs.any_busy = True   # a job of another instance runs: refused too
+        assert await tab.run_action("resolve_qa", [row]) is None and not service.submitted
+        jobs.any_busy = False
         job_id = await tab.run_action("resolve_qa", [row])
         spec = service.submitted[-1]
         assert job_id == "job1" and spec.kind == "resolve_qa" and spec.params["request"] == request
@@ -1398,12 +1522,16 @@ def test_chapters_tab_image_folder_grid_selection_and_actions(tmp_path, monkeypa
         assert confirms[-1] == ("Confirm Deletion", "This will delete 2 translated image(s).\n\nContinue?")
         assert message == "Deleted 2 file(s).\n\nThey will be retranslated on the next run."
         assert not (out / "response_001_a.html").exists() and not (out / "response_002_b.html").exists()
-        assert tab.image_selected == set() and tab.last_message[0] == "Success"
-        assert len(tab.image_grid.controls) == 1  # only the cover is left
+        # the reloaded grid shows the result: no "Success" box (owner 2026-11-18)
+        assert tab.image_selected == set() and tab.last_message is None
+        # a and b are listed again as untranslated (their source images), then the cover
+        assert [(i.kind, i.status) for i in tab.image_view.items] == [
+            ("pending", "not_translated"), ("pending", "not_translated"), ("cover", "skipped")]
+        assert len(tab.image_grid.controls) == 3
         tab.clear_images()
         assert await tab.run_image_action("mark_skipped") is None
         assert ctx.notes[-1] == "Please select at least one image to mark as skipped."
-        tab.select_all_images()
+        tab.toggle_image(tab.image_view.items[-1].key)
         assert await tab.run_image_action("mark_skipped") is None  # only the cover: already skipped
         assert ctx.notes[-1] == "Selected items are already in the images folder (skipped)."
 
@@ -1962,9 +2090,14 @@ def test_rpgmaker_screen_scans_translates_and_exports(tmp_path, monkeypatch):
     (game / "www" / "data" / "System.json").write_text("{}", encoding="utf-8")
     monkeypatch.setitem(sys.modules, "rpgmaker_job", _module(
         "rpgmaker_job", prepare_rpgmaker_game=lambda source, work_dir, log=print, fresh=False: source))
+    plugin_code_seen = []
+
+    def extract_all(d, log, plugin_code=True):
+        plugin_code_seen.append(plugin_code)
+        return "mv", os.path.join(d, "www", "data"), ["a", "b", "c"]
+
     monkeypatch.setitem(sys.modules, "rpgmaker_handler", _module(
-        "rpgmaker_handler", detect_version=lambda d: ("mv", os.path.join(d, "www", "data")),
-        extract_all=lambda d, log: ("mv", os.path.join(d, "www", "data"), ["a", "b", "c"])))
+        "rpgmaker_handler", detect_version=lambda d: ("mv", os.path.join(d, "www", "data")), extract_all=extract_all))
     import flet as ft
 
     from glossarion_mobile.ui.router import parse_route
@@ -1987,6 +2120,11 @@ def test_rpgmaker_screen_scans_translates_and_exports(tmp_path, monkeypatch):
         screen.set_source(str(game))
         await screen.run_scan()
         assert screen.scan_text.value == "RPG Maker MV · 3 strings" and not screen.translate_button.disabled
+        # the scan follows the option for the words in plugin code (on by default)
+        assert plugin_code_seen[-1] is True
+        ctx.store[rm.OPTION_KEYS[0]] = False
+        await screen.run_scan()
+        assert plugin_code_seen[-1] is False
         # a scan alone prepares a copy, it translates nothing: reopening the tool keeps Share disabled
         again = rm.RpgMakerScreen(parse_route("/tools/rpgmaker"), ctx)
         again.get_body()
@@ -2023,6 +2161,36 @@ def test_rpgmaker_screen_scans_translates_and_exports(tmp_path, monkeypatch):
         with zipfile.ZipFile(archive) as zf:
             assert "www/data/System.json" in zf.namelist()
         assert rm.RpgMakerScreen(parse_route("/tools/rpgmaker"), ctx).last_game_dir == str(game)  # a run does
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_rpgmaker_screen_shows_the_gtool_options(tmp_path):
+    from glossarion_mobile.state.config_store import MobileConfigStore
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.settings.context import SettingsContext
+    from glossarion_mobile.ui.settings.schema_access import SchemaAccess
+    from glossarion_mobile.ui.tools import rpgmaker as rm
+
+    path = tmp_path / "config.json"
+    path.write_text("{}", encoding="utf-8")
+    schema = SchemaAccess()
+    store = MobileConfigStore(path, debounce=10, defaults=schema.effective_default,
+                              reader=lambda p, decrypt=True: json.loads(Path(p).read_text(encoding="utf-8")),
+                              writer=lambda disk, p, backup=False: Path(p).write_text(json.dumps(disk), encoding="utf-8"))
+    store.load()
+
+    async def scenario():
+        _conn, session = _tb()._fake_session("android")
+        page = session.page
+        ctx = _tools_ctx(page, store=store, jobs=U7Jobs(),
+                         settings=SettingsContext(page=page, store=store, schema=schema))
+        screen = rm.RpgMakerScreen(parse_route("/tools/rpgmaker"), ctx)
+        _tools()._mount(page, screen.get_body())
+        assert tuple(screen.prompt_tiles) == rm.OPTION_KEYS
+        assert screen.prompt_tiles["gtool_translate_plugin_code"].spec.default is True
         screen.dispose()
 
     asyncio.run(scenario())
@@ -2256,6 +2424,7 @@ class FakeReviewSession:
 
     def edit_document(self, piece_index, html_text, **kw):
         self.calls.append(("document", piece_index, html_text))
+        self.document_kwargs = kw
 
     def flush_edits(self):
         self.status = "Saved"
@@ -2263,6 +2432,14 @@ class FakeReviewSession:
 
     def output_path(self, piece_index):
         return os.path.join(self.output_dir, self.pieces[piece_index]["output_name"])
+
+    def _notepad_renderable_document_html(self, piece, html_text, url_for=None):
+        return html_text
+
+    def undo_row(self, piece_index, row_index):
+        self.calls.append(("undo", piece_index, row_index))
+        self.status = "Saved"
+        return self.status
 
     def mark_completed(self, indices):
         for index in indices:
@@ -2327,9 +2504,68 @@ class FakeReviewSession:
         return self._threshold
 
 
+class _FakeNotepadMixin:
+    """The core's Notepad helpers (the real ones are covered by the desktop tests)."""
+
+    @staticmethod
+    def _notepad_document_prefix(html_text):
+        return "<!DOCTYPE html>" if str(html_text).startswith("<!DOCTYPE html>") else ""
+
+    @classmethod
+    def notepad_document_from_browser_html(cls, document_html, prefix=""):
+        document = str(document_html).replace(' data-sdl-notepad-text=""', "")
+        return prefix + document, [3], [{"row": 0}]
+
+
 def _fake_sdl_core():
     FakeReviewSession.opened = []
-    return _module("sdlxliff_review_core", open_sdlxliff_review=FakeReviewSession)
+    return _module("sdlxliff_review_core", open_sdlxliff_review=FakeReviewSession,
+                   NOTEPAD_EDITING_SCRIPT="/*editor*/", SdlxliffReviewCoreMixin=_FakeNotepadMixin)
+
+
+class _FakeReaderServer:
+    def __init__(self):
+        self.published, self.images = [], []
+
+    def publish(self, html, *, name="reader.html", script_nonce=None):
+        self.published.append((name, html, script_nonce))
+        return f"http://127.0.0.1:9/tok/{name}?v={len(self.published)}"
+
+    def register_image(self, key, source, mime=None):
+        self.images.append(key)
+        return "/tok/img/1"
+
+
+def _notepad_env(monkeypatch, ctx):
+    """A WebView-capable context: the Reader's server and a recording ``flet_webview.WebView``."""
+    import types as _types
+
+    import flet as ft
+
+    server = _FakeReaderServer()
+    ctx.webview_ok = lambda: True
+    ctx.reader = lambda: _types.SimpleNamespace(ensure_server=lambda: server)
+    views = []
+
+    def web_view(**kw):
+        control = ft.Container(key=kw.get("key"))
+        control.webview_kwargs = kw
+        views.append(control)
+        return control
+
+    monkeypatch.setitem(sys.modules, "flet_webview", _module("flet_webview", WebView=web_view))
+    return server, views
+
+
+def _capture(view, html, seq=1):
+    """The page's capture poll posting ``html`` (in two console parts)."""
+    import json as _json
+    import types as _types
+
+    half = max(1, len(html) // 2)
+    for part, chunk in enumerate((html[:half], html[half:])):
+        view.on_console(_types.SimpleNamespace(message="GLSDL:" + _json.dumps(
+            {"id": seq, "part": part, "parts": 2, "chunk": chunk})))
 
 
 @needs_flet
@@ -2362,15 +2598,14 @@ def test_sdlxliff_screen_compact_review_edit_complete_mt_flag_and_notepad_rule(t
         assert screen.piece_index == 1 and screen.piece_dropdown.value == "1"  # the focused piece
         assert [o.text for o in screen.piece_dropdown.options] == ["Ch.1", "Ch.2"]
         assert [c.key for c in screen.legend.controls] == [f"sdl-legend-{s}" for s, _t in sx.LEGEND]
-        # phones: the Notepad layout is a tablet-only toggle
+        # no in-app browser here: the Notepad layout (a live HTML editor) is off with its reason
         assert screen.layout_switch.disabled is True
         screen.layout_switch.value = True
         screen._on_layout()
         assert screen.notepad is False and ctx.notes[-1] == sx.NOTEPAD_REASON
-        # Piece ⋯ Edit Output: the text editor on the piece's output
-        out_fid = screen.edit_output()
-        assert ctx.navigated[-1] == ("tools.text", {"fid": out_fid}, None)
-        te.take_request(out_fid)
+        # the piece ⋯ menu is the dialog's: no "Edit Output" text-editor detour
+        assert [i.key for i in screen.piece_menu.items] == ["sdl-complete"]
+        assert not hasattr(screen, "edit_output") and te is not None
         # compact edit: a changed field saves through the shared session
         screen.step(-1)
         assert screen.piece_index == 0 and len(screen.row_fields) == 2
@@ -2382,7 +2617,7 @@ def test_sdlxliff_screen_compact_review_edit_complete_mt_flag_and_notepad_rule(t
         screen.set_filter(None)
         # Mark as Completed / Undo
         assert await screen.toggle_completed() == "Marked 1 SDLXLIFF sidecar completed"
-        assert screen.piece_menu.items[0].content == "Undo Completed"
+        assert screen.piece_menu.items[0].content == "↩️ Undo Completed Mark"
         assert (await screen.toggle_completed()).startswith("Undid completed mark")
         # MT provider: credentials first (the dialog's prompts), then the provider
         ctx.extras["credentials"] = [None]
@@ -2474,18 +2709,24 @@ def test_sdlxliff_row_save_keeps_the_other_fields_and_their_typed_text(tmp_path,
 
 
 @needs_flet
-def test_sdlxliff_notepad_layout_on_tablets(tmp_path, monkeypatch):
+def test_sdlxliff_notepad_layout_is_the_live_html_editor(tmp_path, monkeypatch):
+    """Owner 2026-10-30: the desktop's Notepad mode "is not a text editor, but a real time html editor". The
+    piece's document is published on the Reader's server with the shared editing script (nonce'd) and shown
+    in a WebView; the page's captures are saved through edit_document 0.5 s after the last one."""
     monkeypatch.setitem(sys.modules, "sdlxliff_review_core", _fake_sdl_core())
     from glossarion_mobile.ui.router import parse_route
     from glossarion_mobile.ui.tools import sdlxliff as sx
+    from glossarion_mobile.ui.tools import sdlxliff_notepad as sn
 
+    monkeypatch.setattr(sn, "SAVE_DELAY", 0.01)
     out = tmp_path / "Output" / "Book"
     out.mkdir(parents=True)
 
     async def scenario():
         _conn, session = _tb()._fake_session("android")
         page = session.page
-        ctx = _tools_ctx(page, tablet=True)
+        ctx = _tools_ctx(page)  # a phone: the Notepad layout no longer needs a tablet
+        server, views = _notepad_env(monkeypatch, ctx)
         fid = sx.open_reviewer(ctx, str(out), focus="response_ch002.html")
         screen = sx.SdlxliffScreen(parse_route(f"/tools/sdlxliff?out={fid}"), ctx)
         _tools()._mount(page, screen.get_body())
@@ -2493,17 +2734,28 @@ def test_sdlxliff_notepad_layout_on_tablets(tmp_path, monkeypatch):
         assert screen.layout_switch.disabled is False
         screen.layout_switch.value = True
         screen._on_layout()
-        assert screen.notepad and screen.notepad_editor is None  # the document is built on the io pool
         for _ in range(200):
-            if screen.notepad_editor is not None:
+            if screen.notepad_view is not None:
                 break
             await asyncio.sleep(0.01)
-        assert screen.notepad_editor.value == "<p>Three</p>" and screen.notepad_base == "<p>Three</p>"
-        assert not screen._editing()
-        _client_set(screen.notepad_editor, "value", "<p>Drei</p>")
-        assert screen._editing()  # an edited document: the 2 s poll does not reload over it
-        assert await screen.save_document() is True
+        view = screen.notepad_view
+        name, html, nonce = server.published[-1]
+        assert name == sn.DOCUMENT_NAME and nonce and f'<script nonce="{nonce}">' in html
+        assert "<p>Three</p>" in html and "/*editor*/" in html and sn.CAPTURE_SCRIPT in html
+        assert views[-1].webview_kwargs["url"] == view.url and not screen._editing()
+        _capture(view, '<p data-sdl-notepad-text="">Drei</p>')
+        assert screen._editing()  # a captured edit waits: the 2 s poll does not reload over it
+        for _ in range(200):
+            if ("document", 1, "<p>Drei</p>") in binding.session.calls:
+                break
+            await asyncio.sleep(0.01)
         assert ("document", 1, "<p>Drei</p>") in binding.session.calls
+        assert binding.session.document_kwargs == {"user_added_target_indexes": [3],
+                                                   "user_added_break_positions": [{"row": 0}]}
+        assert not screen._editing() and screen.status_text.value == "Saved"
+        # an older capture arriving late never replaces a newer one
+        _capture(view, "<p>old</p>", seq=0)
+        assert not view.dirty
         screen.dispose()
 
     asyncio.run(scenario())
@@ -2533,8 +2785,12 @@ def test_sdlxliff_edits_are_saved_on_leave_and_the_poll_runs_only_when_shown(tmp
     async def scenario():
         _conn, session = _tb()._fake_session("android")
         page = session.page
-        # ---- Notepad layout (tablets): a piece switch, then leaving the reviewer -------------------
-        ctx = _tools_ctx(page, tablet=True)
+        # ---- Notepad layout: a piece switch, then leaving the reviewer ------------------------------
+        from glossarion_mobile.ui.tools import sdlxliff_notepad as sn
+
+        monkeypatch.setattr(sn, "SAVE_DELAY", 30.0)  # only the switch / the leave save here
+        ctx = _tools_ctx(page)
+        server, _views = _notepad_env(monkeypatch, ctx)
         fid = sx.open_reviewer(ctx, str(out), focus="response_ch002.html")
         screen = sx.SdlxliffScreen(parse_route(f"/tools/sdlxliff?out={fid}"), ctx)
         _tools()._mount(page, screen.get_body())
@@ -2542,12 +2798,12 @@ def test_sdlxliff_edits_are_saved_on_leave_and_the_poll_runs_only_when_shown(tmp
         calls = binding.session.calls
         screen.layout_switch.value = True
         screen._on_layout()
-        assert await wait_for(lambda: screen.notepad_editor is not None)
-        _client_set(screen.notepad_editor, "value", "<p>Drei</p>")
-        screen.step(-1)  # piece 1 -> piece 0: the edited document is saved into piece 1 first
-        assert await wait_for(lambda: screen.notepad_editor is not None and screen.notepad_piece == 0)
-        assert ("document", 1, "<p>Drei</p>") in calls and screen.notepad_editor.value == "<p>Text</p>"
-        _client_set(screen.notepad_editor, "value", "<p>Eins</p>")
+        assert await wait_for(lambda: screen.notepad_view is not None)
+        _capture(screen.notepad_view, "<p>Drei</p>")
+        screen.step(-1)  # piece 1 -> piece 0: the captured document is saved into piece 1 first
+        assert await wait_for(lambda: screen.notepad_view is not None and screen.notepad_view.piece_index == 0)
+        assert ("document", 1, "<p>Drei</p>") in calls and "<p>Text</p>" in server.published[-1][1]
+        _capture(screen.notepad_view, "<p>Eins</p>")
         screen.dispose()  # Back / a drawer destination
         assert await wait_for(lambda: ("document", 0, "<p>Eins</p>") in calls)
         # ---- compact rows: text typed in a field that never lost focus ---------------------------
@@ -2708,6 +2964,19 @@ def test_real_async_snapshot_and_rpgmaker_scan(tmp_path, monkeypatch):
     assert zipped.error is None and zipped.game_dir.startswith(str(tmp_path / "work"))
     assert os.path.isfile(os.path.join(zipped.game_dir, "www", "data", "System.json"))
     assert rm.scan_game(str(tmp_path / "Inbox"), "").version in ("mv", "")  # the shallowest game root
+    # dialogue a plugin keeps outside www/data counts too
+    before = sum(len(v) for v in handler.extract_all(str(game), lambda *_a: None)[2].values())
+    (game / "www" / "scenario").mkdir()
+    (game / "www" / "scenario" / "Story.json").write_text(json.dumps(
+        {"序章": [{"code": 401, "indent": 0, "parameters": ["おはよう。"]}, {"code": 0, "indent": 0, "parameters": []}]}),
+        encoding="utf-8")
+    assert f"{before + 1} string" in rm.scan_game(str(game), "").summary
+    # and so do the menu words in the code of a plugin, unless the option is off
+    (game / "www" / "js" / "plugins").mkdir(parents=True)
+    (game / "www" / "js" / "plugins.js").write_text('var $plugins = [{"name":"Vocab","status":true}];', encoding="utf-8")
+    (game / "www" / "js" / "plugins" / "Vocab.js").write_text("TextManager.memory = '回想';\n", encoding="utf-8")
+    assert f"{before + 2} string" in rm.scan_game(str(game), "").summary
+    assert f"{before + 1} string" in rm.scan_game(str(game), "", False).summary
 
 
 def test_real_resolve_qa_preflight_and_job_on_a_fixture_workspace(tmp_path):

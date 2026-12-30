@@ -324,7 +324,7 @@ class DirectTextRunOptions:
     manual_glossary_path: str = ''
     skip_thinking: bool = False
     attachment_prompt: str = ''
-    attachment_prompt_role: str = 'user'
+    attachment_prompt_role: str = 'system'
     skip_prompt_profile: bool = False
     output_mode: str = 'text'
 
@@ -406,7 +406,7 @@ class DirectTextRunOptions:
             manual_glossary_path=getattr(owner, '_direct_text_manual_glossary_path', ''),
             skip_thinking=getattr(owner, '_direct_text_skip_thinking', False),
             attachment_prompt=getattr(owner, '_direct_text_attachment_prompt', ''),
-            attachment_prompt_role=getattr(owner, '_direct_text_attachment_prompt_role', 'user'),
+            attachment_prompt_role=getattr(owner, '_direct_text_attachment_prompt_role', 'system'),
             skip_prompt_profile=getattr(owner, '_direct_text_skip_prompt_profile', False),
             output_mode=getattr(owner, '_direct_text_output_mode', 'text'),
         )
@@ -472,14 +472,14 @@ class HeadlessOwner(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
     def _initialize_mobile_only_environment_variables(self):
         """Apply settings owned by the mobile app without changing desktop environment parity."""
-        value = self.config.get('glossary_dedupe_translations', True)
+        value = self.config.get("glossary_dedupe_translations", True)
         if value is None:
             enabled = True
         elif isinstance(value, str):
-            enabled = value.strip().lower() in ('1', 'true', 'yes', 'on')
+            enabled = value.strip().lower() in ("1", "true", "yes", "on")
         else:
             enabled = bool(value)
-        os.environ['GLOSSARY_DEDUPE_TRANSLATIONS'] = '1' if enabled else '0'
+        os.environ["GLOSSARY_DEDUPE_TRANSLATIONS"] = "1" if enabled else "0"
 
     @classmethod
     def from_config_store(cls, host=None, *, path=None, api_key='', model=None):

@@ -8,8 +8,8 @@ signals and call these:
 
 * **Pool specs.** ``dedicated_pool_specs()`` / ``dedicated_pool_spec()`` (``_dedicated_pool_specs``
   / ``_dedicated_pool_spec``), ``export_pool_order()`` / ``pool_title()`` / ``pool_toggle_key()``
-  (``_export_pool_order`` / ``_pool_title`` / ``_pool_toggle_key``) and ``POOL_SPECS``: all eleven
-  pools (Translation = ``main``, Fallback, Glossary and the eight dedicated pools) with title,
+  (``_export_pool_order`` / ``_pool_title`` / ``_pool_toggle_key``) and ``POOL_SPECS``: all twelve
+  pools (Translation = ``main``, Fallback, Glossary and the nine dedicated pools) with title,
   label, config key, toggle key and description. The section descriptions of the Translation,
   Fallback and Glossary groups are read from here by the desktop dialog too.
 * **Entries.** ``new_key_entry()`` (the dict the Fallback / Glossary / dedicated "Add key"
@@ -64,6 +64,7 @@ __all__ = [
     # entries
     "NEW_KEY_ENTRY_FIELDS", "DEFAULT_GOOGLE_REGION", "DEFAULT_AZURE_API_VERSION",
     "missing_model_error", "new_key_entry", "new_main_key_entry", "added_key_extra_info",
+    "TTS_PROVIDER_LABELS", "tts_provider_labels", "tts_provider_from_label",
     "validate_entry", "find_duplicate_key",
     # individual endpoint (U9: IndividualEndpointDialog._validate / its shortcut buttons)
     "INDIVIDUAL_ENDPOINT_SHORTCUTS", "is_azure_endpoint", "individual_endpoint_error",
@@ -211,7 +212,7 @@ def dedicated_pool_specs():
             'use_envs': ['USE_VISION_KEYS', 'USE_QA_SCAN_KEYS'],
             'keys_envs': ['VISION_API_KEYS', 'QA_SCAN_API_KEYS'],
             'description': (
-                "Configure dedicated keys for vision OCR and image scan calls.\n"
+                "Configure dedicated keys for vision OCR, image scan calls and picture subtitles.\n"
                 "Normal rate-limit retries rotate within this pool; prohibited-content handling may still use configured fallback paths."
             ),
         },
@@ -300,6 +301,20 @@ def dedicated_pool_specs():
                 "The key's model is the TTS model; an AIza key routes to Gemini TTS, others to the OpenAI-compatible speech endpoint or the key's individual endpoint."
             ),
         },
+        'transcription': {
+            'title': 'Transcription Keys',
+            'label': 'Transcription',
+            'config_key': 'transcription_keys',
+            'toggle_key': 'use_transcription_keys',
+            'set_method': 'set_in_memory_transcription_keys',
+            'clear_method': 'clear_in_memory_transcription_keys',
+            'use_envs': ['USE_TRANSCRIPTION_KEYS'],
+            'keys_envs': ['TRANSCRIPTION_API_KEYS'],
+            'description': (
+                "Turn speech into timed subtitles. koboldpull/whisper-large-v3-turbo is free and runs on this computer (no key).\n"
+                "With an API key: groq/whisper-large-v3-turbo, whisper-1 (OpenAI), voxtral-mini-latest (Mistral), a Gemini model (approximate timing), or a server of your own as the key's individual endpoint."
+            ),
+        },
     }
 
 
@@ -372,7 +387,7 @@ def _core_pool_specs():
     }
 
 
-#: All eleven pools by id (``main``, ``fallback``, ``glossary``, then the dedicated pools in the
+#: All twelve pools by id (``main``, ``fallback``, ``glossary``, then the dedicated pools in the
 #: desktop section order). Read-only: ``dedicated_pool_specs()`` returns fresh copies.
 POOL_SPECS = {**_core_pool_specs(), **dedicated_pool_specs()}
 POOL_IDS = tuple(POOL_SPECS)
@@ -380,7 +395,7 @@ CORE_POOL_IDS = ('main', 'fallback', 'glossary')
 
 
 def pool_spec(pool_name):
-    """A copy of one pool's spec (all eleven pools); ValueError for an unknown pool."""
+    """A copy of one pool's spec (all twelve pools); ValueError for an unknown pool."""
     try:
         return copy.deepcopy(POOL_SPECS[pool_name])
     except KeyError:
@@ -393,13 +408,13 @@ def pool_config_key(pool_name):
 
 
 def export_pool_order(dedicated_specs=None):
-    """Logical pool order: main, fallback, then the dedicated pools.
+    """Logical pool order: main, fallback, glossary, then the dedicated pools.
 
-    The desktop export / import order (``MultiAPIKeyDialog._export_pool_order``); it does not
-    list the Glossary pool. *dedicated_specs* is the spec getter (default
-    ``dedicated_pool_specs``).
+    The desktop export / import order (``MultiAPIKeyDialog._export_pool_order``), the same pools
+    as the mobile export (it left out the Glossary pool until 2026-12-19: a user's exported file
+    had no glossary keys). *dedicated_specs* is the spec getter (default ``dedicated_pool_specs``).
     """
-    order = ['main', 'fallback']
+    order = ['main', 'fallback', 'glossary']
     try:
         order.extend(sorted((dedicated_specs or dedicated_pool_specs)().keys()))
     except Exception:
@@ -413,6 +428,8 @@ def pool_title(pool_name, dedicated_spec=None):
         return 'Translation Keys'
     if pool_name == 'fallback':
         return 'Fallback Keys'
+    if pool_name == 'glossary':
+        return POOL_SPECS['glossary']['title']
     try:
         return (dedicated_spec or dedicated_pool_spec)(pool_name).get('title', pool_name)
     except Exception:
@@ -425,6 +442,8 @@ def pool_toggle_key(pool_name, dedicated_spec=None):
         return 'use_multi_api_keys'
     if pool_name == 'fallback':
         return 'use_fallback_keys'
+    if pool_name == 'glossary':
+        return POOL_SPECS['glossary']['toggle_key']
     try:
         return (dedicated_spec or dedicated_pool_spec)(pool_name).get('toggle_key')
     except Exception:
@@ -465,15 +484,51 @@ def missing_model_error(model):
     return None
 
 
+#: the Audio / TTS entry's provider choices: the editor label, the stored value
+TTS_PROVIDER_LABELS = (
+    ("Auto (from model / key)", ''),
+    ("Inworld", 'inworld'),
+    ("OpenAI-compatible / local", 'openai'),
+    ("Gemini", 'gemini'),
+    ("Google Cloud", 'google_cloud'),
+    ("Halgakos local voice", 'halgakos_local'),
+)
+
+
+def tts_provider_labels(stored=''):
+    """``TTS_PROVIDER_LABELS`` for this build: the Halgakos local voice only where it can be offered (not on phones
+    or builds without PyTorch / the voice clip), or when the entry already stores it."""
+    if str(stored or '').strip().lower() == 'halgakos_local':
+        return TTS_PROVIDER_LABELS
+    try:
+        import tts_voice_setup
+        offered = bool(tts_voice_setup.local_voice_status().get('offered'))
+    except Exception:
+        offered = False
+    if offered:
+        return TTS_PROVIDER_LABELS
+    return tuple(pair for pair in TTS_PROVIDER_LABELS if pair[1] != 'halgakos_local')
+
+
+def tts_provider_from_label(label):
+    """The stored ``tts_provider`` of an editor label ('' = auto; a stored value passes through)."""
+    text = str(label or '').strip()
+    for shown, value in TTS_PROVIDER_LABELS:
+        if text == shown or text.lower() == value:
+            return value
+    return ''
+
+
 def new_key_entry(api_key, model, *, google_credentials=None, azure_endpoint=None,
-                  google_region=None, azure_api_version=None, use_individual_endpoint=False):
+                  google_region=None, azure_api_version=None, use_individual_endpoint=False,
+                  tts_provider='', tts_voice=''):
     """New Fallback / Glossary / dedicated pool key (the dict their "Add key" buttons append)."""
     # Per-key output token limit and temperature default to None (global)
     # Users can set these later via the right-click context menu
     individual_output_token_limit = None
     individual_key_temperature = None
 
-    return {
+    entry = {
         'api_key': api_key,
         'model': model,
         'google_credentials': google_credentials,
@@ -487,6 +542,12 @@ def new_key_entry(api_key, model, *, google_credentials=None, azure_endpoint=Non
         'enabled': True,
         'times_used': 0
     }
+    # Audio / TTS entries only (any voice model): written when set
+    if tts_provider:
+        entry['tts_provider'] = str(tts_provider).strip()
+    if tts_voice:
+        entry['tts_voice'] = str(tts_voice).strip()
+    return entry
 
 
 def _api_key_entry_class():
@@ -624,8 +685,9 @@ def validate_entry(entry, pool='main'):
 
 def _duplicate_identity(entry):
     """What makes two entries the same key for a pool: the API key, the model and where / how the
-    request is sent (individual endpoint + API version, Google credentials). ``None`` for an
-    encrypted (``ENC:``) key, which cannot be compared."""
+    request is sent (individual endpoint + API version, Google credentials), and for an Audio / TTS entry its
+    provider and voice (the same key with another voice is another entry; both are empty in every other pool).
+    ``None`` for an encrypted (``ENC:``) key, which cannot be compared."""
     get = entry.get if isinstance(entry, dict) else (lambda name, default=None: getattr(entry, name, default))
     api_key = str(get('api_key') or '').strip()
     if api_key.startswith('ENC:'):
@@ -634,7 +696,8 @@ def _duplicate_identity(entry):
     endpoint = str(get('azure_endpoint') or '').strip() if use_endpoint else ''
     version = str(get('azure_api_version') or '').strip() if use_endpoint else ''
     return (api_key, str(get('model') or '').strip(), use_endpoint, endpoint, version,
-            str(get('google_credentials') or '').strip())
+            str(get('google_credentials') or '').strip(), str(get('tts_provider') or '').strip().lower(),
+            str(get('tts_voice') or '').strip())
 
 
 def find_duplicate_key(keys, entry):
@@ -696,11 +759,19 @@ def classify_key_import(data):
     return None, None
 
 
+#: Pool ids of Glossarion Rust's key files that differ from these.
+RUST_POOL_IDS = {'multi': 'main'}
+
+
 def plan_pool_aware_import(pools_obj, known):
     """Plan the restore of every recognized pool found in a structured export file.
 
     Returns ``(plan, total_skipped, unknown_pools)`` with ``plan`` a list of
     ``(pool_name, clean_keys, enabled)``; *known* lists the pools this side restores.
+
+    Glossarion Rust's files are read too: its translation pool is ``multi`` (= ``main``) and older
+    ones list a pool's keys as ``entries``. A pool with no key list at all is left as it is (it
+    used to be emptied).
     """
     known = set(known)
     plan = []            # list of (pool_name, clean_keys, enabled)
@@ -708,11 +779,14 @@ def plan_pool_aware_import(pools_obj, known):
     unknown_pools = []
 
     for pool_name, value in pools_obj.items():
+        pool_name = RUST_POOL_IDS.get(pool_name, pool_name)
         if pool_name not in known:
             unknown_pools.append(str(pool_name))
             continue
         if isinstance(value, dict):
-            raw_keys = value.get('keys', [])
+            raw_keys = value.get('keys', value.get('entries'))
+            if not isinstance(raw_keys, list):
+                continue
             enabled = value.get('enabled', None)
         elif isinstance(value, list):
             raw_keys = value
@@ -818,7 +892,7 @@ def _mobile_pool_order(pools=None):
 
 
 def export_pools(config, pools=None):
-    """Export a plain config's pools (all eleven by default, Glossary included) as a document.
+    """Export a plain config's pools (all twelve by default, Glossary included) as a document.
 
     Deep-copies the keys so the payload never aliases the config.
     """
@@ -841,8 +915,8 @@ def import_pools(payload, config=None, *, apply=False, dry_run=False, known=None
     ``skipped``, ``unknown`` (pool names this side does not restore) and ``error`` (None or the
     dialog's message); ``applied`` (number of keys) when applied. A pool-aware file REPLACES
     the listed pools; a legacy list is appended to the Translation pool, each key normalised
-    through ``APIKeyEntry`` as the desktop pool does. *known* defaults to all eleven pools
-    (the desktop import knows ``export_pool_order()``, without Glossary).
+    through ``APIKeyEntry`` as the desktop pool does. *known* defaults to all twelve pools
+    (the desktop import knows ``export_pool_order()``, the same pools).
     """
     if isinstance(payload, (bytes, bytearray)):
         payload = payload.decode('utf-8-sig')
@@ -905,6 +979,8 @@ OPTIONAL_API_KEY_TEST_TIMEOUT_SECONDS = 60
 UNTESTABLE_POOLS = {
     'tts': ("Audio / TTS keys need a speech request; the key test sends a chat request, "
             "which speech models reject."),
+    'transcription': ("Transcription keys need an audio request; the key test sends a chat request, "
+                      "which transcription models reject."),
     'inpainter': ("Image gen / edit keys need an image request; the key test sends a chat request, "
                   "which image models reject."),
 }
@@ -956,9 +1032,9 @@ def build_test_request(entry, pool='main', *, timeout=None, api_key=None, model=
     ``max_retries_override``, ``steps`` (per-key client attributes in the original order, each
     ``{'attrs': [(name, value)], 'log': kind or None, 'value': ...}``), ``debug`` (the desktop
     debug-log wording or None), ``messages``, ``send_kwargs``, ``timeout`` (seconds) and
-    ``testable`` / ``reason`` (False for the Audio / TTS and Image gen / edit pools; the desktop
-    still sends the chat probe for them). *api_key* / *model* override the entry's (the dialog
-    passes the values it read when the test was queued).
+    ``testable`` / ``reason`` (False for the Audio / TTS, Transcription and Image gen / edit pools; the desktop
+    still sends the chat probe for them, except for Transcription). *api_key* / *model* override the entry's (the
+    dialog passes the values it read when the test was queued).
     """
     if api_key is None:
         api_key = _entry_value(entry, 'api_key', '')
@@ -1413,6 +1489,7 @@ RUNTIME_POOL_ATTRS = {
     "truncation_retry": "_truncation_retry_key_pool",
     "inpainter": "_inpainter_key_pool",
     "tts": "_tts_key_pool",
+    "transcription": "_transcription_key_pool",
 }
 
 #: The per-key runtime fields ``live_key_stats`` reports (``APIKeyEntry`` attributes).

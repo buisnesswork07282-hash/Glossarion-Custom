@@ -1,13 +1,16 @@
 """Multi-Key Manager (``/settings/keys``, ``/settings/keys/<pool>``; UI_SPEC §4.12).
 
-All eleven pools of the desktop ``MultiAPIKeyDialog`` (``key_pool_service.POOL_SPECS``: main,
-fallback, glossary and the eight dedicated pools): rotation card (force rotation, every N
+All twelve pools of the desktop ``MultiAPIKeyDialog`` (``key_pool_service.POOL_SPECS``: main,
+fallback, glossary and the nine dedicated pools): rotation card (force rotation, every N
 requests), pool chips with the pool switch / description / count, key cards in rotation order
 (``ReorderableListView`` + drag handles), tap → ``KeyEditor``, long-press → selection with bulk
 enable / disable / test / remove / set contexts / "⏰ Schedule…" (``sheets.schedule_sheet.ScheduleSheet``
 mode "key": one schedule per key, "During the windows:" 🗓️ disable the key or ⏳ queue requests; the
 desktop Multi API Key Manager's ⏰ Schedules tab; the card shows "🗓️ Disabled until 13:00" / "⏳ Queued
-until 13:00" and the windows) / move / copy to pool, pool ⋯ (Clear all keys
+until 13:00" and the windows) / "🔢 Set instance…" (multi-instance translation, ``instance_plan``: every key
+of every pool carries an instance, default 1, edited in the KeyEditor too; once a key of the pool is on
+another instance, each card starts with "🔢N" and the schedule sheet's title names the keys' instance) /
+move / copy to pool, pool ⋯ (Clear all keys
 with confirm, import into / export this pool), app bar ⋯ (import / export all pools in the
 ``glossarion-key-pools`` v1 format through FileBridge, with a plain-text warning; Refusal
 patterns) and the two desktop-only rows (Lock mouse wheel, Key list zoom) disabled with a
@@ -39,6 +42,8 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 __all__ = [
     "IMPORT_EXTENSIONS",
+    "INSTANCE_FIELD",
+    "INSTANCE_HELP",
     "ImportPlan",
     "KeyBackend",
     "KeysController",
@@ -46,7 +51,10 @@ __all__ = [
     "POOL_TO_SLUG",
     "PoolSpec",
     "SLUG_TO_POOL",
+    "instance_text",
+    "key_instance_number",
     "parse_request_params",
+    "pool_uses_instances",
     "request_param_display",
 ]
 
@@ -65,6 +73,7 @@ SLUG_TO_POOL = {
     "truncation_retry": "truncation_retry",
     "inpainter": "inpainter",
     "tts": "tts",
+    "transcription": "transcription",
 }
 POOL_TO_SLUG = {pool: slug for slug, pool in SLUG_TO_POOL.items()}
 IMPORT_EXTENSIONS = ("json",)
@@ -93,6 +102,7 @@ _CONFIG_KEYS = (
     ("truncation_retry", "Truncation Retry Keys", "Truncation retry", "truncation_retry_keys", "use_truncation_retry_keys"),
     ("inpainter", "Image Gen / Edit Keys", "Image gen/edit", "inpainter_keys", "use_inpainter_keys"),
     ("tts", "Audio / TTS Keys", "Audio/TTS", "tts_keys", "use_tts_keys"),
+    ("transcription", "Transcription Keys", "Transcription", "transcription_keys", "use_transcription_keys"),
 )
 
 
@@ -514,6 +524,56 @@ def key_counts_text(entry: Mapping[str, Any], live: Optional[Mapping[str, Any]] 
     return f"✅ {success} · ❌ {errors}"
 
 
+#: A key's multi-instance number (``instance_plan``; the desktop key lists' Instance column and the Schedules
+#: tab's "🔢N" parameter): an integer 1..``INSTANCE_MAX``, stored only when it is not 1 (``APIKeyEntry.to_dict``).
+INSTANCE_FIELD = "instance"
+INSTANCE_MAX = 99  # desktop MultiAPIKeyDialog.KEY_INSTANCE_MAX
+INSTANCE_HELP = ("Multi-instance translation: when 2 or more books are translated together and the enabled "
+                 "Translation keys carry 2 or more instance numbers, each instance runs its own books as a "
+                 "separate job, in parallel, using only the keys of its number in every key pool (1 = default). "
+                 "A pool without an enabled key of an instance is off for it (its Translation keys do the work); "
+                 "the main API key belongs to instance 1.")
+#: The selection ⋯ entry that sets the keys' instance (desktop shared key menu "🔢 Set Instance").
+INSTANCE_LABEL = "🔢 Set instance…"
+
+
+def key_instance_number(entry: Mapping[str, Any]) -> int:
+    """The instance a key row belongs to (``instance_plan.key_instance``: the ``instance`` field, 1 when missing
+    or invalid)."""
+    try:
+        from instance_plan import key_instance
+    except ImportError:  # backend missing: whole numbers >= 1 as stored
+        try:
+            value = int(entry.get(INSTANCE_FIELD) or 1)
+        except (TypeError, ValueError):
+            return 1
+        return value if value >= 1 else 1
+    return key_instance(dict(entry))
+
+
+def instance_text(entries: Iterable[Mapping[str, Any]]) -> str:
+    """"🔢2" (the desktop Schedules tab's Parameters item) for keys of one instance, "🔢1, 2" for a mix."""
+    numbers = sorted({key_instance_number(entry) for entry in entries})
+    return f"🔢{', '.join(str(n) for n in numbers)}" if numbers else ""
+
+
+def pool_uses_instances(keys: Iterable[Mapping[str, Any]]) -> bool:
+    """A key of the pool is on an instance other than 1: then its cards and the schedule sheet name every key's
+    instance; a single-instance user's pool shows none (the KeyEditor always has the field)."""
+    return any(key_instance_number(entry) != 1 for entry in keys)
+
+
+def set_instance_field(entry: dict, value: Any) -> dict:
+    """Write a key's instance like ``APIKeyEntry.to_dict``: the field only when it is not 1, so a single-instance
+    user's config keeps its shape."""
+    number = key_instance_number({INSTANCE_FIELD: value})
+    if number == 1:
+        entry.pop(INSTANCE_FIELD, None)
+    else:
+        entry[INSTANCE_FIELD] = number
+    return entry
+
+
 #: The selection ⋯ entry for the keys' schedule (desktop Multi API Key Manager ⏰ Schedules tab).
 SCHEDULE_LABEL = "⏰ Schedule…"
 #: The key fields of a schedule (``request_schedule.DISABLE_FIELD`` / ``QUEUE_FIELD``).
@@ -615,6 +675,18 @@ class KeysController:
     def set_setting(self, key: str, value: Any) -> None:
         self.store.set(key, value)
 
+    def open_pool(self, pool: str) -> None:
+        """A pool is shown: the Transcription pool gets its keyless local entry and is turned on when it has none
+        (``transcription_core.ensure_local_transcription_entry``, as on desktop)."""
+        spec = self.spec(pool)
+        if spec.id != "transcription":
+            return
+        import transcription_core
+
+        config = {spec.config_key: self.keys(pool)}
+        if transcription_core.ensure_local_transcription_entry(config):
+            self.store.set_many(config)
+
     def new_entry(self, pool: str = "main", api_key: str = "", model: str = "") -> dict:
         return self.backend.new_entry(api_key or "", model or "")
 
@@ -656,6 +728,8 @@ class KeysController:
                 for field in _SCHEDULE_FIELDS:  # {} removes a schedule (one schedule per key)
                     if field in values and not entry.get(field):
                         entry.pop(field, None)
+                if INSTANCE_FIELD in values:  # instance 1 is the missing field
+                    set_instance_field(entry, values[INSTANCE_FIELD])
                 clean, error = self.backend.validate(entry, self.spec(pool).id)
                 if clean is None:
                     errors.append(f"#{i + 1}: {error or 'invalid'}")
@@ -994,13 +1068,16 @@ try:  # the pure part above must stay importable without Flet (host tests, servi
     import flet as ft
 
     from glossarion_mobile.ui import tokens
+    from glossarion_mobile.ui.theme import toggle
     from glossarion_mobile.ui.components._handlers import call_handler
     from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
     from glossarion_mobile.ui.components.dialogs import ConfirmDialog, close_dialog
     from glossarion_mobile.ui.components.field_commit import commit_on_blur
+    from glossarion_mobile.ui.components.flow_row import flow_row
     from glossarion_mobile.ui.components.reason_chip import NOT_ON_MOBILE, ReasonChip, unavailable_tile
     from glossarion_mobile.ui.components.section_card import SectionCard
     from glossarion_mobile.ui.components.sheet import bottom_sheet, scroll_column, sheet_frame
+    from glossarion_mobile.ui.components.switch_row import switch_row
     from glossarion_mobile.ui.foreground import poll_sleep
     from glossarion_mobile.ui.screens.base import Screen
     from glossarion_mobile.ui.settings.model import mask_secret
@@ -1029,6 +1106,59 @@ def _push(*controls: Any) -> None:
             control.update()
         except Exception:
             pass
+
+
+def open_key_editor(
+    controller: "KeysController",
+    pool: str,
+    *,
+    ctx: Any,
+    io: Callable[..., Any],
+    index: Optional[int] = None,
+    prefill: Optional[Mapping[str, Any]] = None,
+    sheet_env: Any = None,
+    read_clipboard: Optional[Callable[[], Any]] = None,
+    copy_text: Optional[Callable[[str], Any]] = None,
+    on_stored: Optional[Callable[[], Any]] = None,
+    on_saved: Optional[Callable[[dict], Any]] = None,
+) -> Any:
+    """The Multi-Key Manager's Add key / Edit key editor for ``pool`` (``index`` None: a new key, from
+    ``prefill`` when given). ``on_stored()`` runs after the key is written, ``on_saved(entry)`` once the
+    editor closed after a save (a close without saving runs neither). The Keys screen and the
+    ModelSheet row "Add key" open the same editor."""
+    from glossarion_mobile.ui.screens.key_editor import KeyEditor
+
+    spec = controller.spec(pool)
+    keys = controller.keys(pool)
+    new = index is None or not 0 <= index < len(keys)
+    entry = (dict(prefill) if prefill is not None else controller.new_entry(spec.id)) if new else keys[index]
+    azure_versions: list = []
+    schema = getattr(ctx, "schema", None)
+    try:
+        spec_obj = schema.spec("azure_api_version") if schema is not None else None
+        choices = getattr(spec_obj, "choices", None) or ()
+        azure_versions = [str(c[0] if isinstance(c, (list, tuple)) else c) for c in choices]
+    except Exception:
+        azure_versions = []
+
+    def save(value: dict) -> Optional[str]:
+        if new:
+            _index, error = controller.add_key(pool, value)
+        else:
+            error = controller.update_key(pool, index, value)
+        if error is None and on_stored is not None:
+            on_stored()
+        return error
+
+    async def test(value: dict) -> dict:
+        return await io(lambda: controller.test_entry(value, pool))
+
+    return KeyEditor(
+        ctx, entry=entry, pool_id=spec.id, pool_title=spec.title, contexts=spec.contexts,
+        context_labels=context_labels(), on_save=save, on_saved=on_saved, on_test=test, sheet_env=sheet_env,
+        azure_versions=azure_versions, read_clipboard=read_clipboard, copy_text=copy_text, new=new,
+        test_reason=None if controller.backend.available else SERVICE_MISSING,
+    ).show()
 
 
 class KeysScreen(Screen):  # type: ignore[misc,valid-type]
@@ -1082,6 +1212,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
         self._unsub: Optional[Callable[[], None]] = None
         self._stop_tests = threading.Event()
         self.cooling = False
+        self.show_instances = False  # the pool has a key on another instance than 1 (``render``)
         self._ticker: Any = None
 
     # ---- helpers -------------------------------------------------------------------------------------
@@ -1118,7 +1249,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
     # ---- body ----------------------------------------------------------------------------------------
 
     def build_body(self) -> "ft.Control":
-        rotation_switch = ft.Switch(label="Force key rotation", value=bool(self.controller.setting("force_key_rotation", True)),
+        rotation_switch = toggle(label="Force key rotation", value=bool(self.controller.setting("force_key_rotation", True)),
                                     on_change=lambda e: self.controller.set_setting("force_key_rotation", bool(e.control.value)))
         self.rotation_switch = rotation_switch
         self.frequency_field = commit_on_blur(
@@ -1133,7 +1264,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
             self.pool_chips[spec.id] = ft.Chip(label=ft.Text(self._chip_label(spec)), selected=spec.id == self.pool,
                                                show_checkmark=False, on_click=lambda e, p=spec.id: self.select_pool(p),
                                                key=ft.ScrollKey(f"pool-{spec.slug}"))
-        self.chip_row = ft.Row(list(self.pool_chips.values()), scroll=ft.ScrollMode.AUTO, spacing=6)
+        self.chip_row = flow_row(list(self.pool_chips.values()), spacing=6)  # wraps from the tablet class on
         self.pool_header = ft.Container()
         self.selection_bar = ft.Container(visible=False)
         self.list_view = ft.ReorderableListView(
@@ -1142,6 +1273,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
             header=ft.Column([rotation, self.chip_row, self.pool_header, self.selection_bar], spacing=8, tight=True),
             footer=self._footer(),
         )
+        self.controller.open_pool(self.pool)
         self.render()
         return self.list_view
 
@@ -1256,6 +1388,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
     def select_pool(self, pool_id: str) -> None:
         self.pool = pool_id
         self.selected.clear()
+        self.controller.open_pool(pool_id)
         self.render()
         _push(self.list_view)
         self.scroll_chip_into_view()
@@ -1265,7 +1398,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
         opens e.g. the Vision pool lands on a chip far off-screen to the right)."""
         row = getattr(self, "chip_row", None)
         chip = self.pool_chips.get(self.pool)
-        if row is None or chip is None:
+        if row is None or chip is None or getattr(row, "wrap", False):  # a wrapped row (wide classes) shows every chip
             return None
         try:
             row.page  # noqa: B018 - raises until the strip is mounted
@@ -1297,6 +1430,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
         live = self.controller.live_stats(self.pool)
         live = list(live) + [None] * (len(keys) - len(live))
         self.cooling = any(row and row.get("is_cooling_down") for row in live)
+        self.show_instances = pool_uses_instances(keys)
         self.cards = [self._key_card(i, entry, live[i]) for i, entry in enumerate(keys)]
         if not keys:
             self.list_view.controls = [ft.Container(
@@ -1307,7 +1441,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
 
     def _pool_header(self, spec: PoolSpec) -> "ft.Control":
         count = self.controller.count(spec.id)
-        self.pool_switch = ft.Switch(value=self.controller.enabled(spec.id), tooltip=f"Use {spec.title}",
+        self.pool_switch = toggle(value=self.controller.enabled(spec.id), tooltip=f"Use {spec.title}",
                                      on_change=lambda e: self.controller.set_enabled(self.pool, bool(e.control.value)))
         pool_menu = ft.PopupMenuButton(
             icon=ft.Icons.MORE_HORIZ, tooltip="Pool actions",
@@ -1321,23 +1455,105 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
             ],
         )
         children: list = []
-        if spec.description:
-            children.append(ft.Text(spec.description, theme_style=ft.TextThemeStyle.BODY_SMALL,
+        description = spec.description
+        if spec.id == "transcription" and description:
+            import transcription_core
+            description = transcription_core.here(description)
+        if description:
+            children.append(ft.Text(description, theme_style=ft.TextThemeStyle.BODY_SMALL,
                                     color=ft.Colors.ON_SURFACE_VARIANT))
         if spec.id == "fallback":
-            children.append(ft.Switch(label="Use Main GUI Key as Fallback #1",
+            children.append(toggle(label="Use Main GUI Key as Fallback #1",
                                       value=bool(self.controller.setting("use_main_key_fallback", True)),
                                       on_change=lambda e: self.controller.set_setting("use_main_key_fallback",
                                                                                       bool(e.control.value))))
-            children.append(ft.Switch(label="Fallback Key Shuffle (skip keys on API delay cooldown)",
-                                      value=bool(self.controller.setting("fallback_key_shuffle", False)),
-                                      on_change=lambda e: self.controller.set_setting("fallback_key_shuffle",
-                                                                                      bool(e.control.value))))
+            children.append(switch_row(toggle(value=bool(self.controller.setting("fallback_key_shuffle", False)),
+                                                on_change=lambda e: self.controller.set_setting(
+                                                    "fallback_key_shuffle", bool(e.control.value))),
+                                      "Fallback Key Shuffle (skip keys on API delay cooldown)"))
+        if spec.id == "transcription":
+            children.append(self._transcription_run())
         if not self.controller.backend.available:
             children.append(ReasonChip(reason="Key service missing", detail=SERVICE_MISSING))
         heading = str(spec.extra.get("section_title") or spec.title)  # desktop group title
         return SectionCard(title=f"{heading} · {count}", icon="KEY", subtitle=None,
                            trailing=ft.Row([self.pool_switch, pool_menu], spacing=0, tight=True), children=children)
+
+    def _transcription_run(self) -> "ft.Control":
+        """Which entries transcribe and what koboldpull/ runs on (desktop: the combos of the same pool). A phone has no
+        second choice (Whisper runs in the app, or in the KoboldCpp of the user's PC); it gets the Whisper model and a
+        button that deletes its file instead."""
+        import koboldpull
+        import transcription_core as tc
+        from glossarion_mobile.ui.screens.local_ai import _real_phone
+
+        def picker(key: str, control_key: str, label: str, tip: str, value: str, choices: Sequence) -> "ft.Dropdown":
+            return ft.Dropdown(
+                value=value, dense=True, width=220, label=label, key=control_key, tooltip=tip,
+                options=[ft.DropdownOption(key=choice, text=text) for choice, text in choices],
+                on_select=lambda e: self.controller.set_setting(key, e.control.value))
+
+        saved = {key: self.controller.setting(key) for key in (tc.BACKEND_KEY, tc.DEVICE_KEY)}
+        self.backend_picker = picker(tc.BACKEND_KEY, "transcription-backend", "Transcribe with", tc.here(tc.BACKEND_TIP),
+                                     tc.saved_backend(saved), [(value, tc.here(text)) for value, text in tc.BACKENDS])
+        self.device_picker = picker(tc.DEVICE_KEY, "transcription-device", "koboldpull/ transcribes on", tc.DEVICE_TIP,
+                                    tc.saved_device(saved), tc.DEVICES)
+        shown = [self.backend_picker] if _real_phone() else [self.backend_picker, self.device_picker]
+        if koboldpull.on_device():
+            shown += self._whisper_model()
+        return ft.Container(ft.Row(shown, wrap=True, spacing=12, run_spacing=8,
+                                   vertical_alignment=ft.CrossAxisAlignment.CENTER), padding=ft.Padding.only(top=8))
+
+    def _whisper_model(self) -> list:
+        """The Whisper model of the pool's first ``koboldpull/`` entry, and its file on this phone."""
+        import koboldpull
+        import transcription_core as tc
+
+        models = {row["model"]: row for row in koboldpull.stt_models()}
+        entries = self.controller.keys("transcription")
+        at = next((n for n, entry in enumerate(entries) if tc.is_local_entry(entry)), None)
+        if at is None:
+            return []
+        current = str(entries[at].get("model") or "").strip()
+
+        def choose(e: Any) -> None:
+            _count, errors = self.controller.set_key_fields("transcription", [at], {"model": e.control.value})
+            if errors:
+                self.say(str(errors[0]))
+            self.render()
+            _push(self.list_view)
+
+        def label(row: Mapping[str, Any]) -> str:
+            return f"{row['name']} · {row['size'] / 1e6:.0f} MB" + (" ✓" if row["downloaded"] else "")
+
+        options = [(model, label(row)) for model, row in models.items()]
+        if current not in models:
+            options.insert(0, (current, current[len(tc.LOCAL_PREFIX):]))
+        self.whisper_picker = ft.Dropdown(
+            value=current, dense=True, width=300, label="Whisper model on this device", key="transcription-whisper",
+            tooltip="A larger model hears better and takes longer. ✓: downloaded. The others are downloaded when a video "
+                    "is transcribed, after asking.",
+            options=[ft.DropdownOption(key=model, text=text) for model, text in options], on_select=choose)
+        self.whisper_delete = ft.TextButton(
+            content="Delete its file", icon=ft.Icons.DELETE_OUTLINE, key="transcription-whisper-delete",
+            visible=bool(models.get(current, {}).get("downloaded")),
+            on_click=lambda e: self.spawn(self._delete_whisper(current)))
+        return [self.whisper_picker, self.whisper_delete]
+
+    async def _delete_whisper(self, model: str) -> None:
+        import koboldpull
+
+        try:
+            deleted = await self.io(koboldpull.delete_stt_model, model)
+        except koboldpull.KoboldPullError as exc:   # Whisper is working with it
+            self.say(str(exc))
+            return
+        except OSError as exc:
+            self.say(f"The file could not be deleted: {exc}")
+            return
+        self.say(f"{model.rpartition('/')[2]} is deleted." if deleted else "The file is not there any more.")
+        self.render()
+        _push(self.list_view)
 
     def _footer(self) -> "ft.Control":
         self.add_button = ft.FilledButton(content="Add key", icon=ft.Icons.ADD, on_click=lambda e: self.open_editor(None))
@@ -1374,7 +1590,10 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
             status, text = ("disabled" if schedule_status.startswith("🗓") else "cooling"), schedule_status
         color = status_color(_STATUS_PALETTE.get(status, "info"), self.dark)
         disabled_ctx = list(entry.get("disabled_contexts") or [])
-        details = [str(entry.get("model") or "(no model)")]
+        # 🔢 the key's instance first (the desktop Instance column / Schedules "🔢N" parameter), once the pool
+        # has a key on another instance than 1
+        details = [instance_text([entry])] if self.show_instances else []
+        details.append(str(entry.get("model") or "(no model)"))
         overrides = key_overrides_text(entry)
         if overrides:
             details.append(overrides)
@@ -1513,6 +1732,8 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
         others = [s for s in self.controller.specs if s.id != self.pool]
         items = [
             ActionItem("Change model…", lambda: self.open_bulk_field("model"), icon="SMART_TOY_OUTLINED"),
+            ActionItem(INSTANCE_LABEL, lambda: self.open_bulk_field(INSTANCE_FIELD), icon="NUMBERS",
+                       key="keys-instance"),
             ActionItem("Set cooldown…", lambda: self.open_bulk_field("cooldown"), icon="TIMER_OUTLINED"),
             ActionItem("Set / clear output token limit…", lambda: self.open_bulk_field("individual_output_token_limit"),
                        icon="DATA_USAGE"),
@@ -1593,6 +1814,8 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
         except Exception:
             pass
         subject = f"{len(entries)} keys" if len(entries) > 1 else str(entries[0].get("model") or "")
+        if pool_uses_instances(keys):  # "gpt-6 · 🔢2"
+            subject = " · ".join(part for part in (subject, instance_text(entries)) if part)
         sheet: Any = None
         sheet = ScheduleSheet(config or None, mode="key", subject=subject, page=self.page, kind=kind,
                               kinds=schedule_kinds(self.pool),
@@ -1643,42 +1866,13 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
     # ---- editor --------------------------------------------------------------------------------------------
 
     def open_editor(self, index: Optional[int], *, prefill: Optional[Mapping[str, Any]] = None) -> Any:
-        from glossarion_mobile.ui.screens.key_editor import KeyEditor
+        def stored() -> None:
+            self.render()
+            _push(self.list_view)
 
-        spec = self.spec
-        keys = self.controller.keys(self.pool)
-        new = index is None or not 0 <= index < len(keys)
-        entry = (dict(prefill) if prefill is not None else self.controller.new_entry(spec.id)) if new else keys[index]
-        azure_versions: list = []
-        schema = getattr(self.ctx, "schema", None)
-        try:
-            spec_obj = schema.spec("azure_api_version") if schema is not None else None
-            choices = getattr(spec_obj, "choices", None) or ()
-            azure_versions = [str(c[0] if isinstance(c, (list, tuple)) else c) for c in choices]
-        except Exception:
-            azure_versions = []
-
-        pool = self.pool
-
-        def save(value: dict) -> Optional[str]:
-            if new:
-                _index, error = self.controller.add_key(pool, value)
-            else:
-                error = self.controller.update_key(pool, index, value)
-            if error is None:
-                self.render()
-                _push(self.list_view)
-            return error
-
-        async def test(value: dict) -> dict:
-            return await self.io(lambda: self.controller.test_entry(value, self.pool))
-
-        self.editor = KeyEditor(
-            self.ctx, entry=entry, pool_id=spec.id, pool_title=spec.title, contexts=spec.contexts,
-            context_labels=context_labels(), on_save=save, on_test=test, sheet_env=self.sheet_env,
-            azure_versions=azure_versions, read_clipboard=self.read_clipboard, copy_text=self.copy_text, new=new,
-            test_reason=None if self.controller.backend.available else SERVICE_MISSING,
-        ).show()
+        self.editor = open_key_editor(self.controller, self.pool, ctx=self.ctx, io=self.io, index=index,
+                                      prefill=prefill, sheet_env=self.sheet_env, read_clipboard=self.read_clipboard,
+                                      copy_text=self.copy_text, on_stored=stored)
         return self.editor
 
     # ---- tests ----------------------------------------------------------------------------------------------
@@ -1905,6 +2099,7 @@ BULK_NUMBER_FIELDS = {
     "individual_output_token_limit": ("Output token limit", "int", 0, 2_000_000, "clear"),
     "individual_key_temperature": ("Temperature", "float", 0.0, 2.0, "clear"),
     "api_call_delay": ("API call delay (s, or 5-7)", "float", 0.0, 3600.0, "clear"),
+    INSTANCE_FIELD: ("Instance (1 = default)", "int", 1, INSTANCE_MAX, None),
 }
 #: What "Clear" writes (the KeyEditor's empty values: the global limit / temperature / delay).
 BULK_CLEAR_VALUES = {"individual_output_token_limit": None, "individual_key_temperature": None,
@@ -1939,7 +2134,8 @@ class BulkFieldSheet:
     """Apply one key field to N selected keys (Change model / cooldown / limits / temperature / delay /
     individual endpoint / request parameters)."""
 
-    TITLES = {"model": "Change model", "endpoint": "Individual endpoint", "request_parameters": "🧩 Request parameters"}
+    TITLES = {"model": "Change model", "endpoint": "Individual endpoint", "request_parameters": "🧩 Request parameters",
+              INSTANCE_FIELD: "🔢 Instance"}
 
     def __init__(self, field: str, sample: Mapping[str, Any], *, count: int,
                  on_apply: Callable[[Mapping[str, Any]], Optional[str]], sheet_env: Any = None,
@@ -1959,7 +2155,7 @@ class BulkFieldSheet:
                                           page=page, key="bulk-model")
             controls.append(self.input)
         elif field == "endpoint":
-            self.endpoint_switch = ft.Switch(label="Use individual endpoint",
+            self.endpoint_switch = toggle(label="Use individual endpoint",
                                              value=bool(sample.get("use_individual_endpoint", True)))
             self.endpoint_field = ft.TextField(value=str(sample.get("azure_endpoint") or ""), label="Endpoint URL",
                                                hint_text="https://…", dense=True, keyboard_type=ft.KeyboardType.URL)
@@ -1980,11 +2176,16 @@ class BulkFieldSheet:
                 from settings_rules import key_delay
 
                 value = str(key_delay(sample)) if key_delay(sample) > 0 else value
+            elif field == INSTANCE_FIELD:  # a missing field is instance 1
+                value = key_instance_number(sample)
             self.input = ft.TextField(value="" if value in (None, "") else str(value), label=label, dense=True,
                                       keyboard_type=number_keyboard(),
                                       helper=f"{low}–{high:,}" if kind == "int" else f"{low}–{high}",
                                       key="bulk-number")
             controls.append(self.input)
+            if field == INSTANCE_FIELD:
+                controls.append(ft.Text(INSTANCE_HELP, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                        color=ft.Colors.ON_SURFACE_VARIANT, key="bulk-instance-help"))
             self.can_clear = BULK_NUMBER_FIELDS[field][4] is not None
         title = self.TITLES.get(field) or BULK_NUMBER_FIELDS.get(field, (field,))[0]
         buttons = [ft.TextButton(content="Cancel", on_click=lambda e: self.close())]

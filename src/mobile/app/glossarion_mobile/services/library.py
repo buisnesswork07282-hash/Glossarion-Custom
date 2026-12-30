@@ -104,6 +104,9 @@ LIBRARY_CONFIG_KEYS = {
 SCAN_RAW_KEYS = ("epub_library_scan_raw_mode", "epub_library_scan_raw_threshold", "epub_library_scan_raw_folder",
                  "epub_library_scan_raw_auto", "epub_library_scan_raw_exts")
 
+#: A raw book file's extensions (``library_core.RAW_IMPORT_EXTENSIONS``, which wins when present).
+RAW_EXTENSIONS = (".epub", ".txt", ".pdf", ".html", ".htm")
+
 #: Desktop delete keywords (``EpubLibraryDialog._DELETE_KEYWORDS``); the shared tuple wins when present.
 DELETE_KEYWORDS = ("halgakos", "delete")
 
@@ -247,6 +250,12 @@ def book_identity(book: Mapping[str, Any]) -> str:
         return os.path.abspath(folder)
     path = str(book.get("path") or "")
     return os.path.abspath(path) if path else ""
+
+
+def game_folder_of(folder: str) -> str:
+    """The RPG Maker game whose ``GTool_Translation`` workspace ``folder`` is, "" for a book's output folder."""
+    parent, name = os.path.split(os.path.normpath(folder)) if folder else ("", "")
+    return parent if name == "GTool_Translation" and os.path.isdir(parent) else ""
 
 
 def book_key(book: Mapping[str, Any]) -> str:
@@ -525,6 +534,9 @@ class LibraryService:
         #: The U10 share-link service (``services/share_links.py``), set when the app installs it: the share
         #: links of deleted books are forgotten (``execute_delete_blocking``).
         self.share_links: Any = None
+        #: ``(old folder, new folder, merged)`` callables told when :meth:`adopt_workspaces_blocking` moved a
+        #: book's workspace into the Library's output folder (the chat feature: its saved paths follow).
+        self.workspace_moved: list = []
 
     # ---- plumbing ----------------------------------------------------------------------------
 
@@ -625,12 +637,17 @@ class LibraryService:
         return os.fspath(getter()) if getter is not None else ""
 
     def output_roots(self) -> list:
+        """The Library's output folders: the app's Output folder first, then the process ``OUTPUT_DIRECTORY``
+        when it is another folder - never a chat run root (``<data>/direct_text_runs/<run root>``, what the
+        variable names while a chat job runs): that is the chat run's temporary folder, not a Library one."""
+        from glossarion_mobile.services.workspace_sync import run_root_of
+
         roots: list = []
         output = getattr(self.paths, "output", None) if self.paths is not None else None
         if output:
             roots.append(os.fspath(output))
         env_out = os.environ.get("OUTPUT_DIRECTORY")
-        if env_out and _norm(env_out) not in {_norm(r) for r in roots}:
+        if env_out and _norm(env_out) not in {_norm(r) for r in roots} and not run_root_of(env_out):
             roots.append(env_out)
         return roots
 
@@ -730,23 +747,102 @@ class LibraryService:
         """
         book = self._by_bid.get(str(bid))
         if book is not None:
-            return dict(book)
+            library = self._out_of_run_root(book)
+            if library is not book:
+                self._by_bid[str(bid)] = dict(library)
+            return dict(library)
         identity = self.identity_for_bid(bid)
         if not identity:
             return None
-        for candidate in self._snapshot.all_books():
-            if _norm(book_identity(candidate)) == _norm(identity):
-                self._by_bid[str(bid)] = dict(candidate)
-                return dict(candidate)
-        book = self._synthesise(identity)
+        book = self._row_for_identity(identity)
+        if book is None:
+            # a route id keeps the path it was made for (a chat card stores it for good), while the book may have
+            # moved since: only a new run finds that out, the old one still holds the row in ``_by_bid``
+            moved = self.moved_workspace(identity)
+            book = self._row_for_identity(moved) if moved else None
         if book is not None:
+            book = self._out_of_run_root(book)
             self._by_bid[str(bid)] = dict(book)
         return book
+
+    def _out_of_run_root(self, book: Mapping[str, Any]) -> Any:
+        """A row whose workspace lies in a chat run root (a scan made while a chat job ran, a chat card's Progress
+        of a stopped run) stands for the Library's workspace of that book once it exists
+        (``<output_roots()[0]>/<book>``) once the run-root copy is gone: moved there (it holds the progress), or the
+        whole run root was deleted. A run-root workspace still on disk keeps its row (a chat card's Progress / Resume
+        of that run; a Library run adopts it first), and so does a live chat run's workspace that does not exist yet
+        (its glossary stage). Returns ``book`` itself when nothing changes."""
+        from glossarion_mobile.services.workspace_sync import has_progress, points_elsewhere, run_root_of
+
+        folder = str(book.get("output_folder") or "")
+        run_root = run_root_of(folder) if folder else ""
+        roots = self.output_roots() if run_root else []
+        if not roots:
+            return book
+        candidate = os.path.join(str(roots[0]), os.path.basename(os.path.normpath(folder)))
+        moved = not os.path.isdir(folder) and has_progress(candidate)
+        if not os.path.isdir(candidate) or not (moved or not os.path.isdir(run_root)):
+            return book
+        if points_elsewhere(candidate, book.get("raw_source_path")):
+            return book  # another book of that name: never its workspace
+        for row in self._snapshot.all_books():
+            if _norm(row.get("output_folder") or "") == _norm(candidate):
+                return dict(row)
+        row = dict(book, output_folder=candidate)
+        if _norm(row.get("path") or "") == _norm(folder):
+            row["path"] = candidate
+        progress = os.path.join(candidate, "translation_progress.json")
+        if "progress_file" in row:
+            row["progress_file"] = progress if os.path.isfile(progress) else ""
+        return row
+
+    def _row_for_identity(self, identity: str) -> Optional[dict]:
+        """The last scan's row of this path, else one synthesised from what is on disk; None: nothing is there."""
+        for candidate in self._snapshot.all_books():
+            if _norm(book_identity(candidate)) == _norm(identity):
+                return dict(candidate)
+        return self._synthesise(identity)
+
+    def moved_workspace(self, path: Any) -> str:
+        """The output folder of the book a gone ``path`` named (a workspace, or a raw file by its stem), "" when
+        there is none. A book's folder is found by its name (``workspace_sync.named_after``, both ways round: the
+        startup sweep joins a chat's spelling into the pipeline's) under today's output folders and the path's own
+        parent, so a joined book, a chat book moved into the Library, another output folder and a new iOS container
+        all find it. Only a folder holding ``translation_progress.json`` counts."""
+        name = os.path.basename(os.path.normpath(str(path))) if path else ""
+        if not name:
+            return ""
+        from glossarion_mobile.services.workspace_sync import has_progress as holds_book, named_after
+
+        names = [name]
+        stem, extension = os.path.splitext(name)
+        if stem and extension.lower() in self.core.value("library_core", "RAW_IMPORT_EXTENSIONS", default=RAW_EXTENSIONS):
+            names.append(stem)
+
+        roots: list = []
+        for root in [*self.output_roots(), os.path.dirname(os.path.abspath(str(path)))]:
+            if _norm(root) not in {_norm(known) for known in roots}:
+                roots.append(root)
+        for root in roots:
+            for wanted in names:
+                if holds_book(os.path.join(root, wanted)):
+                    return os.path.join(root, wanted)
+        for root in roots:
+            try:
+                folders = sorted(e.name for e in os.scandir(root) if e.is_dir(follow_symlinks=False))
+            except OSError:
+                continue
+            for folder in folders:
+                if (any(named_after(folder, wanted) or named_after(wanted, folder) for wanted in names)
+                        and holds_book(os.path.join(root, folder))):
+                    return os.path.join(root, folder)
+        return ""
 
     @staticmethod
     def _synthesise(identity: str) -> Optional[dict]:
         if os.path.isdir(identity):
-            name = os.path.basename(os.path.normpath(identity))
+            game = game_folder_of(identity)
+            name = os.path.basename(os.path.normpath(game or identity))
             progress = os.path.join(identity, "translation_progress.json")
             return {"name": name, "folder_name": name, "path": identity, "output_folder": identity,
                     "type": "in_progress", "is_in_progress": True, "in_library": False,
@@ -866,10 +962,14 @@ class LibraryService:
     def workspace_for(self, book: Mapping[str, Any]) -> str:
         """The book's translation workspace: its ``output_folder`` when that is a folder, else the one
         the last scan resolved for a Library row (:meth:`resolve_workspaces_blocking`), else "".
-        Sync and cheap (no disk work beyond one ``isdir``); never creates a folder."""
+        Sync and cheap (no disk work beyond one ``isdir``; a few more for a row in a chat run root, which stands
+        for the Library's workspace of the book once that exists: :meth:`_out_of_run_root`); never creates a
+        folder."""
         folder = str(book.get("output_folder") or "")
-        if folder and os.path.isdir(folder):
-            return folder
+        if folder:
+            moved = str(self._out_of_run_root(book).get("output_folder") or "")
+            if moved and os.path.isdir(moved):
+                return moved
         return str(self._workspaces.get(book_key(book)) or "")
 
     # ---- scanning (UI loop) --------------------------------------------------------------------
@@ -1188,16 +1288,25 @@ class LibraryService:
         instead of asking "Output Folder Mismatch" and starting a second workspace. Only while no job owns
         the process (``JOB_LOCK`` taken without waiting): a running job may be writing the folder.
 
+        A workspace left in a stopped or failed chat run's run root (``<data>/direct_text_runs/<run root>/<book>``)
+        moves the same way (merged when the Library holds the book: the same raw, or a folder without a raw pointer
+        and no other translation), with its run root's glossary folder, while no job is active at all. One that
+        cannot move because of a file error is left alone, and the row continues in the Library's folder for its raw
+        file (``<root>/<raw stem>``, where the translate job writes); the reason is logged. One whose name another
+        book holds in the Library's folder is left alone with its row and listed in ``blocked``: a run there would
+        write into that other book's folder.
+
         Returns ``{"books": [rows with their new output_folder], "moved": [(old, new)], "kept": [(name,
-        reason)], "busy": bool}``."""
+        reason)], "blocked": [names], "busy": bool}``."""
         rows = [dict(b) for b in books or ()]
-        out: dict = {"books": rows, "moved": [], "kept": [], "busy": False}
+        out: dict = {"books": rows, "moved": [], "kept": [], "blocked": [], "busy": False}
         roots = self.output_roots()
         target_root = str(roots[0]) if roots else ""
         candidates = [r for r in rows if str(r.get("output_folder") or "") and os.path.isdir(str(r.get("output_folder")))]
         if not target_root or not candidates:
             return out
-        from glossarion_mobile.services.workspace_sync import adopt_workspace, same_dir
+        from glossarion_mobile.services.workspace_sync import (DIFFERENT_BOOK, adopt_workspace, is_video_folder,
+                                                               run_root_of, same_dir)
 
         pending = [r for r in candidates if not same_dir(os.path.dirname(os.path.abspath(str(r["output_folder"]))),
                                                          target_root)]
@@ -1207,27 +1316,76 @@ class LibraryService:
         if lock is not None and not lock.acquire(blocking=False):
             out["busy"] = True
             return out
+        merged_flags: list = []
         try:
             for row in pending:
                 folder = str(row["output_folder"])
-                if os.path.basename(os.path.dirname(os.path.abspath(folder))).casefold() == "attachments":
+                name = str(row.get("name") or os.path.basename(folder))
+                if (os.path.basename(os.path.dirname(os.path.abspath(folder))).casefold() == "attachments"
+                        and not is_video_folder(folder)):
                     # a chat's attachment workspace: the chat's own Migrate moves it (and its links)
-                    out["kept"].append((str(row.get("name") or os.path.basename(folder)), "a chat attachment"))
+                    out["kept"].append((name, "a chat attachment"))
                     continue
-                outcome = adopt_workspace(folder, target_root, self.raw_source(row))
+                source = self.raw_source(row)
+                in_run_root = bool(run_root_of(folder))
+                if in_run_root and self._active_job() is not None:
+                    outcome = {"status": "kept", "target": "", "reason": "a job is active (it may write this run root)"}
+                else:
+                    outcome = adopt_workspace(folder, target_root, source)
                 if outcome["status"] in ("moved", "merged"):
                     out["moved"].append((folder, outcome["target"]))
-                    row["output_folder"] = outcome["target"]
-                    if row.get("path") and _norm(row.get("path")) == _norm(folder):
-                        row["path"] = outcome["target"]
+                    merged_flags.append(outcome["status"] == "merged")
+                    self._point_rows(row, folder, outcome["target"])
                 elif outcome["status"] == "kept":
-                    out["kept"].append((str(row.get("name") or os.path.basename(folder)), outcome["reason"]))
+                    out["kept"].append((name, outcome["reason"]))
+                    log.warning("the workspace %s stays where it is (%s)", folder, outcome["reason"])
+                    if in_run_root and outcome["reason"] == DIFFERENT_BOOK:
+                        # the Library's folder of that name is another book's: no run may write into it
+                        out["blocked"].append(name)
+                    elif in_run_root:
+                        # not moved: the run goes on in the Library's own folder for the raw file, never in the run root
+                        stem = os.path.splitext(os.path.basename(source))[0] if source else os.path.basename(
+                            os.path.normpath(folder))
+                        self._point_rows(row, folder, os.path.join(target_root, stem))
         finally:
             if lock is not None:
                 lock.release()
             if out["moved"]:
                 self.mark_dirty()
+        for (old, new), merged in zip(out["moved"], merged_flags):
+            log.info("the workspace %s moved into the Library's output folder: %s (%s)", old, new,
+                     "merged" if merged else "moved")
+            for hook in list(self.workspace_moved):
+                try:
+                    hook(old, new, merged)
+                except Exception:
+                    log.exception("telling about the moved workspace %s failed", old)
         return out
+
+    def _point_rows(self, row: dict, folder: str, target: str) -> None:
+        """``row`` and every cached row of the old folder (the Book page / job origin of its id) now name the
+        workspace ``target`` instead of ``folder``."""
+        targets = [row] + [b for b in list(self._by_bid.values())
+                           if _norm(b.get("output_folder") or "") == _norm(folder)]
+        for book in targets:
+            book["output_folder"] = target
+            if book.get("path") and _norm(book.get("path")) == _norm(folder):
+                book["path"] = target
+            if book.get("progress_file"):
+                progress = os.path.join(target, "translation_progress.json")
+                book["progress_file"] = progress if os.path.isfile(progress) else ""
+
+    def _active_job(self) -> Any:
+        """The job service's active job (``JobService.view().active``), None when none or unknown."""
+        for owner in (self.jobs, getattr(self.jobs, "service", None)):
+            view = getattr(owner, "view", None) if owner is not None else None
+            if callable(view):
+                try:
+                    return getattr(view(), "active", None)
+                except Exception:
+                    log.debug("reading the active job failed", exc_info=True)
+                    return None
+        return None
 
     def apply_output_override_blocking(self, root: str) -> str:
         """``LibraryShelf.apply_output_override``: the process ``OUTPUT_DIRECTORY`` becomes ``root`` so the
@@ -1389,6 +1547,32 @@ class LibraryService:
             out.insert(0, (path, kind))
         return out
 
+    def share_needs_compile(self, folder: str, compiled: str) -> bool:
+        """Compare the shared file with the workspace content that goes into an EPUB or PDF."""
+        if not folder or not os.path.isdir(folder):
+            return False
+        try:
+            compiled_time = os.stat(compiled).st_mtime_ns if compiled else -1
+        except OSError:
+            compiled_time = -1
+        for root, dirs, files in os.walk(folder):
+            dirs[:] = [name for name in dirs if not name.startswith(".")
+                       and not name.casefold().endswith(("_backup", "_backups"))]
+            for name in files:
+                name_lower = name.casefold()
+                ext = os.path.splitext(name_lower)[1]
+                if name_lower.startswith(("validation_results", "qa_report", "qa_scan_report")):
+                    continue
+                if not (ext in (".html", ".xhtml", ".htm", ".css", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif")
+                        or name_lower in ("metadata.json", "toc.txt", "translated_headers.txt")):
+                    continue
+                try:
+                    if os.stat(os.path.join(root, name)).st_mtime_ns > compiled_time:
+                        return True
+                except OSError:
+                    continue
+        return False
+
     # ---- jobs ------------------------------------------------------------------------------------
 
     def has_job_kind(self, kind: str) -> bool:
@@ -1435,14 +1619,17 @@ class LibraryService:
 
     def translate_spec(self, books: Sequence[Mapping[str, Any]], *, review_glossary: bool = False,
                        sources: Optional[Sequence[str]] = None,
-                       config_overrides: Optional[Mapping[str, Any]] = None) -> Any:
+                       config_overrides: Optional[Mapping[str, Any]] = None, chat_cid: Optional[str] = None) -> Any:
         """A ``translate`` job over the raw sources (desktop "Load for translation" + Run).
         ``config_overrides``: the TranslateSheet's "Only for this run" options (merged over the config
-        snapshot at job start)."""
+        snapshot at job start). ``chat_cid``: the chat that started it, whose model a later Resume follows."""
         from glossarion_mobile.services.jobs import JobSpec
 
+        import video_subtitle_job
+
         resolved = list(sources) if sources is not None else [self.raw_source(b) for b in books]
-        inputs = tuple(s for s in resolved if s)
+        # one language of a video: the run is the video's (it does the languages that have something left)
+        inputs = tuple(video_subtitle_job.video_of(s) or s for s in resolved if s)
         if not inputs:
             raise ValueError("No raw source file resolves for the selection")
         first = books[0]
@@ -1452,8 +1639,62 @@ class LibraryService:
         params: dict = {"review_glossary": True} if review_glossary else {}
         if config_overrides:
             params["config_overrides"] = dict(config_overrides)
+        if chat_cid:
+            from glossarion_mobile.services.jobs import MODEL_CHAT_PARAM
+
+            params[MODEL_CHAT_PARAM] = str(chat_cid)
         origin = self.origin_for(first) if len(books) == 1 else {"type": "library", "label": "Library"}
         return JobSpec(kind="translate", title=title, inputs=inputs, params=params, origin=origin)
+
+    # ---- multi-instance translation (instance_plan, design §6) ------------------------------------------
+
+    def instance_assignment(self, sources: Sequence[str]) -> Optional[tuple]:
+        """``(instances, {source: instance})`` when translating ``sources`` together is a multi-instance run
+        (``instance_plan.is_multi_instance``: Translation pool on, its enabled keys on 2+ instances, 2+ files),
+        prefilled like the desktop assignment dialog (``default_assignment``: the saved ``instance_file_map``,
+        else round-robin in file order); None for a single-instance run (exactly today's one job)."""
+        try:
+            import instance_plan
+        except ImportError:  # a build without the shared module: one instance
+            return None
+        config = self.config_snapshot()
+        files = [str(s) for s in sources if s]
+        if not instance_plan.is_multi_instance(config, files):
+            return None
+        instances = list(instance_plan.available_instances(config))
+        saved = config.get(instance_plan.CONFIG_FILE_MAP)
+        return instances, instance_plan.default_assignment(files, instances, saved if isinstance(saved, Mapping) else None)
+
+    def save_instance_assignment(self, assignment: Mapping[str, int]) -> None:
+        """Remember the confirmed file -> instance choice in ``instance_file_map`` ({absolute path: instance}),
+        merged into the saved map like the desktop's Run (``instance_runs.start_run``)."""
+        import instance_plan
+
+        saved = self.cfg(instance_plan.CONFIG_FILE_MAP, {})
+        saved = dict(saved) if isinstance(saved, Mapping) else {}
+        for path, number in assignment.items():
+            if path:
+                saved[os.path.abspath(str(path))] = instance_plan.coerce_instance(number)
+        self.set_cfg(instance_plan.CONFIG_FILE_MAP, saved)
+
+    def translate_instance_specs(self, books: Sequence[Mapping[str, Any]], *, sources: Sequence[str],
+                                 assignment: Mapping[str, int], review_glossary: bool = False,
+                                 config_overrides: Optional[Mapping[str, Any]] = None) -> list:
+        """``[(instance, JobSpec), ...]``: one ``translate`` job per instance with only the books assigned to it
+        (``instance_plan.plan``: instance order, each book once in its selection order, instances without books
+        left out), each built by :meth:`translate_spec`. ``books`` and ``sources`` are aligned."""
+        import instance_plan
+
+        book_of: dict = {}
+        for book, source in zip(books, sources):
+            if source:
+                book_of.setdefault(_norm(source), book)
+        out: list = []
+        for number, files in instance_plan.plan([s for s in sources if s], dict(assignment)).items():
+            group = [book_of[_norm(path)] for path in files]
+            out.append((number, self.translate_spec(group, review_glossary=review_glossary, sources=files,
+                                                    config_overrides=config_overrides)))
+        return out
 
     def metadata_spec(self, books: Sequence[Mapping[str, Any]]) -> Any:
         """A ``metadata`` job (desktop ``start_metadata_translation(paths, output_roots=)``)."""
@@ -1474,6 +1715,13 @@ class LibraryService:
         path = str(book.get("raw_source_path") or "")
         if path and os.path.isfile(path):
             return path
+        folder = str(book.get("output_folder") or "")
+        if folder:
+            import video_subtitle_job
+
+            video = video_subtitle_job.raw_of(folder)
+            if video:
+                return video
         self.ensure_env()
         resolvers = [("resolve_book_source_file", dict(book))]
         if book.get("output_folder"):
@@ -1490,17 +1738,48 @@ class LibraryService:
                 return str(resolved)
         return ""
 
-    async def submit(self, spec: Any) -> Optional[str]:
+    def game_folder(self, book: Mapping[str, Any]) -> str:
+        """The RPG Maker game this row's workspace belongs to (:func:`game_folder_of`), "" for a book."""
+        return game_folder_of(str(book.get("output_folder") or ""))
+
+    def translate_game_spec(self, book: Mapping[str, Any]) -> Any:
+        """The ``rpgmaker`` job that continues a game (Tools › RPG Maker on the game's own folder)."""
+        from glossarion_mobile.services.jobs import JobSpec
+
+        game = self.game_folder(book)
+        if not game:
+            raise ValueError("This is not an RPG Maker game")
+        return JobSpec(kind="rpgmaker", title=str(book.get("name") or os.path.basename(game)), inputs=(game,),
+                       params={}, origin=self.origin_for(book))
+
+    async def submit(self, spec: Any, *, instance: Optional[int] = None) -> Optional[str]:
+        """Queue ``spec``; ``instance``: the job of a multi-instance run for that instance
+        (``JobService.submit(spec, instance=N)``), None for a plain job."""
         jobs = self.jobs
         if jobs is None:
             return None
-        result = jobs.submit(spec)
+        result = jobs.submit(spec) if instance is None else jobs.submit(spec, instance=instance)
         if asyncio.iscoroutine(result) or isinstance(result, asyncio.Future):
             result = await result
-        if spec.kind in ("compile_epub", "compile_pdf"):
+        if result and spec.kind in ("compile_epub", "compile_pdf"):
             for path in spec.inputs:
                 self.compiling.add(_norm(path))
         return result
+
+    async def submit_instances(self, pairs: Sequence[tuple]) -> list:
+        """Queue the jobs of a multi-instance run (``[(instance, spec), ...]``): through the jobs feature's
+        ``submit_instances`` (one background preparation for the whole run) when it has one, else one
+        :meth:`submit` per instance. Returns the job ids (None for a job that was not queued)."""
+        jobs = self.jobs
+        if jobs is None:
+            return []
+        many = getattr(jobs, "submit_instances", None)
+        if callable(many):
+            result = many(list(pairs))
+            if asyncio.iscoroutine(result) or isinstance(result, asyncio.Future):
+                result = await result
+            return list(result or [])
+        return [await self.submit(spec, instance=number) for number, spec in pairs]
 
     def is_compiling(self, book: Mapping[str, Any]) -> bool:
         folder = str(book.get("output_folder") or "") or self.workspace_for(book)

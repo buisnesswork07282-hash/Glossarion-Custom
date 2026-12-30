@@ -269,7 +269,7 @@ async def _click(env, control, event: str = "click", data=None) -> None:
 def _desktop_gender_labels() -> tuple:
     """The desktop "Resolve Tracked Gender" decisions and the context-menu entry, read from GlossaryManager_GUI.py."""
     source = (SRC_DIR / "GlossaryManager_GUI.py").read_text(encoding="utf-8")
-    match = re.search(r"for decision, label in (\(\(\"auto\".*?\)\)):", source)
+    match = re.search(r"for decision, label in (\(\(\"auto\".*?\)\)):", source, re.S)
     assert match, "the desktop decision radios moved (GlossaryManager_GUI._open_gender_resolution)"
     decisions = ast.literal_eval(match.group(1))
     menu = re.search(r"if current_item and _can_resolve_gender\(current_item\):\s*menu\.addAction\(\s*\"([^\"]+)\"",
@@ -292,6 +292,8 @@ def test_every_row_has_edit_and_a_conflict_row_has_the_desktop_gender_menu(iso):
 
     decisions, menu_label = _desktop_gender_labels()
     assert GENDER_DECISIONS == decisions and RESOLVE_GENDER_LABEL == menu_label == "Resolve Gender…"
+    assert [label for _v, label in decisions] == ["Auto", "Male", "Female", "Exclude Gender Column"]
+    assert decisions[-1][0] == gd.current_gender_decision({"decision": "exclude"}) == "exclude"
     path = conflict_book(iso.output / "Book")
 
     async def scenario():
@@ -310,7 +312,8 @@ def test_every_row_has_edit_and_a_conflict_row_has_the_desktop_gender_menu(iso):
                     assert isinstance(gender, ft.PopupMenuButton) and gender.tooltip == RESOLVE_GENDER_LABEL
                     assert gender.size_constraints == HIT_TARGET and gender.icon == ft.Icons.WC
                     assert [i.content for i in gender.items] == [label for _v, label in decisions] + [menu_label]
-                    assert [i.checked for i in gender.items[:3]] == [True, False, False]  # Auto is the decision now
+                    # Auto is the decision now
+                    assert [i.checked for i in gender.items[:4]] == [True, False, False, False]
                     # next to Edit, in the row's action area (gender menu first, then Edit)
                     actions = row.content.content.controls
                     assert actions[-2:] == [gender, edit]
@@ -362,7 +365,7 @@ def test_a_gender_choice_updates_its_row_at_once_and_saves_like_the_desktop(iso)
             assert "Male" in texts and "⚠ Male" in texts and "edited" in texts and "⚠ Male / Female" not in texts
             assert UNRESOLVED_GENDER_PINK not in str(row.content.bgcolor)  # resolved: no pink tint
             menu = _find(row, f"ge-gender-{luna.key}")
-            assert [i.checked for i in menu.items[:3]] == [False, True, False]
+            assert [i.checked for i in menu.items[:4]] == [False, True, False, False]
             assert editor.doc.dirty and not editor.undo_button.disabled
             assert editor.doc.current_glossary_data[0]["gender"] == "Male"
             assert (Path(path).read_bytes(), tracker.read_bytes()) == before  # written on Save, like the desktop
@@ -386,7 +389,73 @@ def test_a_gender_choice_updates_its_row_at_once_and_saves_like_the_desktop(iso)
     assert Path(path).read_bytes() == Path(ref_path).read_bytes()
     saved = json.loads(tracker.read_text(encoding="utf-8"))
     expected = json.loads(Path(ref_path).with_name("Book_gender_tracker.json").read_text(encoding="utf-8"))
+    # updated_at is the save time to the second; the two saves can straddle a second (gender_tracking._comparable
+    # drops it too)
+    for tracker_data in (saved, expected):
+        tracker_data.pop("updated_at", None)
     assert saved == expected and saved["entries"]["루나"]["decision"] == "male"
+
+
+@needs_gd
+def test_exclude_gender_column_from_the_row_menu_and_the_sheet(iso):
+    """"Exclude Gender Column" (owner: "update this to include 'Exclude Gender Column' to the options"): picked from
+    the row's gender menu the row shows no gender and no conflict, only "Gender column excluded"; the menu stays
+    so the decision can be changed back, and the full sheet offers it with the history. Save writes what the
+    shared GlossaryDocument writes for the same decision: an empty gender and ``"decision": "exclude"``."""
+    import flet as ft
+
+    from glossarion_mobile.ui.glossary.editor import UNRESOLVED_GENDER_PINK
+    from glossarion_mobile.ui.glossary.entry_sheet import EXCLUDED_GENDER_LABEL, EntrySheet, GenderSheet
+
+    path = conflict_book(iso.output / "Book")
+    ref_path = conflict_book(iso.root / "ref" / "Book")
+    tracker = Path(path).with_name("Book_gender_tracker.json")
+    config = {"update_html_on_save": False}
+
+    async def scenario():
+        env = await _open(iso, path, config=config)
+        editor = env.editor
+        try:
+            luna = editor.specs[0]
+            row = _row(editor, luna.key)
+            exclude = next(i for i in _find(row, f"ge-gender-{luna.key}").items if i.content == "Exclude Gender Column")
+            await _click(env, exclude)
+            row = _row(editor, luna.key)
+            texts = _texts(row)
+            assert EXCLUDED_GENDER_LABEL in texts and "edited" in texts, texts
+            assert not any(t in ("Male", "Female", "Male / Female") or t.startswith("⚠") for t in texts), texts
+            assert UNRESOLVED_GENDER_PINK not in str(row.content.bgcolor)
+            assert editor.doc.current_glossary_data[0]["gender"] == ""
+            menu = _find(row, f"ge-gender-{luna.key}")
+            assert isinstance(menu, ft.PopupMenuButton), "Resolve Gender… must stay reachable"
+            assert [i.checked for i in menu.items[:4]] == [False, False, False, True]
+            # the full sheet: the radios with Exclude Gender Column chosen, the history kept
+            await _click(env, next(i for i in menu.items if i.content == "Resolve Gender…"))
+            sheet = editor.sheets[-1]
+            assert isinstance(sheet, GenderSheet) and sheet.group.value == "exclude"
+            assert ("exclude", "Exclude Gender Column") in [
+                (r.value, r.label) for r in _walk(sheet.group) if isinstance(r, ft.Radio)]
+            assert any(line.startswith("Female: 2/3") for line in sheet.model["history"]), sheet.model["history"]
+            sheet.host.close()
+            # the entry sheet keeps "Resolve Gender…" for the excluded row
+            entry_sheet = editor.open_entry(luna)
+            assert isinstance(entry_sheet, EntrySheet)
+            assert _find(entry_sheet.dialog, "entry-resolve") is not None
+            assert EXCLUDED_GENDER_LABEL in _texts(entry_sheet.dialog)
+            entry_sheet.close()
+            report = await editor.save()
+            assert report and report["saved"], report
+        finally:
+            env.screen.dispose()
+
+    asyncio.run(scenario())
+    reference = gd.GlossaryDocument(dict(config))
+    reference.load(ref_path)
+    assert reference.resolve_gender(0, "exclude")
+    assert reference.save_edits(update_output_files=False)["saved"]
+    assert Path(path).read_bytes() == Path(ref_path).read_bytes()
+    saved = json.loads(tracker.read_text(encoding="utf-8"))
+    assert saved["entries"]["루나"]["decision"] == "exclude" and len(saved["entries"]["루나"]["occurrences"]) == 3
 
 
 @needs_gd
@@ -723,5 +792,47 @@ def test_nothing_waits_on_the_locks_a_running_job_holds(iso):
         tracker = json.loads(Path(path).with_name("Book_gender_tracker.json").read_text(encoding="utf-8"))
         assert tracker["entries"]["루나"]["decision"] == "female"
         env.screen.dispose()
+
+    asyncio.run(scenario())
+
+
+# ==========================================================================
+# The tracked gender follows the entry's category, and can be emptied
+# ==========================================================================
+
+
+@needs_gd
+def test_a_moved_entry_has_no_tracked_gender_and_a_shown_one_can_be_emptied(iso):
+    path = conflict_book(iso.output / "Book")
+    G.write_token_glossary(Path(path), [
+        {**ENTRIES[0], "type": "terms", "gender": ""},  # the glossary file was corrected: 루나 is no character
+        {**ENTRIES[1], "gender": ""},
+    ])
+
+    async def scenario():
+        env = await _open(iso, path)
+        editor, service = env.editor, env.service
+        try:
+            by_raw = {spec.entry["raw_name"]: spec for spec in editor.specs}
+            luna, kai = by_raw["루나"], by_raw["카이"]
+            assert service.gender_status(editor.doc, luna.entry) is None
+            row = _row(editor, luna.key)
+            assert _find(row, f"ge-gender-{luna.key}") is None
+            assert not {"Male / Female", "⚠ Male / Female", "Female", "Male"} & set(_texts(row))
+            sheet = editor.open_entry(luna)
+            assert sheet.inputs["gender"].value == ""
+            sheet.close()  # one entry sheet at a time
+            assert await _settle(lambda: not sheet.dialog.open)
+
+            sheet = editor.open_entry(kai)  # the tracker's Male, which the list shows
+            assert sheet.inputs["gender"].value == "Male" and sheet.changed() == {}
+            assert await _settle(lambda: sheet.dialog.open)
+            env.session.apply_patch(sheet.inputs["gender"]._i, {"value": ""})
+            assert sheet.changed() == {"gender": ""}
+            sheet.save()
+            assert await _settle(lambda: editor.doc._pending_gender_decisions == {"카이": "exclude"})
+            assert service.gender_status(editor.doc, editor.doc.entry(kai.ref))["label"] == ""
+        finally:
+            env.screen.dispose()
 
     asyncio.run(scenario())

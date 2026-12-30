@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -46,6 +47,7 @@ from urllib.parse import quote
 import flet as ft
 
 from glossarion_mobile import SELFTEST_ROUTE
+from glossarion_mobile import desktop_window
 from glossarion_mobile import runtime_bootstrap as rb
 from glossarion_mobile.services import secure_keys
 from glossarion_mobile.services.browser import InAppUrlOpener
@@ -55,6 +57,7 @@ from glossarion_mobile.services.haptics import Haptics
 from glossarion_mobile.services.native import NativeBridge
 from glossarion_mobile.state.app_state import AppState
 from glossarion_mobile.state.chat_index import ChatSummary
+from glossarion_mobile.ui import motion
 from glossarion_mobile.ui.chat.chat_view import ChatView
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.dialogs import show_snackbar
@@ -68,6 +71,8 @@ from glossarion_mobile.ui.theme import Appearance, apply_theme, is_dark
 __all__ = ["GlossarionApp", "main"]
 
 log = logging.getLogger("glossarion.app")
+#: seconds the first-run cover stays after the Welcome is pushed (its page slides in meanwhile)
+FIRST_RUN_COVER_HOLD = 0.7
 
 _HUB_INTROS = {
     "settings": "Settings mirror the desktop Other Settings. Pages arrive milestone by milestone; "
@@ -94,6 +99,36 @@ def _install_log_handler(buffer: Any) -> None:
         logger.setLevel(logging.INFO)
 
 
+def _remember_window_size(app: Any, force: bool = False) -> None:
+    """Flet Mini: store the built desktop app's window size (``desktop_window``); nothing on a phone, the web
+    or under ``flet run``. Tolerates partial app objects (the resize / lifecycle handlers run early)."""
+    page = getattr(app, "page", None)
+    if getattr(app, "is_mobile", True) or not desktop_window.is_desktop_build(page):
+        return
+    if not getattr(app, "window_placed", False):
+        return  # the start-up events carry the template's 1280 x 720 at (10, 10), not where the window goes
+    window = getattr(page, "window", None)
+    data = getattr(getattr(app, "paths", None), "data", None)
+    maximized = getattr(window, "maximized", None)
+    width, height = getattr(window, "width", None), getattr(window, "height", None)
+    left, top = getattr(window, "left", None), getattr(window, "top", None)
+    native = None
+    if desktop_window.native_placement(page):
+        native = desktop_window.read_native_window()
+        if native is None:
+            return  # minimised or hidden: keep the last real spot
+        maximized = native["maximized"]
+        rect, scale = native["rect"], 96.0 / native["dpi"]
+        width, height = round((rect[2] - rect[0]) * scale), round((rect[3] - rect[1]) * scale)  # logical, as Flet's
+        left = top = None  # Flet's logical spot is ambiguous across monitor scales; ``win`` holds the real one
+    desktop_window.remember(data, width, height, left=left, top=top,
+                            maximized=maximized if isinstance(maximized, bool) else None, force=force, native=native)
+    if desktop_window.has_pending():
+        schedule = getattr(app, "_schedule_window_flush", None)
+        if callable(schedule):
+            schedule()
+
+
 class GlossarionApp:
     def __init__(self, page: ft.Page) -> None:
         self.page = page
@@ -107,12 +142,21 @@ class GlossarionApp:
 
         # Page services: keep strong references (Flet unregisters unreferenced services).
         self.native = NativeBridge(page)  # GlossarionNative on Android/iOS, stub elsewhere
+        from glossarion_mobile.ui.theme import configure_switches
+
+        configure_switches(page)
         self.url_launcher = ft.UrlLauncher()
         self.clipboard = ft.Clipboard()
         self.haptics = Haptics(ft.HapticFeedback())
         self.secure_storage = self._make_secure_storage()
         self.opener = InAppUrlOpener(self.dispatcher, self.url_launcher, is_mobile=self.is_mobile)
         self.native.add_listener("share", self._on_share)
+        if self.native.desktop:
+            # Flet Mini posts real OS notifications (Windows toast / macOS / Linux): they show the app's name
+            # and icon, and a click brings the window forward before the tap is routed like on a phone.
+            self.native.notification_identity = {"app_name": "Glossarion", "icon_path": self._notification_icon()}
+            self.native.add_listener("notification", self._bring_window_forward)
+            self.native.add_listener("foreground", self._bring_window_forward)
 
         self.key_status: Optional[secure_keys.KeyStatus] = None
         self.keys_ready = asyncio.Event()  # set once the backend has its encryption keys
@@ -167,6 +211,7 @@ class GlossarionApp:
         # series, _install_keyboard sets keyboard (the Ctrl+= / - / 0 text-size shortcuts).
         self.manga: Any = None
         self.webview_bridge: Any = None
+        self.google_signin: Any = None  # authgem/'s Google sign-in (services/google_signin.py)
         self.updates_feature: Any = None
         self.series: Any = None
         # U10: CloudSyncService.install sets cloud_sync (Library books -> a folder of the user's own cloud
@@ -174,39 +219,66 @@ class GlossarionApp:
         # via link": every provider off until enabled + consented in Settings › Cloud sync & sharing).
         self.cloud_sync: Any = None
         self.share_links: Any = None
+        self.drive_sync: Any = None  # Google Drive sync (services/drive_sync.py), set by _install_drive_sync
         self.keyboard: Any = None
         self.freeze_watchdog: Any = None
+        #: Flet Mini: the window is where it belongs (placed, settled); its size / spot are remembered from then on
+        self.window_placed = False
+        self._window_flush: Any = None
 
     @staticmethod
     def _make_secure_storage() -> Any:
+        """Flet ``SecureStorage``. macOS (Flet Mini) uses the login (file-based) keychain: the data protection
+        keychain, flutter_secure_storage's default there, needs a keychain-access-groups entitlement, which only
+        a provisioning profile of a paid Apple team grants; the unsigned / ad-hoc signed Flet Mini .app gets
+        errSecMissingEntitlement (-34018) on every write and would keep its keys in the fallback file."""
         try:
-            from flet_secure_storage import SecureStorage
+            from flet_secure_storage import MacOsOptions, SecureStorage
         except ImportError as exc:
             log.warning("flet_secure_storage unavailable (%s); encryption keys use the fallback file", exc)
             return None
-        return SecureStorage()
+        return SecureStorage(macos_options=MacOsOptions(uses_data_protection_keychain=False))
 
     # ---- start ------------------------------------------------------------------------
 
     async def start(self) -> None:
         page = self.page
-        page.title = "Glossarion"
+        rb.startup_stage("building the first page")
+        page.title = desktop_window.window_title(page)  # "Glossarion", Flet Mini included
         from glossarion_mobile.ui.components.keyboard_dismiss import install_tap_outside_dismiss
         from glossarion_mobile.ui.components.sheet import install_close_buttons
+        from glossarion_mobile.ui.components.tap_away import install_tap_away
 
         install_close_buttons()  # "Close Menu ✕" on every bottom sheet (owner 2026-10-21)
+        install_tap_away(page)  # a tap away closes the response card's dropdowns (owner 2026-10-31)
         if not self.native.is_stub:
             # hotfix 5: a tap outside a text field closes the keyboard (the desktop client keeps Flutter's
             # own mouse behaviour, which already does)
             install_tap_outside_dismiss(self.native.unfocus)
         apply_theme(page, Appearance.SYSTEM)
         page.padding = 0
-        if not self.is_mobile and not getattr(page, "web", False) and page.platform is not None:
-            try:  # phone-sized window for desktop dev (flet run)
-                page.window.width = 412
-                page.window.height = 860
+        native_window = not self.is_mobile and desktop_window.native_placement(page)
+        plan = None if self.is_mobile else desktop_window.window_plan(page, self._data_dir(), native=native_window)
+        if plan:
+            # Flet Mini (built desktop app): resizable, the size of last time; `flet run`: phone-sized
+            log.info("window at start: visible=%s (Flet's first snapshot)", getattr(page.window, "visible", None))
+            try:
+                for name, value in plan.items():
+                    if name == "center":  # first launch (or a saved spot off every screen): centred
+                        page.window.alignment = ft.Alignment.CENTER
+                    else:
+                        setattr(page.window, name, value)
+                if desktop_window.is_desktop_build(page):
+                    page.window.on_event = self._on_window_event  # moves, maximise / restore are remembered
+                # the window / taskbar icon: Halgakos.ico (as in the PySide app); macOS / Linux get the same art
+                # as PNG (icon_macos.png / icon_linux.png, also what `flet build` uses for those platforms)
+                assets = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
+                icon = os.path.join(assets, {"nt": "icon_windows.ico"}.get(os.name) or
+                                    ("icon_macos.png" if sys.platform == "darwin" else "icon_linux.png"))
+                if os.path.isfile(icon):
+                    page.window.icon = icon
             except Exception:
-                pass
+                log.debug("window size not applied", exc_info=True)
         _install_log_handler(self.log_buffer)
 
         dark = is_dark(page)
@@ -253,22 +325,36 @@ class GlossarionApp:
         page.on_view_pop = self.on_view_pop
         page.on_resize = self.on_resize
         page.on_app_lifecycle_state_change = self.on_lifecycle
+        self._first_run_cover = self._cover_for_first_run()
         page.update()
+        if plan:
+            self._place_window(native_window)
 
         rb.set_url_opener(self.opener.open_threadsafe)
         self.initial_route = page.route
         self.ready_at = time.time()
-        rb.emit_marker(rb.MARKER_READY)
+        rb.emit_marker(rb.MARKER_READY)  # also ends the start-up watchdog (runtime_bootstrap)
         log.info("UI ready (%s, %s)", self.shell.size_class.value, getattr(page.platform, "value", page.platform))
 
         self.dispatcher.start()
+        from glossarion_mobile.services import platform_caps
+
+        platform_caps.configure(page)  # Windows / macOS / Linux: the desktop routes and wording, never a phone gate
+        platform_caps.configure_desktop_routes()  # authds/ + authgem/ on the Chrome / Edge profile from the first tap
         await self._install_backend_keys()  # before anything imports or uses the backend
         await self._install_settings()  # decrypts config.json with those keys; before the first route
         rb.start_warm_import(on_done=lambda result: self.dispatcher.post(self._on_backend_ready, result))
+        self._watch_backend_start()
         await self._install_jobs()  # JobService + files + intents; the chat submits through it
         await self._install_chat()  # chat history (decrypted keys), runs, sign-in, welcome
         await self._install_models_keys()  # model catalog + ModelSheet services, keys, endpoints
         await self._install_pages()  # accounts (all providers), profiles, prefill, data pages
+        # The Welcome as soon as it can be built (chat, models & keys, pages), not after every feature below
+        # (v9.15.7 hotfix 5, owner: it took ~5 s and the chat showed first); deep links still wait for them.
+        home_launch = self._launch_route_is_home(page.route)
+        if home_launch:
+            await self._maybe_welcome(await self.dispatch_route(page.route, source="initial"))
+        self._drop_first_run_cover()
         await self._install_library()  # Library shelves, Book page, Progress manager, intents
         await self._install_reader()  # /reader/<bid> (after the Library: it resolves book ids)
         await self._install_glossary()  # Glossary Manager + the Library's glossary hooks (after the Library)
@@ -279,12 +365,15 @@ class GlossarionApp:
         await self._install_series()  # optional chat Series (U9; after the chat and the Library)
         await self._install_cloud()  # U10 cloud sync (after the jobs, the chat and the Library)
         await self._install_share_links()  # U10 share links (after files, the Library and the chat)
+        self._install_drive_sync()  # Google Drive sync (after the share links: it uses their Google sign-in)
         self._u10_ready()  # Result cards rendered before these two services re-read their actions
         self._install_keyboard()  # Ctrl+= / Ctrl+- / Ctrl+0 text size on hardware keyboards (U9)
         self._install_diagnostics()  # HTTP log / payload / memory switches, cache cap, freeze watchdog (U9)
         self.dispatcher.spawn(self._after_ready())
-        match = await self.dispatch_route(page.route, source="initial")
-        await self._maybe_welcome(match)
+        if not home_launch:
+            match = await self.dispatch_route(page.route, source="initial")
+            await self._maybe_welcome(match)
+        self._refresh_welcome()
 
     async def _install_backend_keys(self) -> None:
         """SecureStorage keys -> ``set_key_material`` / ``set_symmetric_key`` (plan §4 bootstrap)."""
@@ -306,6 +395,8 @@ class GlossarionApp:
             await SettingsFeature.install(self)  # sets self.settings / config_store / prefs
         except Exception:
             log.exception("settings feature unavailable; /settings shows the hub")
+        if self.prefs is not None and getattr(self, "shell", None) is not None:
+            self.shell.use_prefs(self.prefs)  # the sidebar / SidePanel widths the user dragged last time
 
     async def _install_jobs(self) -> None:
         """JobService, FileBridge, IntentRouter, background execution and the Jobs / Files
@@ -435,6 +526,20 @@ class GlossarionApp:
             await WebViewBridgeFeature.install(self)  # sets self.webview_bridge (None when unsupported)
         except Exception:
             log.exception("webview bridge unavailable; authnd/ and search/gemini report it")
+        try:
+            from glossarion_mobile.services import platform_caps
+
+            # a desktop: authds/ and authgem/ on the PySide app's Chrome / Edge profile, the others on the driver
+            platform_caps.configure_desktop_routes(getattr(getattr(self, "webview_bridge", None), "name", None))
+        except Exception:
+            log.exception("desktop routes could not be set")
+        try:
+            from glossarion_mobile.services import google_signin
+
+            # authgem/'s Google sign-in: the full-screen sign-in page and the shared cookie jar
+            await google_signin.install(self)  # sets self.google_signin (None when unsupported)
+        except Exception:
+            log.exception("Google sign-in unavailable; authgem/ reports it")
 
     async def _install_updates(self) -> None:
         """About › Updates (Check now, Check on startup, skip version, release notes, APK /
@@ -490,6 +595,17 @@ class GlossarionApp:
         except Exception:
             log.exception("share links unavailable; Share file via link stays disabled")
 
+    def _install_drive_sync(self) -> None:
+        """Google Drive sync (``services/drive_sync.py`` over the shared ``drive_sync_core``): off until the user
+        connects Google Drive and turns it on in Library settings › Cloud or Settings › Cloud sync & sharing; then a
+        Library job's DONE uploads the book in the chosen mode."""
+        try:
+            from glossarion_mobile.services.drive_sync import MobileDriveSync
+
+            self.drive_sync = MobileDriveSync.from_app(self)
+        except Exception:
+            log.exception("Google Drive sync unavailable; its settings stay disabled")
+
     def _on_share_link_change(self, kind: str) -> None:
         """U10: an upload the user started failed while the app is hidden -> one notification (failures only,
         like the cloud sync; the route opens the Book page, never a path or a link)."""
@@ -502,7 +618,7 @@ class GlossarionApp:
             if state.phase != "failed":
                 return
             from glossarion_mobile.services.cloud_sync import CloudNotifier
-            from glossarion_mobile.services.share_providers import provider_info
+            from share_hosting import provider_info
             from glossarion_mobile.ui.screens.cloud_sync import share_failed_notice
 
             label = provider_info(state.provider).label
@@ -556,6 +672,80 @@ class GlossarionApp:
         except Exception:
             log.exception("keyboard shortcuts unavailable")
 
+    @staticmethod
+    def _launch_route_is_home(route: Optional[str]) -> bool:
+        match = parse_route(route or "/")
+        return match is not None and match.name == "home"
+
+    def _cover_for_first_run(self) -> Any:
+        """A fresh install opens on the Welcome: cover the chat until it is on screen (v9.15.7 hotfix 5, owner:
+        "the first thing I see is the chat window"). Only on a home launch whose ``mobile_state.json`` has no
+        finished Welcome; ``_drop_first_run_cover`` lifts it once the Welcome is up (or not needed)."""
+        from glossarion_mobile.state.prefs import pref_on_disk
+        from glossarion_mobile.ui.chat.integration import WELCOME_PREF
+        from glossarion_mobile.ui.components.empty_state import HALGAKOS_ASSET
+
+        try:
+            data = getattr(self.paths, "data", None)
+            if data is None or not self._launch_route_is_home(self.page.route) or pref_on_disk(data, WELCOME_PREF):
+                return None
+            cover = ft.Container(
+                content=ft.Column([ft.Image(src=HALGAKOS_ASSET, width=96, height=96),
+                                   ft.ProgressRing(width=24, height=24, stroke_width=3),
+                                   ft.Text("Setting up Glossarion…", theme_style=ft.TextThemeStyle.BODY_MEDIUM)],
+                                  horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                  alignment=ft.MainAxisAlignment.CENTER, spacing=16, tight=True),
+                alignment=ft.Alignment.CENTER, bgcolor=ft.Colors.SURFACE, expand=True,
+                animate_opacity=motion.duration(), key="first-run-cover")
+            self.page.overlay.append(cover)
+            # the overlay is drawn inside the top view's body: while the Welcome slides in, the home view under
+            # it showed its bare chat for a frame (and its app bar above the cover), so those hide until it lifts
+            view = self.shell.root_view
+            self._first_run_hidden = [c for c in [view.appbar, *view.controls] if c is not None and c.visible]
+            for control in self._first_run_hidden:
+                control.visible = False
+            return cover
+        except Exception:
+            log.exception("first-run cover unavailable")
+            return None
+
+    def _drop_first_run_cover(self) -> None:
+        cover, self._first_run_cover = getattr(self, "_first_run_cover", None), None
+        if cover is None:
+            return
+        # the Welcome page slides in after its route is pushed: fading at once showed the bare chat for a moment
+        # (emulator, hotfix 5 build), so the cover stays until the slide is done
+        hold = FIRST_RUN_COVER_HOLD if self.shell.current_route.startswith("/welcome") else 0.0
+
+        hidden, self._first_run_hidden = getattr(self, "_first_run_hidden", []), []
+
+        async def remove() -> None:
+            await asyncio.sleep(hold)
+            try:
+                for control in hidden:
+                    control.visible = True
+                cover.opacity = 0  # fades over the Welcome (or the chat), then leaves the overlay
+                self.page.update()
+            except Exception:
+                pass
+            await asyncio.sleep(motion.duration() / 1000 + 0.05)
+            try:
+                self.page.overlay.remove(cover)
+                self.page.update()
+            except Exception:
+                pass
+        self.dispatcher.spawn(remove())
+
+    def _refresh_welcome(self) -> None:
+        """The features installed after an early Welcome (the in-app browser for DeepSeek) are drawn now."""
+        screen = getattr(self.chat_feature, "_welcome_screen", None)
+        refresh = getattr(screen, "refresh_availability", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:
+                log.debug("refreshing the Welcome failed", exc_info=True)
+
     async def _maybe_welcome(self, match: Optional[RouteMatch]) -> None:
         """First run (the desktop first-run glossary-mode choice is not made yet): the Welcome
         flow, only when the app opened on the chat home (never over a deep link or the
@@ -565,6 +755,7 @@ class GlossarionApp:
             return
         try:
             if feature.welcome_shown or not feature.needs_welcome():
+                feature.remember_welcome_done()  # no first-run cover on the next launch
                 return
             feature.welcome_shown = True
             await self.navigate(build_route("welcome"))
@@ -597,6 +788,27 @@ class GlossarionApp:
         self.navigate_to("home" if chat_view.cid in (None, "1") else "chat",
                          None if chat_view.cid in (None, "1") else {"cid": chat_view.cid})
 
+    #: seconds the warm import may take before Send stops saying "Preparing engine…" and says it failed to load
+    #: (a cold first start measured 25-32 s; a late result still replaces the failure)
+    BACKEND_STALL_SECS = 240.0
+
+    def _watch_backend_start(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.call_later(self.BACKEND_STALL_SECS, self._backend_stalled)
+
+    def _backend_stalled(self) -> None:
+        """The warm import has not finished: the wait ends with "The translation engine failed to load" (View
+        diagnostics) instead of "Preparing engine…" forever; run.log gets where it waits."""
+        if self.state.backend.value is not None:
+            return
+        secs = int(self.BACKEND_STALL_SECS)
+        log.error("backend warm import still running after %d s; threads:\n%s", secs, rb.thread_stacks())
+        self.state.backend.set({"ok": False, "stalled": True, "secs": secs,
+                                "failed": {"warm import": f"still loading after {secs} s (see run.log)"}})
+
     def _on_backend_ready(self, result: dict) -> None:
         self.state.backend.set(dict(result or {}))
         if result and not result.get("ok"):
@@ -608,6 +820,10 @@ class GlossarionApp:
 
     async def _after_ready(self) -> None:
         """Native probes that must not delay GLOSSARION_READY."""
+        cpu_note = desktop_window.unsupported_cpu(self.page)
+        if cpu_note:  # Flet Mini's Apple-silicon build started on an Intel Mac
+            log.warning("%s", cpu_note)
+            self.notify(cpu_note)
         try:
             items = await self.native.initial_shared()
         except Exception as exc:
@@ -661,6 +877,7 @@ class GlossarionApp:
                 config_snapshot=(store.snapshot if store is not None else None),
                 navigate=self.navigate_to,
                 notify=self.notify,
+                settings_ctx=getattr(getattr(self, "settings", None), "ctx", None),
             )
         if match.name in _HUB_INTROS:
             return HubScreen(match, navigate=self.navigate_to, intro=_HUB_INTROS[match.name])
@@ -852,7 +1069,93 @@ class GlossarionApp:
 
     # ---- resize / lifecycle -----------------------------------------------------------
 
+    def _data_dir(self) -> Any:
+        return getattr(getattr(self, "paths", None), "data", None)
+
+    def _notification_icon(self) -> Optional[str]:
+        """Flet Mini: the absolute path of the app icon its notifications show (``assets/icon.png``)."""
+        assets = getattr(getattr(self, "paths", None), "assets_dir", None)
+        if not assets:
+            return None
+        icon = os.path.abspath(os.path.join(str(assets), "icon.png"))
+        return icon if os.path.isfile(icon) else None
+
+    async def _bring_window_forward(self, event: dict) -> None:
+        """Flet Mini: a click on one of its notifications (or the job notification's Open) shows the window, the
+        phone app's tap opening the app; the tap itself is routed by its feature (``JobsFeature``)."""
+        if event.get("event") == "foreground" and not (event.get("type") == "tap"
+                                                        or event.get("button_id") == "open"):
+            return
+        window = getattr(self.page, "window", None)
+        if window is None:
+            return
+        try:
+            if getattr(window, "minimized", False):
+                window.minimized = False
+                self.page.update()
+            await window.to_front()
+        except Exception:
+            log.debug("the window was not brought forward", exc_info=True)
+
+    def _on_window_event(self, e: Any) -> None:
+        """Flet Mini: the window moved, was maximised or restored: remember where it is (``desktop_window``)."""
+        kind = str(getattr(getattr(e, "type", None), "value", getattr(e, "type", "")) or "")
+        if kind in ("moved", "move", "resized", "maximize", "unmaximize", "close"):
+            _remember_window_size(self, force=kind in ("maximize", "unmaximize", "close"))
+
+    #: seconds after the start-up placement before window events are remembered (the asynchronous moves land)
+    WINDOW_SETTLE = 1.5
+    #: seconds after the first update when a window Flet hid at start is shown again (``desktop_window`` notes)
+    WINDOW_SHOW_CHECKS = (2.0, 6.0)
+
+    def _place_window(self, native: bool) -> None:
+        """Flet Mini, after the first update: Windows places the window natively (``desktop_window``); then, once
+        it settled, window events are remembered and a window Flet hid at start is shown."""
+        if native:
+            try:
+                target = desktop_window.place_native_window(self._data_dir())
+                log.info("window placed: %s", target)
+            except Exception:
+                log.exception("placing the window failed")
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.window_placed = True
+            return
+        loop.call_later(self.WINDOW_SETTLE, self._window_settled)
+        if native:
+            for delay in self.WINDOW_SHOW_CHECKS:
+                loop.call_later(delay, self._check_window_shown)
+
+    def _window_settled(self) -> None:
+        self.window_placed = True
+        _remember_window_size(self, force=True)
+
+    def _check_window_shown(self) -> None:
+        if desktop_window.ensure_window_shown():
+            log.warning("the window was hidden at start (Flet's first window update); shown again")
+
+    def _schedule_window_flush(self) -> None:
+        """A window write held back by ``desktop_window.remember``'s once-a-second limit: written a second later."""
+        if self._window_flush is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        def flush() -> None:
+            self._window_flush = None
+            desktop_window.flush_pending()
+
+        self._window_flush = loop.call_later(1.1, flush)
+
+    def _remember_window(self, force: bool = False) -> None:
+        """Flet Mini: keep the window size for the next start (``desktop_window``)."""
+        _remember_window_size(self, force)
+
     def on_resize(self, e: Any) -> None:
+        _remember_window_size(self)
         width = getattr(e, "width", None) or getattr(self.page, "width", None)
         self.state.width.set(float(width or 0))
         if self.shell.apply_width(width, getattr(e, "height", None)):
@@ -864,6 +1167,7 @@ class GlossarionApp:
         name = getattr(state, "value", str(state))
         if name in ("inactive", "hide", "pause", "detach"):
             rb.flush_logs()
+            _remember_window_size(self, force=True)
         if name == "detach":
             bridge = getattr(self, "webview_bridge", None)
             if bridge is not None:
@@ -871,6 +1175,12 @@ class GlossarionApp:
                     bridge.shutdown()  # unregister the browser driver, cancel its pages
                 except Exception:
                     log.exception("shutting the webview bridge down failed")
+            drive = getattr(self, "drive_sync", None)
+            if drive is not None:
+                try:
+                    drive.shutdown()  # cancel a running Drive upload, drop the queue
+                except Exception:
+                    log.exception("stopping Google Drive sync failed")
         self.lifecycle.append(f"{time.strftime('%H:%M:%S')} {name}")
         del self.lifecycle[:-12]
         log.info("lifecycle: %s", name)

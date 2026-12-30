@@ -35,7 +35,7 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules, collect_dat
 
 APP_NAME = get_spec_app_name("translator_NoCuda.spec")
 APP_ICON = 'Halgakos.ico'
-ENABLE_CONSOLE = True  # Console disabled for production
+ENABLE_CONSOLE = False  # No console in the exe: console_window opens one at runtime (Show CMD, manga runs)
 ENABLE_UPX = False      # Compression (smaller file size but slower startup)
 ONE_FILE = True         # Single executable vs folder distribution
 
@@ -93,12 +93,25 @@ print(f"  GTK_FOLDER env var: {gtk_folder}")
 print(f"  Checking candidates: {msys2_bin_candidates}")
 print(f"  Selected MSYS2 bin: {msys2_bin}")
 
+from spec_slim import msys2_weasyprint_dlls as _msys2_weasyprint_dlls
+
+
 if msys2_bin and os.path.exists(msys2_bin):
-    dll_list = glob.glob(os.path.join(msys2_bin, '*.dll'))
-    print(f"  Found {len(dll_list)} DLL files in {msys2_bin}")
+    dll_list = _msys2_weasyprint_dlls(msys2_bin)
+    if dll_list is None:
+        dll_list = glob.glob(os.path.join(msys2_bin, '*.dll'))
+    print(f"  Using {len(dll_list)} DLL files from {msys2_bin}")
     if dll_list:
         # Print first few DLLs for verification
         print(f"  Sample DLLs: {[os.path.basename(d) for d in dll_list[:5]]}")
+        # The mingw runtime copies in src/ (libwinpthread-1, libgcc_s_seh-1,
+        # libstdc++-6, for the C++ inpainter) are older than MSYS2's. An older
+        # libwinpthread-1.dll in the bundle root made libpango fail to load
+        # (error 0x7f, missing clock_gettime64 & co.), so PDF export via
+        # WeasyPrint failed. The MSYS2 copies export a superset: use them.
+        _msys_names = {os.path.basename(d).lower() for d in dll_list}
+        binaries[:] = [b for b in binaries
+                       if not (os.path.basename(b[0]) == b[0] and b[0].lower() in _msys_names)]
         for dll in dll_list:
             binaries.append((dll, '.'))
         print(f"  Added {len(dll_list)} MSYS2 DLLs for WeasyPrint")
@@ -143,6 +156,22 @@ datas.append(('Halgakos.ico', '.'))
 datas.append(('Halgakos_NoChibi.png', '.'))
 datas.append(('WhereIsMyOutput.png', '.'))
 
+# The local Halgakos voice (read-aloud fallback, tts_voice_setup / halgakos_local_voice): its reference clip is the
+# build flag (only the PyTorch NoCuda builds ship it) and the Qwen3-TTS engine is bundled when it is installed in the
+# build Python (faster-qwen3-tts==0.5.4 and the qwen-tts package it is built on; see requirements_NoCuda.txt).
+datas.append((os.path.join('local_voice', 'halgakos.wav'), 'local_voice'))
+datas.append((os.path.join('local_voice', 'halgakos.txt'), 'local_voice'))
+import importlib.util as _voice_util
+for _voice_pkg in ('faster_qwen3_tts', 'qwen_tts'):
+    if _voice_util.find_spec(_voice_pkg) is not None:
+        try:
+            _data, _bins, _hidden = collect_all(_voice_pkg)
+            datas.extend(_data)
+            binaries.extend(_bins)
+            hiddenimports.extend(_hidden)
+        except Exception as _voice_exc:
+            print(f"  WARNING: could not collect {_voice_pkg}: {_voice_exc}")
+
 app_files = [
     ('manga_ocr_io.py', '.'),
     ('gemini_policy.py', '.'),
@@ -150,6 +179,9 @@ app_files = [
     ('epub_package.py', '.'),
     ('epub_special_files.py', '.'),
     ('gender_tracking.py', '.'),
+    ('relations_tracking.py', '.'),
+    ('description_tracking.py', '.'),
+    ('relations_diagram_dialog.py', '.'),
     ('title_tag_translation.py', '.'),
     ('chapter_chunk_progress.py', '.'),
     ('chapter_display_numbering.py', '.'),
@@ -178,12 +210,30 @@ app_files = [
     ('refinement_prompts.py', '.'),
     ('unified_api_client.py', '.'),
     ('ollamapull.py', '.'),
+    ('koboldpull.py', '.'),
+    ('chrome_for_testing.py', '.'),
+    ('tts_reasoning.py', '.'),
+    ('verified_download.py', '.'),
+    ('ffmpeg_deps.py', '.'),
+    ('video_media.py', '.'),
+    ('whisper_on_device.py', '.'),
+    ('transcription_core.py', '.'),
+    ('subtitle_settings.py', '.'),
+    ('subtitle_ocr.py', '.'),
+    ('ppocr_engine.py', '.'),
+    ('subtitle_style.py', '.'),
+    ('subtitle_style_dialog.py', '.'),
+    ('video_subtitle_job.py', '.'),
+    ('video_subtitle_dialogs.py', '.'),
+    ('gguf_shards.py', '.'),
     ('google_free_translate.py', '.'),
     ('vision_ocr_source_epub.py', '.'),
     
     # File processors
     ('epub_converter.py', '.'),
     ('image_archive_epub.py', '.'),
+    ('image_sort_core.py', '.'),
+    ('image_order_dialog.py', '.'),
     ('html_archive_epub.py', '.'),
     ('html_tag_entities.py', '.'),
     ('emoticon_patterns.py', '.'),
@@ -227,6 +277,7 @@ app_files = [
     ('api_key_encryption.py', '.'), 
     ('http_logger.py', '.'),
     ('shutdown_utils.py', '.'),
+    ('console_window.py', '.'),
     
     # AI Hunter Enhanced
     ('ai_hunter_enhanced.py', '.'),
@@ -236,6 +287,8 @@ app_files = [
     ('manga_integration.py', '.'),
     ('manga_settings_dialog.py', '.'),
     ('manga_image_preview.py', '.'),
+    ('manga_format_toolbar.py', '.'),
+    ('manga_preview_zoom.py', '.'),
     
     # Dialog animations
     ('dialog_animations.py', '.'),
@@ -275,12 +328,18 @@ app_files = [
 	
 	('multi_api_key_manager.py', '.'),
 	('key_contexts.py', '.'),
+	('script_ban_core.py', '.'),
+	('forced_truncation.py', '.'),
 	('request_schedule.py', '.'),
 	('ollama_settings_dialog.py', '.'),
+	('hf_search_core.py', '.'),
+	('hf_search_dialog.py', '.'),
+	('welcome_model_page.py', '.'),
 	('individual_endpoint_dialog.py', '.'),
 	('bubble_detector.py', '.'),
 
 	('local_inpainter.py', '.'),	
+	('image_edit_check.py', '.'),	
 	
 	('ocr_manager.py', '.'),
 	('model_options.py', '.'),
@@ -321,6 +380,8 @@ app_files = [
 
 	# EPUB Library & Reader
 	('epub_library.py', '.'),
+	('library_cloud_ui.py', '.'),  # Library settings / Share (Qt; with epub_library)
+	('reader_tts_ui.py', '.'),  # read-aloud bar (with epub_library)
 
 	# RPG Maker handler
 	('rpgmaker_handler.py', '.'),
@@ -337,6 +398,11 @@ app_files = [
     ('html_output_utils.py', '.'),
     ('onnx_cpp_backend.py', '.'),
     ('unified_glossary.py', '.'),
+    # Multi-instance translation: GUI-free file -> instance planning
+    ('instance_plan.py', '.'),
+    # ... the instance processes and the main window's side of a run (Qt)
+    ('instance_worker.py', '.'),
+    ('instance_runs.py', '.'),
     # Mobile rewrite U1: GUI-free shared core + runtime gates
     ('mobile_runtime.py', '.'),
     ('app_paths.py', '.'),
@@ -370,20 +436,40 @@ app_files = [
     ('settings_rules.py', '.'),
     ('model_catalog_core.py', '.'),
     ('prompt_profiles.py', '.'),
+    ('auto_redaction.py', '.'),
     ('key_pool_service.py', '.'),
     ('oauth_session.py', '.'),
+    ('auth_sessions_tab.py', '.'),
     # Mobile rewrite U5: Library covers, the reader document + live stream and the Progress Manager /
     # Glossary Progress cores (epub_library, Retranslation_GUI and TransateKRtoEN import them)
     ('library_covers.py', '.'),
     ('reader_doc.py', '.'),
     ('live_stream.py', '.'),
     ('progress_core.py', '.'),
+    ('source_update.py', '.'),
+    ('update_epub_tab.py', '.'),
     ('progress_actions.py', '.'),
     ('glossary_progress_core.py', '.'),
+    ('interactive_css_presets.py', '.'),
+    ('interactive_images_core.py', '.'),
+    ('interactive_images_media.py', '.'),
+    ('tts_core.py', '.'),
+    ('tts_voice_setup.py', '.'),
+    ('runtime_packages.py', '.'),  # downloaded packages (manga, PyTorch...): loader, installer, self-test
+    ('tts_playback.py', '.'),
+    ('halgakos_local_voice.py', '.'),  # the local Halgakos voice (PyTorch builds only)
+    ('halgakos_voice_worker.py', '.'),  # its GPU voice process (--halgakos-voice-worker)
+    ('interactive_images_progress_core.py', '.'),
+    ('qa_image_review_core.py', '.'),
+    ('qa_scan_client.py', '.'),
+    ('interactive_images_runner.py', '.'),
+    ('interactive_images_gui.py', '.'),
     # Mobile rewrite U6: the Glossary Editor document, the main window's glossary file actions and the
     # Parallel EPUB pair core (GlossaryManager_GUI, translator_gui and parallel_epub_glossary import them)
     ('glossary_document.py', '.'),
     ('glossary_files.py', '.'),
+    ('glossary_history.py', '.'),
+    ('glossary_history_dialog.py', '.'),
     ('parallel_epub_core.py', '.'),
     # Mobile rewrite U7: the image / generative and RPG Maker runners (translation_pipeline), the async
     # batch core (async_api_processor), the output tools core (other_settings) and the SDLXLIFF reviewer
@@ -404,17 +490,36 @@ app_files = [
     ('manga_editor_core.py', '.'),
     ('manga_models.py', '.'),
     ('hayai_ocr.py', '.'),
+    ('paddleocr_vl.py', '.'),
     ('google_vision_rest.py', '.'),
     ('azure_document_intelligence_rest.py', '.'),
     # Mobile rewrite U9: the browser-driver seam (authnd_auth / gemini_free; the mobile WebViewBridge
     # registers a driver) and the GUI-free release check update_manager inherits (update_core)
     ('browser_driver.py', '.'),
     ('update_core.py', '.'),
+    ('custom_endpoint_discovery.py', '.'),
+    # Library cloud (Google Drive sync + Share via link): GUI-free shared core, also used by
+    # Glossarion Mobile; the compile hooks in the core desktop modules import it
+    ('share_hosting.py', '.'),
+    ('share_hosting_gofile.py', '.'),
+    ('share_hosting_litterbox.py', '.'),
+    ('share_hosting_pixeldrain.py', '.'),
+    ('share_hosting_send.py', '.'),
+    ('share_hosting_transferit.py', '.'),
+    ('google_drive_core.py', '.'),
+    ('drive_sync_core.py', '.'),
+    ('library_cloud.py', '.'),
     ('safe_image.py', '.'),
     ('tor_proxy.py', '.'),
 ]
 # Add application files to datas
 datas.extend(app_files)
+# Interactive Images' built-in art style reference pictures (interactive_images_core.STYLE_REFERENCE_BUILTINS)
+datas.append((os.path.join('art_style_refs', 'halgakos_human.jpg'), 'art_style_refs'))
+datas.append((os.path.join('art_style_refs', 'halgakos_features.jpg'), 'art_style_refs'))
+datas.append((os.path.join('art_style_refs', 'lilith.jpg'), 'art_style_refs'))
+for _ui_icon in ('model_info.png', 'qa_aggressive.png', 'qa_quick_scan.png', 'qa_custom.png', 'use_button.png', 'tts_reasoning.png'):
+    datas.append((os.path.join('ui_icons', _ui_icon), 'ui_icons'))
 datas.append(('memory_usage_reporter.py', '.'))
 datas.append(('tqdm_safety.py', '.'))
 datas.append(('debug_env_vars.py', '.'))
@@ -574,6 +679,9 @@ app_modules = [
     'epub_package',
     'epub_special_files',
     'gender_tracking',
+    'relations_tracking',
+    'description_tracking',
+    'relations_diagram_dialog',
     'title_tag_translation',
     'chapter_chunk_progress',
     'chapter_display_numbering',
@@ -620,6 +728,8 @@ app_modules = [
     'PatternManager',
     'epub_converter',
     'image_archive_epub',
+    'image_sort_core',
+    'image_order_dialog',
     'html_archive_epub',
     'html_tag_entities',
     'emoticon_patterns',
@@ -628,6 +738,22 @@ app_modules = [
     'scan_html_folder',
     'unified_api_client',
     'ollamapull',
+    'koboldpull',
+    'chrome_for_testing',
+    'tts_reasoning',
+    'verified_download',
+    'ffmpeg_deps',
+    'video_media',
+    'whisper_on_device',
+    'transcription_core',
+    'subtitle_settings',
+    'subtitle_ocr',
+    'ppocr_engine',
+    'subtitle_style',
+    'subtitle_style_dialog',
+    'video_subtitle_job',
+    'video_subtitle_dialogs',
+    'gguf_shards',
     'google_free_translate',
     'chapter_splitter',
     'history_manager',
@@ -642,6 +768,8 @@ app_modules = [
     'manga_integration',   # Manga GUI integration
     'manga_settings_dialog',
     'manga_image_preview', # Manga image preview widget
+    'manga_format_toolbar', # Manga editor Format toolbar (per-box text style)
+    'manga_preview_zoom', # Manga editor preview Ctrl zoom (keys, Ctrl+wheel, pinch)
     'dialog_animations',   # Dialog fade animations
     'spinning',            # Spinning icon helper
     'rotatable_label',     # Rotatable label widget
@@ -649,6 +777,7 @@ app_modules = [
     'api_key_encryption',
 	'http_logger',
 	'shutdown_utils',
+	'console_window',
 	'async_api_processor',
 	'metadata_batch_translator',
 	'translate_headers_standalone',
@@ -670,6 +799,7 @@ app_modules = [
 	'individual_endpoint_dialog.py',
 	'bubble_detector', 
 	'local_inpainter',  	
+	'image_edit_check',  	
 	'ocr_manager',
 	'model_options',
 	'hyphen_textwrap',
@@ -697,6 +827,8 @@ app_modules = [
 	'antigravity_proxy',  # Antigravity Cloud Code proxy
 	'grpc_gemini_client',  # gRPC Gemini client
 	'epub_library',  # EPUB Library & Reader
+	'library_cloud_ui',  # Library settings / Share (Qt; with epub_library)
+	'reader_tts_ui',  # read-aloud bar (with epub_library)
 	'rpgmaker_handler',  # RPG Maker game file handler
 	
 	# MAT Inpainting Support
@@ -721,12 +853,22 @@ app_modules = [
     'individual_endpoint_dialog',
     'multi_api_key_manager',
     'key_contexts',
+    'script_ban_core',
+    'forced_truncation',
     'request_schedule',
     'ollama_settings_dialog',
+    'hf_search_core',
+    'hf_search_dialog',
+    'welcome_model_page',
     'onnx_cpp_backend',
     'tqdm_safety',
     'unified_glossary',
     'vision_ocr_source_epub',
+    # Multi-instance translation: GUI-free file -> instance planning
+    'instance_plan',
+    # ... the instance processes and the main window's side of a run (Qt)
+    'instance_worker',
+    'instance_runs',
     # Mobile rewrite U1: GUI-free shared core + runtime gates
     'mobile_runtime',
     'app_paths',
@@ -760,20 +902,40 @@ app_modules = [
     'settings_rules',
     'model_catalog_core',
     'prompt_profiles',
+    'auto_redaction',
     'key_pool_service',
     'oauth_session',
+    'auth_sessions_tab',
     # Mobile rewrite U5: Library covers, the reader document + live stream and the Progress Manager /
     # Glossary Progress cores (epub_library, Retranslation_GUI and TransateKRtoEN import them)
     'library_covers',
     'reader_doc',
     'live_stream',
     'progress_core',
+    'source_update',
+    'update_epub_tab',
     'progress_actions',
     'glossary_progress_core',
+    'interactive_css_presets',
+    'interactive_images_core',
+    'interactive_images_media',
+    'tts_core',
+    'tts_voice_setup',
+    'runtime_packages',  # downloaded packages (manga, PyTorch...): loader, installer, self-test
+    'tts_playback',
+    'halgakos_local_voice',  # the local Halgakos voice (PyTorch builds only)
+    'halgakos_voice_worker',  # its GPU voice process (--halgakos-voice-worker)
+    'interactive_images_progress_core',
+    'qa_image_review_core',
+    'qa_scan_client',
+    'interactive_images_runner',
+    'interactive_images_gui',
     # Mobile rewrite U6: the Glossary Editor document, the main window's glossary file actions and the
     # Parallel EPUB pair core (GlossaryManager_GUI, translator_gui and parallel_epub_glossary import them)
     'glossary_document',
     'glossary_files',
+    'glossary_history',
+    'glossary_history_dialog',
     'parallel_epub_core',
     # Mobile rewrite U7: the image / generative and RPG Maker runners (translation_pipeline), the async
     # batch core (async_api_processor), the output tools core (other_settings) and the SDLXLIFF reviewer
@@ -794,12 +956,25 @@ app_modules = [
     'manga_editor_core',
     'manga_models',
     'hayai_ocr',
+    'paddleocr_vl',
     'google_vision_rest',
     'azure_document_intelligence_rest',
     # Mobile rewrite U9: the browser-driver seam (authnd_auth / gemini_free; the mobile WebViewBridge
     # registers a driver) and the GUI-free release check update_manager inherits (update_core)
     'browser_driver',
     'update_core',
+    'custom_endpoint_discovery',
+    # Library cloud (Google Drive sync + Share via link): GUI-free shared core, also used by
+    # Glossarion Mobile; the compile hooks in the core desktop modules import it
+    'share_hosting',
+    'share_hosting_gofile',
+    'share_hosting_litterbox',
+    'share_hosting_pixeldrain',
+    'share_hosting_send',
+    'share_hosting_transferit',
+    'google_drive_core',
+    'drive_sync_core',
+    'library_cloud',
     'safe_image',
     'tor_proxy',
 ]
@@ -928,6 +1103,10 @@ api_modules = [
     'google',
 	'google.genai',
 	'google.genai.types',
+	# Interactions (Gemini Omni, Lyria 3) are imported lazily by Client.interactions
+	'google.genai.interactions',
+	'google.genai._gaos',
+	'google.genai._gaos.google_genai',
     'google.auth',
     'google.auth.transport',
     'google.auth.transport.requests',
@@ -995,13 +1174,12 @@ api_modules = [
 	
 	# DeepL
 	'deepl',
-	'deepl.translator',
+	'deepl.deepl_client',
+	'deepl.api_data',
+	'deepl._base_client',
+	'deepl._http_client',
 	'deepl.exceptions',
-	'deepl.api',
-	'deepl.http',
 	'deepl.util',
-	'deepl.auth',
-	'deepl.model',	
     
     'proto',
     'proto.message',
@@ -1009,13 +1187,6 @@ api_modules = [
     'grpcio_status',
     'googleapis_common_protos',
 	
-	# Google Vertex AI:
-    # NOTE: aiplatform_v1 and aiplatform_v1beta1 are omitted — they are
-    # auto-generated proto stub trees (~60 MB packed) stripped in a.pure below.
-    'google.cloud.aiplatform',
-    'vertexai',
-    'vertexai.generative_models',
-    'vertexai.language_models',
     
     # OpenAI
     'openai',
@@ -1080,6 +1251,21 @@ api_modules = [
     'anyio._core._eventloop',
     'anyio.streams',
     'anyio.streams.memory',
+    # httpx2 stack: openai 3, anthropic 2, mistralai 3, google-genai 3
+    'httpx2',
+    'httpx2._client',
+    'httpx2._config',
+    'httpx2._transports',
+    'httpx2._transports.default',
+    'httpcore2',
+    'truststore',
+    'jiter',
+    'distro',
+    'docstring_parser',
+    'opentelemetry',
+    'opentelemetry.trace',
+    'opentelemetry.context',
+    'opentelemetry.context.contextvars_context',
 ]
 
 # Text Processing & NLP
@@ -1455,15 +1641,25 @@ hiddenimports.extend(encoding_modules)
 # Remove duplicates
 hiddenimports = list(set(hiddenimports))
 
+# websocket-client: cdp_browser (authchatgpt, authds) and opera_aria import it inside functions
+hiddenimports.append('websocket')
+
 excludes = [
-    # POE / websocket-client (no longer needed; imports guarded by try/except)
+    # POE (no longer needed; imports guarded by try/except)
     'poe_api_wrapper', 'poe_api_wrapper.*',
     'ballyregan', 'ballyregan.*',
-    'websocket', 'websocket.*',
 
     # CUDA-specific ONNX
     'onnxruntime-gpu',
     'onnxruntime_gpu',
+
+    # Silent truncation detection deps and Argos Translate: Heavy build only
+    'sentence_transformers', 'sentence_transformers.*',
+    'deep_translator', 'deep_translator.*',
+    'sklearn', 'sklearn.*', 'scikit-learn',
+    'argostranslate', 'argostranslate.*',
+    'ctranslate2', 'ctranslate2.*',
+    'stanza', 'stanza.*',
 
     # Optional GPU/training accelerators pulled in by transformers/diffusers
     # hooks from a developer's global site-packages. NoCuda keeps CPU torch,
@@ -1504,6 +1700,40 @@ excludes = [
     
     # Web frameworks
     'tornado', 'flask', 'django', 'fastapi', 'uvicorn',
+
+    # Pulled in only through optional/lazy imports that no NoCuda feature
+    # reaches (docs/nocuda_bloat_report.md, section 3.2):
+    #   polars: ultralytics to_df()/export/trainer; datasets; gradio
+    #   av, yt_dlp, curl_cffi: transformers.video_utils, ultralytics loaders
+    #   pyarrow: lazy in google.cloud.aiplatform (Lite/full ship Vertex without it)
+    #   pythainlp, emoji: optional XLM/BERTweet tokenizer helpers
+    #   pandas, sqlalchemy, datasets, multiprocess, joblib: collect_all('onnxruntime')
+    #     pulls onnxruntime.transformers.* / matmul_nbits_quantizer; quantize_dynamic
+    #     and quantize_static do not need them
+    #   Cryptodome: yt_dlp/py7zr; token_encryption uses `Crypto`
+    #   win32ui/Pythonwin: win32com makepy, never run
+    #   gradio: huggingface_hub webhooks server (app.py is not in this spec)
+    #   _pytest/py: anyio's pytest plugin
+    # onnxscript/onnx_ir/onnxslim stay: the manga "auto_convert_to_onnx" setting
+    # runs torch.onnx.export (bubble_detector, local_inpainter), which defaults to
+    # the dynamo exporter (onnxscript + onnx_ir) on torch >= 2.9.
+    'polars', 'polars.*',
+    'av', 'av.*',
+    'pyarrow', 'pyarrow.*',
+    'pythainlp', 'pythainlp.*',
+    'pandas', 'pandas.*',
+    'sqlalchemy', 'sqlalchemy.*',
+    'datasets', 'datasets.*',
+    'multiprocess', 'multiprocess.*',
+    'joblib', 'joblib.*',
+    'yt_dlp', 'yt_dlp.*',
+    'curl_cffi', 'curl_cffi.*',
+    'Cryptodome', 'Cryptodome.*',
+    'win32ui', 'win32uiole', 'dde', 'pythonwin',
+    'gradio', 'gradio.*',
+    'gradio_client', 'gradio_client.*',
+    'emoji', 'emoji.*',
+    '_pytest', '_pytest.*', 'py',
 ]
 
 # ============================================================================
@@ -1532,6 +1762,9 @@ a = Analysis(
     cipher=block_cipher,
     noarchive=False,
 )
+
+from spec_slim import exclude_windows_system_icu
+exclude_windows_system_icu(a)
 
 # ============================================================================
 # SURGICAL GPU/CUDA BINARY REMOVAL
@@ -1668,6 +1901,13 @@ for data in a.datas:
 
 a.datas = cleaned_datas
 print(f"\nData files: {original_count} -> {len(a.datas)} (removed {original_count - len(a.datas)})")
+
+# ============================================================================
+# SLIM: DROP FILES NO NOCUDA FEATURE LOADS (docs/nocuda_bloat_report.md)
+# ============================================================================
+
+from spec_slim import slim_analysis
+slim_analysis(a, 'NOCUDA')
 
 # DON'T remove torch or transformers from pure modules - we want to keep them!
 print("\n" + "="*60)

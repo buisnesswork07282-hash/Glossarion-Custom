@@ -17,7 +17,9 @@
   Create CBZ at end · Auto consolidate (config switches the runner reads). Start first offers
   the download of a model the run loads that is not on the device yet (``ensure_models``).
   **Import OCR** (the editor's import: pages get their OCR / translations / boxes back) is also
-  the OCR the next Start reuses, as on the desktop ("Imported OCR (N)", clearable).
+  the OCR the next Start reuses, as on the desktop ("Imported OCR (N)", clearable). "Import OCR:
+  merge with detection" (desktop "Merge with detection", off by default): the page keeps its own
+  boxes / is still detected and the imported regions join, each replacing the boxes it overlaps.
 * Output: **Create CBZ** (the translated pages packed in run order; pages of an imported CBZ
   go back into ``<name>_translated.cbz`` next to it) · **Download images** (a ZIP of them)
   through the ExportSheet, the CBZ archives the run or Create CBZ wrote (tap to share / save),
@@ -40,8 +42,10 @@ import flet as ft
 
 from glossarion_mobile.services import manga as svc
 from glossarion_mobile.ui import tokens
-from glossarion_mobile.ui.theme import HIT_TARGET
+from glossarion_mobile.ui.theme import HIT_TARGET, toggle
 from glossarion_mobile.ui.components.empty_state import faded_mascot
+from glossarion_mobile.ui.components.log_console import LAYOUT_ALL_EXTENT
+from glossarion_mobile.ui.components.switch_row import switch_row
 from glossarion_mobile.ui.tools.common import JobWatch, action_button, hint_text
 from glossarion_mobile.ui.tools.manga.common import JobEnds, MangaTab, TranslationModel, export_sheet, push
 from glossarion_mobile.ui.tools.manga.models import ensure_models
@@ -103,8 +107,7 @@ class FilesTab(MangaTab):
                                         key="mf-range")
         self.range_status = ft.Text("All images", theme_style=ft.TextThemeStyle.BODY_SMALL,
                                     color=ft.Colors.ON_SURFACE_VARIANT, key="mf-range-status")
-        self.split_switch = ft.Switch(label="Split first-level subfolders into groups",
-                                      value=self.session.files.split_first_level, on_change=self._on_split,
+        self.split_switch = toggle(value=self.session.files.split_first_level, on_change=self._on_split,
                                       key="mf-split")
         self.group_picker = ft.Dropdown(label="Process group", options=[], visible=False, dense=True,
                                         on_select=self._on_group, key="mf-group")
@@ -126,12 +129,10 @@ class FilesTab(MangaTab):
         )
         cfg = self.ctx.config_snapshot()
         # the tab's defaults (manga_settings_defaults: both on, like the desktop checkboxes)
-        self.create_cbz_switch = ft.Switch(label="Create CBZ at end",
-                                           value=bool(svc.effective_setting(cfg, svc.K_CREATE_CBZ, True)),
+        self.create_cbz_switch = toggle(value=bool(svc.effective_setting(cfg, svc.K_CREATE_CBZ, True)),
                                            on_change=lambda e: self.ctx.set_cfg(svc.K_CREATE_CBZ, bool(e.control.value)),
                                            key="mf-create-cbz")
-        self.consolidate_switch = ft.Switch(label="Auto consolidate images at translation end",
-                                            value=bool(svc.effective_setting(cfg, svc.K_CONSOLIDATE, True)),
+        self.consolidate_switch = toggle(value=bool(svc.effective_setting(cfg, svc.K_CONSOLIDATE, True)),
                                             on_change=lambda e: self.ctx.set_cfg(svc.K_CONSOLIDATE,
                                                                                  bool(e.control.value)),
                                             key="mf-consolidate")
@@ -142,6 +143,9 @@ class FilesTab(MangaTab):
         self.import_ocr_button = ft.TextButton(content="Import OCR", icon=ft.Icons.FILE_UPLOAD, key="mf-import-ocr",
                                                tooltip="Reuse the OCR (and translations) of an exported session",
                                                on_click=lambda e: self.ctx.spawn(self.import_ocr()))
+        self.import_merge_switch = toggle(value=bool(getattr(self.session, "ocr_import_merge", False)),
+                                             on_change=lambda e: self._set_import_merge(bool(e.control.value)),
+                                             key="mf-import-ocr-merge")
         self.imported_row = ft.Row([], wrap=True, spacing=4, visible=False, key="mf-imported-ocr",
                                    vertical_alignment=ft.CrossAxisAlignment.CENTER)
         self.progress = ft.ProgressBar(value=None, visible=False, key="mf-progress")
@@ -162,7 +166,7 @@ class FilesTab(MangaTab):
             ft.Row([self.sort_buttons, self.sort_direction], wrap=True, spacing=4),
             ft.Row([self.range_field, self.range_status], wrap=True, spacing=8,
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            self.split_switch,
+            switch_row(self.split_switch, "Split first-level subfolders into groups"),
             self.group_picker,
             ft.Row([self.clear_button], wrap=True),
             self.selection_bar,
@@ -173,18 +177,22 @@ class FilesTab(MangaTab):
         run = self.section("Run", [
             ft.Row([self.start_button, self.stop_button, self.import_ocr_button], wrap=True, spacing=8),
             self.imported_row,
+            switch_row(self.import_merge_switch, "Import OCR: merge with detection"),
             self.progress,
             self.run_status,
-            self.create_cbz_switch,
-            self.consolidate_switch,
+            switch_row(self.create_cbz_switch, "Create CBZ at end"),
+            switch_row(self.consolidate_switch, "Auto consolidate images at translation end"),
             self.console_holder,
         ], icon="PLAY_CIRCLE", key="mf-run")
         output = self.section("Output", [self.output_holder, self.output_list], icon="IOS_SHARE", key="mf-output")
         self.translation = TranslationModel(self.ctx)
         model = self.section("Translation model", self.translation.controls(), icon="SMART_TOY",
                              key="mf-translation")
+        # every section stays laid out: the Run section's log console is not dropped and rebuilt (re-pinned
+        # from its top) each time it scrolls back into view (LAYOUT_ALL_EXTENT)
         self.root = ft.ListView(controls=[sources, model, run, output], expand=True, spacing=tokens.SPACING["md"],
-                                padding=ft.Padding.symmetric(horizontal=12, vertical=8), key=self.key)
+                                padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                                cache_extent=LAYOUT_ALL_EXTENT, key=self.key)
         self.refresh(push_now=False)
         return self.root
 
@@ -299,7 +307,7 @@ class FilesTab(MangaTab):
                     max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, theme_style=ft.TextThemeStyle.BODY_SMALL,
                     color=ft.Colors.ON_SURFACE_VARIANT),
         ], spacing=0, tight=True, expand=True)
-        switch = ft.Switch(value=not skipped, tooltip="Process this image",
+        switch = toggle(value=not skipped, tooltip="Process this image",
                            on_change=lambda e, p=path: self.toggle_skip(p), key=f"mf-skip-{self._build_gen}-{index}")
         row = ft.Container(
             content=ft.Row([thumb, texts, switch], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
@@ -366,13 +374,19 @@ class FilesTab(MangaTab):
         self.imported_row.visible = bool(path)
         self.imported_row.controls = [
             ft.Icon(ft.Icons.TEXT_SNIPPET_OUTLINED, size=16),
-            hint_text(f"Imported OCR ({info.get('matched', 0)}) · {os.path.basename(path)} · reused by Start"),
+            hint_text(f"Imported OCR ({info.get('matched', 0)}) · {os.path.basename(path)} · reused by Start"
+                      + (" · merged with detection" if getattr(self.session, "ocr_import_merge", False) else "")),
             ft.IconButton(icon=ft.Icons.CLOSE, icon_size=16, tooltip="Do not reuse it", size_constraints=HIT_TARGET,
                           on_click=lambda e: self.clear_imported_ocr(), key=f"mf-imported-clear-{self._build_gen}"),
         ] if path else []
 
     def clear_imported_ocr(self) -> None:
         self.session.imported_ocr = None
+        self.refresh()
+
+    def _set_import_merge(self, merge: bool) -> None:
+        """Import OCR's merge option, for the next import and the Start that reuses it."""
+        self.session.ocr_import_merge = bool(merge)
         self.refresh()
 
     async def import_ocr(self) -> Optional[str]:
@@ -633,6 +647,7 @@ class FilesTab(MangaTab):
             spec = svc.batch_spec(self.session.files, output_root=self.ctx.output_root, glossary_only=glossary_only,
                                   editor_session=self.session.editor_token or "",
                                   imported_ocr=self._imported_ocr_path(),
+                                  imported_ocr_merge=bool(getattr(self.session, "ocr_import_merge", False)),
                                   translation=svc.translation_params(self.ctx.prefs))
         except ValueError as exc:
             self.ctx.say(str(exc))

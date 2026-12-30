@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
 import re
+import sys
 
 import flet as ft
 
@@ -69,11 +70,13 @@ from glossarion_mobile.ui import motion, tokens
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.dialogs import close_dialog
+from glossarion_mobile.ui.components.flow_row import flow_row
+from glossarion_mobile.ui.components.empty_state import HALGAKOS_AVATAR
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
 from glossarion_mobile.ui.components.poll_border import PollBorder
 from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subtitle
 from glossarion_mobile.ui.components.sheet import scroll_column, sheet_frame
-from glossarion_mobile.ui.theme import HIT_TARGET, semantic
+from glossarion_mobile.ui.theme import HIT_TARGET, semantic, toggle
 
 __all__ = [
     "EXCLUDED_ROUTE_PREFIXES",
@@ -165,9 +168,7 @@ def dependency_reason(model: str) -> Optional[tuple]:
         except Exception:
             available, reason = False, ""
         if not available:
-            from glossarion_mobile.ui.screens.accounts import NEEDS_WEBVIEW_CHIP
-
-            return NEEDS_WEBVIEW_CHIP, reason or "The in-app browser is not available in this session."
+            return webview_bridge.needs_chip(), reason or "The in-app browser is not available in this session."
     return None
 
 
@@ -219,12 +220,11 @@ class SheetEnv:
     sign_in: Optional[Callable[[str, int], Any]] = None  # (route, account) -> opens the LoginSheet
     signed_in_keys: Optional[Callable[[], Any]] = None  # -> set of "authgpt", "authgpt2", ...
     test_key: Optional[Callable[..., Any]] = None  # async (api_key, model) -> result dict
+    # (model, on_saved) -> the Add key editor pre-filled with that model; on_saved(entry) after a save
+    add_key: Optional[Callable[..., Any]] = None
     tablet: Callable[[], bool] = field(default=lambda: False)
     # U9: (route) -> the next free account slot ("+ Add account": OAuthBridge.next_slot)
     next_slot: Optional[Callable[[str], int]] = None
-    # U9: (account id) -> shows the 📊 Gemini status sheet (OAuthBridge.gemini_status; desktop authgem
-    # status button next to the Gemini login)
-    gemini_status: Optional[Callable[[int], Any]] = None
     # U9: (model) -> an ``accounts.GcpProjectPicker`` for the route row of authgem-vertex/ models (the Accounts
     # project dropdown: billing marks, desktop selection rule, authgem_auth project cache)
     gcp_project_picker: Optional[Callable[[str], Any]] = None
@@ -268,6 +268,8 @@ REFRESH_BUSY_REASON = "A refresh of this provider is running"
 #: How long an explicit refresh waits for a poll of the same provider already running (the sheet's own
 #: 24 h auto-poll on open) before it polls again itself.
 REFRESH_WAIT_S = 60.0
+#: seconds the search text must stay unchanged before its provider is auto-polled (desktop: 1200 ms)
+TYPED_POLL_DELAY = 1.2
 _MODEL_COUNT = re.compile(r"(\d+)\s+models?\b")
 
 
@@ -298,6 +300,11 @@ REQUEST_QUEUE_KEY = "request_queue_schedule"
 #: the On-device tab's segment label and the link under its rows
 ONDEVICE_TAB_LABEL = "On-device"
 ONDEVICE_MANAGER_LABEL = "Model manager › On-device"
+#: the On-device tab's and the Local group's row opening the Hugging Face search sheet (its leading icon is the
+#: search glass, so the text carries no 🔍 of its own; like the On-device manager's "Search Hugging Face…")
+HF_SEARCH_LABEL = "Search Hugging Face…"
+#: the diameter of the Halgakos avatar leading that row (the 24 px of a ListTile's leading icon)
+ONDEVICE_MANAGER_AVATAR = 24
 
 
 class ModelSheet:
@@ -337,16 +344,19 @@ class ModelSheet:
         self.field_mode = field_mode
         self.heading = "Use once" if one_shot else (title or "Model")
         self.tab_ids = self._tab_ids()
-        self.tab = tab if tab in self.tab_ids else "model"
+        saved_tab = self.env.prefs.get("model_picker_tab", "model") if self.env.prefs is not None else "model"
+        wanted = saved_tab if tab == "model" else tab
+        self.tab = wanted if isinstance(wanted, str) and wanted in self.tab_ids else "model"
         self.ondevice: Any = None  # OnDeviceFlow of Model manager › On-device, made when the tab first shows
         self._ondevice_unsubs: list = []
-        self._ondevice_loading: set = set()  # stems of downloaded models whose load + use runs
         self.query = ""
         self.chip = "all"
         self.selected_value: Optional[str] = None
         self._page: Any = None
         self._unsub: Optional[Callable[[], None]] = None
         self.closed = False
+        self._typed_poll_token: Any = None  # the latest typed auto-poll (``_schedule_typed_poll``)
+        self._key_needs: dict = {}  # model -> needs an API key, for models outside ``_keyless`` (``_needs_key``)
         self.rows: dict = {}
         self.group_headers: dict = {}
         self.route: Optional[RouteInfo] = None
@@ -419,8 +429,8 @@ class ModelSheet:
             self.chips[chip_id] = ft.Chip(label=ft.Text(label), selected=chip_id == self.chip,
                                           on_click=lambda e, c=chip_id: self.set_chip(c), show_checkmark=False,
                                           key=f"model-chip-{chip_id}")
-        self.chip_row = ft.Row(list(self.chips.values()), scroll=ft.ScrollMode.AUTO, spacing=6)
-        self.chat_switch = ft.Switch(label="Apply to this chat only", value=False,
+        self.chip_row = flow_row(list(self.chips.values()), spacing=6)  # wraps from the tablet class on
+        self.chat_switch = toggle(label="Apply to this chat only", value=False,
                                      visible=not self.one_shot and not self.field_mode)
         self._chat_scope_initial = False
         self.list_view = ft.ListView(controls=[], height=400, spacing=0, build_controls_on_demand=True)
@@ -655,8 +665,19 @@ class ModelSheet:
         return "ready", None
 
     def _needs_key(self, model: str) -> bool:
-        if self._keyless:
-            return model not in self._keyless
+        """Mobile hotfix 4 (owner: "why is add key shown for models in the optional api key list"): the keyless
+        set is classified once, from the list the menu opened with; a model a poll added later (authnd/ after
+        typing "authnd/") counted as keyed. It is now classified itself (``model_needs_api_key``, the client's
+        list), once the client is loaded; the prefix guess is only for before that."""
+        if model in self._keyless:
+            return False
+        known = self._key_needs.get(model)
+        if known is not None:
+            return known
+        if "unified_api_client" in sys.modules:
+            needs = mc.model_needs_api_key(model, list(self.snapshot.custom_routes))
+            self._key_needs[model] = needs
+            return needs
         lowered = str(model or "").lower()
         return not lowered.startswith(("ollama/", "lmstudio/", "local/", "google-translate-free", "search/"))
 
@@ -683,7 +704,7 @@ class ModelSheet:
         elif state == "add_key":
             dot = _dot(semantic("warning"), "Needs an API key")
             chip = None
-            trailing = ft.TextButton(content=action, on_click=lambda e: self._nav("settings.keys"))
+            trailing = ft.TextButton(content=action, on_click=lambda e, m=model: self._add_key(m))
         else:
             dot = _dot(semantic("success"), "Ready")
             chip = None
@@ -804,16 +825,41 @@ class ModelSheet:
                 out.append(self._model_row(model))
             budget -= len(group.models)
             if get_local and group.chip == "local":
-                out.append(self.local_models_row())
+                out.extend(self.local_get_rows())
                 get_local = False
         if get_local and self.chip == "local":
-            out.append(self.local_models_row())
+            out.extend(self.local_get_rows())
         if not models and not out:
             message = "No models match this filter." if (self.chip != "all" or self.snapshot.hide_unpolled) else \
                 "Loading the model list…"
             out.append(ft.Container(content=ft.Text(message, color=ft.Colors.ON_SURFACE_VARIANT),
                                     padding=ft.Padding.all(12), key="models-empty"))
         return out
+
+    def local_get_rows(self) -> list:
+        """Under the Local group: "Get on-device models…" and, with the on-device engine, "Search Hugging Face…"."""
+        rows = [self.local_models_row()]
+        if self.local_service() is not None:
+            rows.append(self.hf_search_row("model-hf-search"))
+        return rows
+
+    def hf_search_row(self, key: str) -> ft.Control:
+        """"Search Hugging Face…" (the Local group, the On-device tab): the search sheet over this picker's
+        ``OnDeviceFlow``; a picked quant downloads, loads and becomes the picker's choice."""
+        from glossarion_mobile.ui.screens.local_models_panel import tapped_page
+
+        return ft.ListTile(title=ft.Text(HF_SEARCH_LABEL),
+                           subtitle=ft.Text("Find a GGUF model to download and run on this device",
+                                            theme_style=ft.TextThemeStyle.BODY_SMALL, max_lines=2,
+                                            overflow=ft.TextOverflow.ELLIPSIS),
+                           leading=ft.Icon(ft.Icons.SEARCH), dense=True, min_height=48,
+                           on_click=lambda e: self.open_hf_search(tapped_page(e)), key=key)
+
+    def open_hf_search(self, page: Any = None) -> Any:
+        flow = self.ondevice_flow()
+        if flow is None:
+            return None
+        return flow.open_hf_search(page=page or self._page)
 
     def local_models_row(self) -> ft.Control:
         """The Local group's "Get on-device models…" row: Model manager › On-device."""
@@ -863,7 +909,6 @@ class ModelSheet:
                                          use_model=self._use_local_model,
                                          current_model=lambda: str(self.current.get("model") or ""),
                                          notify=self._note, spawn=self.env.spawn, on_change=self.render_ondevice)
-            self.ondevice.offer_gpu_presets_once()  # Android: the Q4_0 presets show whatever the GPU switch says
             try:
                 service.downloads.scan()  # paused parts of an earlier run (Resume)
             except Exception:
@@ -901,9 +946,9 @@ class ModelSheet:
         return spawn(coro) if spawn is not None else asyncio.ensure_future(coro)
 
     def ondevice_rows(self) -> list:
-        """The On-device tab: every preset (Prefs) and every other downloaded ``local/`` model (user-added
-        Hugging Face files) with size, "Reads images", the RAM hint and one state button, then the link to
-        Model manager › On-device."""
+        """The On-device tab: every preset (Prefs), the Custom rows and every other downloaded ``local/`` model
+        (user-added Hugging Face files) with size, "Reads images", the RAM hint and one state button, then the
+        link to Model manager › On-device."""
         flow = self.ondevice_flow()
         if flow is None:
             return [ft.Container(content=ft.Text("On-device models need the app's on-device engine.",
@@ -919,8 +964,13 @@ class ModelSheet:
                 content=ft.Text(reason or "The on-device engine is not available in this build.", color=ft.Colors.ERROR,
                                 theme_style=ft.TextThemeStyle.BODY_SMALL, max_lines=3, overflow=ft.TextOverflow.ELLIPSIS),
                 padding=ft.Padding.only(left=12, right=12, top=4), key="ondevice-unavailable"))
+        from glossarion_mobile.services.local_llm.presets import CUSTOM_FAMILIES
+
+        busy = flow.npu_progress_row("ondevice")  # the NPU check / files / start: a bar, never a wait
+        if busy is not None:
+            rows.append(ft.Container(content=busy, padding=ft.Padding.symmetric(horizontal=12, vertical=4)))
         preset_rows = flow.presets()
-        rows.append(self._section_header("Presets", count=len(preset_rows)))
+        rows.append(self._section_header("Presets", count=len(preset_rows) + len(CUSTOM_FAMILIES)))
         if not preset_rows:
             rows.append(ft.Container(content=ft.Text("No presets. Add one in Model manager › On-device.",
                                                      color=ft.Colors.ON_SURFACE_VARIANT,
@@ -928,11 +978,13 @@ class ModelSheet:
                                      padding=ft.Padding.only(left=12, top=4), key="ondevice-presets-empty"))
         for index, preset in enumerate(preset_rows):
             rows.append(self._ondevice_preset_row(flow, index, preset))
+        rows.extend(self._ondevice_custom_row(flow, family) for family in CUSTOM_FAMILIES)
         downloaded, pending = flow.other_models(preset_rows)
         if downloaded or pending:
             rows.append(self._section_header("Downloaded", count=len(downloaded) + len(pending)))
             rows.extend(self._ondevice_file_row(flow, stem, entry) for stem, entry in downloaded)
             rows.extend(self._ondevice_download_row(flow, stem, state) for stem, state in pending)
+        rows.append(self.hf_search_row("ondevice-hf-search"))
         rows.append(self._ondevice_manager_row())
         return rows
 
@@ -941,7 +993,11 @@ class ModelSheet:
                            subtitle=ft.Text("Add from Hugging Face, edit presets, engine settings",
                                             theme_style=ft.TextThemeStyle.BODY_SMALL, max_lines=2,
                                             overflow=ft.TextOverflow.ELLIPSIS),
-                           leading=ft.Icon(ft.Icons.TUNE), dense=True, min_height=48,
+                           # the Halgakos avatar (the drawer's), sized like the other rows' 24 px icons: it
+                           # stands out among the presets
+                           leading=ft.CircleAvatar(foreground_image_src=HALGAKOS_AVATAR, radius=ONDEVICE_MANAGER_AVATAR / 2,
+                                                   key="ondevice-manager-avatar"),
+                           dense=True, min_height=48,
                            on_click=lambda e: self.open_ondevice_manager(), key="ondevice-manager")
 
     def open_ondevice_manager(self) -> None:
@@ -984,13 +1040,16 @@ class ModelSheet:
 
         stem = flow.stem_of_preset(preset)
         state, status = flow.row_state(preset, stem)
-        loading = state in ("use", "in_use") and flow.preset_key(preset) in flow.busy
+        loading = state == "loading" or (state in ("use", "in_use") and flow.preset_key(preset) in flow.busy)
+        choose_sigma = (lp.is_sigma(preset.get("repo")) and preset.get("name") == "Sigma"
+                        and state in ("download", "use", "in_use") and not loading)
         download = flow.active_download(stem)
         target = download.stem if download is not None else stem
         key = f"ondevice-preset-{index}"
-        entry = (flow.service.registry.load().get(stem) or {}) if stem and state in ("use", "in_use") else {}
+        downloaded = state in ("use", "in_use", "loading")
+        entry = (flow.service.registry.load().get(stem) or {}) if stem and downloaded else {}
         size = int(entry.get("size") or 0) or lp.download_size(preset)
-        if stem and state in ("use", "in_use"):
+        if stem and downloaded:
             verdict = self._file_ram(flow, stem)
         else:
             verdict = flow.ram_hint(preset)[0]
@@ -1003,12 +1062,16 @@ class ModelSheet:
         if state not in ("download",):
             color = ft.Colors.ERROR if state == "error" else (
                 semantic("success") if state in ("use", "in_use") else ft.Colors.ON_SURFACE_VARIANT)
-            lines.append(ft.Text("Loading…" if loading else status, theme_style=ft.TextThemeStyle.BODY_SMALL,
+            lines.append(ft.Text(status if state == "loading" else "Loading…" if loading else status,
+                                 theme_style=ft.TextThemeStyle.BODY_SMALL,
                                  max_lines=2, overflow=ft.TextOverflow.ELLIPSIS, color=color, key=f"{key}-status"))
         action = f"{key}-action"
         buttons: list
         if loading:
             buttons = [ft.FilledTonalButton(content="Loading…", disabled=True, key=action)]
+        elif choose_sigma:
+            buttons = [ft.FilledTonalButton(content="Choose quant", key=action,
+                                            on_click=lambda e, i=index: self._spawn(flow.get_preset(i)))]
         elif state == "downloading" and target:
             buttons = [ft.FilledTonalButton(content="Cancel", icon=ft.Icons.CLOSE, key=action,
                                             on_click=lambda e, s=target: flow.cancel(s))]
@@ -1032,14 +1095,28 @@ class ModelSheet:
         else:  # busy: looking the model up on Hugging Face
             buttons = [ft.FilledTonalButton(content="Working…", disabled=True, key=action)]
         on_click = None
-        if state == "use" and not loading:
+        if choose_sigma or (state == "use" and not loading):
             on_click = lambda e, i=index: self._spawn(flow.get_preset(i))  # noqa: E731
         elif state == "in_use" and stem:
             on_click = lambda e, m=f"local/{stem}": self.select("model", m)  # noqa: E731
         progress = download.fraction if state in ("downloading", "paused") and download is not None else None
+        bar = state in ("downloading", "paused")
+        if loading:  # load + use from the tap until the load ends: the NPU files' fraction, else indeterminate
+            progress, bar = (flow.loading_state(stem) or (None, None))[1], True
         return self._ondevice_card(key, str(preset.get("name") or stem or "Model"), lines, buttons,
                                    selected=state == "in_use", on_click=on_click, progress=progress,
-                                   progress_key=f"{key}-progress" if state in ("downloading", "paused") else None)
+                                   progress_key=f"{key}-progress" if bar else None)
+
+    def _ondevice_custom_row(self, flow: Any, family: dict) -> ft.Control:
+        """A Custom row: its button opens the family's menu of sizes and quants (``CustomModelSheet``)."""
+        from glossarion_mobile.ui.screens.local_models_panel import custom_note, tapped_page
+
+        key = f"ondevice-custom-{family['id']}"
+        open_menu = lambda e, f=family["id"]: flow.open_custom(f, page=tapped_page(e) or self._page)  # noqa: E731
+        lines = [ft.Text(custom_note(family), theme_style=ft.TextThemeStyle.BODY_SMALL, max_lines=2,
+                         overflow=ft.TextOverflow.ELLIPSIS, color=ft.Colors.ON_SURFACE_VARIANT, key=f"{key}-facts")]
+        buttons = [ft.FilledTonalButton(content="Custom", key=f"{key}-action", on_click=open_menu)]
+        return self._ondevice_card(key, f"Custom · {family['name']}", lines, buttons, on_click=open_menu)
 
     @staticmethod
     def _file_ram(flow: Any, stem: str) -> str:
@@ -1056,12 +1133,12 @@ class ModelSheet:
         model = f"local/{stem}"
         key = f"ondevice-file-{stem}"
         in_use = str(self.current.get("model") or "").lower() == model.lower()
-        loading = stem in self._ondevice_loading
+        loading = flow.loading_state(stem)  # (text, fraction) from the tap until the load ends
         verdict = self._file_ram(flow, stem)
         facts = " · ".join(x for x in (dl.format_bytes(entry.get("size")) if entry.get("size") else "",
                                        self._ram_text(verdict)) if x)
         loaded = flow.service.loaded_stem == stem
-        status = "Loading…" if loading else (
+        status = loading[0] if loading else (
             ("Loaded · in use" if loaded else "In use") if in_use else ("Loaded" if loaded else "On this device"))
         lines: list = [ft.Text(" · ".join(x for x in (str(entry.get("repo") or ""), facts) if x),
                                theme_style=ft.TextThemeStyle.BODY_SMALL, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS,
@@ -1082,19 +1159,19 @@ class ModelSheet:
             buttons = [ft.FilledButton(content="Use", key=action,
                                        on_click=lambda e, s=stem: self._spawn(self.use_downloaded(s)))]
             on_click = lambda e, s=stem: self._spawn(self.use_downloaded(s))  # noqa: E731
-        return self._ondevice_card(key, model, lines, buttons, selected=in_use, on_click=on_click)
+        return self._ondevice_card(key, model, lines, buttons, selected=in_use, on_click=on_click,
+                                   progress=loading[1] if loading else None,
+                                   progress_key=f"{key}-progress" if loading else None)
 
     async def use_downloaded(self, stem: str) -> bool:
-        """Load a downloaded model (asking when RAM is tight) and pick ``local/<stem>`` (OnDeviceFlow)."""
+        """Load a downloaded model (asking when RAM is tight) and pick ``local/<stem>`` (OnDeviceFlow; its
+        ``loading_state`` shows on the row from the tap until the load ends, a second tap meanwhile does nothing)."""
         flow = self.ondevice_flow()
-        if flow is None or stem in self._ondevice_loading:
+        if flow is None or flow.loading_state(stem) is not None:
             return False
-        self._ondevice_loading.add(stem)
-        self.render_ondevice()
         try:
             return bool(await flow._use_other(stem))
         finally:
-            self._ondevice_loading.discard(stem)
             self.render_ondevice()
 
     def _ondevice_download_row(self, flow: Any, stem: str, state: Any) -> ft.Control:
@@ -1142,13 +1219,15 @@ class ModelSheet:
 
     def submit_query(self, e: Any = None) -> None:
         """Search field Enter: the typed id (Model tab) / language (Language tab) like its free-text row,
-        else the single remaining match."""
+        else the single remaining match. Mobile hotfix 4 (owner: the keyboard's Done closed the menu on
+        "authnd/" with no model chosen): a route prefix ("authnd/", or the start of listed ids) is a search,
+        not a model; Done then only closes the keyboard unless one model is left."""
         needle = self.query.strip()
         if not needle:
             return
         if self.tab == "model":
             typed = self.typed_model()
-            if typed and not excluded_route(typed):
+            if typed and not excluded_route(typed) and not self._is_prefix(typed):
                 self.select("model", typed)
                 return
             ranked = filter_models(self.visible_models(), needle, limit=2)
@@ -1158,6 +1237,12 @@ class ModelSheet:
             names = list(self.languages)
             exact = next((v for v in names if v.casefold() == needle.casefold()), None)
             self.select("language", exact or needle)
+
+    def _is_prefix(self, typed: str) -> bool:
+        """``typed`` ends with "/" or begins listed model ids (a route being typed, not a model)."""
+        if typed.endswith("/"):
+            return True
+        return any(m != typed and m.startswith(typed) for m in self.snapshot.visible_models())
 
     def signed_in_slots(self, route: str) -> list:
         """Signed-in account slots of a sign-in route (from ``signed_in_keys``: authgpt, authgpt2, …)."""
@@ -1276,6 +1361,34 @@ class ModelSheet:
             self.search.value = query
         self.refresh()
         self._push_all()
+        if self.tab == "model":
+            self._schedule_typed_poll(query)
+
+    def _schedule_typed_poll(self, query: str) -> Any:
+        """Mobile hotfix 4 (owner: typing "authnd/" did not start the purple auto-poll until the menu was
+        reopened): like the desktop's ``_schedule_current_provider_catalog_refresh``, once typing has settled
+        for ``TYPED_POLL_DELAY`` the typed text's provider is auto-polled when its 24 h TTL is due
+        (``maybe_auto_poll``); the catalog's snapshot then turns the search border."""
+        catalog, spawn = self.env.catalog, self.env.spawn
+        needle = query.strip()
+        self._typed_poll_token = token = object()
+        if catalog is None or spawn is None or not needle or excluded_route(needle):
+            return None
+
+        async def poll() -> None:
+            await asyncio.sleep(TYPED_POLL_DELAY)
+            if token is not self._typed_poll_token or self.closed:
+                return  # typing went on, or the menu closed
+            try:
+                await catalog.maybe_auto_poll(needle)
+            except Exception:
+                log.debug("auto-poll of the typed model failed", exc_info=True)
+
+        try:
+            return spawn(poll())
+        except Exception:
+            log.debug("the typed auto-poll could not start", exc_info=True)
+            return None
 
     def set_chip(self, chip_id: str) -> None:
         self.chip = chip_id if chip_id in self.chips else "all"
@@ -1299,6 +1412,7 @@ class ModelSheet:
 
     def set_keyless(self, keyless: set) -> None:
         self._keyless = set(keyless or ())
+        self._key_needs = {}
         if self.closed:
             return
         self.refresh()
@@ -1459,6 +1573,9 @@ class ModelSheet:
             own_route, _own_account = mc.login_route(info.model)
             chips: list = []
             for login in info.logins:
+                if login == "google":  # authgem/ / search/gemini: the in-app Google sign-in, no account slots
+                    chips.append(self._google_chip())
+                    continue
                 account = info.account if login == own_route else 0
                 signed = self.signed_in(info.model, login, account)
                 title = mc.LOGIN_TITLES.get(login, login)
@@ -1469,20 +1586,17 @@ class ModelSheet:
                                      on_click=lambda e, r=login, a=account: self.open_auth_menu(r, a),
                                      key=f"route-login-{login}"))
                 chips.append(self._slot_menu(login, account))
-                if login == "authgem" and signed and self.env.gemini_status is not None:
-                    chips.append(ft.IconButton(icon=ft.Icons.INSIGHTS, tooltip="📊 Gemini status (quota, verification)",
-                                               on_click=lambda e, a=account: self._gemini_status(a),
-                                               size_constraints=HIT_TARGET, key="route-authgem-status"))
             controls.append(ft.Row([*chips, ft.TextButton(content="Accounts", on_click=lambda e: self._accounts())],
                                    wrap=True, spacing=6))
         if info.needs_key and self.env.store is not None:
-            from glossarion_mobile.ui.screens.key_editor import KeyField
+            from glossarion_mobile.ui.screens.key_editor import KeyField, store_saver
 
             store = self.env.store
             self.key_field = KeyField(
                 value=str(store.get("api_key", "") or ""),
                 label="API key",
                 on_change=lambda value: store.set("api_key", value),
+                on_save=store_saver(lambda value: store.set("api_key", value), store),
                 on_test=(lambda value: self.env.test_key(value, info.model)) if self.env.test_key is not None else None,
                 read_clipboard=self.env.read_clipboard,
                 copy_text=self.env.copy_text,
@@ -1516,6 +1630,78 @@ class ModelSheet:
                 controls.append(ft.TextButton(content=f"Set {key} in Settings",
                                               on_click=lambda e: self._nav("settings")))
         return controls
+
+    def _google_chip(self) -> ft.Control:
+        """The route row's Google sign-in (authgem/: the Gemini app runs on its session cookies; search/gemini's
+        AI Mode pages share it): signed out it opens the sign-in page, signed in it offers sign in again / out."""
+        from glossarion_mobile.services import google_signin
+
+        service = google_signin.current()
+        if service is None:
+            return ReasonChip(reason="Google sign-in unavailable", detail=google_signin.UNAVAILABLE)
+        signed = service.has_session()
+        return ft.Chip(label=ft.Text("Gemini ✓" if signed else "Sign in with Gemini"),
+                       leading=ft.Icon(ft.Icons.ACCOUNT_CIRCLE_OUTLINED, size=18),
+                       on_click=lambda e: self.open_google_menu(), key="route-login-google")
+
+    def open_google_menu(self) -> Any:
+        from glossarion_mobile.services import google_signin
+
+        service = google_signin.current()
+        if service is None:
+            return None
+        if not service.has_session():
+            return self._spawn_task(self.google_sign_in())
+        items = [ActionItem("Sign in to Gemini again", lambda: self._spawn_task(self.google_sign_in()),
+                            icon="REFRESH", key="google-menu-again"),
+                 ActionItem("Sign out of Gemini", lambda: self._spawn_task(self.google_sign_out()),
+                            icon="LOGOUT", key="google-menu-out")]
+        sheet = ActionSheet(items, title="Gemini", subtitle="authgem/ uses your Google account's Gemini subscription",
+                            tablet=bool(self.env.tablet()))
+        if self._page is not None:
+            sheet.show(self._page)
+        self.action_sheet = sheet
+        return sheet
+
+    def _spawn_task(self, coro: Any) -> Any:
+        spawn = self.env.spawn
+        return spawn(coro) if spawn is not None else asyncio.ensure_future(coro)
+
+    async def google_sign_in(self) -> bool:
+        from glossarion_mobile.services import google_signin
+
+        service = google_signin.current()
+        if service is None:
+            return False
+        if getattr(service, "signing_in", False):   # chosen again while the sign-in is open: cancel it
+            service.cancel()
+            return False
+        if getattr(service, "desktop", False):
+            service.notify = self._say
+        try:
+            signed = await service.sign_in()
+        except Exception as exc:
+            self._say(f"Gemini sign-in: {exc}")
+            return False
+        self._say("Signed in to Gemini" if signed else "Gemini sign-in cancelled")
+        self._push_all()
+        return signed
+
+    async def google_sign_out(self) -> None:
+        from glossarion_mobile.services import google_signin
+
+        service = google_signin.current()
+        if service is None:
+            return
+        try:
+            if getattr(service, "desktop", False) and not await service.confirm_sign_out(self._page):
+                return
+            await service.sign_out()
+        except Exception as exc:
+            self._say(f"Gemini sign-out: {exc}")
+            return
+        self._say("Signed out of Gemini")
+        self._push_all()
 
     def _gcp_picker(self, model: str) -> Any:
         """The GCP project picker control for ``model`` (built once per sheet and model), else None."""
@@ -1611,7 +1797,9 @@ class ModelSheet:
 
     def _on_tab(self, e: Any = None) -> None:
         selected = list(getattr(e.control, "selected", []) or []) if e is not None else []
-        self.tab = selected[0] if selected else "model"
+        self.tab = selected[0] if selected and selected[0] in self.tab_ids else "model"
+        if self.env.prefs is not None:
+            self.env.prefs.set("model_picker_tab", self.tab)
         self.query = ""
         self.search.value = ""
         self.refresh()
@@ -1660,11 +1848,27 @@ class ModelSheet:
         else:
             known = self.signed_in_slots(route)
             slot = (max(known) + 1) if known else 1
-        self._sign_in_route(route, slot)
+        current = str(self.current.get("model") or "")
+        rest = current.split("/", 1)[1] if "/" in current else ""
+        alias = (f"{route}{slot}/{rest}" if slot else f"{route}/{rest}") if rest else ""
+        # signed in, the new slot's alias of the current model is used (as its "#N · alias" item does)
+        self._sign_in_route(route, slot, then_select=alias or None)
 
     def _sign_in(self, model: str) -> None:
+        """A row's "Sign in": that model's sign-in; once it finishes, the model is selected (a close
+        without signing in leaves the model as it was)."""
         route, account = mc.login_route(model)
-        self._sign_in_route(route or "authgpt", account)
+        self._sign_in_route(route or "authgpt", account, then_select=model)
+
+    def _add_key(self, model: str) -> None:
+        """A row's "Add key": the Add key editor for that model over the current screen; saving it
+        selects the model (closing the editor leaves the model as it was). Without the editor hook,
+        the Multi-Key Manager."""
+        if self.env.add_key is None:
+            self._nav("settings.keys")
+            return
+        self.close()
+        call_handler(self.env.add_key, model, lambda entry, m=model: self.select("model", m))
 
     def open_auth_menu(self, current: str, account: int = 0) -> ActionSheet:
         """The route row's sign-in chip (U11 item 7): switch between sign-ins without the login page. Each
@@ -1690,8 +1894,10 @@ class ModelSheet:
                 items.append(ActionItem(f"{title} ✓{mark}", None, icon="ACCOUNT_CIRCLE", key=f"auth-menu-{route}",
                                         disabled_reason="Poll providers to list its models"))
             else:
-                items.append(ActionItem(f"{title} · Sign in{mark}", lambda r=route: self._sign_in_route(r, 0),
+                items.append(ActionItem(f"{title} · Sign in{mark}",
+                                        lambda r=route, m=best: self._sign_in_route(r, 0, then_select=m),
                                         icon="LOGIN", key=f"auth-menu-{route}"))
+        items.append(self._gemini_item(models))
         items.append(self._deepseek_item(models))
         title = mc.LOGIN_TITLES.get(current, current)
         slot = f" #{account}" if account else ""
@@ -1705,6 +1911,27 @@ class ModelSheet:
         self.action_sheet = sheet
         return sheet
 
+    def _gemini_item(self, models: Sequence[str]) -> ActionItem:
+        """Gemini (the subscription, authgem/: the in-app Google sign-in, not an OAuth slot): signed in, it
+        switches to its everyday model; else the full-screen Google sign-in, then the switch."""
+        from glossarion_mobile.services import google_signin
+
+        title = mc.LOGIN_TITLES.get("google", "Gemini")
+        best = mc.recommended_model("google", models) or "authgem/auto"
+        service = google_signin.current()
+        if service is None:
+            return ActionItem(title, None, icon="ACCOUNT_CIRCLE", key="auth-menu-google",
+                              disabled_reason="Needs the in-app sign-in")
+        if service.has_session():
+            return ActionItem(f"{title} ✓ · {best}", lambda m=best: self.select("model", m), icon="ACCOUNT_CIRCLE",
+                              key="auth-menu-google")
+        return ActionItem(f"{title} · Sign in", lambda m=best: self._spawn_task(self._gemini_switch(m)),
+                          icon="LOGIN", key="auth-menu-google")
+
+    async def _gemini_switch(self, model: str) -> None:
+        if await self.google_sign_in():
+            self.select("model", model)
+
     def _deepseek_item(self, models: Sequence[str]) -> ActionItem:
         """DeepSeek (authds/: its own site in the in-app browser, not an OAuth slot): signed in, it switches to
         its Flash model; else the same sign-in sheet as Accounts and the Welcome, then the switch."""
@@ -1712,17 +1939,19 @@ class ModelSheet:
 
         title = mc.LOGIN_TITLES.get("authds", "DeepSeek")
         best = mc.recommended_model("authds", models) or mc.DEEPSEEK_DEFAULT_MODEL
-        available, reason = webview_bridge.availability()
+        available, reason = webview_bridge.deepseek_availability()
         if not available:
             return ActionItem(title, None, icon="ACCOUNT_CIRCLE", key="auth-menu-authds",
-                              disabled_reason=reason or "Needs the in-app browser")
+                              disabled_reason=reason or webview_bridge.needs_chip())
         return ActionItem(f"{title} · {best}", lambda m=best: self._deepseek_switch(m), icon="ACCOUNT_CIRCLE",
                           key="auth-menu-authds")
 
     async def _deepseek_switch(self, model: str) -> None:
-        from glossarion_mobile.ui.screens.accounts import deepseek_session_present, show_deepseek_sign_in
+        from glossarion_mobile.ui.screens.accounts import (deepseek_session_marked, deepseek_session_present,
+                                                           show_deepseek_sign_in)
 
-        if await deepseek_session_present(self.env.run_io):
+        # the slow check (a hidden DeepSeek page, up to 10 s) only when a sign-in was seen before
+        if deepseek_session_marked() and await deepseek_session_present(self.env.run_io):
             self.select("model", model)
             return
         page = self._page
@@ -1730,10 +1959,15 @@ class ModelSheet:
         if page is not None:
             show_deepseek_sign_in(page, run_io=self.env.run_io, on_signed_in=lambda: self.select("model", model))
 
-    def _sign_in_route(self, route: str, account: int = 0) -> None:
+    def _sign_in_route(self, route: str, account: int = 0, then_select: Optional[str] = None) -> None:
+        """``then_select``: the model to select once the sign-in finished (the LoginSheet's on_done)."""
         self.close()
         if self.env.sign_in is not None:
-            call_handler(self.env.sign_in, route, account)
+            if then_select:
+                call_handler(self.env.sign_in, route, account,
+                             lambda status, m=then_select: self.select("model", m))
+            else:
+                call_handler(self.env.sign_in, route, account)
         elif self.on_sign_in is not None:
             call_handler(self.on_sign_in)
         else:
@@ -1745,17 +1979,6 @@ class ModelSheet:
             call_handler(self.on_accounts)
         else:
             self._nav("settings.accounts")
-
-    def _gemini_status(self, account_id: int) -> Any:
-        """The route row's 📊: the same Gemini status sheet as Accounts › slot ⋯ › 📊 Status."""
-        handler = self.env.gemini_status
-        if handler is None:
-            return None
-        result = handler(int(account_id or 0))
-        if asyncio.iscoroutine(result):
-            spawn = self.env.spawn
-            return spawn(result) if spawn is not None else asyncio.ensure_future(result)
-        return result
 
     def _nav(self, route_name: str, params: Optional[dict] = None) -> None:
         self.close()
@@ -1976,6 +2199,12 @@ class ModelSheet:
         if spawn is None:
             return
 
+        async def auto_poll(model: str) -> None:
+            try:
+                await catalog.maybe_auto_poll(model)  # its "found N models" line is no snackbar
+            except Exception:
+                log.debug("auto-poll failed", exc_info=True)
+
         async def work() -> None:
             run_io = self.env.run_io
             if catalog is not None and not catalog.snapshot.loaded:
@@ -1984,6 +2213,8 @@ class ModelSheet:
                 except Exception:
                     log.exception("loading the model catalog failed")
             model = self.current["model"]
+            if catalog is not None and model:
+                spawn(auto_poll(model))  # beside the lookups below: on a phone they take long enough to hide its marker
             if run_io is not None:
                 try:
                     config = self.env.store.snapshot() if self.env.store is not None else {}
@@ -1998,11 +2229,6 @@ class ModelSheet:
                     self.set_keyless(keyless)
                 except Exception:
                     log.debug("key classification failed", exc_info=True)
-            if catalog is not None and model:
-                try:
-                    await catalog.maybe_auto_poll(model)  # its "found N models" line is no snackbar
-                except Exception:
-                    log.debug("auto-poll failed", exc_info=True)
 
         spawn(work())
 
@@ -2039,9 +2265,20 @@ class ModelPicker(ft.Container):
         self.field = ft.TextField(value=value, label=label, read_only=True, dense=True,
                                   suffix=ft.Icon(ft.Icons.ARROW_DROP_DOWN), on_click=self.open,
                                   border_radius=tokens.RADII["field"], disabled=disabled)
-        self.reason = ReasonChip(reason="Not available on mobile", detail=excluded_detail(value)) \
-            if excluded_route(value) else None
-        self.content = ft.Column([c for c in (self.field, self.reason) if c is not None], spacing=4, tight=True)
+        self.reason: Optional[ReasonChip] = None
+        # the field fills the width the picker is given (alone in a Column it kept the TextField's intrinsic
+        # width: half the row on a desktop window's Welcome, owner, Flet Mini); the reason chip keeps its own
+        self.field.expand = True
+        self.field_row = ft.Row([self.field], spacing=0)
+        self.content = ft.Column([self.field_row], spacing=4, tight=True)
+        self.refresh_reason()
+
+    def refresh_reason(self) -> None:
+        """The excluded-route chip follows the current value (shown, rebuilt or dropped on every change)."""
+        self.reason = ReasonChip(reason="Not available on mobile", detail=excluded_detail(self.value)) \
+            if excluded_route(self.value) else None
+        self.content.controls = [c for c in (self.field_row, self.reason) if c is not None]
+        _push(self.content)
 
     def open(self, e: Any = None) -> ModelSheet:
         sheet = ModelSheet(current_model=self.value, env=self.picker_env, field_mode=True,
@@ -2061,6 +2298,7 @@ class ModelPicker(ft.Container):
         self.value = value
         self.field.value = value
         _push(self.field)
+        self.refresh_reason()
         if self.on_change_value is not None:
             call_handler(self.on_change_value, value)
 
@@ -2092,9 +2330,10 @@ class PoeSetupSheet:
         store = self.env.store
         current = str(store.get("api_key", "") or "") if store is not None else ""
         cookie = current[4:] if current.startswith("p-b:") else ""
-        from glossarion_mobile.ui.screens.key_editor import KeyField
+        from glossarion_mobile.ui.screens.key_editor import KeyField, store_saver
 
         self.field = KeyField(value=cookie, label="p-b cookie value", on_change=self.save,
+                              on_save=store_saver(self.save, store) if store is not None else None,
                               on_test=(lambda value: self.env.test_key(self.api_key_for(value), self.model))
                               if self.env.test_key is not None else None,
                               read_clipboard=self.env.read_clipboard, copy_text=self.env.copy_text, key="poe-cookie")
@@ -2129,13 +2368,17 @@ class PoeSetupSheet:
             return ""
         return value if value.startswith("p-b:") else f"p-b:{value}"
 
-    def save(self, cookie: str) -> None:
+    def save(self, cookie: str) -> Optional[str]:
+        """Store the cookie as the API key. An empty field stores nothing (the API key is left as it is); the
+        text returned then is what the field's Save button shows."""
         store = self.env.store
         if store is None:
-            return
+            return None
         value = self.api_key_for(cookie)
-        if value:
-            store.set("api_key", value)
+        if not value:
+            return "enter the cookie value"
+        store.set("api_key", value)
+        return None
 
     def show(self, page: Any) -> None:
         self._page = page

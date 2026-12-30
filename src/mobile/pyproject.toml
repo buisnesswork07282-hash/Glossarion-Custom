@@ -26,7 +26,7 @@ dependencies = [
   "six==1.17.0",
 
   # Text / tokens
-  "tiktoken==0.13.0",
+  "tiktoken==0.14.0",
   "regex==2026.5.9",
   "rapidfuzz==3.14.5",
   "langdetect==1.0.9",
@@ -45,19 +45,22 @@ dependencies = [
   "httpcore==1.0.9",
   "anyio==4.14.2",
 
-  # LLM SDKs: the httpx-based majors the desktop is tested with
-  "openai>=2.32,<3",
-  "anthropic>=0.92,<1",
-  "google-genai>=1.73.1,<2",
+  # LLM SDKs: the same majors as the desktop (httpx2-based; httpx stays for our own streaming code)
+  "openai>=3.60,<4",
+  "anthropic>=2.14,<3",
+  "google-genai>=3.6.1,<4",
+  "httpx2==2.16.2",
+  "httpcore2==2.16.2",
+  "truststore==0.10.5",
   "pydantic==2.13.4",
   "pydantic-core==2.46.4",
-  "jiter==0.15.0",
+  "jiter==0.19.0",
   "websockets>=13,<17",
-  "deepl==1.29.0",
+  "deepl==2.0.0",
   "deep-translator==1.11.4",
 
   # Auth / crypto
-  "google-auth==2.49.1",
+  "google-auth==2.63.1",
   "cryptography==50.0.2",  # includes PKCS#7 oracle fix; mobile builds need patched wheels
   "cffi==2.0.0",
 
@@ -70,10 +73,10 @@ dependencies = [
 
   # PDF
   "pymupdf==1.27.2.3",
-  "pypdf==6.21.2",
+  "pypdf==7.2.0",
 
   # Images / on-device ONNX
-  "pillow==13.0.0",  # patched iOS wheels available; Android needs compatible patched wheels
+  "pillow==13.0.0",  # mobile: ci/wheels/wheelhouse.toml (Android self-built; iOS PyPI's official wheel, retagged)
   "numpy==2.4.6",
   "opencv-python-headless==5.0.0.93",
   "onnxruntime==1.27.0",
@@ -98,11 +101,11 @@ dependencies = [
   "google-cloud-vision==3.16.0",           # manga OCR (google_vision_rest stays the no-SDK fallback)
 ]
 # Tier B outcomes that add no pin (U9; details in tests_host/test_tier_b.py):
-# * google-cloud-aiplatform / vertexai: every release requires protobuf<7, which conflicts with
-#   protobuf==7.35.0 (the only Android/iOS protobuf build). Vertex routes run without them:
-#   Gemini through google-genai (vertexai=True) and Claude through anthropic.AnthropicVertex,
-#   both REST with google-auth service-account tokens; unified_api_client skips the unused
-#   aiplatform / vertexai imports on mobile only.
+# * google-cloud-aiplatform / vertexai: aiplatform 2.x requires google-genai<3 (1.x needed
+#   protobuf<7) and the vertexai package pins aiplatform 1.71.1, so neither is installed on
+#   desktop or mobile. Vertex routes run without them: Gemini through google-genai
+#   (vertexai=True) and Claude through anthropic.AnthropicVertex, both REST with google-auth
+#   service-account tokens.
 # * Azure Document Intelligence: azure-ai-documentintelligence 1.0.2 (and azure-ai-formrecognizer
 #   3.3.3) resolve, but ocr_manager imports azure.ai.formrecognizer, never documentintelligence
 #   (DISCREPANCIES "U8 Integrate", OCR providers, desktop bug 3), so the REST client
@@ -128,7 +131,9 @@ copyright = "Copyright (C) 2026 Glossarion contributors"
 bundle_id = "com.glossarion.custom"
 # ebooklib 0.18 ships only an sdist; langdetect 1.0.9 ships only a py2 wheel.
 source_packages = ["langdetect", "ebooklib"]
-dev_packages = { "flet-glossarion-native" = "extensions/flet_glossarion_native" }
+# flet-glossarion-webview-windows is listed only in [tool.flet.windows].dependencies (flet build replaces a
+# dev package only where it is a dependency), so Android and iOS never build it.
+dev_packages = { "flet-glossarion-native" = "extensions/flet_glossarion_native", "flet-glossarion-webview-windows" = "extensions/flet_glossarion_webview_windows" }
 
 [tool.flet.app]
 path = "app"
@@ -155,13 +160,9 @@ package_files = [
 scheme = "glossarion"
 host = "app"
 
-# flet 1.0.3 build_base.py reads ONLY the platform-specific tables for Android/iOS
-# (no fallback to [tool.flet.deep_linking]), so all three must be set.
+# Flet reads platform-specific deep link settings. iOS declares its two schemes
+# together in CFBundleURLTypes below.
 [tool.flet.android.deep_linking]
-scheme = "glossarion"
-host = "app"
-
-[tool.flet.ios.deep_linking]
 scheme = "glossarion"
 host = "app"
 
@@ -187,9 +188,11 @@ jni_flutter = "1.0.3"
 shared_preferences_android = "2.4.28"
 
 # llama-cpp-python (the built-in on-device engine, Model manager › On-device) is device-only too,
-# so the host `uv sync` never builds its 70 MB sdist. pypi.flet.dev ships cp313 builds for all five
-# targets (build tag 2: flet-dev/mobile-forge recipes/llama-cpp-python with the Flet 0.86 ctypes
-# loader fixes; CPU only, GGML_NATIVE=OFF, 16 KB pages on Android). It is pure ctypes over
+# so the host `uv sync` never builds its 80 MB sdist. pypi.flet.dev's cp313 builds stop at 0.3.32
+# (build tag 2: flet-dev/mobile-forge recipes/llama-cpp-python with the Flet 0.86 ctypes loader
+# fixes; CPU only, GGML_NATIVE=OFF, 16 KB pages on Android), whose llama.cpp cannot load newer GGUF
+# files (PLaMo 3: tokenizer model "plamo3"), so the 0.3.37 wheels for all five targets are our own
+# (ci/wheels/wheelhouse.toml, build 1000, with libmtmd). It is pure ctypes over
 # libggml-base/libggml-cpu/libggml/libllama; the Android build adds flet-libcpp-shared (libc++_shared.so)
 # and the pip resolve adds jinja2, markupsafe and diskcache. ENGINE_VERSION in the app equals this pin;
 # ci/wheels/wheels.py verify-site-packages checks the installed libraries after every `flet build`.
@@ -203,6 +206,10 @@ shared_preferences_android = "2.4.28"
 # bundles its PP-OCRv3 det/rec and v2.0 cls ONNX models (~13 MB) and reads them and config.yaml
 # through __file__, hence extract_packages on Android. check_mobile_wheels.py
 # resolves all three for every Android/iOS target.
+#
+# Video subtitles: phones cannot start the ffmpeg program, so video_media.py uses PyAV (av) over FFmpeg's LGPL libraries
+# (flet-libffmpeg), and whisper_on_device.py transcribes with whisper.cpp (pywhispercpp). All three are our own builds
+# (ci/wheels/wheelhouse.toml). Phones only: Flet Mini on a computer has the ffmpeg package and KoboldCpp.
 [tool.flet.android]
 min_sdk_version = 26
 target_arch = ["arm64-v8a", "x86_64"]          # onnxruntime has no armeabi-v7a wheel
@@ -210,7 +217,8 @@ extract_packages = ["langdetect", "certifi", "cv2", "tiktoken_ext", "rapidocr_on
 dependencies = [
   "psutil==7.2.2",                             # Android only; every use is guarded
   "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
-  "llama-cpp-python==0.3.32",                  # built-in engine (note above)
+  "llama-cpp-python==0.3.37",                  # built-in engine (note above)
+  "av==19.0.2", "flet-libffmpeg==8.1.3", "pywhispercpp==1.5.1",   # video subtitles (note above)
 ]
 
 [tool.flet.android.permission]
@@ -221,6 +229,7 @@ dependencies = [
 "android.permission.FOREGROUND_SERVICE_DATA_SYNC" = true
 "android.permission.WAKE_LOCK" = true
 "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" = true
+"android.permission.REQUEST_INSTALL_PACKAGES" = true   # About › Updates opens the system installer for the APK
 "android.permission.READ_EXTERNAL_STORAGE" = false
 "android.permission.WRITE_EXTERNAL_STORAGE" = false
 "android.permission.MANAGE_EXTERNAL_STORAGE" = false
@@ -240,7 +249,8 @@ networkSecurityConfig = "@xml/glossarion_network_security_config"
 export_method = "release-testing"   # used only when CI passes signing flags
 dependencies = [
   "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",   # RapidOCR, see [tool.flet.android]
-  "llama-cpp-python==0.3.32",                                            # built-in engine, see [tool.flet.android]
+  "llama-cpp-python==0.3.37",                                            # built-in engine, see [tool.flet.android]
+  "av==19.0.2", "flet-libffmpeg==8.1.3", "pywhispercpp==1.5.1",          # video subtitles, see [tool.flet.android]
 ]
 
 [tool.flet.ios.info]
@@ -255,6 +265,10 @@ NSCameraUsageDescription = "Glossarion uses the camera to photograph pages you w
 NSPhotoLibraryUsageDescription = "Glossarion opens the photos you choose to translate them."
 UIBackgroundModes = ["processing"]
 BGTaskSchedulerPermittedIdentifiers = ["com.glossarion.app.job.*"]
+CFBundleURLTypes = [
+  { CFBundleURLName = "app", CFBundleURLSchemes = ["glossarion"] },
+  { CFBundleURLName = "Google Drive", CFBundleURLSchemes = ["com.googleusercontent.apps.367122224200-tutkli1r6u6cjluv373bl5tf8gnf53rd"] },
+]
 CFBundleDocumentTypes = [
   { CFBundleTypeName = "EPUB", CFBundleTypeRole = "Editor", LSHandlerRank = "Alternate", LSItemContentTypes = ["org.idpf.epub-container", "org.idpf.epub-folder"] },
   { CFBundleTypeName = "Text", CFBundleTypeRole = "Editor", LSHandlerRank = "Alternate", LSItemContentTypes = ["public.plain-text", "net.daringfireball.markdown", "public.html"] },
@@ -272,4 +286,59 @@ UTImportedTypeDeclarations = [
   { UTTypeIdentifier = "com.glossarion.app.ass", UTTypeConformsTo = ["public.plain-text"], UTTypeDescription = "ASS/SSA", UTTypeTagSpecification = { "public.filename-extension" = ["ass", "ssa"] } },
   { UTTypeIdentifier = "com.glossarion.app.sdlxliff", UTTypeConformsTo = ["public.xml"], UTTypeDescription = "SDLXLIFF", UTTypeTagSpecification = { "public.filename-extension" = ["sdlxliff"] } },
   { UTTypeIdentifier = "com.glossarion.app.xliff", UTTypeConformsTo = ["public.xml"], UTTypeDescription = "XLIFF", UTTypeTagSpecification = { "public.filename-extension" = ["xliff", "xlf"] } },
+]
+
+# Flet Mini: the same app as a minimalist alternate desktop GUI ("Glossarion Mobile for Windows / macOS /
+# Linux"; the PySide6 GUI stays the main desktop app). Built by .github/workflows/build-flet-mini.yml with
+# `flet build windows|macos|linux`; src/mobile/README.md "Flet Mini". Every package of the phone builds ships
+# here too; only the Qualcomm NPU files stay out (the Android arm64 engine's Hexagon backend: Android
+# hardware + the Hexagon SDK licence, README "NPU (Snapdragon)"). Desktop pip installs natively (no
+# --platform), so these resolve from PyPI's desktop wheels except:
+#   * llama-cpp-python: the built-in engine, the same pin and patch as the phones, CPU builds of our own
+#     (GGML_NATIVE=OFF; Metal in the macOS build): mobile-wheels.yml platform=windows|macos|linux, handed
+#     to flet build through PIP_FIND_LINKS (.github/actions/mobile-wheelhouse);
+#   * psutil: free RAM for the on-device model checks (every use is guarded);
+#   * RapidOCR (manga OCR) as on Android/iOS;
+#   * Windows only, flet-glossarion-webview-windows: the Reader / QA report / SDLXLIFF Notepad / hidden-page
+#     WebView (WebView2 through the webview_windows Flutter plugin; flet-webview draws nothing on Windows).
+#     macOS keeps flet-webview (WKWebView). Linux has no maintained embeddable WebKitGTK plugin for
+#     Flutter 3.44 / flet 1.0.3, so the Reader uses its lightweight view there (README "Flet Mini").
+# flet-secure-storage, flet-permission-handler, flet-audio and flet-video come from [project].dependencies and
+# have desktop implementations (flutter_secure_storage, permission_handler, audioplayers, media_kit);
+# flet-glossarion-native builds on every platform: on the desktop it posts the app's notifications as real OS
+# notifications (Windows toasts and Linux D-Bus notifications through flutter_local_notifications_windows /
+# _linux, macOS UserNotifications in its macOS plugin) and every other phone service keeps the app's stand-in
+# (services/native.py: background work just runs, no share sheet, no camera).
+# Desktop keeps the site-packages sources (a larger download, no APK size limit there): some packages read their
+# own .py files at import (opencv's loader runs cv2/config*.py), which compile.packages would delete.
+[tool.flet.windows]
+compile = { packages = false }
+dependencies = [
+  "psutil==7.2.2",
+  "websocket-client==1.9.0",                   # cdp_browser: the Chrome / Edge DevTools logins and hidden pages
+  "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
+  "llama-cpp-python==0.3.37",                  # built-in engine, see [tool.flet.android]
+  "flet-glossarion-webview-windows==0.1.0",    # in-repo extension (dev_packages)
+]
+
+# Apple silicon only: serious_python installs one site-packages per macOS arch, and the engine wheel (and
+# some index wheels) exist for arm64 only, so an Intel slice would build llama-cpp-python from source as arm64.
+[tool.flet.macos]
+compile = { packages = false }  # see [tool.flet.windows]
+target_arch = ["arm64"]
+dependencies = [
+  "psutil==7.2.2",
+  "websocket-client==1.9.0",                   # cdp_browser: the Chrome / Edge DevTools logins and hidden pages
+  "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
+  "llama-cpp-python==0.3.37",                  # built-in engine, see [tool.flet.android]
+]
+
+[tool.flet.linux]
+compile = { packages = false }  # see [tool.flet.windows]
+categories = ["Office", "Utility"]
+dependencies = [
+  "psutil==7.2.2",
+  "websocket-client==1.9.0",                   # cdp_browser: the Chrome / Edge DevTools logins and hidden pages
+  "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
+  "llama-cpp-python==0.3.37",                  # built-in engine, see [tool.flet.android]
 ]

@@ -31,8 +31,9 @@ __all__ = ["IMPLEMENTED_ROUTES", "SCREEN_ROUTES", "ToolsFeature"]
 
 log = logging.getLogger("glossarion.tools")
 
-SCREEN_ROUTES = ("tools", "tools.qa", "tools.qa.report", "tools.convert", "tools.headers", "tools.async",
-                 "tools.review", "tools.sdlxliff", "tools.rpgmaker")
+SCREEN_ROUTES = ("tools", "tools.qa", "tools.qa.report", "tools.glossary-names", "tools.convert", "tools.headers", "tools.async",
+                 "tools.review", "tools.sdlxliff", "tools.rpgmaker", "tools.interactive-images",
+                 "tools.glossary-history")
 #: Routes this feature ships (Integrate merges them into the hub / drawer "implemented" sets).
 IMPLEMENTED_ROUTES = frozenset(SCREEN_ROUTES)
 
@@ -196,6 +197,10 @@ class ToolsFeature:
             from glossarion_mobile.ui.tools.qa_screen import QaScannerScreen
 
             return QaScannerScreen(match, ctx)
+        if name == "tools.glossary-names":
+            from glossarion_mobile.ui.tools.qa_glossary_names import GlossaryNamesScreen
+
+            return GlossaryNamesScreen(match, ctx)
         if name == "tools.qa.report":
             from glossarion_mobile.ui.tools.qa_report import QaReportScreen
 
@@ -224,6 +229,15 @@ class ToolsFeature:
             from glossarion_mobile.ui.tools.rpgmaker import RpgMakerScreen
 
             return RpgMakerScreen(match, ctx)
+        if name == "tools.interactive-images":
+            from glossarion_mobile.ui.tools.interactive_images import InteractiveImagesScreen
+
+            return InteractiveImagesScreen(match, ctx)
+        if name == "tools.glossary-history":
+            from glossarion_mobile.ui.tools.glossary_history import GlossaryHistoryScreen
+
+            # the Glossary Manager's service: its Glossaries list and config store (the editor's saves read it)
+            return GlossaryHistoryScreen(match, ctx, glossaries=getattr(self.app, "glossary", None))
         return None
 
     def screen_factory(self, match: RouteMatch) -> Any:

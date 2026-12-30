@@ -11,6 +11,16 @@
 !requirements_NoCuda.txt
 !install_requirements.bat
 !build_msix.bat
+
+# GitHub Pages site (landing page, help pages and the webtoon reader; styles and images live in assets/site)
+!index.html
+# Google Search Console ownership file for the site (needed for the Google sign-in branding check; keep it)
+!googled3ee1c281fd17bf3.html
+!_config.yml
+!help/
+!help/**
+!webtoons/
+!webtoons/**
 requirements-dev.txt
 
 # Allow .github, docs, assets folders if present
@@ -23,6 +33,7 @@ requirements-dev.txt
 !tools/
 tools/**
 !tools/generate_update_metadata.py
+!tools/base_package_test.py
 !tools/msix/
 !tools/msix/**
 !extension/
@@ -37,11 +48,22 @@ src/**
 !src/*.pyproject
 !src/*.spec
 !src/*.bat
+!src/launch_Flet_Mini.sh
 !src/*.vbs
 !src/*.png
 !src/*.manifest
 # Explicitly include application icon in src
 !src/Halgakos.ico
+# The local Halgakos voice's reference clip (read-aloud fallback; shipped by the PyTorch builds)
+!src/local_voice/
+!src/local_voice/halgakos.wav
+!src/local_voice/halgakos.txt
+# Interactive Images' built-in art style reference pictures (every desktop spec and the Flet bundle ship them)
+!src/art_style_refs/
+!src/art_style_refs/*.jpg
+# Halgakos button and QA mode card art (every desktop spec ships it)
+!src/ui_icons/
+!src/ui_icons/*.png
 
 # Mobile app (Flet, Android + iOS). Generated build inputs stay ignored.
 !src/mobile/
@@ -87,6 +109,7 @@ logs/
 !requirements_Cuda.txt
 !requirements_NoCuda.txt
 !requirements-*.txt
+!src/local_voice/halgakos.txt
 howtoruntest.txt
 
 # Exclude all JSON by default (change if needed)
@@ -105,6 +128,7 @@ tests/
 !tests/
 tests/**
 !tests/test_autharena_proxy.py
+!tests/test_glossary_editor_header_resize.py
 !tests/test_autharena_worker.py
 !tests/test_autharena_browser.py
 !tests/test_autharena_upstream_transport.py
@@ -119,12 +143,20 @@ tests/**
 !tests/test_emergency_compliance_stop.py
 !tests/test_emergency_compliance_reuse.py
 !tests/test_glossary_filter_stop.py
-!tests/test_gemini_free_budget.py
+!tests/test_gemini_free_ai_mode.py
 !tests/test_gemini_openai_thinking.py
 !tests/test_service_tier.py
 !tests/test_review_volume_mode.py
 !tests/test_glossary_dedup_logging.py
 !tests/test_gender_tracking.py
+!tests/test_relations_tracking.py
+!tests/test_relations_extraction.py
+!tests/test_relations_translation.py
+!tests/test_relations_desktop_ui.py
+!tests/test_glossary_placeholder_texts.py
+!tests/test_placeholder_conditions.py
+!tests/test_placeholder_links.py
+!tests/test_ollamapull_batch_readiness.py
 !tests/test_extract_glossary_parser.py
 !tests/test_parallel_epub_visibility.py
 !tests/test_glossary_source_preparation.py
@@ -149,6 +181,14 @@ tests/**
 !tests/test_authgpt_request.py
 !tests/test_authnan_auth.py
 !tests/test_authnan_routes.py
+!tests/test_authgem_image_output.py
+!tests/test_authgem_served_model_progress.py
+!tests/test_authgpt_image_output.py
+!tests/test_manga_image_edit_pool_load.py
+!tests/test_auth_pool_dropdowns.py
+!tests/test_gemini_future_and_br_chapters.py
+!tests/test_webtoon_run_fixes.py
+!tests/test_console_window.py
 !tests/test_openai_token_compatibility.py
 !tests/test_antigravity_proxy.py
 !tests/test_ocagy_cli.py
@@ -172,7 +212,7 @@ tests/**
 !tests/parity/BASELINE_FAILURES.txt
 !tests/parity/DISCREPANCIES.md
 # Mobile rewrite (U1+): desktop-parity tests for mobile_runtime, the shared GUI-free modules and
-# the backend mobile-compat patches (python-app.yml runs them on Python 3.10).
+# the backend mobile-compat patches (python-app.yml runs them on Python 3.12).
 !tests/test_mobile_runtime.py
 !tests/test_safe_image.py
 !tests/test_cv2_decode_gate.py
@@ -201,6 +241,7 @@ tests/**
 !tests/test_model_catalog_core.py
 !tests/test_prompt_profiles.py
 !tests/test_key_pool_service.py
+!tests/test_empty_key_pool_disabled.py
 !tests/test_mobile_auth_splits.py
 # Mobile rewrite (U5+): the Library / covers / reader document / live stream moves and the Progress
 # Manager / Glossary Progress cores (verbatim pins, legacy-vs-new fuzz and file-system fixtures).
@@ -208,13 +249,18 @@ tests/**
 !tests/test_library_core.py
 !tests/test_reader_doc.py
 !tests/test_progress_core.py
+!tests/test_cloud_drive_core.py
+!tests/test_library_cloud_desktop.py
 !tests/test_progress_actions.py
 !tests/test_glossary_progress_core.py
+!tests/test_glossary_special_rows.py
 # Mobile rewrite (U6+): the Glossary Editor document, the glossary file actions, the Parallel EPUB
 # pair core and the QA Scanner helpers (verbatim pins, frozen-vs-new fuzz, file-system fixtures,
 # offscreen dialog runs and a desktop-vs-mobile QA quick scan).
 !tests/test_glossary_document.py
 !tests/test_glossary_files.py
+# Glossary Editor backups: manual / automatic kept apart, Restore Backup, the Backup Settings window
+!tests/test_glossary_backups.py
 !tests/test_parallel_epub_core.py
 !tests/test_qa_runtime_additions.py
 # Mobile rewrite (U7+): Retranslate Selected plan/apply + Resolve QA + image-folder view, the
@@ -226,6 +272,8 @@ tests/**
 !tests/test_image_job.py
 !tests/test_image_reference_map.py
 !tests/test_rpgmaker_job.py
+!tests/test_rpgmaker_all_text.py
+!tests/test_rpgmaker_plugin_code.py
 !tests/test_async_batch_core.py
 !tests/test_review_run_core.py
 !tests/test_u7_tool_cores.py
@@ -234,13 +282,24 @@ tests/**
 # manga tab, per-page process_image traces, image-diff goldens with a fixed font, local HTTP servers).
 !tests/test_manga_env.py
 !tests/test_manga_editor_core.py
+# Manga editor Format toolbar: per-box font / size / bold / italic / underline / alignment / colour
+!tests/test_manga_text_style.py
+!tests/test_manga_format_toolbar.py
 !tests/test_manga_models.py
+!tests/test_manga_kpage_ocr.py
+!tests/test_manga_ocr_panels.py
+# Manga renderer: auto font size keeps text inside the bubble / box drawn on the page
+!tests/test_manga_bubble_fit.py
+!tests/test_manga_inpaint_wait.py
 !tests/test_google_vision_rest.py
 # Mobile rewrite (U9): the browser-driver seam (authnd/ + search/gemini on the WebViewBridge), the
 # GUI-free release check (update_core, verbatim vs git show) and the schema-built desktop tables
 # (P5b: frozen literals == settings_schema.desktop_*() rows, HeadlessOwner differential runs).
 !tests/test_browser_driver.py
 !tests/test_update_core.py
+!tests/test_update_linux_install.py
+!tests/test_update_e2e.py
+!tests/test_update_rust_assets.py
 !tests/test_schema_p5b.py
 # Device fixes part 2 (2026-10-08): Other Settings' streaming notes come from settings_rules (owner-approved
 # text move; the constants, an AST pin and an offscreen render of Response Handling).
@@ -254,6 +313,8 @@ tests/**
 !tests/fixtures/
 !tests/fixtures/manga_editor/
 !tests/fixtures/manga_editor/**
+!tests/fixtures/ocr_panels/
+!tests/fixtures/ocr_panels/**
 junktests/
 warp.md
 
@@ -282,3 +343,10 @@ warp.md
 !tests/test_gitlab_auto_release.py
 
 !tests/test_gitlab_release_event.py
+
+# Glossarion Rust (experimental): Tauri v2 + React desktop app and its Rust engine. Placed last so the
+# *.json / *.txt / config rules above don't drop its sources; rust/.gitignore keeps its build outputs out.
+!rust/
+!rust/**
+!run_rust_experimental.bat
+!run_rust_experimental.sh

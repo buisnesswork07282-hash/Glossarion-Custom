@@ -55,6 +55,52 @@ from parity.runner_parity import MP4_BYTES, PNG_BYTES, RunnerScenario, generated
 
 MODULE = "image_job"
 
+#: The Image gen/edit and Audio/TTS key-pool setup as _process_image_file had it (12-space indent);
+#: ImageJobMixin._configure_media_output_key_pools holds these lines (8-space indent) since 2026-11-06.
+MEDIA_POOL_BLOCK = (
+    "            # Configure Image Gen/Edit key pool for image output mode requests.\n"
+    "            try:\n"
+    "                from unified_api_client import UnifiedClient\n"
+    "                inpainter_keys_enabled = bool(self.config.get('use_inpainter_keys', False))\n"
+    "                inpainter_keys = self.config.get('inpainter_keys', []) or []\n"
+    "                os.environ['USE_INPAINTER_KEYS'] = '1' if inpainter_keys_enabled else '0'\n"
+    "                os.environ['INPAINTER_API_KEYS'] = json.dumps(inpainter_keys)\n"
+    "                if inpainter_keys_enabled and inpainter_keys:\n"
+    "                    UnifiedClient.set_in_memory_inpainter_keys(\n"
+    "                        inpainter_keys,\n"
+    "                        force_rotation=self.config.get('force_key_rotation', True),\n"
+    "                        rotation_frequency=self.config.get('rotation_frequency', 1),\n"
+    "                    )\n"
+    "                    self.append_log(f\"[ImageGenEdit] Key pool ENABLED for image output ({len(inpainter_keys)} keys)\")\n"
+    "                else:\n"
+    "                    UnifiedClient.clear_in_memory_inpainter_keys()\n"
+    "                    if inpainter_keys_enabled:\n"
+    "                        self.append_log(\"[ImageGenEdit] Enabled but no keys configured\")\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "\n"
+    "            # Configure Audio / TTS key pool for audio output mode (context \"tts\").\n"
+    "            try:\n"
+    "                from unified_api_client import UnifiedClient\n"
+    "                tts_keys_enabled = bool(self.config.get('use_tts_keys', False))\n"
+    "                tts_keys = self.config.get('tts_keys', []) or []\n"
+    "                os.environ['USE_TTS_KEYS'] = '1' if tts_keys_enabled else '0'\n"
+    "                os.environ['TTS_API_KEYS'] = json.dumps(tts_keys)\n"
+    "                if tts_keys_enabled and tts_keys:\n"
+    "                    UnifiedClient.set_in_memory_tts_keys(\n"
+    "                        tts_keys,\n"
+    "                        force_rotation=self.config.get('force_key_rotation', True),\n"
+    "                        rotation_frequency=self.config.get('rotation_frequency', 1),\n"
+    "                    )\n"
+    "                    self.append_log(f\"[AudioTTS] Key pool ENABLED for audio output ({len(tts_keys)} keys)\")\n"
+    "                else:\n"
+    "                    UnifiedClient.clear_in_memory_tts_keys()\n"
+    "                    if tts_keys_enabled:\n"
+    "                        self.append_log(\"[AudioTTS] Enabled but no keys configured\")\n"
+    "            except Exception:\n"
+    "                pass\n"
+)
+
 #: documented edits per moved method: (old, new, occurrences)
 EDITS = {
     "_run_generative_prompt_mode": [
@@ -66,9 +112,19 @@ EDITS = {
          "            system_prompt = self._generative_prompt_source()\n", 1),
         ("out_dir = pathlib.Path(os.path.dirname(os.path.abspath(__file__))) / 'Generated_Media'",
          "out_dir = pathlib.Path(data_dir(os.path.dirname(os.path.abspath(__file__)))) / 'Generated_Media'", 1),
+        # owner 2026-11-06: a prompt-only run sets up the Image gen/edit and Audio/TTS pools and sends an image
+        # request with the 'image_generation' context (approved_changes.py applies that to the legacy text, with the
+        # pool setup inline); the setup is ImageJobMixin._configure_media_output_key_pools
+        (MEDIA_POOL_BLOCK, "            self._configure_media_output_key_pools()\n", 1),
     ],
     # owner 2026-10-12: a graceful stop keeps the received translation (it only skips the title request)
     "_process_image_file": [
+        # 2026-12-30, Auto Redaction: a glossary block is marked, so it is sent as it is
+        ('{glossary_prompt}\\n{csv_text}"', '{glossary_prompt}\\n{register_glossary_text(csv_text)}"', 1),
+        ('{glossary_prompt}\\n{glossary_block}"', '{glossary_prompt}\\n{register_glossary_text(glossary_block)}"', 1),
+        # multi-instance: an instance >= 2 writes its image payloads under Payloads/Instance N
+        ('payloads_dir = os.path.join("Payloads", "image")',
+         'payloads_dir = os.path.join(instance_payloads_dir("Payloads"), "image")', 1),
         ("                # Check if stopped after API call\n"
          "                if self.stop_requested:\n",
          "                # Check if stopped after API call. A graceful stop lets this in-flight request finish:\n"
@@ -97,6 +153,11 @@ EDITS = {
          "                        except _SkipTitle:\n"
          "                            translated_title = base_name\n"
          "                        except Exception as e:\n", 1),
+        # owner 2026-11-06: the Image gen/edit and Audio/TTS pool setup is _configure_media_output_key_pools
+        # (the same lines, which _run_generative_prompt_mode calls too)
+        (MEDIA_POOL_BLOCK,
+         "            # Configure the Image gen/edit and Audio/TTS key pools.\n"
+         "            self._configure_media_output_key_pools()\n", 1),
     ],
 }
 
@@ -141,7 +202,8 @@ def test_prompt_source_hook_default_is_the_moved_lines():
     hook = rp.node_text(text, methods["_generative_prompt_source"])
     old = EDITS["_run_generative_prompt_mode"][0][0]
     assert "\n".join(line[4:] for line in old.rstrip("\n").split("\n")) in hook
-    assert set(methods) == {"_generative_prompt_source", "_run_generative_prompt_mode", "_process_image_file"}
+    assert set(methods) == {"_generative_prompt_source", "_run_generative_prompt_mode", "_process_image_file",
+                            "_configure_media_output_key_pools", "_configure_image_key_pool"}
 
 
 def test_translator_gui_no_longer_defines_the_runners():
@@ -170,38 +232,50 @@ def _git_ok():
 #: tests/parity/test_u9_extractions.py, test_u9_gap_moves.py and tests/test_translation_pipeline.py); their
 #: spans are listed too, so the file still changes nowhere else.
 #: 2026-10-24: +17 / +6 lines in the legacy sweep (approved payload cleanup limit), later spans +23.
+#: 2026-11-06: +50 lines in the legacy _run_generative_prompt_mode (approved Image gen/edit pool setup), later
+#: spans +50.
+#: 2026-11-06: +5 lines in the legacy _process_image_file (approved per-run image progress tracker).
+#: 2026-12-22: +2 import lines (approved Enhanced refinement prompts), every span +2.
+#: 2026-12-23: -2 lines in the legacy _process_rpgmaker_game (approved GTool stop change), later spans -2.
 TG_U7_SPANS = (
-    (224, 341, 2),       # U9: _fmt_bytes / _sweep_size_capped_dir -> shutdown_utils (imported under the old names)
-    (345, 345, 1),       #   _sweep_large_caches docstring
-    (347, 438, 4),       #   ... its body calls shutdown_utils.sweep_large_caches(script_file=__file__)
-    (1365, 1364, 8),     # import the Direct Text rule functions from direct_text_store
-    (2774, 2782, 5),     # dialog __init__: configured_glossary_override_mode(...)
-    (3583, 3587, 2),     # _on_glossary_override_toggled: glossary_override_config_updates(mode)
-    (3590, 3594, 1),     #   ... config.update(updates)
-    (3616, 3616, 0),     # _request_direct_text_manual_glossary: json_lib import gone
-    (3619, 3619, 1),     #   allowed_extensions = set(MANUAL_GLOSSARY_EXTENSIONS)
-    (3777, 3777, 9),     #   _accept: manual_glossary_source_record(...)
-    (3784, 3812, 1),     #   ... result.update(record)
-    (5723, 5723, 1),     # _rename_chat: chat_rename_title(new_title)
-    (12300, 12299, 2),   # U9 review: select_google_credentials imports the settings_rules check + messages
-    (12304, 12304, 1),   #   if is_google_service_account(creds_data):
-    (12323, 12323, 1),   #   INVALID_GOOGLE_CREDENTIALS (tests/parity/test_u9_gap_round4.py runs it vs the frozen one)
-    (12326, 12326, 1),   #   google_credentials_load_error(e)
-    (13636, 13646, 8),   # _authgem_projects_loaded: authgem_auth.authgem_project_items(...)
-    (13648, 13658, 1),   #   ... authgem_auth.choose_authgem_project_index(...)
-    (14671, 14680, 1),   # U9: _show_model_info_dialog imports model_options.provider_info_html
-    (14682, 14874, 1),   #   ... info_text = provider_info_html() (the HTML moved verbatim)
-    (19844, 19868, 0),   # U9: _rename_input_for_existing_workspace_collision moved into run_env.RunEnvMixin
-    (23434, 23491, 0),   # U9: _get_pdf_range_entries_for_preview moved into the GlossaryPipelineMixin
-    (23600, 25302, 0),   # _run_generative_prompt_mode, _process_image_file, _process_rpgmaker_game moved
+    (226, 343, 2),       # U9: _fmt_bytes / _sweep_size_capped_dir -> shutdown_utils (imported under the old names)
+    (347, 347, 1),       #   _sweep_large_caches docstring
+    (349, 440, 4),       #   ... its body calls shutdown_utils.sweep_large_caches(script_file=__file__)
+    (1367, 1366, 8),     # import the Direct Text rule functions from direct_text_store
+    (2776, 2784, 5),     # dialog __init__: configured_glossary_override_mode(...)
+    (3585, 3589, 2),     # _on_glossary_override_toggled: glossary_override_config_updates(mode)
+    (3592, 3596, 1),     #   ... config.update(updates)
+    (3618, 3618, 0),     # _request_direct_text_manual_glossary: json_lib import gone
+    (3621, 3621, 1),     #   allowed_extensions = set(MANUAL_GLOSSARY_EXTENSIONS)
+    (3779, 3779, 9),     #   _accept: manual_glossary_source_record(...)
+    (3786, 3814, 1),     #   ... result.update(record)
+    (5725, 5725, 1),     # _rename_chat: chat_rename_title(new_title)
+    (12302, 12301, 2),   # U9 review: select_google_credentials imports the settings_rules check + messages
+    (12306, 12306, 1),   #   if is_google_service_account(creds_data):
+    (12325, 12325, 1),   #   INVALID_GOOGLE_CREDENTIALS (tests/parity/test_u9_gap_round4.py runs it vs the frozen one)
+    (12328, 12328, 1),   #   google_credentials_load_error(e)
+    (13638, 13648, 8),   # _authgem_projects_loaded: authgem_auth.authgem_project_items(...)
+    (13650, 13660, 1),   #   ... authgem_auth.choose_authgem_project_index(...)
+    # U9 moved the provider HTML to model_options; 2026-12-07 (approved_changes) the info window became Manage
+    # Models > Provider Info (_provider_info_widget) and the info button opens Manage Models on its Sign In tab
+    (14671, 14682, 5),
+    (14684, 14893, 0),
+    (14896, 14896, 0),
+    (14898, 14899, 1),
+    (14904, 14903, 1),
+    (14905, 14905, 8),
+    (14907, 14921, 0),
+    (19846, 19870, 0),   # U9: _rename_input_for_existing_workspace_collision moved into run_env.RunEnvMixin
+    (23436, 23493, 0),   # U9: _get_pdf_range_entries_for_preview moved into the GlossaryPipelineMixin
+    (23602, 25357, 0),   # _run_generative_prompt_mode, _process_image_file, _process_rpgmaker_game moved
     # U7 Integrate: the QA Stop handlers call the qa_scan_runtime stop helpers (tests/test_u7_tool_cores.py
     # pins them against the frozen blocks)
-    (26520, 26519, 2),   # stop_qa_scan: next_qa_stop_phase(current_phase, graceful_stop_enabled)
-    (26523, 26523, 1),   #   if next_phase == 'graceful':
-    (26529, 26540, 4),   #   apply_qa_graceful_stop_flags()
-    (26575, 26576, 2),   #   elif next_phase == 'force':
-    (26586, 26606, 5),   # _do_qa_force_stop: apply_qa_force_stop_flags()
-    (26685, 26690, 2),   # _check_qa_stop_done._delayed_flag_cleanup: clear_qa_stop_flags()
+    (26575, 26574, 2),   # stop_qa_scan: next_qa_stop_phase(current_phase, graceful_stop_enabled)
+    (26578, 26578, 1),   #   if next_phase == 'graceful':
+    (26584, 26595, 4),   #   apply_qa_graceful_stop_flags()
+    (26630, 26631, 2),   #   elif next_phase == 'force':
+    (26641, 26661, 5),   # _do_qa_force_stop: apply_qa_force_stop_flags()
+    (26740, 26745, 2),   # _check_qa_stop_done._delayed_flag_cleanup: clear_qa_stop_flags()
 )
 
 
@@ -244,8 +318,10 @@ def test_pipeline_mixin_inherits_the_runners_in_place_of_the_placeholders():
     import rpgmaker_job
     import translation_pipeline as tp
 
+    from video_subtitle_job import VideoSubtitleMixin
+
     assert tp.TranslationPipelineMixin.__bases__ == (tp.GlossaryPipelineMixin, image_job.ImageJobMixin,
-                                                     rpgmaker_job.RpgMakerJobMixin)
+                                                     rpgmaker_job.RpgMakerJobMixin, VideoSubtitleMixin)
     assert not hasattr(tp, "U7_PLACEHOLDERS")
     for name in rp.RUNNERS:
         assert name not in vars(tp.PipelineHooksMixin) and name not in tp.PIPELINE_HOOKS, name
@@ -554,6 +630,68 @@ def test_the_matrix_reaches_its_paths(tmp_path):
     assert env["NANOGPT_VIDEO_DURATION"] == "10s" and env["NANOGPT_VIDEO_RESOLUTION"] == "1080p"
     r = run("generative_no_prompt")
     assert r["result"] is False and any("No prompt found" in line for line in logs(r))
+
+
+# ---------------------------------------------------------------------------
+# one session, several runs: the progress tracker follows each run's output folder
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("side", ("legacy", "new"))
+def test_image_progress_follows_each_runs_output_folder(side, tmp_path):
+    """PR 146 review: the owner keeps its image progress tracker between runs (the desktop window lives
+    for the session), so a later single-image or folder run wrote its ``translation_progress.json``
+    entries into the FIRST run's folder and its own folder had none (the image Progress Manager then
+    lists nothing for it). Each run's folder now holds its own entries. Both sides: the approved
+    change (tests/parity/approved_changes.py) applies to the legacy desktop method too."""
+    import progress_core as pc
+
+    rp.preimport()
+    root = str((tmp_path / side).resolve())
+    os.makedirs(os.path.join(root, "src"))
+    second, third = PNG_BYTES + b"second", PNG_BYTES + b"third"  # other content hashes
+    rp.write_files(root, {"inputs/first.png": PNG_BYTES, "Pics/second.png": second, "Pics/third.png": third})
+    scenario = _image("two_runs", send_image=("<p>first</p>", "<p>second</p>",
+                                              generated("Generated_Media/third_gen.png")))
+    recorder = rp.Recorder(root)
+    owner_cls = rp.owner_class(side, os.path.join(root, "src", "translator_gui.py"))
+    out = os.path.join(root, "out")
+    with rp._sandbox_process(root, rp.resolve(scenario.env, root)):
+        owner = owner_cls(recorder, rp.resolve(scenario.config, root), rp.resolve(scenario.attrs, root))
+        with rp.recording_backends(recorder, scenario):
+            # run 1: one image -> its own folder <out>/first
+            assert owner._process_image_file(os.path.join(root, "inputs", "first.png")) is True
+            # run 2 (same session): a folder run -> the combined folder <out>/Pics; the second
+            # image comes back as a generated image
+            combined = os.path.join(out, "Pics")
+            os.makedirs(os.path.join(combined, "images"))
+            owner.current_file_index = 0
+            assert owner._process_image_file(os.path.join(root, "Pics", "second.png"), combined) is True
+            owner.current_file_index = 1
+            owner.enable_image_output_mode_var, owner.output_mode_var = True, "image"
+            assert owner._process_image_file(os.path.join(root, "Pics", "third.png"), combined) is True
+        views = {name: pc.build_image_folder_progress(path, {"output_directory": out}, script_dir=root)
+                 for name, path in (("first", os.path.join(root, "inputs", "first.png")),
+                                    ("Pics", os.path.join(root, "Pics")))}
+    logs = [e[1] for e in recorder.events if e[0] == "log"]
+
+    def progress(folder):
+        with open(os.path.join(out, folder, "translation_progress.json"), encoding="utf-8") as fh:
+            return json.load(fh)["images"]
+
+    digest = lambda data: hashlib.sha256(data).hexdigest()  # noqa: E731
+    assert {h: e["status"] for h, e in progress("first").items()} == {digest(PNG_BYTES): "completed"}
+    assert {h: e["status"] for h, e in progress("Pics").items()} == {digest(second): "completed",
+                                                                     digest(third): "completed"}
+    assert [line.replace("\\", "/") for line in logs if "Progress tracking in" in line] == [
+        "📊 Progress tracking in: <ROOT>/out/first/translation_progress.json",
+        "📊 Progress tracking in: <ROOT>/out/Pics/translation_progress.json"]
+    # the image Progress Manager lists each run's own output
+    (first, problem_first), (pics, problem_pics) = views["first"], views["Pics"]
+    assert problem_first is None and problem_pics is None
+    assert first["output_dir"] == os.path.join(out, "first") and pics["output_dir"] == combined
+    assert first["rows"] == ["📄 Image 001 | first | ✅ Completed"]
+    assert sorted(pics["rows"]) == ["📄 Image 001 | second | ✅ Completed", "🖼️ Image 002 | third | ✅ Completed"]
 
 
 # ---------------------------------------------------------------------------

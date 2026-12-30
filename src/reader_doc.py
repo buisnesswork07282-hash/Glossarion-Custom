@@ -1625,8 +1625,10 @@ class ReaderDocMixin:
     """
 
     def _get_theme(self):
-        idx = self._theme_index if 0 <= self._theme_index < len(_READER_THEMES) else 0
-        return _READER_THEMES[idx]
+        # the desktop reader's list adds the reader's own themes (interactive_css_presets.theme_list)
+        themes = getattr(self, "_theme_list", None) or _READER_THEMES
+        idx = self._theme_index if 0 <= self._theme_index < len(themes) else 0
+        return themes[idx]
 
     def _all_chapters_html(self) -> str:
         """The "Scroll All" body: every chapter under a numbered heading."""
@@ -2139,6 +2141,158 @@ class ReaderDocMixin:
         setattr(self, cache_attr, (cache_key, css_text))
         return css_text
 
+    def _interactive_css_dirs(self) -> list[str]:
+        """Folders that may hold the book's ``glossarion_interactive.css``: the translated CSS folders, the extra image
+        folders and the ``Interactive_Images`` folder beside each of them (an output folder's ``images`` /
+        ``translated_images`` / ``css`` siblings), in that order."""
+        from interactive_css_presets import INTERACTIVE_FOLDER
+
+        dirs: list[str] = []
+        listed = (list(getattr(self, "_translated_css_dirs", None) or [])
+                  + list(getattr(self, "_extra_image_dirs", None) or []))
+        for folder in listed:
+            folder = str(folder or "")
+            if not folder:
+                continue
+            candidates = [folder]
+            if os.path.basename(os.path.normpath(folder)).lower() != INTERACTIVE_FOLDER.lower():
+                candidates.append(os.path.join(os.path.dirname(os.path.normpath(folder)), INTERACTIVE_FOLDER))
+                candidates.append(os.path.join(folder, INTERACTIVE_FOLDER))
+            for candidate in candidates:
+                if candidate not in dirs:
+                    dirs.append(candidate)
+        return dirs
+
+    def _forced_interactive_css(self) -> str:
+        """The interactive style preset forced over the book's own (``_style_preset``: the desktop reader's
+        Interactive style choice, '' = the book's own), as a book's ``glossarion_interactive.css`` would hold it
+        (``interactive_css_presets.preset_stylesheet``); '' for none, an unknown preset and the Raw view."""
+        name = str(getattr(self, "_style_preset", "") or "").strip()
+        if not name or getattr(self, "_show_raw", False):
+            return ""
+        import interactive_css_presets as presets
+
+        config = getattr(self, "_config", None) or {}
+        key = (name, presets.preset_css(config, name))
+        cached = getattr(self, "_forced_css_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
+            return cached[1]
+        css = presets.preset_stylesheet(config, name)
+        self._forced_css_cache = (key, css)
+        return css
+
+    def _get_interactive_css(self) -> str:
+        """The interactive stylesheet the page carries: a preset forced over the book's own
+        (``_forced_interactive_css``), else the book's own (``_book_interactive_css``); '' for none. "<" is
+        escaped so the text never closes the page's <style>. ``_wrap_html`` puts it after the reader's own rules,
+        so the style's page colors and animations win over the theme."""
+        forced = self._forced_interactive_css()
+        if forced:
+            return forced.replace("<", "\\3C ")
+        return self._book_interactive_css()
+
+    def _book_interactive_css(self) -> str:
+        """The book's interactive stylesheet (``Interactive_Images/glossarion_interactive.css``), or ''.
+
+        Read from the output folder when the reader knows it (translated view over the workspace: the file the
+        Interactive Images step wrote last), else from the EPUB itself (a compiled book carries it as
+        ``css/glossarion_interactive.css``). Never in the Raw view (the source book has none)."""
+        if getattr(self, "_show_raw", False):
+            return ""
+        from interactive_css_presets import STYLESHEET_FILENAME
+
+        disk = ""
+        for folder in self._interactive_css_dirs():
+            candidate = os.path.join(folder, STYLESHEET_FILENAME)
+            if os.path.isfile(candidate):
+                disk = candidate
+                break
+        if disk:
+            # Interactive styles on: the output folder is given the chosen style when it is compiled
+            # (interactive_css_presets.sync_book_stylesheet), so the reader shows that style already
+            import interactive_css_presets as presets
+
+            config = getattr(self, "_config", None) or {}
+            if presets.styles_on(config):
+                return presets.stylesheet_text(presets.chosen_style(config)[1])[0].replace("<", "\\3C ")
+        epub = str(getattr(self, "_epub_path", "") or "")
+        try:
+            stamp = (os.stat(disk).st_mtime_ns, os.stat(disk).st_size) if disk else (
+                (os.stat(epub).st_mtime_ns, os.stat(epub).st_size) if epub and os.path.isfile(epub) else None)
+        except OSError:
+            stamp = None
+        key = (disk, epub if not disk else "", stamp)
+        cached = getattr(self, "_interactive_css_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
+            css = cached[1]
+        else:
+            css = ""
+            if disk:
+                try:
+                    with open(disk, "r", encoding="utf-8", errors="replace") as handle:
+                        css = handle.read()
+                except OSError:
+                    css = ""
+            elif epub and stamp is not None and epub.lower().endswith(".epub"):
+                import zipfile
+
+                try:
+                    with zipfile.ZipFile(epub, "r") as zf:
+                        for entry in zf.namelist():
+                            if os.path.basename(entry).lower() == STYLESHEET_FILENAME:
+                                css = zf.read(entry).decode("utf-8", errors="replace")
+                                break
+                except Exception:
+                    css = ""
+            css = css.replace("<", "\\3C ")  # book text inside the page's <style>: never closes it
+            self._interactive_css_cache = (key, css)
+        if not css and not disk:
+            # a book still translating: the style chosen for it until the Interactive Images step writes the file
+            css = self._pending_interactive_css().replace("<", "\\3C ")
+        return css
+
+    def _interactive_output_dir(self) -> str:
+        """The translation output folder behind the reader's translated folders ('' for none): the folder of an
+        ``Interactive_Images`` candidate (``_interactive_css_dirs``) that holds ``translation_progress.json``."""
+        from interactive_css_presets import INTERACTIVE_FOLDER
+
+        for folder in self._interactive_css_dirs():
+            folder = os.path.normpath(folder)
+            if os.path.basename(folder).lower() != INTERACTIVE_FOLDER.lower():
+                continue
+            parent = os.path.dirname(folder)
+            if os.path.isfile(os.path.join(parent, "translation_progress.json")):
+                return parent
+        return ""
+
+    def _pending_interactive_css(self) -> str:
+        """For a book still translating (translated chapters read from its output folder, which holds no book
+        stylesheet yet): the style chosen for the run (``interactive_css_presets.pending_book_stylesheet``), else ''.
+        A workspace whose output folder already holds a compiled EPUB / PDF is finished: it keeps what it has."""
+        if getattr(self, "_show_raw", False):
+            return ""
+        output = self._interactive_output_dir()
+        if not output:
+            return ""
+        if getattr(self, "_workspace_mode", False):
+            try:
+                if any(name.lower().endswith((".epub", ".pdf")) for name in os.listdir(output)):
+                    return ""
+            except OSError:
+                return ""
+        import interactive_css_presets as presets
+
+        config = getattr(self, "_config", None) or {}
+        name = presets.style_choice(config)
+        key = (output, str(config.get(presets.AUTO_AFTER_TRANSLATION_KEY)), name,
+               presets.preset_css(config, name) if name else None)
+        cached = getattr(self, "_pending_css_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
+            return cached[1]
+        css = presets.pending_book_stylesheet(config, output)
+        self._pending_css_cache = (key, css)
+        return css
+
     def _resolve_attach_css_to_chapters(self) -> bool:
         """Return the effective Attach CSS setting for reader CSS handling."""
         env = os.environ.get("ATTACH_CSS_TO_CHAPTERS", "").strip().lower()
@@ -2173,6 +2327,12 @@ class ReaderDocMixin:
         _embedded_css_block = ''
         if _use_embedded:
             epub_css = self._get_embedded_css()
+            if epub_css and self._forced_interactive_css():
+                # an EPUB's embedded CSS holds every .css in it, the book's own interactive style too: a forced
+                # preset replaces that style instead of adding to it
+                own = self._book_interactive_css().replace("\\3C ", "<")
+                if own:
+                    epub_css = epub_css.replace(own, "")
             if epub_css:
                 _embedded_css_block = epub_css
                 # Don't override font-family — let the embedded CSS dictate it
@@ -2181,6 +2341,20 @@ class ReaderDocMixin:
         # 1pt = 1/72 inch, 1px = 1/96 inch → px = pt * 96/72.
         _font_px = int(round(self._font_size * 96 / 72))
         _has_embedded_css = bool(_use_embedded and _embedded_css_block)
+        _interactive_css_block = self._get_interactive_css()
+        if _interactive_css_block and "glx-book" not in body_html and self._pending_interactive_css():
+            # a chapter of a book still translating has no glx-book wrapper yet (the Interactive Images step adds it):
+            # the same wrapper here, so the chosen style shows as it will once the step ran
+            from interactive_images_core import BOOK_WRAPPER_CLOSE, BOOK_WRAPPER_OPEN
+
+            body_html = BOOK_WRAPPER_OPEN + body_html + BOOK_WRAPPER_CLOSE
+        if _use_embedded and _interactive_css_block:
+            # Default Font ("Embedded CSS"): the interactive style's own font first, else the embedded CSS's
+            from interactive_css_presets import page_font
+
+            _style_font = page_font(_interactive_css_block.replace("\\3C ", "<"))
+            if _style_font:
+                _font_stack = _style_font
         # Older PDF extraction output used <h3> for every body text block.
         # Browser defaults make those paragraphs bold even though the source
         # PDF is regular weight. Scope the compatibility rule to translated
@@ -2265,6 +2439,8 @@ class ReaderDocMixin:
                 f"p {{ margin: 0.6em 0; orphans: 2; widows: 2; }}"
                 f"a {{ color: {t['link']}; }}"
                 f"code {{ background: {t['code_bg']}; padding: 1px 4px; border-radius: 3px; }}"
+                # The book's interactive style comes last: its page colors and animations win over the theme.
+                f"{_interactive_css_block}"
                 f"</style>"
                 f"<script>"
                 f"var _PAGE_W = 0;"
@@ -2379,6 +2555,7 @@ class ReaderDocMixin:
                 f"::-webkit-scrollbar {{ width: 8px; }}"
                 f"::-webkit-scrollbar-track {{ background: {t['bg']}; }}"
                 f"::-webkit-scrollbar-thumb {{ background: {t['border']}; border-radius: 4px; }}"
+                f"{_interactive_css_block}"
                 f"</style></head><body>{body_html}</body></html>"
             )
 
@@ -2838,11 +3015,16 @@ _MOBILE_COMMON_CSS = (
 # column, and on a phone-width column paragraph + picture are taller than the column, so its end (the
 # picture, the paragraph's last lines) was cut off. As blocks the paragraph flows across columns like text
 # and the picture (break-inside avoid, at most a column high) follows whole. (:has() cannot nest.)
+#
+# touch-action: none (it was pan-y): a paged page never scrolls natively (the swipe and the pinch are the shell's
+# own JS), and with pan-y a swipe's vertical drift started a browser scroll that ended in a fling; the next touch
+# only cancelled that fling and Chromium dropped it as a tap, so the first tap after a swipe did not show / hide
+# the bars (owner report). Taps (click) and long-press selection do not depend on touch-action.
 _MOBILE_PAGED_CSS = (
-    "html { height: 100%; height: 100dvh; padding: 0; touch-action: pan-y; }"
+    "html { height: 100%; height: 100dvh; padding: 0; touch-action: none; }"
     "body { height: 100%; height: 100dvh; "
     "padding-top: calc(20px + env(safe-area-inset-top, 0px)); "
-    "padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); touch-action: pan-y; }"
+    "padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); touch-action: none; }"
     "#columns { "
     "height: calc(100vh - 36px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important; "
     "height: calc(100dvh - 36px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important; }"

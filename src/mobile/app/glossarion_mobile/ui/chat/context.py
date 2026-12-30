@@ -25,6 +25,7 @@ class ChatEnv(SettingsContext):
     read_clipboard: Optional[Callable[[], Any]] = None  # async -> str | None
     share_files: Optional[Callable[[list], Any]] = None  # async (paths)
     export_file: Optional[Callable[[str], Any]] = None  # ExportSheet for one file (Share / Save to / Downloads)
+    migrate_job: Optional[Callable[..., Any]] = None  # async (workspace folder, raw source)
     open_output: Optional[Callable[[str], Any]] = None  # output folder -> file browser
     open_reader: Optional[Callable[..., Any]] = None  # async (workspace folder, attachment path) -> Reader (U5)
     pick_files: Optional[Callable[..., Any]] = None  # async (extensions, multiple) -> [paths]
@@ -51,14 +52,15 @@ class ChatEnv(SettingsContext):
     # (the app Prefs) is the SettingsContext field. ``library_service``: () -> app.library (LibraryService)
     # or None; ``library_book``: async (workspace folder) -> the Library book id of the row whose
     # workspace is that folder (a quiet rescan first when the Library is stale), or None;
-    # ``library_translate``: async (workspace folder, attachment path) -> the Library translate sheet
-    # for that book (Resume / Retry failed of a workspace that moved into the Library).
+    # ``library_translate``: async (workspace folder, attachment path, run_config=, chat_overrides=) -> the
+    # job id of that book's translation run, started at once with no sheet (Resume / Retry failed of a
+    # workspace that moved into the Library), or None when it did not start.
     library_service: Optional[Callable[[], Any]] = None
     library_book: Optional[Callable[[str], Any]] = None
     library_translate: Optional[Callable[..., Any]] = None
     profiles: Callable[[], list] = field(default=lambda: [])
     languages: tuple = ()
-    # U13 item 3: QA card "Run translation": (folder, source, config_overrides) -> job id (ChatFeature)
+    # U13 item 3: QA card "Run translation": (folder, source, config_overrides, chat_cid=) -> job id (ChatFeature)
     run_translation: Any = None
     mono: str = "monospace"
     is_android: bool = False

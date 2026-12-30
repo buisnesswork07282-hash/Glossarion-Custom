@@ -58,12 +58,16 @@ from progress_core import (
     _merge_and_write_retranslation_progress,
     _pending_mark_chunk_blocks,
     _pending_mark_output_path,
+    _progress_entry_has_image_reference_qa,
+    _progress_entry_has_link_target_qa,
     _progress_entry_has_llm_token_qa,
     _progress_entry_has_missing_image_qa,
     _progress_entry_has_raw_foreign_text_qa,
     _progress_item_is_html,
     _QA_MARK_FIELDS,
     _CHUNK_QA_MIRROR_FIELDS,
+    _IMAGE_REFERENCE_QA_RE,
+    _LINK_TARGET_QA_RE,
     _MISSING_IMAGE_QA_RE,
     _qa_value_has_llm_token_issue,
     _restore_pending_mark_record,
@@ -71,6 +75,10 @@ from progress_core import (
     _sync_parent_chunk_qa_summary,
     mutate_progress,
     progress_entry_has_qa_mark,
+    progress_entry_is_qa_ignored,
+    progress_write_refusal,
+    QA_IGNORED_FIELD,
+    rpgmaker_file_of,
 )
 from sdlxliff_review_core import _sdlxliff_machine_translation_path
 from sdlxliff_sidecar_writer import _reset_sdlxliff_target_for_manual_retranslation
@@ -430,6 +438,42 @@ def _clear_missing_image_qa_markers(entry):
             changed = True
     return changed, remaining
 
+def _clear_listed_qa_markers(entry, pattern):
+    """Clear the listed QA marks whose code starts with *pattern* (the image
+    marks of the source comparison, or the link target marks); return
+    ``(changed, remaining)``."""
+    changed = False
+    seen = set()
+    current = entry
+    while isinstance(current, dict) and id(current) not in seen:
+        seen.add(id(current))
+        found = current.get('qa_issues_found')
+        if isinstance(found, list):
+            kept = [
+                issue for issue in found
+                if not pattern.match(str(issue).strip())
+            ]
+            if kept != found:
+                current['qa_issues_found'] = kept
+                changed = True
+        previews = current.get('qa_issue_previews')
+        if isinstance(previews, dict):
+            kept = {
+                key: value for key, value in previews.items()
+                if not pattern.match(str(key).strip())
+            }
+            if kept != previews:
+                current['qa_issue_previews'] = kept
+                changed = True
+        current = current.get('previous_progress_entry')
+    if pattern is not _IMAGE_REFERENCE_QA_RE and _progress_entry_has_missing_image_qa(entry):
+        return changed, True  # an unresolved missing-image mark keeps the entry failed
+    # The missing-image clearing also settles the entry's QA flag and status
+    # once no mark of any kind is left.
+    missing_changed, remaining = _clear_missing_image_qa_markers(entry)
+    return changed or missing_changed, remaining
+
+
 def _repair_empty_attribute_qa_file(file_path):
     """Apply the shared empty-attribute fixer and verify the issue is gone."""
     from _empty_attr_fix import count_empty_attr_tags, fix_empty_attr_tags
@@ -511,6 +555,64 @@ def _repair_empty_attribute_qa_file(file_path):
             'repairs': [],
             'error': str(exc),
         }
+
+
+def _repair_missing_tag_bracket_qa_file(file_path):
+    """Restore dropped tag brackets, then apply the empty-attribute repair."""
+    from _empty_attr_fix import count_missing_tag_brackets, fix_missing_tag_bracket
+
+    path = os.path.abspath(os.path.normpath(str(file_path or "").strip() or "."))
+    repairs = []
+    before = 0
+    try:
+        if os.path.isfile(path):
+            with open(path, 'r', encoding='utf-8', errors='replace', newline='') as handle:
+                original = handle.read()
+            before = count_missing_tag_brackets(original)
+            if before:
+                repaired_content = fix_missing_tag_bracket(
+                    original,
+                    repair_log=repairs,
+                    repair_log_limit=20,
+                )
+                remaining = count_missing_tag_brackets(repaired_content)
+                if remaining:
+                    return {
+                        'resolved': False,
+                        'changed': False,
+                        'repaired': before - remaining,
+                        'remaining': remaining,
+                        'repairs': repairs,
+                        'error': f"{remaining} tag(s) with a missing bracket remain after repair.",
+                    }
+                temporary = (
+                    f"{path}.{os.getpid()}.{threading.get_ident()}.llm-token-fix.tmp"
+                )
+                try:
+                    with open(temporary, 'w', encoding='utf-8', newline='') as handle:
+                        handle.write(repaired_content)
+                    os.replace(temporary, path)
+                finally:
+                    if os.path.isfile(temporary):
+                        try:
+                            os.remove(temporary)
+                        except OSError:
+                            pass
+    except Exception as exc:
+        return {
+            'resolved': False,
+            'changed': False,
+            'repaired': 0,
+            'remaining': 0,
+            'repairs': [],
+            'error': str(exc),
+        }
+
+    result = _repair_empty_attribute_qa_file(file_path)
+    result['repaired'] = int(result.get('repaired') or 0) + before
+    result['repairs'] = (repairs + list(result.get('repairs') or []))[:20]
+    result['changed'] = bool(result.get('changed') or before)
+    return result
 
 
 def _bulk_retranslation_sidecar_updates(
@@ -765,6 +867,99 @@ def _apply_remove_qa_failed_mark(prog, output_dir, failed_chapters):
         else:
             print(f"WARNING: Could not find chapter entry for {info.get('num')} ({info.get('output_file')})")
     return {'cleared': cleared_count, 'progress_updated': progress_updated}
+
+
+def _qa_ignore_progress_keys(prog, info):
+    """Progress keys of one selected row: its own key plus every entry on its output file."""
+    chapters = prog.get("chapters", {})
+    keys = []
+    progress_key = info.get('progress_key')
+    if progress_key and isinstance(chapters.get(progress_key), dict):
+        keys.append(progress_key)
+    else:
+        match = _find_progress_entry(info, prog)
+        if match:
+            keys.append(match[0])
+    if not keys:
+        return keys
+    target_out = chapters[keys[0]].get('output_file') or info.get('output_file')
+    target_norm = _normalize_filename(target_out) if target_out else ''
+    if target_norm:
+        for key, entry in chapters.items():
+            if (
+                key not in keys
+                and isinstance(entry, dict)
+                and entry.get('output_file')
+                and _normalize_filename(entry.get('output_file')) == target_norm
+            ):
+                keys.append(key)
+    return keys
+
+
+def plan_qa_ignore(prog, selected_chapters, ignore=True):
+    """Rows of a selection that Ignore QA failure (``ignore``) or Unignore can change.
+
+    Ignore takes QA-failed chapter rows that are not ignored yet; Unignore takes
+    ignored ones. Chunk rows and every other status are left out.
+    """
+    targets = []
+    chapters = prog.get("chapters", {}) if isinstance(prog, dict) else {}
+    for info in selected_chapters or []:
+        if not isinstance(info, dict) or info.get("is_chunk_progress") or info.get("is_image_page"):
+            continue
+        for key in _qa_ignore_progress_keys(prog, info):
+            entry = chapters.get(key)
+            if str((entry or {}).get("status") or "").lower() != "qa_failed":
+                continue
+            if progress_entry_is_qa_ignored(entry) != bool(ignore):
+                targets.append(info)
+                break
+    return targets
+
+
+def _apply_qa_ignore(prog, rows, ignore=True):
+    """Set or clear ``qa_ignored`` on the QA-failed entries of ``rows``; returns the counts.
+
+    Only the flag (and ``last_updated``) changes: status, QA issues and their
+    previews stay as they are, so Unignore gives back the exact QA-failed row.
+    """
+    changed_rows = 0
+    chapters = prog.get("chapters", {})
+    for info in plan_qa_ignore(prog, rows, ignore):
+        row_changed = False
+        for key in _qa_ignore_progress_keys(prog, info):
+            entry = chapters.get(key)
+            if str((entry or {}).get("status") or "").lower() != "qa_failed":
+                continue
+            if progress_entry_is_qa_ignored(entry) == bool(ignore):
+                continue
+            if ignore:
+                entry[QA_IGNORED_FIELD] = True
+            else:
+                entry.pop(QA_IGNORED_FIELD, None)
+            entry["last_updated"] = time.time()
+            row_changed = True
+        changed_rows += row_changed
+    return {'changed': changed_rows, 'progress_updated': bool(changed_rows)}
+
+
+def set_qa_ignored(progress_file, rows, ignore=True):
+    """Ignore QA failure / Unignore on the newest progress file (lock, re-read, merge)."""
+    return mutate_progress(
+        progress_file,
+        lambda prog: _apply_qa_ignore(prog, rows, ignore),
+    )
+
+
+def qa_ignore_message(result, ignore=True):
+    """The summary text of ``set_qa_ignored``."""
+    count = int((result or {}).get('changed', 0))
+    if ignore:
+        return (
+            f"Ignored the QA failure of {count} chapter(s). They count as completed "
+            "and keep their QA message; use Unignore to bring the QA failure back."
+        )
+    return f"Restored the QA failure of {count} chapter(s)."
 
 
 def refinement_status_keys(prog, selected_chapters):
@@ -1248,7 +1443,7 @@ def resolve_llm_token_qa(progress_file, display_info, output_path):
     'remaining_other_qa', 'error'}``; ``error`` is set when the progress file could not
     be updated after a successful repair.
     """
-    result = _repair_empty_attribute_qa_file(output_path)
+    result = _repair_missing_tag_bracket_qa_file(output_path)
     outcome = {
         'repair': result,
         'progress_changed': False,
@@ -1299,6 +1494,279 @@ def _default_restore_fn(translated_html, source_html, verbose=True, rename_map=N
     )
 
 
+def _output_image_rename_map(output_dir):
+    """``image_rename_map.json`` of an output folder, or None."""
+    rename_map = None
+    rename_map_path = os.path.join(output_dir, 'image_rename_map.json')
+    if os.path.exists(rename_map_path):
+        try:
+            with open(rename_map_path, 'r', encoding='utf-8') as f:
+                rename_map = json.load(f) or {}
+        except Exception:
+            pass
+    return rename_map
+
+
+def _source_chapter_html(data, display_info):
+    """The source EPUB's HTML of a row, matched by file name, or None."""
+    import zipfile
+
+    epub_path = data['file_path']
+    original_filename = display_info.get('original_filename')
+    source_html = None
+
+    if original_filename:
+        try:
+            def normalize_name(n):
+                base = os.path.basename(n)
+                if base.startswith('response_'):
+                    base = base[9:]
+                return os.path.splitext(base)[0].lower()
+
+            target_base = normalize_name(original_filename)
+
+            with zipfile.ZipFile(epub_path, 'r') as zf:
+                for fname in zf.namelist():
+                    if normalize_name(fname) == target_base:
+                        source_html = zf.read(fname).decode('utf-8', errors='ignore')
+                        break
+        except Exception as ex:
+            print(f"Extraction error: {ex}")
+    return source_html
+
+
+def _image_qa_issue_types(output_path, source_html, rename_map):
+    """Image issue types the QA scanner's comparison still finds in an output."""
+    from bs4 import BeautifulSoup
+    from scan_html_folder import detect_missing_images
+
+    images = BeautifulSoup(source_html, 'html.parser').find_all('img')
+    source_info = {0: {
+        'image_count': len(images),
+        'image_srcs': [image.get('src', '') for image in images],
+    }}
+    with open(output_path, 'r', encoding='utf-8') as f:
+        translated_html = f.read()
+    _found, details = detect_missing_images(
+        translated_html, 0, source_info, image_rename_map=rename_map
+    )
+    return {detail.get('type') for detail in details}
+
+
+def _unlink_added_links(translated_html, source_html):
+    """Turn links whose address the source has in no link back into text.
+
+    The model sometimes makes a link out of an address the source only shows
+    as text. Nothing is done while a source link is missing from the output:
+    an added link may then be a source link with a changed address. An
+    address the source shows as text and the output would no longer show is
+    written after the link's text. Returns ``(html, changed)``.
+    """
+    from collections import Counter
+
+    from bs4 import BeautifulSoup
+
+    source = BeautifulSoup(source_html, 'html.parser')
+    output = BeautifulSoup(translated_html, 'html.parser')
+
+    def addresses(soup):
+        return Counter(
+            str(link.get('href')).strip() for link in soup.find_all('a')
+            if str(link.get('href') or '').strip()
+        )
+
+    source_links, output_links = addresses(source), addresses(output)
+    if source_links - output_links:
+        return translated_html, 0
+    source_text = source.get_text()
+    changed = 0
+    for link in output.find_all('a'):
+        address = str(link.get('href') or '').strip()
+        if not address or address in source_links:
+            continue
+        if address in source_text and address not in output.get_text():
+            link.append(' ' + address)
+        link.unwrap()
+        changed += 1
+    return (str(output), changed) if changed else (translated_html, 0)
+
+
+def _link_qa_issues(output_path, source_html, rename_map):
+    """Link target issue codes the QA scanner's comparison still finds in an output."""
+    from scan_html_folder import _html_preservation_profile, _preservation_count_issues
+
+    with open(output_path, 'r', encoding='utf-8') as f:
+        translated_html = f.read()
+    return [
+        issue for issue, _preview in _preservation_count_issues(
+            _html_preservation_profile(source_html, rename_map),
+            _html_preservation_profile(translated_html, rename_map),
+        )
+        if _LINK_TARGET_QA_RE.match(issue)
+    ]
+
+
+def resolve_image_qa(data, selected_infos, restore_fn=None, log=print):
+    """Resolve QA issue for the image and link target QA marks of the selected rows.
+
+    The links of images an output already has are repaired first
+    (``image_reference_map.repair_image_references``: the rename map and the image
+    identity sidecar).  Only when the repaired output still has fewer images than
+    its source are the missing ones inserted (``insert_missing_images``).  A row's
+    image marks (missing, extra, changed references) are cleared once the scanner's
+    own comparison (``detect_missing_images``) finds none; other QA marks stay.
+
+    A row with a link target mark (not a chunk row) then gets each picture back
+    inside the link that wraps it in the source
+    (``image_reference_map.relink_source_pictures``, which a run's own repair
+    applies to the whole folder); its link marks are cleared once the scanner's
+    link comparison finds no difference.
+
+    Returns ``(kind, title, message, refreshed)`` like ``insert_missing_images``;
+    ``refreshed`` is False when no file and no mark changed.
+    """
+    from image_reference_map import (
+        refresh_stale_extraction, relink_source_pictures, repair_image_references)
+
+    output_dir = data['output_dir']
+    rows = {}
+    for info in selected_infos or []:
+        info = info if isinstance(info, dict) else {}
+        progress_entry = info.get('info', {}) or {}
+        output_file = info.get('output_file') or progress_entry.get('output_file')
+        image_marked = _progress_entry_has_image_reference_qa(progress_entry)
+        link_marked = (
+            not info.get('is_chunk_progress')
+            and _progress_entry_has_link_target_qa(progress_entry)
+        )
+        if (
+            output_file
+            and (image_marked or link_marked)
+            and os.path.isfile(os.path.join(output_dir, output_file))
+        ):
+            rows.setdefault(
+                str(output_file).replace('\\', '/').casefold(),
+                (info, image_marked, link_marked),
+            )
+    if not rows:
+        return ('info', "Info", "No selected entry has an image or link QA issue.", False)
+
+    try:
+        # Images extracted from another build of the source EPUB are extracted
+        # again first, as a translation run does: no link can be repaired to a
+        # file that is not there.
+        refreshed = refresh_stale_extraction(output_dir, data.get('file_path'), log)
+        repaired = repair_image_references(
+            output_dir,
+            log=log,
+            only={
+                os.path.basename(info.get('output_file') or info['info']['output_file'])
+                for info, _image_marked, _link_marked in rows.values()
+            },
+        )
+        rename_map = _output_image_rename_map(output_dir)
+        inserted = relinked_files = relinked_pictures = 0
+        unlinked_files = unlinked_links = 0
+        image_rows = link_rows = 0
+        image_resolved = link_resolved = 0
+        cleared = []  # (info, progress entry, patterns of the marks to clear)
+        for info, image_marked, link_marked in rows.values():
+            progress_entry = info.get('info', {}) or {}
+            output_file = info.get('output_file') or progress_entry.get('output_file')
+            output_path = os.path.join(output_dir, output_file)
+            image_rows += image_marked
+            link_rows += link_marked
+            source_html = _source_chapter_html(data, info)
+            if not source_html:
+                continue
+            patterns = []
+            if image_marked:
+                remaining = _image_qa_issue_types(output_path, source_html, rename_map)
+                if 'missing_images' in remaining:
+                    _kind, _title, _message, changed = insert_missing_images(
+                        data, {**info, 'output_file': output_file}, restore_fn
+                    )
+                    if changed:
+                        inserted += 1
+                        remaining = _image_qa_issue_types(output_path, source_html, rename_map)
+                if not remaining:
+                    image_resolved += 1
+                    patterns.append(_IMAGE_REFERENCE_QA_RE)
+            if link_marked:
+                with open(output_path, 'r', encoding='utf-8') as f:
+                    translated_html = f.read()
+                relinked_html, pictures = relink_source_pictures(translated_html, source_html)
+                relinked_html, links = _unlink_added_links(relinked_html, source_html)
+                if pictures or links:
+                    with open(output_path, 'w', encoding='utf-8') as f:
+                        f.write(relinked_html)
+                    relinked_files += bool(pictures)
+                    relinked_pictures += pictures
+                    unlinked_files += bool(links)
+                    unlinked_links += links
+                if not _link_qa_issues(output_path, source_html, rename_map):
+                    link_resolved += 1
+                    patterns.append(_LINK_TARGET_QA_RE)
+            if patterns:
+                cleared.append((info, progress_entry, patterns))
+
+        def _apply(prog):
+            remaining_other_qa = 0
+            for info, progress_entry, patterns in cleared:
+                remaining = False
+                for target in _missing_image_qa_targets(prog, info, progress_entry):
+                    for pattern in patterns:
+                        target_remaining = _clear_listed_qa_markers(target, pattern)[1]
+                    remaining = remaining or target_remaining
+                remaining_other_qa += bool(remaining)
+            return remaining_other_qa
+
+        remaining_other_qa = (
+            mutate_progress(data['progress_file'], _apply) if cleared else 0
+        )
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return ('error', "Error", f"Failed to resolve image QA issues: {e}", False)
+
+    lines = ["Extracted the source EPUB's images again."] if refreshed else []
+    lines.append(f"Repaired image links in {repaired} file(s).")
+    if inserted:
+        lines.append(f"Inserted missing images in {inserted} file(s).")
+    if relinked_files:
+        lines.append(
+            f"Put {relinked_pictures} picture(s) back inside their links in "
+            f"{relinked_files} file(s)."
+        )
+    if unlinked_files:
+        lines.append(
+            f"Turned {unlinked_links} link(s) the source does not have back into "
+            f"text in {unlinked_files} file(s)."
+        )
+    if image_rows:
+        lines.append(
+            f"Image QA issue cleared on {image_resolved} of {image_rows} selected file(s)."
+        )
+        if image_rows - image_resolved:
+            lines.append(
+                f"{image_rows - image_resolved} file(s) still differ from the source images."
+            )
+    if link_rows:
+        lines.append(
+            f"Link QA issue cleared on {link_resolved} of {link_rows} selected file(s)."
+        )
+        if link_rows - link_resolved:
+            lines.append(
+                f"{link_rows - link_resolved} file(s) still differ from the source links."
+            )
+    if remaining_other_qa:
+        lines.append(f"Other QA issues remain on {remaining_other_qa} file(s).")
+    return (
+        'info', "Resolve QA issue", "\n".join(lines),
+        bool(repaired or inserted or relinked_files or unlinked_files or cleared),
+    )
+
+
 def insert_missing_images(data, display_info, restore_fn=None):
     """Insert Missing Image: restore images from the source chapter (RG 30987-31123).
 
@@ -1311,40 +1779,11 @@ def insert_missing_images(data, display_info, restore_fn=None):
         restore_fn = _default_restore_fn
     progress_entry = display_info.get('info', {})
     try:
-        import zipfile
-
         # Load rename map from output directory
-        rename_map = None
-        rename_map_path = os.path.join(data['output_dir'], 'image_rename_map.json')
-        if os.path.exists(rename_map_path):
-            try:
-                with open(rename_map_path, 'r', encoding='utf-8') as f:
-                    rename_map = json.load(f) or {}
-            except Exception:
-                pass
+        rename_map = _output_image_rename_map(data['output_dir'])
 
         # 1. Get Source Content from EPUB
-        epub_path = data['file_path']
-        original_filename = display_info.get('original_filename')
-        source_html = None
-
-        if original_filename:
-            try:
-                def normalize_name(n):
-                    base = os.path.basename(n)
-                    if base.startswith('response_'):
-                        base = base[9:]
-                    return os.path.splitext(base)[0].lower()
-
-                target_base = normalize_name(original_filename)
-
-                with zipfile.ZipFile(epub_path, 'r') as zf:
-                    for fname in zf.namelist():
-                        if normalize_name(fname) == target_base:
-                            source_html = zf.read(fname).decode('utf-8', errors='ignore')
-                            break
-            except Exception as ex:
-                print(f"Extraction error: {ex}")
+        source_html = _source_chapter_html(data, display_info)
 
         if not source_html:
             return ('error', "Error", "Could not extract source HTML for this chapter.", False)
@@ -1434,7 +1873,8 @@ def row_actions(owner, data, info, selected_infos=None):
     Returns action ids in menu order: ``do_not_skip`` alone for a skipped special
     file, otherwise ``open_file``, ``open_audio`` / ``delete_audio``, ``copy_qa``,
     ``open_reader``, ``retranslate``, ``resolve_qa``, ``insert_missing_image``,
-    ``remove_qa``, ``remove_pending``, ``remove_refinement``, ``restore_in_progress``.
+    ``remove_qa``, ``ignore_qa`` / ``unignore_qa`` (when a selected row qualifies),
+    ``remove_pending``, ``remove_refinement``, ``restore_in_progress``.
     """
     info = info if isinstance(info, dict) else {}
     try:
@@ -1462,10 +1902,16 @@ def row_actions(owner, data, info, selected_infos=None):
     if _progress_entry_has_missing_image_qa(progress_entry):
         actions.append('insert_missing_image')
     actions.append('remove_qa')
+    selected = selected_infos if selected_infos is not None else [info]
+    prog = data.get('prog') if isinstance(data, dict) else None
+    if isinstance(prog, dict):
+        if plan_qa_ignore(prog, selected, True):
+            actions.append('ignore_qa')
+        if plan_qa_ignore(prog, selected, False):
+            actions.append('unignore_qa')
     if _pending_mark_output_path(info, data.get('output_dir')):
         actions.append('remove_pending')
     actions.append('remove_refinement')
-    selected = selected_infos if selected_infos is not None else [info]
     if any((selected_info or {}).get('status') == 'in_progress' for selected_info in selected):
         actions.append('restore_in_progress')
     return actions
@@ -1574,6 +2020,40 @@ def _retranslation_book(book, owner=None):
     return (owner if owner is not None else book.owner), book.data
 
 
+def collapse_image_page_rows(infos, all_infos):
+    """*infos* with every image row (``is_image_page``) replaced by its chapter row.
+
+    An image ZIP chapter lists one row per image; those rows share the chapter's
+    progress entry and output file, so every action works on the chapter. Each
+    chapter appears once, in first-selected order; an image row whose chapter row
+    is not in *all_infos* is dropped.
+    """
+    parents_by_key = {}
+    parents_by_name = {}
+    for info in all_infos or []:
+        if not isinstance(info, dict) or info.get('is_image_page') or info.get('is_chunk_progress'):
+            continue
+        if info.get('progress_key'):
+            parents_by_key.setdefault(info.get('progress_key'), info)
+        if info.get('original_filename'):
+            parents_by_name.setdefault(info.get('original_filename'), info)
+    out = []
+    seen = set()
+    for info in infos or []:
+        if isinstance(info, dict) and info.get('is_image_page'):
+            info = (
+                parents_by_key.get(info.get('parent_progress_key'))
+                or parents_by_name.get(info.get('parent_original_filename'))
+            )
+            if info is None:
+                continue
+        if id(info) in seen:
+            continue
+        seen.add(id(info))
+        out.append(info)
+    return out
+
+
 def _retranslation_rows(data, rows):
     """Selected rows as ``chapter_display_info`` dicts, in the given order.
 
@@ -1591,7 +2071,15 @@ def _retranslation_rows(data, rows):
             out.append(row)
         elif isinstance(getattr(row, 'info', None), dict):
             out.append(row.info)
-    return out
+    # Image rows of an image ZIP chapter retranslate their chapter (once).
+    return collapse_image_page_rows(out, infos)
+
+
+def _row_label(chapter, prefix='Ch.'):
+    """``Ch.12``, or the file name of an RPG Maker game's row."""
+    if rpgmaker_file_of(chapter):
+        return str(chapter.get('original_filename') or rpgmaker_file_of(chapter))
+    return f"{prefix}{chapter.get('num')}"
 
 
 def plan_retranslation(book, rows, settings=None, *, owner=None):
@@ -1601,7 +2089,8 @@ def plan_retranslation(book, rows, settings=None, *, owner=None):
     ``progress_core.BookProgress``.  ``settings``: ``{'manual_editing': bool}`` (the
     Progress Manager's "Manual editing" toggle).  Returns a ``RetranslationPlan``
     carrying the guard refusals and the confirmation copy exactly as the desktop
-    shows them.
+    shows them.  While the owner runs any job the plan is refused
+    (``progress_core.progress_write_refusal``): the job would overwrite the reset.
     """
     self, data = _retranslation_book(book, owner)
     settings = settings if isinstance(settings, dict) else {}
@@ -1610,6 +2099,11 @@ def plan_retranslation(book, rows, settings=None, *, owner=None):
         return bool(settings.get('manual_editing'))
 
     plan = RetranslationPlan()
+    job_refusal = progress_write_refusal(self)
+    if job_refusal is not None:
+        plan.mode = 'refused'
+        plan.refusal = job_refusal
+        return plan
     selected_chapters = _retranslation_rows(data, rows)
     if not selected_chapters:
         plan.mode = 'refused'
@@ -1791,8 +2285,7 @@ def plan_retranslation(book, rows, settings=None, *, owner=None):
             )
     elif chunk_selected and len(chunk_selected) == count:
         chunk_labels = [
-            f"{'Section' if chapter.get('pdf_toc_section') else 'Ch.'}"
-            f"{chapter.get('num')} chunk "
+            f"{_row_label(chapter, 'Section' if chapter.get('pdf_toc_section') else 'Ch.')} chunk "
             f"{chapter.get('chunk_index')}/{chapter.get('total_chunks')}"
             for chapter in chunk_selected
         ]
@@ -1861,7 +2354,7 @@ def plan_retranslation(book, rows, settings=None, *, owner=None):
                     'translation_artifact_label'
                 )
                 or ch.get('output_file')
-            ) if self._is_translation_artifact_progress_info(ch) else f"Ch.{ch['num']}"
+            ) if self._is_translation_artifact_progress_info(ch) else _row_label(ch)
             for ch in selected_chapters
         ]
         confirm_msg = f"This will process:\n\n{', '.join(chapters)}\n\n"
@@ -2154,10 +2647,13 @@ def apply_retranslation(book, plan, linked_choice=None, sidecar_workers=None, *,
                         else:
                             chunk_segment_deleted_count += len(removed)
                         response_segment_removed = True
+                    elif rpgmaker_file_of(parent_entry):
+                        # a game's page has no block for a chunk without any translation
+                        response_segment_removed = True
                     else:
                         chunk_segment_removal_failures.append(
                             (
-                                actual_num,
+                                _row_label(ch_info, "Section "),
                                 ",".join(str(index) for index in chunk_indices),
                                 output_path,
                                 "chunk boundary/result was not found",
@@ -2166,7 +2662,7 @@ def apply_retranslation(book, plan, linked_choice=None, sidecar_workers=None, *,
                 except Exception as exc:
                     chunk_segment_removal_failures.append(
                         (
-                            actual_num,
+                            _row_label(ch_info, "Section "),
                             ",".join(str(index) for index in chunk_indices),
                             output_path,
                             str(exc),
@@ -2422,9 +2918,12 @@ def apply_retranslation(book, plan, linked_choice=None, sidecar_workers=None, *,
                 ).get(parent_chunk_key)
                 if isinstance(parent_chunk_entry, dict):
                     ensure_chunk_entry_schema(parent_chunk_entry)
+                    # A game's failed chunk keeps the strings its reply did bring
+                    # outside "chunks": every record is reset, not only the results.
                     reset = reset_chunks_for_retranslation(
                         parent_chunk_entry,
-                        list(parent_chunk_entry.get("chunks", {})),
+                        list(parent_chunk_entry.get(
+                            "entries" if rpgmaker_file_of(ch_entry) else "chunks", {})),
                     )
                     if reset:
                         full_chapter_chunk_reset_count += 1
@@ -2657,9 +3156,9 @@ def retranslation_result_message(result):
 
     if chunk_segment_removal_failures:
         failure_lines = [
-            f"Section {chapter_num} chunk {chunk_index}: "
+            f"{label} chunk {chunk_index}: "
             f"{os.path.basename(path)} ({reason})"
-            for chapter_num, chunk_index, path, reason
+            for label, chunk_index, path, reason
             in chunk_segment_removal_failures[:10]
         ]
         if len(chunk_segment_removal_failures) > 10:
@@ -2714,7 +3213,7 @@ def prepare_single_qa_resolution(owner, data, display_info):
 
     Refuses (nothing changes) when the entry no longer has a raw foreign-text QA
     issue (``refresh`` is True: the desktop re-reads the view), when the source file
-    is missing, or while a translation or glossary thread runs.  Otherwise sets the
+    is missing, or while any job runs (``progress_write_refusal``).  Otherwise sets the
     owner's run state exactly like the desktop (``_single_qa_resolution_request``,
     ``selected_files = [source]``, ``current_file_index = 0``, and clears
     ``_metadata_only_run`` / ``_single_chapter_filter`` / ``_force_stream_all``);
@@ -2754,18 +3253,11 @@ def prepare_single_qa_resolution(owner, data, display_info):
         )
         return outcome
     self = owner
-    if (
-        getattr(self, 'translation_thread', None)
-        and self.translation_thread.is_alive()
-    ) or (
-        getattr(self, 'glossary_thread', None)
-        and self.glossary_thread.is_alive()
-    ):
-        outcome['refusal'] = (
-            'info',
-            "Process Running",
-            "Wait for the current translation or glossary process to finish first.",
-        )
+    # Any running job (the Stop buttons' state, owner 2026-12-13), not only a
+    # translation or glossary thread: progress_core.progress_write_refusal.
+    job_refusal = progress_write_refusal(self)
+    if job_refusal is not None:
+        outcome['refusal'] = job_refusal
         return outcome
 
     self._single_qa_resolution_request = _partial_b_request(
@@ -2805,7 +3297,11 @@ __all__ = [
     'insert_missing_images',
     'llm_token_repair_summary',
     'qa_issue_search_target',
+    'plan_qa_ignore',
     'plan_remove_qa_marks',
+    'qa_ignore_message',
+    'set_qa_ignored',
+    'collapse_image_page_rows',
     'plan_retranslation',
     'prepare_single_qa_resolution',
     'refinement_status_keys',
@@ -2816,6 +3312,7 @@ __all__ = [
     'remove_special_keyword',
     'reset_tts',
     'reset_tts_message',
+    'resolve_image_qa',
     'resolve_llm_token_qa',
     'restore_in_progress',
     'restore_in_progress_message',

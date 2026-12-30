@@ -4,6 +4,7 @@ Force retranslation functionality for EPUB, text, and image files
 """
 
 import os
+from subtitle_processor import SUBTITLE_EXTENSIONS
 import sys
 import json
 import re
@@ -109,6 +110,8 @@ from progress_core import (  # noqa: F401 -- moved in U5; re-exported for deskto
     _pending_mark_chunk_blocks,
     _pending_mark_output_path,
     _persist_progress_manager_source_link,
+    _progress_entry_has_image_reference_qa,
+    _progress_entry_has_link_target_qa,
     _progress_entry_has_llm_token_qa,
     _progress_entry_has_meaningful_tts_state,
     _progress_entry_has_missing_image_qa,
@@ -122,6 +125,11 @@ from progress_core import (  # noqa: F401 -- moved in U5; re-exported for deskto
     _progress_snapshot_listing,
     _progress_status_hides_model_for_display,
     _progress_total_label,
+    progress_image_row_count,
+    progress_pending_translation_count,
+    progress_qa_ignored_count,
+    rpgmaker_file_of,
+    rpgmaker_progress_dir,
     _qa_value_has_llm_token_issue,
     _qa_value_has_missing_image_issue,
     _restore_pending_mark_record,
@@ -143,6 +151,7 @@ from progress_core import (  # noqa: F401 -- moved in U5; re-exported for deskto
     progress_entry_has_qa_mark,
     progress_stats_labels,
     progress_status_color,
+    progress_write_refusal,
 )
 from progress_actions import (  # noqa: F401 -- moved in U5; re-exported for desktop code and tests
     _bulk_retranslation_sidecar_updates,
@@ -159,17 +168,23 @@ from progress_actions import (  # noqa: F401 -- moved in U5; re-exported for des
     _without_missing_image_qa,
     clear_chunk_row_qa_mark,
     clear_progress_entry_qa_mark,
+    collapse_image_page_rows,
     find_row_audio,
     insert_missing_images,
+    plan_qa_ignore,
     plan_remove_qa_marks,
+    qa_ignore_message,
     refinement_status_keys,
     remove_qa_marks,
     reset_tts,
+    set_qa_ignored,
+    resolve_image_qa,
     resolve_llm_token_qa,
     restore_in_progress,
     apply_retranslation,
     plan_retranslation,
     prepare_single_qa_resolution,
+    retranslate_rows,
     retranslation_result_message,
     _find_progress_entry as _progress_find_progress_entry,
     _normalize_filename as _progress_normalize_filename,
@@ -190,11 +205,17 @@ from glossary_progress_core import (  # noqa: F401 -- moved in U5; re-exported f
     _normalize_glossary_refinement_selection,
     _parallel_glossary_progress_filename_aliases,
     finish_manual_glossary_refinement,
+    glossary_progress_legend_stats,
     glossary_progress_locator,
+    glossary_progress_signature,
     make_glossary_progress_model,
     prepare_manual_glossary_refinement,
     run_manual_glossary_refinement,
 )
+from sdlxliff_review_core import NOTEPAD_EDITING_SCRIPT
+# The user's input selection (a multi-instance run narrows selected_files to instance 1's files)
+import video_subtitle_job
+from instance_runs import user_selection
 from sdlxliff_review_core import (  # noqa: F401 -- moved in U7; re-exported for desktop code and tests
     SdlxliffAutogenMixin,
     SdlxliffReviewCoreMixin,
@@ -424,11 +445,145 @@ class _GlossaryProgressAsyncBridge(QObject):
             self._on_failed(message)
 
 
+def _pm_file_key(path):
+    """The Progress Manager window's key for one entry of its file dropdown."""
+    return os.path.normcase(os.path.abspath(str(path or "")))
+
+
+#: A Progress Manager tab count that is still being built on a worker thread (the tab label
+#: reads "Loading ..." until it is ready).
+_PM_COUNT_LOADING = object()
+
+
+class _ProgressWindowEventFilter(QObject):
+    """Tells the Progress Manager window when it is shown or hidden, so the current tab can
+    start or stop its live refresh (the window's own showEvent is patched by the pages)."""
+
+    def __init__(self, on_visibility, parent=None):
+        super().__init__(parent)
+        self._on_visibility = on_visibility
+
+    def eventFilter(self, obj, event):
+        try:
+            kind = event.type()
+            if kind == QEvent.Show:
+                self._on_visibility(True)
+            elif kind == QEvent.Hide:
+                self._on_visibility(False)
+        except Exception:
+            pass
+        return False
+
+
+class _OneLineTitleLabel(QLabel):
+    """A title that stays on one line while the row has room and wraps, instead of
+    being clipped, when a large GUI Font Scale makes the row too narrow."""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setWordWrap(True)
+
+    def sizeHint(self):
+        self.ensurePolished()
+        margins = self.contentsMargins()
+        width = (self.fontMetrics().horizontalAdvance(self.text())
+                 + margins.left() + margins.right() + 2)
+        return QSize(width, self.heightForWidth(width))
+
+
+class _DropdownNotebook:
+    """Thin adapter so ``addTab()`` works the same as QTabWidget: the page goes into the
+    Progress Manager window's Translation stack and its label into the shared file dropdown."""
+
+    def __init__(self, window):
+        self._window = window
+
+    def addTab(self, widget, label, key=None):
+        self._window._pm_add_file(key if key is not None else label, label, widget)
+
+    def currentIndex(self):
+        return self._window._pm_file_combo.currentIndex()
+
+    def setCurrentIndex(self, idx):
+        self._window._pm_file_combo.setCurrentIndex(idx)
+
+
+_PM_TABS_STYLE = """
+    QTabWidget::pane {
+        border: 1px solid #4a5568;
+        border-radius: 4px;
+        top: -1px;
+    }
+    QTabBar::tab {
+        background-color: #3a3a3a;
+        color: white;
+        padding: 4px 12px;
+        margin-right: 2px;
+        border: 1px solid #5a9fd4;
+        border-bottom: none;
+        border-top-left-radius: 4px;
+        border-top-right-radius: 4px;
+        font-weight: bold;
+        font-size: 9pt;
+    }
+    QTabBar::tab:selected {
+        background-color: #5a9fd4;
+        color: white;
+    }
+    QTabBar::tab:hover {
+        background-color: #4a8fc4;
+    }
+"""
+
+_PM_FILE_COMBO_STYLE = (
+    "QComboBox { background-color:#3a3a3a; color:white; font-weight:bold; font-size:9pt; "
+    "padding:3px 24px 3px 8px; border:1px solid #5a9fd4; border-radius:4px; }"
+    "QComboBox QAbstractItemView { background-color:#2d2d2d; color:white; "
+    "selection-background-color:#5a9fd4; }"
+)
+
+
 
 
 
 # WindowManager and UIHelper removed - not needed in PySide6
 # Qt handles window management and UI utilities automatically
+
+
+#: The greyed look of a disabled Progress Manager button (as the Placeholder Text dialog's disabled buttons).
+DISABLED_BUTTON_STYLE = " QPushButton:disabled { background-color: #3a3a3a; color: #777777; border-color: #444444; }"
+
+
+def _follow_job_state(owner, parent, buttons, interval_ms=500):
+    """Grey out Progress Manager write buttons while a job runs (owner 2026-12-13: "can you disable/enable the
+    associated buttons"). Uses the same check as the refusal (``progress_core.any_job_running``: what makes the
+    main window's Stop buttons active); the buttons come back on when the job ends. Returns the timer."""
+    from progress_core import PROCESS_RUNNING_MESSAGE, any_job_running
+    tips = {button: button.toolTip() for button in buttons}
+    state = {'running': None}
+    # Their own colour sheets have no disabled look, so a greyed-out button looked the same (owner 2026-12-14:
+    # "retranslate selected and remove qa failed mark still look the same while disabled").
+    for button in buttons:
+        if ':disabled' not in button.styleSheet():
+            button.setStyleSheet(button.styleSheet() + DISABLED_BUTTON_STYLE)
+
+    def _sync():
+        running = any_job_running(owner)
+        if running == state['running']:
+            return
+        state['running'] = running
+        for button in buttons:
+            try:
+                button.setEnabled(not running)
+                button.setToolTip(PROCESS_RUNNING_MESSAGE if running else tips[button])
+            except RuntimeError:  # the button was deleted with its dialog
+                pass
+
+    timer = QTimer(parent)
+    timer.timeout.connect(_sync)
+    timer.start(interval_ms)
+    _sync()
+    return timer
 
 
 class AnimatedRefreshButton(QPushButton):
@@ -5615,93 +5770,13 @@ class SDLXLIFFReviewDialog(SdlxliffReviewCoreMixin, QDialog):
         return QUrl.fromLocalFile(os.path.join(os.path.abspath(base_dir or "."), ""))
 
     def _notepad_renderable_document_html(self, piece, html_text):
-        """Resolve workspace image references for display without changing saved HTML."""
-        document = str(html_text or "")
-        try:
-            from bs4 import BeautifulSoup
-
-            rename_map = {}
-            try:
-                with open(
-                    os.path.join(self.output_dir or "", "image_rename_map.json"),
-                    "r",
-                    encoding="utf-8",
-                ) as handle:
-                    loaded_map = json.load(handle)
-                if isinstance(loaded_map, dict):
-                    rename_map = {
-                        os.path.basename(str(original)).casefold(): os.path.basename(str(renamed))
-                        for original, renamed in loaded_map.items()
-                        if original and renamed
-                    }
-            except (OSError, ValueError, TypeError):
-                pass
-
-            output_path = self._output_path_for_piece(piece) or ""
-            document_dir = os.path.dirname(os.path.abspath(output_path)) if output_path else ""
-            output_dir = os.path.abspath(self.output_dir) if self.output_dir else document_dir
-            image_dirs = [
-                os.path.join(output_dir, "images"),
-                os.path.join(output_dir, "Images"),
-                os.path.join(output_dir, "translated_images"),
-            ]
-
-            def _resolved_file_url(reference):
-                raw_reference = html_lib.unescape(str(reference or "")).strip()
-                if not raw_reference or raw_reference.startswith("//"):
-                    return ""
-                is_windows_absolute = bool(re.match(r"^[A-Za-z]:[\\/]", raw_reference))
-                if not is_windows_absolute:
-                    scheme = QUrl(raw_reference).scheme().casefold()
-                    if scheme in {"http", "https", "data", "blob", "file", "qrc"}:
-                        return ""
-
-                clean_reference = unquote(re.split(r"[?#]", raw_reference, maxsplit=1)[0])
-                filesystem_reference = clean_reference.replace("/", os.sep)
-                basename = os.path.basename(filesystem_reference)
-                renamed_basename = rename_map.get(basename.casefold(), "")
-                basenames = [name for name in (renamed_basename, basename) if name]
-                candidates = []
-                if os.path.isabs(filesystem_reference) or is_windows_absolute:
-                    candidates.append(os.path.normpath(filesystem_reference))
-                else:
-                    for root in (document_dir, output_dir):
-                        if root:
-                            candidates.append(os.path.normpath(os.path.join(root, filesystem_reference)))
-                for image_dir in image_dirs:
-                    for name in basenames:
-                        candidates.append(os.path.join(image_dir, name))
-
-                seen = set()
-                for candidate in candidates:
-                    normalized = os.path.normcase(os.path.abspath(candidate))
-                    if normalized in seen:
-                        continue
-                    seen.add(normalized)
-                    if os.path.isfile(candidate):
-                        return QUrl.fromLocalFile(os.path.abspath(candidate)).toString()
-                return ""
-
-            soup = BeautifulSoup(document, "html.parser")
-            media_attributes = (
-                ("img", "src"),
-                ("image", "href"),
-                ("image", "xlink:href"),
-                ("object", "data"),
-                ("video", "poster"),
-            )
-            for tag_name, attribute in media_attributes:
-                marker = "data-sdl-notepad-original-" + attribute.replace(":", "-")
-                for element in soup.find_all(tag_name):
-                    original = element.get(attribute)
-                    resolved = _resolved_file_url(original)
-                    if not resolved:
-                        continue
-                    element[marker] = original
-                    element[attribute] = resolved
-            return str(soup)
-        except Exception:
-            return document
+        """Resolve workspace image references to file URLs for display (the shared core does the
+        work; the saved HTML keeps the original references)."""
+        return super()._notepad_renderable_document_html(
+            piece,
+            html_text,
+            url_for=lambda path: QUrl.fromLocalFile(path).toString(),
+        )
 
     def _set_notepad_browser_html(self, browser, piece, html_text):
         browser._sdl_document_prefix = self._notepad_document_prefix(html_text)
@@ -5712,1553 +5787,7 @@ class SDLXLIFFReviewDialog(SdlxliffReviewCoreMixin, QDialog):
 
     def _install_notepad_browser_editing(self, browser):
         """Expose text-only edit islands while keeping the HTML tree immutable."""
-        script = r"""
-            (() => {
-                if (!document.body) return false;
-                document.designMode = 'off';
-                window.__sdlNotepadDirty = false;
-                if (window.__sdlNotepadGuardsInstalled) return true;
-                window.__sdlNotepadGuardsInstalled = true;
-
-                const EDIT_ATTR = 'data-sdl-notepad-text';
-                const PLACEHOLDER_ATTR = 'data-sdl-notepad-placeholder';
-                const BREAK_ATTR = 'data-sdl-notepad-break';
-                const USER_TAG_ATTR = 'data-sdl-notepad-user-tag';
-                const LOADED_EXTRA_BREAK_ATTR = 'data-sdl-notepad-loaded-extra-break';
-                const USER_TAG_CONTAINER_ATTR = 'data-sdl-notepad-user-tag-container';
-                const USER_BLOCK_ATTR = 'data-sdl-notepad-user-block';
-                const SOURCE_EMPTY_ATTR = 'data-sdl-notepad-source-empty';
-                const ORIGINAL_TEXT_CONTAINER_ATTR = 'data-sdl-notepad-original-had-text';
-                const USER_EMPTY_CONTAINER_ATTR = 'data-sdl-notepad-user-empty-container';
-                const SOURCE_ATTR = 'data-sdl-notepad-source';
-                const ROW_ATTR = 'data-sdl-notepad-row-index';
-                const STATUS_ATTR = 'data-sdl-notepad-status';
-                const ACTIVE_CONTAINER_ATTR = 'data-sdl-notepad-active-container';
-                const MULTILINE_CONTAINER_ATTR = 'data-sdl-notepad-multiline-container';
-                const WHOLE_SELECTION_ATTR = 'data-sdl-notepad-whole-selection';
-                const ORIGINAL_EDITABLE_ATTR = 'data-sdl-notepad-original-editable';
-                const JUMP_HIGHLIGHT_ATTR = 'data-sdl-notepad-jump-highlight';
-                const NORMALIZED_PLACEHOLDER_ATTR = 'data-sdl-notepad-normalized-placeholder';
-                const TEXT_UNIT_SELECTOR = 'h1,h2,h3,h4,h5,h6,p,li,hr,div.u';
-                const NESTED_TEXT_UNIT_SELECTOR = 'h1,h2,h3,h4,h5,h6,p,li,hr';
-                const ALLOWED_INLINE_TAGS = new Set(['STRONG', 'EM', 'U', 'B', 'I', 'BR']);
-                const blockedParents = 'script,style,noscript,template,textarea,select,option,svg,math';
-                const reviewTextElements = () => Array.from(
-                    document.body.querySelectorAll(TEXT_UNIT_SELECTOR)
-                ).filter(candidate => candidate.tagName.toUpperCase() !== 'DIV'
-                    || !candidate.querySelector(NESTED_TEXT_UNIT_SELECTOR));
-                const reviewTextElement = node => {
-                    const element = node && node.nodeType === Node.ELEMENT_NODE
-                        ? node : node && node.parentElement;
-                    if (!element) return null;
-                    const candidate = element.closest(TEXT_UNIT_SELECTOR);
-                    if (!candidate) return null;
-                    if (candidate.tagName.toUpperCase() === 'DIV'
-                            && candidate.querySelector(NESTED_TEXT_UNIT_SELECTOR)) return null;
-                    return candidate;
-                };
-                const editableHost = node => {
-                    const element = node && node.nodeType === Node.ELEMENT_NODE
-                        ? node : node && node.parentElement;
-                    return element ? element.closest('[' + EDIT_ATTR + ']') : null;
-                };
-                const selectionInside = host => {
-                    const selection = window.getSelection();
-                    return !!(selection && selection.rangeCount && host
-                        && host.contains(selection.anchorNode)
-                        && host.contains(selection.focusNode));
-                };
-                const selectionOffsets = host => {
-                    const selection = window.getSelection();
-                    if (!selection || !selection.rangeCount || !host
-                            || editableHost(selection.anchorNode) !== host
-                            || editableHost(selection.focusNode) !== host
-                            || !selectionInside(host)) return null;
-                    const range = selection.getRangeAt(0);
-                    const before = document.createRange();
-                    before.selectNodeContents(host);
-                    before.setEnd(range.startContainer, range.startOffset);
-                    const start = before.toString().length;
-                    return {
-                        host,
-                        start,
-                        end: start + range.toString().length
-                    };
-                };
-                const restoreSelection = snapshot => {
-                    const host = snapshot && snapshot.host;
-                    if (!host || !host.isConnected) return false;
-                    const nodes = [];
-                    const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
-                    while (walker.nextNode()) nodes.push(walker.currentNode);
-                    if (!nodes.length) {
-                        // A break-only host already has a firstChild (`<br>`),
-                        // whose nodeValue is null. Keep the actual caret text
-                        // node instead of accidentally treating that element
-                        // like text during Up/Down row navigation.
-                        const caretNode = document.createTextNode('');
-                        host.appendChild(caretNode);
-                        nodes.push(caretNode);
-                    }
-                    const boundaryAt = rawOffset => {
-                        let offset = Math.max(0, Number(rawOffset) || 0);
-                        for (const node of nodes) {
-                            const length = String(node.nodeValue || '').length;
-                            if (offset <= length) return [node, offset];
-                            offset -= length;
-                        }
-                        const last = nodes[nodes.length - 1];
-                        return [last, String(last.nodeValue || '').length];
-                    };
-                    const start = boundaryAt(snapshot.start);
-                    const end = boundaryAt(snapshot.end);
-                    const range = document.createRange();
-                    range.setStart(start[0], start[1]);
-                    range.setEnd(end[0], end[1]);
-                    try { host.focus({preventScroll: true}); }
-                    catch (_error) { host.focus(); }
-                    const selection = window.getSelection();
-                    selection.removeAllRanges();
-                    selection.addRange(range);
-                    return true;
-                };
-                const selectionBoundary = host => {
-                    const selection = window.getSelection();
-                    if (!selection || !selection.rangeCount || !selection.isCollapsed
-                            || !selectionInside(host)) {
-                        return { collapsed: false, atStart: false, atEnd: false };
-                    }
-                    const range = selection.getRangeAt(0);
-                    const before = range.cloneRange();
-                    before.selectNodeContents(host);
-                    before.setEnd(range.startContainer, range.startOffset);
-                    const after = range.cloneRange();
-                    after.selectNodeContents(host);
-                    after.setStart(range.endContainer, range.endOffset);
-                    return {
-                        collapsed: true,
-                        atStart: before.toString().length === 0,
-                        atEnd: after.toString().length === 0
-                    };
-                };
-                const selectionAtContainerEnd = (host, container) => {
-                    const selection = window.getSelection();
-                    if (!selection || !selection.rangeCount || !selection.isCollapsed
-                            || !selectionInside(host) || !container) return false;
-                    try {
-                        const selected = selection.getRangeAt(0);
-                        const tail = selected.cloneRange();
-                        tail.setEnd(container, container.childNodes.length);
-                        const remaining = tail.cloneContents();
-                        if (String(remaining.textContent || '').trim()) return false;
-                        return !remaining.querySelector(
-                            'br,img,image,object,video,audio,svg,math,hr,iframe'
-                        );
-                    } catch (_error) {
-                        return false;
-                    }
-                };
-                const markDirty = () => { window.__sdlNotepadDirty = true; };
-                const userTagContainer = node => {
-                    const element = node && node.nodeType === Node.ELEMENT_NODE
-                        ? node : node && node.parentElement;
-                    if (!element) return null;
-                    const candidate = element.closest(
-                        'p,h1,h2,h3,h4,h5,h6,li,td,th,caption,figcaption,blockquote,div.u'
-                    );
-                    if (!candidate) return null;
-                    if (candidate.tagName.toUpperCase() === 'DIV'
-                            && candidate.querySelector(NESTED_TEXT_UNIT_SELECTOR)) return null;
-                    return candidate;
-                };
-                const navigationContainer = host => {
-                    if (!host) return null;
-                    const rowContainer = host.closest(
-                        'p,h1,h2,h3,h4,h5,h6,li,td,th,caption,figcaption,blockquote'
-                    );
-                    if (rowContainer) return rowContainer;
-                    const broadContainer = host.closest('div,section,article');
-                    if (broadContainer && !broadContainer.querySelector(
-                            'p,h1,h2,h3,h4,h5,h6,li,td,th,caption,' +
-                            'figcaption,blockquote')) {
-                        return broadContainer;
-                    }
-                    return host;
-                };
-                const navigationContainers = () => {
-                    const containers = [];
-                    const seen = new Set();
-                    for (const host of document.body.querySelectorAll(
-                            '[' + EDIT_ATTR + ']')) {
-                        const container = navigationContainer(host);
-                        if (container && !seen.has(container)) {
-                            seen.add(container);
-                            containers.push(container);
-                        }
-                    }
-                    return containers;
-                };
-                // Navigation treats every <br> as a visual line boundary. Only
-                // explicitly inserted and legacy target-only breaks remain
-                // deletable; source EPUB breaks stay
-                // protected even though Up/Down can move across them.
-                const navigationBreaksIn = container => Array.from(
-                    container.querySelectorAll('br')
-                );
-                const trailingUserBreakIn = container => {
-                    if (!container) return null;
-                    const breaks = Array.from(container.querySelectorAll(
-                        'br[' + USER_TAG_ATTR + '],br['
-                            + LOADED_EXTRA_BREAK_ATTR + ']'
-                    ));
-                    const lineBreak = breaks.length ? breaks[breaks.length - 1] : null;
-                    if (!lineBreak) return null;
-                    try {
-                        const afterBreak = document.createRange();
-                        afterBreak.selectNodeContents(container);
-                        afterBreak.setStartAfter(lineBreak);
-                        return afterBreak.toString().trim() ? null : lineBreak;
-                    } catch (_error) {
-                        return null;
-                    }
-                };
-                const visualLineCount = container => {
-                    if (!container || !container.isConnected) return 0;
-                    try {
-                        const range = document.createRange();
-                        range.selectNodeContents(container);
-                        const lineTops = [];
-                        for (const rect of Array.from(range.getClientRects())) {
-                            // Ignore zero-width BR/caret fragments. A user BR
-                            // is handled explicitly below, including a trailing
-                            // break whose new line is still empty.
-                            if (rect.width < 0.5 || rect.height < 0.5) continue;
-                            if (!lineTops.some(top => Math.abs(top - rect.top) < 2)) {
-                                lineTops.push(rect.top);
-                            }
-                        }
-                        return lineTops.length;
-                    } catch (_error) {
-                        return 0;
-                    }
-                };
-                const refreshUnderlineStart = container => {
-                    if (!container || !container.isConnected) return;
-                    const hosts = Array.from(container.querySelectorAll(
-                        '[' + EDIT_ATTR + ']'
-                    ));
-                    for (const host of hosts) {
-                        host.style.removeProperty('--sdl-notepad-leading-space-width');
-                    }
-                    const firstHost = hosts.find(host => host.textContent.length) || null;
-                    const leading = firstHost
-                        ? String(firstHost.textContent || '').match(/^\s+/u)
-                        : null;
-                    if (!firstHost || !leading || !leading[0].length) return;
-                    try {
-                        let remaining = leading[0].length;
-                        let endNode = null;
-                        let endOffset = 0;
-                        const walker = document.createTreeWalker(
-                            firstHost, NodeFilter.SHOW_TEXT
-                        );
-                        while (walker.nextNode()) {
-                            const node = walker.currentNode;
-                            const length = String(node.nodeValue || '').length;
-                            if (remaining <= length) {
-                                endNode = node;
-                                endOffset = remaining;
-                                break;
-                            }
-                            remaining -= length;
-                        }
-                        if (!endNode) return;
-                        const range = document.createRange();
-                        range.setStart(firstHost, 0);
-                        range.setEnd(endNode, endOffset);
-                        const width = Math.max(0, range.getBoundingClientRect().width);
-                        if (width > 0) {
-                            firstHost.style.setProperty(
-                                '--sdl-notepad-leading-space-width', width + 'px'
-                            );
-                        }
-                    } catch (_error) {}
-                };
-                const refreshNavigationContainerStyle = container => {
-                    if (!container || !container.isConnected) return false;
-                    refreshUnderlineStart(container);
-                    const hasUserLineBreak = !!container.querySelector(
-                        'br[' + USER_TAG_ATTR + ']'
-                    );
-                    const multiline = hasUserLineBreak || visualLineCount(container) > 1;
-                    if (multiline) {
-                        container.setAttribute(MULTILINE_CONTAINER_ATTR, '1');
-                    } else {
-                        container.removeAttribute(MULTILINE_CONTAINER_ATTR);
-                    }
-                    return multiline;
-                };
-                let activeNavigationContainer = null;
-                let wholeSelectionContainer = null;
-                let settingWholeSelection = false;
-                const clearWholeContainerSelection = () => {
-                    const container = wholeSelectionContainer;
-                    wholeSelectionContainer = null;
-                    if (!container || !container.isConnected
-                            || !container.hasAttribute(WHOLE_SELECTION_ATTR)) return;
-                    const original = container.getAttribute(WHOLE_SELECTION_ATTR);
-                    container.removeAttribute(WHOLE_SELECTION_ATTR);
-                    if (original === '__sdl_missing__') {
-                        container.removeAttribute('contenteditable');
-                    } else {
-                        container.setAttribute('contenteditable', original);
-                    }
-                };
-                const selectionCoversContainer = (selection, container) => {
-                    if (!selection || !selection.rangeCount || !container) return false;
-                    const range = selection.getRangeAt(0);
-                    return range.startContainer === container && range.startOffset === 0
-                        && range.endContainer === container
-                        && range.endOffset === container.childNodes.length;
-                };
-                const setActiveNavigationContainer = node => {
-                    const host = editableHost(node);
-                    const container = navigationContainer(host);
-                    if (container === activeNavigationContainer) {
-                        refreshNavigationContainerStyle(container);
-                        return container;
-                    }
-                    if (activeNavigationContainer && activeNavigationContainer.isConnected) {
-                        activeNavigationContainer.removeAttribute(ACTIVE_CONTAINER_ATTR);
-                    }
-                    activeNavigationContainer = container || null;
-                    if (activeNavigationContainer) {
-                        activeNavigationContainer.setAttribute(ACTIVE_CONTAINER_ATTR, '1');
-                        refreshNavigationContainerStyle(activeNavigationContainer);
-                    }
-                    return activeNavigationContainer;
-                };
-                document.addEventListener('focusin', event => {
-                    const focusedContainer = navigationContainer(editableHost(event.target));
-                    if (wholeSelectionContainer
-                            && focusedContainer !== wholeSelectionContainer) {
-                        clearWholeContainerSelection();
-                    }
-                    setActiveNavigationContainer(event.target);
-                }, true);
-                document.addEventListener('mousedown', event => {
-                    if (wholeSelectionContainer && !settingWholeSelection) {
-                        clearWholeContainerSelection();
-                    }
-                    const element = event.target && event.target.nodeType === Node.ELEMENT_NODE
-                        ? event.target : event.target && event.target.parentElement;
-                    if (!element) return;
-                    const directHost = editableHost(element);
-                    const container = navigationContainer(directHost)
-                        || userTagContainer(element);
-                    const lineBreak = trailingUserBreakIn(container);
-                    const owner = editableHost(lineBreak);
-                    if (!container || !lineBreak || !owner) return;
-                    const containerRect = container.getBoundingClientRect();
-                    const ownerStyle = window.getComputedStyle(owner);
-                    const fontSize = Number.parseFloat(ownerStyle.fontSize) || 16;
-                    const parsedLineHeight = Number.parseFloat(ownerStyle.lineHeight);
-                    const lineHeight = Number.isFinite(parsedLineHeight)
-                        ? parsedLineHeight : fontSize * 1.2;
-                    const inTrailingBlankLine = event.clientX >= containerRect.left
-                        && event.clientX <= containerRect.right
-                        && event.clientY >= containerRect.bottom - (lineHeight * 1.25)
-                        && event.clientY <= containerRect.bottom + 2;
-                    if (!inTrailingBlankLine) return;
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
-                    try { owner.focus({preventScroll: true}); }
-                    catch (_error) { owner.focus(); }
-                    const range = document.createRange();
-                    range.setStartAfter(lineBreak);
-                    range.collapse(true);
-                    const selection = window.getSelection();
-                    selection.removeAllRanges();
-                    selection.addRange(range);
-                    setActiveNavigationContainer(owner);
-                }, true);
-                document.addEventListener('selectionchange', () => {
-                    const selection = window.getSelection();
-                    if (!settingWholeSelection && wholeSelectionContainer
-                            && !selectionCoversContainer(
-                                selection, wholeSelectionContainer
-                            )) {
-                        clearWholeContainerSelection();
-                    }
-                    if (selection && selection.rangeCount) {
-                        const selectionHost = editableHost(selection.anchorNode);
-                        // Programmatic focus can briefly leave Chromium's old
-                        // selection behind. Do not let that stale range move
-                        // the paragraph marker away from the focused host.
-                        if (selectionHost && document.activeElement === selectionHost) {
-                            setActiveNavigationContainer(selectionHost);
-                        }
-                    }
-                });
-                document.addEventListener('dblclick', event => {
-                    const host = editableHost(event.target);
-                    const container = navigationContainer(host);
-                    if (!host || !container) return;
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
-                    setActiveNavigationContainer(host);
-                    clearWholeContainerSelection();
-                    const originalEditable = container.hasAttribute('contenteditable')
-                        ? container.getAttribute('contenteditable') : '__sdl_missing__';
-                    container.setAttribute(WHOLE_SELECTION_ATTR, originalEditable);
-                    container.setAttribute('contenteditable', 'true');
-                    wholeSelectionContainer = container;
-                    const range = document.createRange();
-                    range.selectNodeContents(container);
-                    const selection = window.getSelection();
-                    settingWholeSelection = true;
-                    selection.removeAllRanges();
-                    selection.addRange(range);
-                    settingWholeSelection = false;
-                    window.__sdlNotepadFormatSelection = null;
-                }, true);
-                const navigationPosition = (host, container) => {
-                    const selection = window.getSelection();
-                    if (!selection || !selection.rangeCount || !container) {
-                        return {segment: 0, column: 0};
-                    }
-                    const caret = selection.getRangeAt(0).cloneRange();
-                    caret.collapse(true);
-                    const breaks = navigationBreaksIn(container);
-                    let segment = 0;
-                    try {
-                        const beforeCaret = document.createRange();
-                        beforeCaret.selectNodeContents(container);
-                        beforeCaret.setEnd(caret.startContainer, caret.startOffset);
-                        for (const lineBreak of breaks) {
-                            if (beforeCaret.intersectsNode(lineBreak)) segment += 1;
-                        }
-                    } catch (_error) {
-                        segment = 0;
-                    }
-                    let column = 0;
-                    try {
-                        const lineRange = document.createRange();
-                        if (segment > 0) lineRange.setStartAfter(breaks[segment - 1]);
-                        else lineRange.setStart(container, 0);
-                        lineRange.setEnd(caret.startContainer, caret.startOffset);
-                        column = lineRange.toString().length;
-                    } catch (_error) {
-                        const snapshot = selectionOffsets(host);
-                        column = snapshot ? snapshot.start : 0;
-                    }
-                    return {segment, column};
-                };
-                const restoreNavigationPosition = (container, rawSegment, rawColumn) => {
-                    if (!container || !container.isConnected) return false;
-                    const breaks = navigationBreaksIn(container);
-                    const segment = Math.max(
-                        0, Math.min(breaks.length, Number(rawSegment) || 0)
-                    );
-                    const segmentRange = document.createRange();
-                    segmentRange.selectNodeContents(container);
-                    if (segment > 0) segmentRange.setStartAfter(breaks[segment - 1]);
-                    if (segment < breaks.length) segmentRange.setEndBefore(breaks[segment]);
-
-                    const textNodes = [];
-                    const walker = document.createTreeWalker(
-                        container, NodeFilter.SHOW_TEXT
-                    );
-                    while (walker.nextNode()) {
-                        const node = walker.currentNode;
-                        if (!editableHost(node)) continue;
-                        try {
-                            if (segmentRange.intersectsNode(node)) textNodes.push(node);
-                        } catch (_error) {}
-                    }
-
-                    let targetNode = null;
-                    let targetOffset = 0;
-                    let remaining = Math.max(0, Number(rawColumn) || 0);
-                    for (const node of textNodes) {
-                        const length = String(node.nodeValue || '').length;
-                        targetNode = node;
-                        targetOffset = Math.min(remaining, length);
-                        if (remaining <= length) break;
-                        remaining -= length;
-                    }
-
-                    const range = document.createRange();
-                    let targetHost = editableHost(targetNode);
-                    if (targetNode) {
-                        range.setStart(targetNode, targetOffset);
-                    } else if (segment > 0) {
-                        const previousBreak = breaks[segment - 1];
-                        targetHost = editableHost(previousBreak);
-                        range.setStartAfter(previousBreak);
-                    } else if (breaks.length) {
-                        targetHost = editableHost(breaks[0]);
-                        let caretNode = breaks[0].previousSibling;
-                        if (!caretNode || caretNode.nodeType !== Node.TEXT_NODE) {
-                            caretNode = document.createTextNode('');
-                            breaks[0].parentNode.insertBefore(caretNode, breaks[0]);
-                        }
-                        range.setStart(
-                            caretNode,
-                            String(caretNode.nodeValue || '').length
-                        );
-                    } else {
-                        targetHost = container.matches('[' + EDIT_ATTR + ']')
-                            ? container
-                            : container.querySelector('[' + EDIT_ATTR + ']');
-                        if (!targetHost) return false;
-                        const caretNode = document.createTextNode('');
-                        targetHost.insertBefore(caretNode, targetHost.firstChild);
-                        range.setStart(caretNode, 0);
-                    }
-                    if (!targetHost) return false;
-                    range.collapse(true);
-                    setActiveNavigationContainer(targetHost);
-                    try { targetHost.focus({preventScroll: true}); }
-                    catch (_error) { targetHost.focus(); }
-                    const selection = window.getSelection();
-                    selection.removeAllRanges();
-                    selection.addRange(range);
-                    return true;
-                };
-                const moveVertical = (host, upwards) => {
-                    const container = navigationContainer(host);
-                    if (!container) return false;
-                    const containers = navigationContainers();
-                    const containerIndex = containers.indexOf(container);
-                    if (containerIndex < 0) return false;
-                    const position = navigationPosition(host, container);
-                    const breaks = navigationBreaksIn(container);
-                    let targetContainer = container;
-                    let targetSegment = position.segment + (upwards ? -1 : 1);
-                    if (targetSegment < 0) {
-                        targetContainer = containers[containerIndex - 1];
-                        if (!targetContainer) return false;
-                        targetSegment = navigationBreaksIn(targetContainer).length;
-                    } else if (targetSegment > breaks.length) {
-                        targetContainer = containers[containerIndex + 1];
-                        if (!targetContainer) return false;
-                        targetSegment = 0;
-                    }
-                    return restoreNavigationPosition(
-                        targetContainer, targetSegment, position.column
-                    );
-                };
-                const refreshUserTagIndicator = container => {
-                    if (!container || !container.isConnected) return;
-                    const userCreatedBlock = container.hasAttribute(USER_BLOCK_ATTR);
-                    const filledSourceEmptySlot = container.hasAttribute(SOURCE_EMPTY_ATTR)
-                        && !!container.textContent.trim();
-                    if (userCreatedBlock
-                            || filledSourceEmptySlot
-                            || container.querySelector('br[' + USER_TAG_ATTR + ']')) {
-                        container.setAttribute(USER_TAG_CONTAINER_ATTR, '1');
-                    } else {
-                        container.removeAttribute(USER_TAG_CONTAINER_ATTR);
-                    }
-                };
-                const removeFilledEmptySourcePlaceholders = container => {
-                    if (!container || !container.isConnected
-                            || !container.hasAttribute(SOURCE_EMPTY_ATTR)
-                            || !container.textContent.trim()) return false;
-                    const placeholders = Array.from(container.querySelectorAll(
-                        'br:not([' + USER_TAG_ATTR + ']):not(['
-                            + LOADED_EXTRA_BREAK_ATTR + '])'
-                    ));
-                    placeholders.forEach(lineBreak => lineBreak.remove());
-                    return placeholders.length > 0;
-                };
-                const refreshUserEmptyIndicator = container => {
-                    if (!container || !container.isConnected) return;
-                    if (container.hasAttribute(ORIGINAL_TEXT_CONTAINER_ATTR)
-                            && !container.textContent.trim()) {
-                        container.setAttribute(USER_EMPTY_CONTAINER_ATTR, '1');
-                    } else {
-                        container.removeAttribute(USER_EMPTY_CONTAINER_ATTR);
-                    }
-                };
-                let breakUndoStack = [];
-                let breakRedoStack = [];
-                let breakUndoReady = false;
-                let breakRedoReady = false;
-                let enterKeyInsertionHost = null;
-                let injectionUndoStack = [];
-                let injectionRedoStack = [];
-                let injectionUndoReady = false;
-                let injectionRedoReady = false;
-                const recordInjectionEdit = action => {
-                    if (!injectionUndoReady) injectionUndoStack = [];
-                    injectionUndoStack.push(action);
-                    injectionRedoStack = [];
-                    injectionUndoReady = true;
-                    injectionRedoReady = false;
-                    breakUndoReady = false;
-                    breakRedoReady = false;
-                };
-                const replayInjectionHistory = redo => {
-                    const source = redo ? injectionRedoStack : injectionUndoStack;
-                    if (!source.length) return false;
-                    const action = source[source.length - 1];
-                    if (!action.container || !action.container.isConnected) return false;
-                    source.pop();
-                    action.container.innerHTML = redo
-                        ? action.afterHtml : action.beforeHtml;
-                    (redo ? injectionUndoStack : injectionRedoStack).push(action);
-                    injectionUndoReady = injectionUndoStack.length > 0;
-                    injectionRedoReady = injectionRedoStack.length > 0;
-                    refreshUserTagIndicator(action.container);
-                    refreshUserEmptyIndicator(action.container);
-                    refreshNavigationContainerStyle(action.container);
-                    const hosts = action.container.querySelectorAll(
-                        '[' + EDIT_ATTR + ']'
-                    );
-                    const host = hosts.length ? hosts[hosts.length - 1] : null;
-                    if (host) {
-                        try { host.focus({preventScroll: true}); }
-                        catch (_error) { host.focus(); }
-                        const selection = window.getSelection();
-                        const range = document.createRange();
-                        range.selectNodeContents(host);
-                        range.collapse(false);
-                        selection.removeAllRanges();
-                        selection.addRange(range);
-                    }
-                    markDirty();
-                    return true;
-                };
-                const recordBreakEdit = action => {
-                    if (!breakUndoReady) breakUndoStack = [];
-                    breakUndoStack.push(action);
-                    breakRedoStack = [];
-                    breakUndoReady = true;
-                    breakRedoReady = false;
-                    injectionUndoReady = false;
-                    injectionRedoReady = false;
-                };
-                const insertRecordedBreak = action => {
-                    if (!action.parent || !action.parent.isConnected) return false;
-                    const reference = action.nextSibling
-                        && action.nextSibling.parentNode === action.parent
-                        ? action.nextSibling : null;
-                    action.parent.insertBefore(action.node, reference);
-                    return true;
-                };
-                const focusBreakAction = (action, after=true) => {
-                    if (action.block) {
-                        const targetHost = after ? action.host : action.focusBefore;
-                        if (!targetHost || !targetHost.isConnected) return;
-                        try { targetHost.focus({preventScroll: true}); }
-                        catch (_error) { targetHost.focus(); }
-                        const selection = window.getSelection();
-                        const range = document.createRange();
-                        range.selectNodeContents(targetHost);
-                        range.collapse(false);
-                        selection.removeAllRanges();
-                        selection.addRange(range);
-                        setActiveNavigationContainer(targetHost);
-                        return;
-                    }
-                    const host = action.host && action.host.isConnected
-                        ? action.host : editableHost(action.node);
-                    if (!host) return;
-                    try { host.focus({preventScroll: true}); }
-                    catch (_error) { host.focus(); }
-                    const selection = window.getSelection();
-                    const range = document.createRange();
-                    if (action.node.isConnected) {
-                        if (after) range.setStartAfter(action.node);
-                        else range.setStartBefore(action.node);
-                    } else if (action.nextSibling
-                            && action.nextSibling.parentNode === action.parent) {
-                        range.setStartBefore(action.nextSibling);
-                    } else {
-                        range.selectNodeContents(action.parent);
-                        range.collapse(false);
-                    }
-                    range.collapse(true);
-                    selection.removeAllRanges();
-                    selection.addRange(range);
-                };
-                const replayBreakHistory = redo => {
-                    const source = redo ? breakRedoStack : breakUndoStack;
-                    if (!source.length) return false;
-                    const action = source.pop();
-                    const shouldInsert = redo
-                        ? action.kind === 'insert' : action.kind === 'delete';
-                    if (shouldInsert) insertRecordedBreak(action);
-                    else if (action.node.isConnected) action.node.remove();
-                    (redo ? breakUndoStack : breakRedoStack).push(action);
-                    breakUndoReady = breakUndoStack.length > 0;
-                    breakRedoReady = breakRedoStack.length > 0;
-                    refreshUserTagIndicator(action.indicatorContainer);
-                    refreshUserEmptyIndicator(action.indicatorContainer);
-                    refreshNavigationContainerStyle(action.indicatorContainer);
-                    focusBreakAction(action, shouldInsert);
-                    markDirty();
-                    return true;
-                };
-                const insertBreak = host => {
-                    const selection = window.getSelection();
-                    if (!host || !selection || !selection.rangeCount
-                            || !selectionInside(host)) return false;
-                    const range = selection.getRangeAt(0);
-                    range.deleteContents();
-                    const lineBreak = document.createElement('br');
-                    lineBreak.setAttribute(USER_TAG_ATTR, 'br');
-                    range.insertNode(lineBreak);
-                    const indicatorContainer = userTagContainer(lineBreak);
-                    const action = {
-                        kind: 'insert',
-                        node: lineBreak,
-                        parent: lineBreak.parentNode,
-                        nextSibling: lineBreak.nextSibling,
-                        host,
-                        indicatorContainer
-                    };
-                    recordBreakEdit(action);
-                    refreshUserTagIndicator(indicatorContainer);
-                    refreshUserEmptyIndicator(indicatorContainer);
-                    refreshNavigationContainerStyle(indicatorContainer);
-                    range.setStartAfter(lineBreak);
-                    range.collapse(true);
-                    selection.removeAllRanges();
-                    selection.addRange(range);
-                    host.removeAttribute(PLACEHOLDER_ATTR);
-                    markDirty();
-                    return true;
-                };
-                const insertEmptyParagraphAfter = (host, paragraph) => {
-                    if (!host || !paragraph || paragraph.tagName.toUpperCase() !== 'P'
-                            || !paragraph.parentNode) return false;
-                    const block = paragraph.cloneNode(false);
-                    for (const attribute of Array.from(block.attributes)) {
-                        const name = String(attribute.name || '').toLowerCase();
-                        if (name === 'id' || name.startsWith('data-sdl-notepad-')) {
-                            block.removeAttribute(attribute.name);
-                        }
-                    }
-                    block.setAttribute(USER_BLOCK_ATTR, '1');
-                    const newHost = makeHost(null, true, '');
-                    block.appendChild(newHost);
-                    const parent = paragraph.parentNode;
-                    const nextSibling = paragraph.nextSibling;
-                    parent.insertBefore(block, nextSibling);
-                    refreshUserTagIndicator(block);
-                    const action = {
-                        kind: 'insert',
-                        block: true,
-                        node: block,
-                        parent,
-                        nextSibling,
-                        host: newHost,
-                        focusBefore: host,
-                        indicatorContainer: null
-                    };
-                    recordBreakEdit(action);
-                    focusBreakAction(action, true);
-                    markDirty();
-                    return true;
-                };
-                const insertEnter = host => {
-                    const container = navigationContainer(host);
-                    if (container && container.tagName.toUpperCase() === 'P'
-                            && selectionAtContainerEnd(host, container)) {
-                        return insertEmptyParagraphAfter(host, container);
-                    }
-                    return insertBreak(host);
-                };
-                const adjacentBreakAtCaret = (host, backwards) => {
-                    const selection = window.getSelection();
-                    if (!host || !selection || !selection.rangeCount
-                            || !selection.isCollapsed || !selectionInside(host)) return null;
-                    const range = selection.getRangeAt(0);
-                    let current = range.startContainer;
-                    let candidate = null;
-                    if (current.nodeType === Node.TEXT_NODE) {
-                        const textLength = current.nodeValue.length;
-                        if ((backwards && range.startOffset > 0)
-                                || (!backwards && range.startOffset < textLength)) return null;
-                    } else if (current.nodeType === Node.ELEMENT_NODE) {
-                        candidate = backwards
-                            ? current.childNodes[range.startOffset - 1]
-                            : current.childNodes[range.startOffset];
-                    }
-                    while (!candidate && current && current !== host) {
-                        candidate = backwards ? current.previousSibling : current.nextSibling;
-                        current = current.parentNode;
-                    }
-                    while (candidate && candidate.nodeType === Node.ELEMENT_NODE
-                            && candidate.tagName.toUpperCase() !== 'BR'
-                            && candidate.childNodes.length) {
-                        candidate = backwards
-                            ? candidate.lastChild : candidate.firstChild;
-                    }
-                    return candidate && candidate.nodeType === Node.ELEMENT_NODE
-                            && candidate.tagName.toUpperCase() === 'BR'
-                            && host.contains(candidate)
-                        ? candidate : null;
-                };
-                const adjacentEditableBreak = (host, backwards) => {
-                    const lineBreak = adjacentBreakAtCaret(host, backwards);
-                    return lineBreak && (
-                            lineBreak.hasAttribute(USER_TAG_ATTR)
-                            || lineBreak.hasAttribute(LOADED_EXTRA_BREAK_ATTR))
-                        ? lineBreak : null;
-                };
-                const adjacentProtectedBreak = (host, backwards) => {
-                    const lineBreak = adjacentBreakAtCaret(host, backwards);
-                    return lineBreak
-                            && !lineBreak.hasAttribute(USER_TAG_ATTR)
-                            && !lineBreak.hasAttribute(LOADED_EXTRA_BREAK_ATTR)
-                        ? lineBreak : null;
-                };
-                const selectionContainsProtectedBreak = host => {
-                    const selection = window.getSelection();
-                    if (!selection || !selection.rangeCount || selection.isCollapsed
-                            || !selectionInside(host)) return false;
-                    const range = selection.getRangeAt(0);
-                    return Array.from(host.querySelectorAll(
-                        'br:not([' + USER_TAG_ATTR + ']):not(['
-                            + LOADED_EXTRA_BREAK_ATTR + '])'
-                    ))
-                        .some(lineBreak => {
-                            try { return range.intersectsNode(lineBreak); }
-                            catch (_error) { return false; }
-                        });
-                };
-                const fallbackEditableBreak = (host, backwards) => {
-                    const boundary = selectionBoundary(host);
-                    if (!backwards || !boundary.collapsed || !boundary.atStart) return null;
-                    const hosts = Array.from(
-                        document.body.querySelectorAll('[' + EDIT_ATTR + ']')
-                    );
-                    const previousHost = hosts[hosts.indexOf(host) - 1];
-                    if (!previousHost
-                            || userTagContainer(previousHost) !== userTagContainer(host)) {
-                        return null;
-                    }
-                    const breaks = previousHost.querySelectorAll(
-                        'br[' + USER_TAG_ATTR + '],br['
-                            + LOADED_EXTRA_BREAK_ATTR + ']'
-                    );
-                    const lineBreak = breaks.length ? breaks[breaks.length - 1] : null;
-                    if (!lineBreak) return null;
-                    try {
-                        const afterBreak = document.createRange();
-                        afterBreak.selectNodeContents(previousHost);
-                        afterBreak.setStartAfter(lineBreak);
-                        if (afterBreak.toString().trim()) return null;
-                    } catch (_error) {
-                        return null;
-                    }
-                    return lineBreak;
-                };
-                const deleteAdjacentEditableBreak = (host, backwards) => {
-                    const lineBreak = adjacentEditableBreak(host, backwards)
-                        || fallbackEditableBreak(host, backwards);
-                    if (!lineBreak) return false;
-                    const owner = editableHost(lineBreak);
-                    const action = {
-                        kind: 'delete',
-                        node: lineBreak,
-                        parent: lineBreak.parentNode,
-                        nextSibling: lineBreak.nextSibling,
-                        host: owner || host,
-                        indicatorContainer: userTagContainer(lineBreak)
-                    };
-                    recordBreakEdit(action);
-                    lineBreak.remove();
-                    refreshUserTagIndicator(action.indicatorContainer);
-                    refreshUserEmptyIndicator(action.indicatorContainer);
-                    refreshNavigationContainerStyle(action.indicatorContainer);
-                    focusBreakAction(action, false);
-                    markDirty();
-                    return true;
-                };
-                const deleteEmptyUserParagraph = host => {
-                    const block = navigationContainer(host);
-                    if (!block || block.tagName.toUpperCase() !== 'P'
-                            || block.textContent.trim()
-                            || block.querySelector('br,img,image,object,video,audio,svg,math,hr')
-                            || (!block.hasAttribute(USER_BLOCK_ATTR)
-                                && (block.hasAttribute(SOURCE_ATTR)
-                                    || block.hasAttribute(ROW_ATTR)))) return false;
-                    const hosts = Array.from(
-                        document.body.querySelectorAll('[' + EDIT_ATTR + ']')
-                    );
-                    const firstBlockHost = block.querySelector('[' + EDIT_ATTR + ']');
-                    const hostIndex = hosts.indexOf(firstBlockHost || host);
-                    const previousHost = hostIndex > 0 ? hosts[hostIndex - 1] : null;
-                    if (!previousHost) return false;
-                    const action = {
-                        kind: 'delete',
-                        block: true,
-                        node: block,
-                        parent: block.parentNode,
-                        nextSibling: block.nextSibling,
-                        host: firstBlockHost || host,
-                        focusBefore: previousHost,
-                        indicatorContainer: null
-                    };
-                    recordBreakEdit(action);
-                    block.remove();
-                    focusBreakAction(action, false);
-                    markDirty();
-                    return true;
-                };
-                const sanitizeHost = host => {
-                    if (!host) return;
-                    for (const element of Array.from(host.querySelectorAll('*'))) {
-                        const tagName = element.tagName.toUpperCase();
-                        if (!ALLOWED_INLINE_TAGS.has(tagName)) {
-                            // Chromium sometimes emits styled spans even with
-                            // styleWithCSS disabled. Preserve all three active
-                            // styles instead of unwrapping whichever was added
-                            // last and silently losing it.
-                            const style = element.style || {};
-                            const weight = String(style.fontWeight || '').toLowerCase();
-                            const numericWeight = Number.parseInt(weight, 10);
-                            const decoration = String(
-                                style.textDecorationLine || style.textDecoration || ''
-                            ).toLowerCase();
-                            const wrappers = [];
-                            if (weight === 'bold'
-                                    || (Number.isFinite(numericWeight) && numericWeight >= 600)) {
-                                wrappers.push('strong');
-                            }
-                            if (/^(italic|oblique)$/.test(
-                                    String(style.fontStyle || '').toLowerCase())) {
-                                wrappers.push('em');
-                            }
-                            if (decoration.includes('underline')) wrappers.push('u');
-                            if (!wrappers.length) {
-                                element.replaceWith(...Array.from(element.childNodes));
-                                continue;
-                            }
-                            const content = document.createDocumentFragment();
-                            while (element.firstChild) content.appendChild(element.firstChild);
-                            let replacement = content;
-                            for (const wrapperName of wrappers.slice().reverse()) {
-                                const wrapper = document.createElement(wrapperName);
-                                wrapper.appendChild(replacement);
-                                replacement = wrapper;
-                            }
-                            element.replaceWith(replacement);
-                            continue;
-                        }
-                        let canonicalName = '';
-                        if (tagName === 'B') canonicalName = 'strong';
-                        else if (tagName === 'I') canonicalName = 'em';
-                        if (canonicalName) {
-                            const replacement = document.createElement(canonicalName);
-                            while (element.firstChild) replacement.appendChild(element.firstChild);
-                            element.replaceWith(replacement);
-                        } else {
-                            for (const attribute of Array.from(element.attributes)) {
-                                if (tagName === 'BR'
-                                        && (attribute.name === USER_TAG_ATTR
-                                            || attribute.name === LOADED_EXTRA_BREAK_ATTR)) {
-                                    continue;
-                                }
-                                element.removeAttribute(attribute.name);
-                            }
-                        }
-                    }
-                    host.normalize();
-                };
-                const applyInlineFormat = (command, preferRemembered=false) => {
-                    if (preferRemembered && window.__sdlNotepadFormatSelection) {
-                        restoreSelection(window.__sdlNotepadFormatSelection);
-                    }
-                    const selection = window.getSelection();
-                    if (!selection || !selection.rangeCount) return false;
-                    const host = editableHost(selection.anchorNode);
-                    if (!host || editableHost(selection.focusNode) !== host
-                            || !selectionInside(host)) return false;
-                    const browserCommand = {
-                        bold: 'bold', italic: 'italic', underline: 'underline'
-                    }[String(command || '').toLowerCase()];
-                    if (!browserCommand) return false;
-                    const snapshot = selectionOffsets(host);
-                    document.execCommand('styleWithCSS', false, false);
-                    const changed = document.execCommand(browserCommand, false, null);
-                    sanitizeHost(host);
-                    if (snapshot) {
-                        restoreSelection(snapshot);
-                        window.__sdlNotepadFormatSelection = snapshot;
-                    }
-                    markDirty();
-                    return !!changed;
-                };
-                window.__sdlApplyInlineFormat = applyInlineFormat;
-                window.__sdlNotepadFormatSelection = null;
-                window.__sdlNotepadContextSnapshot = null;
-                document.addEventListener('contextmenu', event => {
-                    const element = event.target && event.target.nodeType === Node.ELEMENT_NODE
-                        ? event.target : event.target && event.target.parentElement;
-                    const sourceElement = element
-                        ? element.closest('[' + SOURCE_ATTR + ']') : null;
-                    const rowElement = element
-                        ? element.closest('[' + ROW_ATTR + ']') : null;
-                    const targetElement = reviewTextElement(element);
-                    const commandState = command => {
-                        try { return !!document.queryCommandState(command); }
-                        catch (_error) { return false; }
-                    };
-                    const tagged = selector => {
-                        try { return !!(element && element.closest(selector)); }
-                        catch (_error) { return false; }
-                    };
-                    const computed = element ? window.getComputedStyle(element) : null;
-                    const contextHost = editableHost(element);
-                    const formatSelection = selectionOffsets(contextHost);
-                    if (formatSelection) {
-                        window.__sdlNotepadFormatSelection = formatSelection;
-                    }
-                    const fontWeight = computed
-                        ? String(computed.fontWeight || '').toLowerCase() : '';
-                    const numericWeight = Number.parseInt(fontWeight, 10);
-                    const visuallyBold = fontWeight === 'bold'
-                        || (Number.isFinite(numericWeight) && numericWeight >= 600);
-                    const visuallyItalic = computed
-                        ? /^(italic|oblique)$/.test(String(computed.fontStyle || '').toLowerCase())
-                        : false;
-                    const visuallyUnderlined = computed
-                        ? String(computed.textDecorationLine || '').toLowerCase().includes('underline')
-                        : false;
-                    window.__sdlNotepadContextSnapshot = {
-                        source: sourceElement
-                            ? sourceElement.getAttribute(SOURCE_ATTR) || '' : '',
-                        rowIndex: rowElement
-                            ? Number.parseInt(rowElement.getAttribute(ROW_ATTR), 10) : -1,
-                        targetIndex: targetElement
-                            ? reviewTextElements().indexOf(targetElement) : -1,
-                        formats: {
-                            bold: tagged('strong,b') || commandState('bold') || visuallyBold,
-                            italic: tagged('em,i') || commandState('italic') || visuallyItalic,
-                            underline: tagged('u') || commandState('underline')
-                                || visuallyUnderlined
-                        }
-                    };
-                }, true);
-                const originallyEditable = Array.from(
-                    document.body.querySelectorAll('[contenteditable]')
-                );
-                if (!originallyEditable.includes(document.body)) originallyEditable.unshift(document.body);
-                for (const element of originallyEditable) {
-                    element.setAttribute(
-                        ORIGINAL_EDITABLE_ATTR,
-                        element.hasAttribute('contenteditable')
-                            ? element.getAttribute('contenteditable') : '__sdl_missing__'
-                    );
-                    element.setAttribute('contenteditable', 'false');
-                }
-                const makeHost = (textNode, placeholder=false, sourceText='') => {
-                    const host = document.createElement('span');
-                    host.setAttribute(EDIT_ATTR, '1');
-                    // Rich editing is restricted to the three inline tags
-                    // accepted by sanitizeHost; surrounding EPUB markup stays
-                    // contenteditable=false and cannot be altered.
-                    host.setAttribute('contenteditable', 'true');
-                    host.setAttribute('spellcheck', 'false');
-                    host.addEventListener('focus', () => {
-                        setActiveNavigationContainer(host);
-                    });
-                    if (placeholder) host.setAttribute(PLACEHOLDER_ATTR, '1');
-                    if (sourceText) host.setAttribute(SOURCE_ATTR, sourceText);
-                    if (textNode) textNode.parentNode.replaceChild(host, textNode);
-                    if (textNode) host.appendChild(textNode);
-                    if (String(sourceText || '').trim()) {
-                        const container = userTagContainer(host);
-                        if (container) container.setAttribute(ORIGINAL_TEXT_CONTAINER_ATTR, '1');
-                    }
-                    return host;
-                };
-
-                const textNodes = [];
-                const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-                while (walker.nextNode()) textNodes.push(walker.currentNode);
-                for (const node of textNodes) {
-                    const parent = node.parentElement;
-                    if (!parent || parent.closest(blockedParents) || parent.closest('[' + EDIT_ATTR + ']')) continue;
-                    if (!node.nodeValue.trim() && !parent.closest('pre')) continue;
-                    const sourceContainer = parent.closest('[' + SOURCE_ATTR + ']');
-                    makeHost(
-                        node,
-                        false,
-                        sourceContainer ? sourceContainer.getAttribute(SOURCE_ATTR) || '' : ''
-                    );
-                }
-
-                // Put existing breaks inside an editable island. When a text
-                // island is immediately before the break, absorb it there so
-                // no separate zero-width hit target sits on the sentence edge.
-                for (const lineBreak of Array.from(document.body.querySelectorAll('br'))) {
-                    if (lineBreak.closest('[' + EDIT_ATTR + ']')
-                            || lineBreak.closest(blockedParents)) continue;
-                    let preceding = lineBreak.previousSibling;
-                    while (preceding && preceding.nodeType === Node.TEXT_NODE
-                            && !preceding.nodeValue.trim()) {
-                        preceding = preceding.previousSibling;
-                    }
-                    if (preceding && preceding.nodeType === Node.ELEMENT_NODE
-                            && preceding.hasAttribute(EDIT_ATTR)) {
-                        preceding.appendChild(lineBreak);
-                        continue;
-                    }
-                    const sourceContainer = lineBreak.parentElement
-                        ? lineBreak.parentElement.closest('[' + SOURCE_ATTR + ']') : null;
-                    const host = makeHost(
-                        null,
-                        false,
-                        sourceContainer ? sourceContainer.getAttribute(SOURCE_ATTR) || '' : ''
-                    );
-                    host.setAttribute(BREAK_ATTR, '1');
-                    lineBreak.parentNode.replaceChild(host, lineBreak);
-                    host.appendChild(lineBreak);
-                }
-
-                // Empty rendered text containers still need a caret target.
-                document.body.querySelectorAll(
-                    'p,h1,h2,h3,h4,h5,h6,li,td,th,caption,figcaption,blockquote'
-                ).forEach(element => {
-                    if (!element.querySelector('[' + EDIT_ATTR + ']')) {
-                        const display = String(window.getComputedStyle(element).display)
-                            .toLowerCase();
-                        if (display.startsWith('inline')) return;
-                        element.insertBefore(
-                            makeHost(null, true, element.getAttribute(SOURCE_ATTR) || ''),
-                            element.firstChild
-                        );
-                    }
-                });
-
-                // Apply persisted marker state immediately. Previously these
-                // container attributes were only refreshed by edit/history
-                // handlers, so their yellow/red edge styles appeared only
-                // after the user interacted with the loaded document.
-                const initialIndicatorContainers = new Set();
-                document.body.querySelectorAll(
-                    '[' + EDIT_ATTR + '],[' + USER_TAG_ATTR + ']'
-                ).forEach(element => {
-                    const container = userTagContainer(element);
-                    if (!container) return;
-                    if (element.hasAttribute(EDIT_ATTR)
-                            && String(element.getAttribute(SOURCE_ATTR) || '').trim()) {
-                        container.setAttribute(ORIGINAL_TEXT_CONTAINER_ATTR, '1');
-                    }
-                    initialIndicatorContainers.add(container);
-                });
-                initialIndicatorContainers.forEach(container => {
-                    removeFilledEmptySourcePlaceholders(container);
-                    refreshUserTagIndicator(container);
-                    refreshUserEmptyIndicator(container);
-                    refreshNavigationContainerStyle(container);
-                });
-
-                window.__sdlInjectMachineTranslation = (rowIndex, translated) => {
-                    const wanted = String(rowIndex);
-                    const container = Array.from(
-                        document.body.querySelectorAll('[' + ROW_ATTR + ']')
-                    ).find(element => element.getAttribute(ROW_ATTR) === wanted);
-                    if (!container) return false;
-                    const beforeHtml = container.innerHTML;
-                    const sourceText = container.getAttribute(SOURCE_ATTR) || '';
-                    while (container.firstChild) container.removeChild(container.firstChild);
-                    const textNode = document.createTextNode(String(translated || ''));
-                    container.appendChild(textNode);
-                    const host = makeHost(textNode, false, sourceText);
-                    recordInjectionEdit({
-                        container,
-                        beforeHtml,
-                        afterHtml: container.innerHTML
-                    });
-                    refreshUserTagIndicator(container);
-                    refreshUserEmptyIndicator(container);
-                    try { host.focus({preventScroll: true}); }
-                    catch (_error) { host.focus(); }
-                    const selection = window.getSelection();
-                    const range = document.createRange();
-                    range.selectNodeContents(host);
-                    range.collapse(false);
-                    selection.removeAllRanges();
-                    selection.addRange(range);
-                    markDirty();
-                    return true;
-                };
-
-                const style = document.createElement('style');
-                style.id = 'sdl-notepad-guard-style';
-                style.textContent =
-                    ':root { color-scheme: dark !important; background: #1e1e1e !important; }' +
-                    'html, body { background-color: #1e1e1e !important; color: #e8edf2 !important; }' +
-                    'body { caret-color: #7dd3fc !important; }' +
-                    'body, body p, body h1, body h2, body h3, body h4, body h5, body h6,' +
-                    'body li, body div, body span, body strong, body b, body em, body i,' +
-                    'body ruby, body rb, body rt, body td, body th, body blockquote,' +
-                    'body figcaption { color: #e8edf2 !important; }' +
-                    'body article, body section, body main, body header, body footer, body nav,' +
-                    'body aside { background-color: transparent !important; }' +
-                    'body a, body a * { color: #69b7ff !important; }' +
-                    'body pre, body code, body kbd, body samp {' +
-                    ' background-color: #242424 !important; color: #d8dee9 !important;' +
-                    ' border-color: #4a5568 !important; }' +
-                    'body table, body td, body th, body hr { border-color: #4a5568 !important; }' +
-                    'body img, body video, body object, body svg {' +
-                    ' max-width: 100% !important; height: auto; }' +
-                    'body input, body textarea, body select, body button {' +
-                    ' background: #242424 !important; color: #e8edf2 !important;' +
-                    ' border-color: #4a5568 !important; }' +
-                    'body mark { background: #806b16 !important; color: #fff !important; }' +
-                    '::selection { background: #315d82 !important; color: #fff !important; }' +
-                    '::-webkit-scrollbar { width: 12px; height: 12px; background: #1e1e1e; }' +
-                    '::-webkit-scrollbar-thumb { background: #56606d; border-radius: 6px;' +
-                    ' border: 2px solid #1e1e1e; }' +
-                    '::-webkit-scrollbar-thumb:hover { background: #6b7787; }' +
-                    '[' + EDIT_ATTR + '] { outline: none; cursor: text; }' +
-                    '[' + EDIT_ATTR + '][' + PLACEHOLDER_ATTR + '] {' +
-                    ' display: inline-block; min-width: .65em; min-height: 1em; vertical-align: baseline; }' +
-                    '[' + EDIT_ATTR + ']:focus { box-shadow: none; }' +
-                    '[' + ACTIVE_CONTAINER_ATTR + ']:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'p:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'h1:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'h2:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'h3:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'h4:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'h5:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'h6:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'li:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'td:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'th:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'caption:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'figcaption:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '],' +
-                    'blockquote:focus-within:not([' + MULTILINE_CONTAINER_ATTR + ']) [' + EDIT_ATTR + '] {' +
-                    ' box-shadow: none !important;' +
-                    ' background-image: linear-gradient(rgba(70,150,220,.72),' +
-                    ' rgba(70,150,220,.72)) !important;' +
-                    ' background-position: right bottom !important;' +
-                    ' background-repeat: no-repeat !important;' +
-                    ' background-size: calc(100% - var(--sdl-notepad-leading-space-width, 0px))' +
-                    ' 1px !important; }' +
-                    '[' + ACTIVE_CONTAINER_ATTR + '][' + MULTILINE_CONTAINER_ATTR + '],' +
-                    'p[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'h1[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'h2[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'h3[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'h4[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'h5[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'h6[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'li[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'td[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'th[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'caption[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'figcaption[' + MULTILINE_CONTAINER_ATTR + ']:focus-within,' +
-                    'blockquote[' + MULTILINE_CONTAINER_ATTR + ']:focus-within {' +
-                    ' outline: 1px solid rgba(70,150,220,.72) !important;' +
-                    ' outline-offset: 2px; border-radius: 2px; }' +
-                    '[' + EDIT_ATTR + ']:has(br[' + USER_TAG_ATTR + ']:last-child)::after {' +
-                    ' content: "\\00a0"; opacity: 0; }' +
-                    '[' + EDIT_ATTR + '][' + PLACEHOLDER_ATTR + ']:focus,' +
-                    '[' + EDIT_ATTR + '][' + BREAK_ATTR + ']:focus {' +
-                    ' box-shadow: none; background-image: none !important; }' +
-                    '[' + USER_TAG_CONTAINER_ATTR + '] {' +
-                    ' box-sizing: border-box !important; border-left: 4px solid #d7a800 !important;' +
-                    ' padding-left: 4px !important; box-shadow: none !important; }' +
-                    '[' + USER_EMPTY_CONTAINER_ATTR + '] {' +
-                    ' min-height: 1em !important;' +
-                    ' box-sizing: border-box !important; border-left: 4px solid #dc3545 !important;' +
-                    ' padding-left: 4px !important; box-shadow: none !important; }' +
-                    '[' + USER_EMPTY_CONTAINER_ATTR + '] [' + EDIT_ATTR + '] {' +
-                    ' display: inline-block; min-width: .65em; min-height: 1em; }' +
-                    '[' + STATUS_ATTR + '="purple"] {' +
-                    ' box-sizing: border-box !important; border-left: 4px solid #b967ff !important;' +
-                    ' padding-left: 4px !important; box-shadow: none !important; }' +
-                    '[' + JUMP_HIGHLIGHT_ATTR + '] {' +
-                    ' outline: 2px solid #69b7ff !important; outline-offset: 2px;' +
-                    ' border-radius: 2px; }' +
-                    '#sdl-notepad-source-tooltip { position: fixed; display: none; z-index: 2147483647;' +
-                    ' max-width: min(560px, calc(100vw - 32px)); padding: 9px 12px;' +
-                    ' border: 1px solid #526173; border-radius: 6px; background: #15191f;' +
-                    ' color: #eef2f7 !important; font: 13px/1.45 sans-serif; white-space: pre-wrap;' +
-                    ' overflow-wrap: anywhere; box-shadow: 0 5px 18px rgba(0,0,0,.55);' +
-                    ' pointer-events: none; }';
-                (document.head || document.documentElement).appendChild(style);
-
-                const sourceTooltip = document.createElement('div');
-                sourceTooltip.id = 'sdl-notepad-source-tooltip';
-                document.body.appendChild(sourceTooltip);
-                const tooltipSource = target => {
-                    const element = target && target.nodeType === Node.ELEMENT_NODE
-                        ? target : target && target.parentElement;
-                    if (!element) return '';
-                    const sourceElement = element.closest('[' + SOURCE_ATTR + ']');
-                    return sourceElement ? sourceElement.getAttribute(SOURCE_ATTR) || '' : '';
-                };
-                const positionTooltip = event => {
-                    const margin = 12;
-                    const left = Math.min(
-                        event.clientX + 14,
-                        window.innerWidth - sourceTooltip.offsetWidth - margin
-                    );
-                    const top = Math.min(
-                        event.clientY + 18,
-                        window.innerHeight - sourceTooltip.offsetHeight - margin
-                    );
-                    sourceTooltip.style.left = Math.max(margin, left) + 'px';
-                    sourceTooltip.style.top = Math.max(margin, top) + 'px';
-                };
-                document.addEventListener('mouseover', event => {
-                    const source = tooltipSource(event.target);
-                    if (!source) return;
-                    sourceTooltip.textContent = source;
-                    sourceTooltip.style.display = 'block';
-                    positionTooltip(event);
-                }, true);
-                document.addEventListener('mousemove', event => {
-                    if (sourceTooltip.style.display === 'block') positionTooltip(event);
-                }, true);
-                document.addEventListener('mouseout', event => {
-                    const nextSource = tooltipSource(event.relatedTarget);
-                    if (!nextSource) sourceTooltip.style.display = 'none';
-                }, true);
-
-                document.addEventListener('beforeinput', event => {
-                    const inputType = String(event.inputType || '');
-                    if (inputType === 'insertParagraph' || inputType === 'insertLineBreak') {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        const host = editableHost(event.target);
-                        if (host && selectionInside(host)) {
-                            // Some Chromium builds emit beforeinput even after
-                            // the Enter keydown was cancelled. Consume that
-                            // companion event instead of inserting a second BR.
-                            if (enterKeyInsertionHost === host) {
-                                enterKeyInsertionHost = null;
-                            } else {
-                                insertEnter(host);
-                            }
-                        }
-                        return;
-                    }
-                    const host = editableHost(event.target);
-                    if (!host || !selectionInside(host)) {
-                        event.preventDefault();
-                        return;
-                    }
-                    if (inputType.startsWith('delete')
-                            && deleteEmptyUserParagraph(host)) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        return;
-                    }
-                    if (inputType.startsWith('delete')
-                            && selectionContainsProtectedBreak(host)) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        return;
-                    }
-                    const boundary = selectionBoundary(host);
-                    const deletesBackward = inputType.endsWith('Backward');
-                    const deletesForward = inputType.endsWith('Forward');
-                    if (boundary.collapsed
-                            && ((deletesBackward
-                                    && deleteAdjacentEditableBreak(host, true))
-                                || (deletesForward
-                                    && deleteAdjacentEditableBreak(host, false)))) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        return;
-                    }
-                    if (boundary.collapsed
-                            && ((deletesBackward && adjacentProtectedBreak(host, true))
-                                || (deletesForward && adjacentProtectedBreak(host, false)))) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        return;
-                    }
-                    if (boundary.collapsed
-                            && ((deletesBackward && boundary.atStart)
-                                || (deletesForward && boundary.atEnd))) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        return;
-                    }
-                    if (inputType === 'insertText' && typeof event.data === 'string'
-                            && /[\r\n\u2028\u2029]/.test(event.data)) {
-                        event.preventDefault();
-                        document.execCommand(
-                            'insertText', false,
-                            event.data.replace(/[\r\n\u2028\u2029]+/g, ' ')
-                        );
-                        markDirty();
-                    } else if ((inputType.startsWith('format')
-                                && !['formatBold', 'formatItalic', 'formatUnderline'].includes(inputType))
-                            || inputType === 'insertOrderedList'
-                            || inputType === 'insertUnorderedList' || inputType === 'insertHorizontalRule') {
-                        event.preventDefault();
-                    }
-                }, true);
-
-                document.addEventListener('keydown', event => {
-                    const shortcutKey = String(event.key || '').toLowerCase();
-                    const shortcutHost = editableHost(event.target);
-                    const historyCommand = (event.ctrlKey || event.metaKey) && !event.altKey
-                        ? (shortcutKey === 'z' && !event.shiftKey
-                            ? 'undo'
-                            : (shortcutKey === 'y' || (shortcutKey === 'z' && event.shiftKey)
-                                ? 'redo' : ''))
-                        : '';
-                    if (historyCommand && shortcutHost && selectionInside(shortcutHost)) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        if (historyCommand === 'undo' && injectionUndoReady
-                                && replayInjectionHistory(false)) return;
-                        if (historyCommand === 'redo' && injectionRedoReady
-                                && replayInjectionHistory(true)) return;
-                        if (historyCommand === 'undo' && breakUndoReady
-                                && replayBreakHistory(false)) return;
-                        if (historyCommand === 'redo' && breakRedoReady
-                                && replayBreakHistory(true)) return;
-                        document.execCommand(historyCommand, false, null);
-                        breakUndoReady = false;
-                        breakRedoReady = false;
-                        injectionUndoReady = false;
-                        injectionRedoReady = false;
-                        markDirty();
-                        return;
-                    }
-                    const formatCommand = (event.ctrlKey || event.metaKey) && !event.altKey
-                        ? ({b: 'bold', i: 'italic', u: 'underline'}[shortcutKey] || '')
-                        : '';
-                    if (formatCommand && shortcutHost && selectionInside(shortcutHost)) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        applyInlineFormat(formatCommand);
-                        return;
-                    }
-                    if ((event.key === 'ArrowUp' || event.key === 'ArrowDown')
-                            && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
-                            && shortcutHost && selectionInside(shortcutHost)) {
-                        if (moveVertical(shortcutHost, event.key === 'ArrowUp')) {
-                            event.preventDefault();
-                            event.stopImmediatePropagation();
-                            return;
-                        }
-                    }
-                    if (event.key === 'Enter') {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        const current = editableHost(event.target);
-                        if (current) {
-                            enterKeyInsertionHost = current;
-                            window.setTimeout(() => {
-                                if (enterKeyInsertionHost === current) {
-                                    enterKeyInsertionHost = null;
-                                }
-                            }, 0);
-                            insertEnter(current);
-                        }
-                        return;
-                    }
-                    if (event.key !== 'Backspace' && event.key !== 'Delete') return;
-                    const host = editableHost(event.target);
-                    if (!host || !selectionInside(host)) {
-                        event.preventDefault();
-                        return;
-                    }
-                    const selection = window.getSelection();
-                    if (!selection) return;
-                    if (!selection.isCollapsed) {
-                        if (selectionContainsProtectedBreak(host)) {
-                            event.preventDefault();
-                            event.stopImmediatePropagation();
-                        }
-                        return;
-                    }
-                    if (deleteEmptyUserParagraph(host)) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        return;
-                    }
-                    if (deleteAdjacentEditableBreak(host, event.key === 'Backspace')) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        return;
-                    }
-                    if (adjacentProtectedBreak(host, event.key === 'Backspace')) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        return;
-                    }
-                    const boundary = selectionBoundary(host);
-                    const crossesBoundary = event.key === 'Backspace'
-                        ? boundary.atStart : boundary.atEnd;
-                    if (crossesBoundary) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                    }
-                }, true);
-
-                document.addEventListener('paste', event => {
-                    const host = editableHost(event.target);
-                    if (!host || !selectionInside(host)) {
-                        event.preventDefault();
-                        return;
-                    }
-                    event.preventDefault();
-                    const pastedText = event.clipboardData
-                        ? event.clipboardData.getData('text/plain') : '';
-                    document.execCommand(
-                        'insertText', false,
-                        pastedText.replace(/[\r\n\u2028\u2029]+/g, ' ')
-                    );
-                    markDirty();
-                }, true);
-                document.addEventListener('drop', event => event.preventDefault(), true);
-                document.addEventListener('input', event => {
-                    const host = editableHost(event.target);
-                    if (!host) return;
-                    breakUndoReady = false;
-                    breakRedoReady = false;
-                    injectionUndoReady = false;
-                    injectionRedoReady = false;
-                    // Keep only intentional strong/em/u markup. Browser-created
-                    // blocks, spans, links, and other tags are unwrapped before
-                    // the document enters the save pipeline.
-                    sanitizeHost(host);
-                    const indicatorContainer = userTagContainer(host);
-                    removeFilledEmptySourcePlaceholders(indicatorContainer);
-                    if (host.textContent || host.querySelector('br')) {
-                        host.removeAttribute(PLACEHOLDER_ATTR);
-                    } else {
-                        host.setAttribute(PLACEHOLDER_ATTR, '1');
-                    }
-                    refreshUserTagIndicator(indicatorContainer);
-                    refreshUserEmptyIndicator(indicatorContainer);
-                    refreshNavigationContainerStyle(navigationContainer(host));
-                    markDirty();
-                }, true);
-
-                window.addEventListener('resize', () => {
-                    refreshNavigationContainerStyle(activeNavigationContainer);
-                });
-
-                const firstHost = document.body.querySelector('[' + EDIT_ATTR + ']');
-                // Persist one-time repairs of stale trailing placeholder BRs
-                // even when the user only opens and closes Notepad.
-                if (document.body.querySelector('[' + NORMALIZED_PLACEHOLDER_ATTR + ']')) {
-                    markDirty();
-                }
-                if (firstHost) firstHost.focus();
-                else document.body.focus();
-                return true;
-            })();
-        """
+        script = NOTEPAD_EDITING_SCRIPT
         try:
             browser.page().runJavaScript(script)
         except RuntimeError:
@@ -7305,16 +5834,11 @@ class SDLXLIFFReviewDialog(SdlxliffReviewCoreMixin, QDialog):
                 if document_html is None:
                     return
                 prefix = str(getattr(browser, "_sdl_document_prefix", "") or "")
-                user_added_target_indexes = (
-                    self._notepad_user_added_target_indexes(document_html)
-                )
-                user_added_break_positions = (
-                    self._notepad_user_added_break_positions(document_html)
-                )
-                document = self._clean_notepad_browser_html(document_html)
-                if prefix:
-                    html_start = re.search(r"<html(?:\s|>)", document, flags=re.IGNORECASE)
-                    document = prefix + (document[html_start.start():] if html_start else document)
+                (
+                    document,
+                    user_added_target_indexes,
+                    user_added_break_positions,
+                ) = self.notepad_document_from_browser_html(document_html, prefix)
                 self._schedule_notepad_document_edit(
                     piece_index,
                     document,
@@ -8911,11 +7435,18 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         except (OSError, TypeError, ValueError):
             return value
 
-    def _progress_manager_current_input_signature(self):
-        """Return the stable input selection represented by the main file field."""
+    def _progress_manager_current_input_paths(self):
+        """The paths the main file field selects (a typed single path wins)."""
+        return self._progress_manager_current_input_signature(paths_only=True)
+
+    def _progress_manager_current_input_signature(self, paths_only=False):
+        """Return the stable input selection represented by the main file field.
+
+        ``paths_only``: the selected paths as they are (not normalized or sorted).
+        """
         selected = [
             str(path).strip()
-            for path in (getattr(self, 'selected_files', None) or [])
+            for path in user_selection(self)
             if str(path or '').strip() and str(path).strip() != '__generative_mode__'
         ]
         try:
@@ -8932,6 +7463,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             and (os.path.isfile(entry_text) or os.path.isdir(entry_text))
         ):
             selected = [entry_text]
+        if paths_only:
+            return selected
 
         normalized = {
             self._normalize_progress_manager_input_path(path)
@@ -8939,6 +7472,155 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         }
         normalized.discard('')
         return tuple(sorted(normalized))
+
+    # ------------------------------------------------------------------
+    # Update EPUB: a newer source EPUB (any file name) for an existing book.
+    # Opened from the Progress Manager's "+ Update EPUB" tab (update_epub_tab);
+    # update_source_epub is the same flow without the tab's two panels.
+    # The shared logic is source_update (also used by the Flet app).
+    # ------------------------------------------------------------------
+
+    def _update_epub_owner(self):
+        from progress_core import ProgressOwner
+        return ProgressOwner(
+            getattr(self, 'config', {}) or {},
+            job_running=getattr(self, '_is_any_process_running', None),
+        )
+
+    def _update_epub_refuse(self, parent, message):
+        import source_update
+        self._styled_msgbox(QMessageBox.Warning, parent, source_update.TITLE, message)
+        return None
+
+    def _update_epub_apply(self, parent, plan, owner, source_path):
+        """Apply a confirmed plan, log it, report it, then refresh the Progress Managers.
+
+        Returns the ``source_update.UpdateResult`` or None (refused)."""
+        import source_update
+        try:
+            result = source_update.apply_update(plan, owner=owner)
+        except source_update.UpdateRefused as exc:
+            return self._update_epub_refuse(parent, str(exc))
+        try:
+            self.append_log(f"🔄 {result.message}")
+        except Exception:
+            pass
+        # Reported before the refresh: the refresh rebuilds (and deletes) the open window.
+        self._styled_msgbox(QMessageBox.Information, parent, source_update.TITLE, result.message)
+        self._refresh_progress_managers_after_source_update(source_path)
+        return result
+
+    def _update_epub_book_path(self):
+        """The selected book's source when the main input is exactly one EPUB."""
+        paths = [p for p in self._progress_manager_current_input_paths() if os.path.isfile(p)]
+        if len(paths) == 1 and paths[0].lower().endswith('.epub'):
+            return paths[0]
+        return ''
+
+    def _update_epub_pick_file(self, parent, source_path):
+        import source_update
+        path, _filter = QFileDialog.getOpenFileName(
+            parent,
+            source_update.PICK_TITLE,
+            os.path.dirname(os.path.abspath(source_path)),
+            "EPUB files (*.epub);;All files (*)",
+        )
+        return path or ''
+
+    def _update_epub_confirm(self, parent, plan, text=None):
+        """Show the summary (``text``, else the plan's); True when the user picks Update."""
+        import source_update
+        msg = QMessageBox(parent)
+        msg.setIcon(QMessageBox.Question)
+        msg.setWindowTitle(source_update.TITLE)
+        msg.setText(text or plan.text)
+        update_button = msg.addButton(source_update.CONFIRM_BUTTON, QMessageBox.ButtonRole.AcceptRole)
+        cancel_button = msg.addButton(source_update.CANCEL_BUTTON, QMessageBox.ButtonRole.RejectRole)
+        msg.setDefaultButton(cancel_button)
+        msg.setEscapeButton(cancel_button)
+        msg.setStyleSheet(
+            "QPushButton { min-width: 80px; min-height: 30px; padding: 6px 20px; font-size: 10pt; }"
+            "QDialogButtonBox { qproperty-centerButtons: true; }"
+        )
+        msg.exec()
+        return msg.clickedButton() is update_button
+
+    def update_source_epub(self, source_path=None, parent=None, output_dir=None):
+        """Update EPUB: pick a newer EPUB for the book, confirm, replace, refresh.
+
+        Returns the ``source_update.UpdateResult`` or None (refused or cancelled).
+        """
+        import source_update
+        parent = parent or self
+        source_path = source_path or self._update_epub_book_path()
+        owner = self._update_epub_owner()
+        refusal = source_update.check_refusal(source_path, owner=owner)
+        if refusal:
+            return self._update_epub_refuse(parent, refusal)
+        new_path = self._update_epub_pick_file(parent, source_path)
+        if not new_path:
+            return None
+        try:
+            plan = source_update.plan_update(
+                source_path, new_path, owner=owner, output_dir=output_dir,
+            )
+        except source_update.UpdateRefused as exc:
+            return self._update_epub_refuse(parent, str(exc))
+        if not self._update_epub_confirm(parent, plan):
+            return None
+        return self._update_epub_apply(parent, plan, owner, source_path)
+
+    def _refresh_progress_managers_after_source_update(self, source_path):
+        """Rebuild the book's Progress Manager views on its new chapter list.
+
+        A visible view goes through the input-change rebuild (it re-reads the
+        spine); a hidden cached one is dropped so it opens fresh next time.
+        """
+        target = self._normalize_progress_manager_input_path(source_path)
+
+        def _is_book(path):
+            return self._normalize_progress_manager_input_path(path) == target
+
+        def _visible(dialog):
+            try:
+                return bool(dialog is not None and dialog.isVisible())
+            except RuntimeError:
+                return False
+
+        rebuild = False
+        cache = getattr(self, '_retranslation_dialog_cache', None)
+        if isinstance(cache, dict):
+            for key, value in list(cache.items()):
+                if not isinstance(value, dict) or not _is_book(value.get('file_path') or key):
+                    continue
+                dialog = value.get('dialog')
+                if _visible(dialog):
+                    dialog._progress_manager_input_signature = ('source updated',)
+                    rebuild = True
+                else:
+                    cache.pop(key, None)
+                    if dialog is not None:
+                        try:
+                            dialog.deleteLater()
+                        except RuntimeError:
+                            pass
+        multi = getattr(self, '_multi_file_retranslation_dialog', None)
+        if multi is not None and any(
+            isinstance(tab, dict) and _is_book(tab.get('file_path'))
+            for tab in getattr(multi, '_tab_data', ()) or ()
+        ):
+            if _visible(multi):
+                multi._progress_manager_input_signature = ('source updated',)
+                rebuild = True
+            else:
+                self._multi_file_retranslation_dialog = None
+                self._multi_file_selection_key = None
+                try:
+                    multi.deleteLater()
+                except RuntimeError:
+                    pass
+        if rebuild:
+            self._refresh_open_progress_managers_for_input_change()
 
     def _stamp_progress_manager_input_signature(self, dialog):
         if dialog is not None:
@@ -8982,6 +7664,27 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             for dialog in image_cache.values():
                 _add(dialog)
         return dialogs
+
+    def _refresh_progress_managers_for_output_mode(self):
+        """Repaint cached chapter lists and their legends after a mode change."""
+        def refresh():
+            cache = getattr(self, '_retranslation_dialog_cache', {})
+            views = list(cache.values())
+            multi = getattr(self, '_multi_file_retranslation_dialog', None)
+            views.extend(getattr(multi, '_tab_data', ()))
+            seen = set()
+            for data in views:
+                if not isinstance(data, dict) or id(data) in seen or not self._is_data_valid(data):
+                    continue
+                seen.add(id(data))
+                previous = data.get('_refresh_read_only', False)
+                data['_refresh_read_only'] = True
+                try:
+                    self._refresh_retranslation_data(data)
+                finally:
+                    data['_refresh_read_only'] = previous
+
+        QTimer.singleShot(0, refresh)
 
     def _reopen_glossary_progress_after_input_change(self, attempt=0):
         for dialog in self._progress_manager_dialogs():
@@ -9035,9 +7738,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 continue
             changed_dialogs.append(dialog)
             try:
-                gp_dialog = getattr(dialog, '_glossary_progress_dialog', None)
+                # The Glossary page lives on the window's Glossary tab.
+                current_tab = getattr(dialog, '_pm_current_tab_name', None)
                 reopen_glossary = reopen_glossary or bool(
-                    gp_dialog is not None and gp_dialog.isVisible()
+                    callable(current_tab) and current_tab() == 'glossary'
                 )
             except RuntimeError:
                 pass
@@ -9086,13 +7790,6 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         self._progress_input_rebuild_running = True
         for dialog in changed_dialogs:
             dialog._progress_input_retired = True
-            try:
-                gp_dialog = getattr(dialog, '_glossary_progress_dialog', None)
-                if gp_dialog is not None:
-                    gp_dialog.hide()
-                    gp_dialog.deleteLater()
-            except RuntimeError:
-                pass
             try:
                 dialog.hide()
                 dialog.deleteLater()
@@ -9284,7 +7981,20 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         
         # Fallback to reasonable defaults if screen info unavailable
         return int(1920 * width_ratio), int(1080 * height_ratio)
-    
+
+    def _refuse_progress_write_while_job_runs(self, parent=None):
+        """Show the "Process Running" refusal and return True while any job runs.
+
+        A running job keeps its progress in memory and saves it whole, so a Progress
+        Manager write made now would be undone (owner 2026-12-13).  The state is the
+        Stop buttons' (``progress_core.progress_write_refusal``)."""
+        refusal = progress_write_refusal(self)
+        if refusal is None:
+            return False
+        kind, title, message = refusal
+        self._show_message(kind, title, message, parent=parent if parent is not None else self)
+        return True
+
     def _show_message(self, msg_type, title, message, parent=None):
         """Show message using PySide6 QMessageBox with Halgakos icon"""
         try:
@@ -9539,7 +8249,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     ))
                     icon.update()
                 except RuntimeError:
-                    spin_timer.stop()
+                    try:
+                        spin_timer.stop()
+                    except RuntimeError:  # the window itself is gone
+                        pass
                 except Exception:
                     pass
 
@@ -9559,6 +8272,564 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         dialog_layout.addWidget(loading_widget)
         return dialog, dialog_layout, loading_widget, loading_label
 
+    # The Progress Manager window: a compact header with one file dropdown shared by
+    # every tab, then the Translation / Glossary / Interactive Images tabs.
+    _PM_TAB_TITLES = (
+        ('translation', "📖 Translation"),
+        ('glossary', "📚 Glossary"),
+        ('images', "🖼 Interactive Images"),
+        # EPUB books only (the callers pass it); its icon is Halgakos.ico
+        ('update_epub', "+ Update EPUB"),
+    )
+    # Tab labels while a tab's numbers are still loading on a worker thread
+    _PM_TAB_LOADING_TITLES = {
+        'glossary': "⏳ Loading Glossary…",
+        'images': "⏳ Loading Interactive…",
+        'update_epub': "⏳ Loading Update EPUB…",
+    }
+
+    def _build_progress_manager_window(
+        self,
+        title="Progress Manager",
+        *,
+        tab_names=('translation', 'glossary', 'images'),
+        summary_text=None,
+        width_ratio=0.44,
+        height_ratio=0.4,
+    ):
+        """Create the (hidden) Progress Manager window.
+
+        The window shell comes from ``_create_retranslation_shell_dialog``; its spinner is
+        taken out of the layout and kept as ``window._pm_loading_widget`` for the first page.
+        Pages are added with ``window._pm_add_file(key, label, widget)`` (or through
+        ``window._pm_notebook.addTab``); tabs other than Translation build on first open
+        from ``window._pm_tab_factories[name](window, host)``. Fonts are stylesheet sizes, so
+        the GUI Font Scale applies to them."""
+        dialog, dialog_layout, loading_widget, loading_label = self._create_retranslation_shell_dialog(
+            title,
+            width_ratio=width_ratio,
+            height_ratio=height_ratio,
+        )
+        dialog_layout.removeWidget(loading_widget)
+        loading_widget.hide()
+        spin_timer = getattr(dialog, '_loading_icon_timer', None)
+        if spin_timer is not None:
+            spin_timer.stop()  # restarted by the page that shows the spinner
+        dialog._pm_loading_widget = loading_widget
+        dialog._pm_loading_label = loading_label
+        dialog_layout.setContentsMargins(8, 6, 8, 8)
+        dialog_layout.setSpacing(4)
+
+        from qt_widget_helpers import NavComboRow, style_combo
+
+        header = QWidget(dialog)
+        header_layout = QVBoxLayout(header)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(2)
+        if summary_text:
+            summary_label = QLabel(summary_text)
+            summary_label.setStyleSheet("color: #cbd5e1; font-size: 9pt; font-weight: bold;")
+            header_layout.addWidget(summary_label)
+            dialog._pm_summary_label = summary_label
+        nav = NavComboRow("File:", "Previous file", "Next file", parent=header)
+        nav.layout().setSpacing(4)
+        nav.label.setStyleSheet("color: #94a3b8; font-size: 9pt; font-weight: bold;")
+        combo = nav.combo
+        style_combo(combo, _PM_FILE_COMBO_STYLE)
+        counter = QLabel("1 / 1")
+        counter.setStyleSheet("color: #94a3b8; font-size: 9pt; font-weight: bold;")
+        counter.setAlignment(Qt.AlignCenter)
+        counter.hide()
+        nav.layout().addWidget(counter)
+        header_layout.addWidget(nav)
+        dialog_layout.addWidget(header)
+
+        tabs = QTabWidget(dialog)
+        tabs.setStyleSheet(_PM_TABS_STYLE)
+        tabs.setTabBarAutoHide(True)  # a one-tab window shows no tab bar
+        pages = {}
+        titles = {}
+        for name, label in self._PM_TAB_TITLES:
+            if name not in tab_names:
+                continue
+            page = QWidget()
+            page._pm_tab_name = name
+            page_layout = QVBoxLayout(page)
+            page_layout.setContentsMargins(4, 6, 4, 4)
+            page_layout.setSpacing(4)
+            tabs.addTab(page, label)
+            pages[name] = page
+            titles[name] = label
+        dialog_layout.addWidget(tabs, 1)
+
+        translation_stack = None
+        if 'translation' in pages:
+            translation_stack = QStackedWidget(pages['translation'])
+            pages['translation'].layout().addWidget(translation_stack)
+        for name in ('glossary',):
+            if name in pages:
+                placeholder = QLabel("Loading glossary progress...")
+                placeholder.setAlignment(Qt.AlignCenter)
+                placeholder.setStyleSheet("color: #94a3b8; font-size: 10pt; font-weight: bold; padding: 18px;")
+                pages[name].layout().addWidget(placeholder)
+                pages[name]._pm_placeholder = placeholder
+
+        built = {name: name == 'translation' for name in pages}
+        state = {'tab': None}
+
+        dialog._pm_tabs = tabs
+        dialog._pm_tab_pages = pages
+        dialog._pm_file_combo = combo
+        dialog._pm_nav = nav
+        dialog._pm_files = []
+        dialog._pm_translation_stack = translation_stack
+        dialog._pm_page_data = {}
+        dialog._gp_panel_builders = {}
+        dialog._pm_file_changed_callbacks = []
+        dialog._pm_tab_callbacks = {}
+        dialog._pm_tab_factories = {}
+        dialog._pm_notebook = _DropdownNotebook(dialog)
+        dialog._pm_glossary_counts = {}
+        dialog._pm_glossary_count_providers = {}
+        dialog._pm_registered_files = set()
+
+        def _run_on_ui(callback):
+            if callable(callback):
+                try:
+                    callback()
+                except RuntimeError:  # window already deleted
+                    pass
+                except Exception as exc:
+                    print(f"⚠️ Progress Manager update failed: {exc}")
+
+        ui_bridge = _GlossaryProgressAsyncBridge(on_finished=_run_on_ui, parent=dialog)
+
+        def _call_on_ui(callback):
+            """Run ``callback`` on the UI thread (safe to call from a worker thread)."""
+            try:
+                ui_bridge.finished.emit(callback)
+            except RuntimeError:  # window already deleted
+                pass
+
+        dialog._pm_call_on_ui = _call_on_ui
+
+        def _update_nav():
+            idx = combo.currentIndex()
+            count = combo.count()
+            nav.update_arrows()
+            nav.setVisible(count > 1)  # one input file: no file row at all
+            counter.setVisible(count > 1)
+            counter.setText(f"{idx + 1} / {count}")
+
+        def _current_file():
+            try:
+                idx = combo.currentIndex()
+            except RuntimeError:  # window already deleted (a queued refresh)
+                return None
+            if 0 <= idx < len(dialog._pm_files):
+                return dialog._pm_files[idx]
+            return None
+
+        def _current_tab_name():
+            try:
+                return getattr(tabs.currentWidget(), '_pm_tab_name', None)
+            except RuntimeError:
+                return None
+
+        def _set_tab_count(name, text=None):
+            page = pages.get(name)
+            if page is None:
+                return
+            label = titles[name] + (f" ({text})" if text else "")
+            idx = tabs.indexOf(page)
+            if idx >= 0 and tabs.tabText(idx) != label:
+                tabs.setTabText(idx, label)
+
+        def _update_translation_count():
+            if 'translation' not in pages:
+                return
+            data = dialog._pm_page_data.get(_current_file())
+            if not isinstance(data, dict) or not data.get('chapter_display_info'):
+                _set_tab_count('translation')
+                return
+            try:
+                # The page's own legend numbers ("Total" / "Completed")
+                stats = self._progress_statistics(data)
+                # skipped chapters are not part of the job: 116 done of 117 with 1 skipped reads 116/116
+                total, done = max(0, stats[0] - stats[8]), stats[2]
+            except Exception:
+                _set_tab_count('translation')
+                return
+            _set_tab_count('translation', f"{done}/{total}" if total else None)
+
+        def _set_tab_loading(name):
+            page = pages.get(name)
+            label = self._PM_TAB_LOADING_TITLES.get(name)
+            if page is None or not label:
+                return
+            idx = tabs.indexOf(page)
+            if idx >= 0 and tabs.tabText(idx) != label:
+                tabs.setTabText(idx, label)
+
+        def _page_pending(key):
+            """The file's own page is still being built (it has not registered its glossary
+            or images data yet): its tab counts are not known yet."""
+            if key is None or getattr(dialog, '_pm_pages_settled', False):
+                return False
+            file_key = _pm_file_key(key)
+            if file_key in dialog._pm_registered_files:
+                return False
+            return not any(_pm_file_key(k) == file_key for k in dialog._pm_page_data)
+
+        def _update_glossary_count():
+            """Glossary tab label: completed/total of the CURRENT file, the numbers its
+            panel's legend shows ("Completed" / "Total"). Once the panel is built it
+            reports them itself; before that the file's count provider computes them
+            from the progress file with the panel's own model, on a worker thread (the
+            label reads "Loading Glossary\u2026" until the first numbers are ready)."""
+            if 'glossary' not in pages:
+                return
+            key = _current_file()
+            if key is None or not (len(dialog._pm_files) == 1 or str(key).lower().endswith('.epub')):
+                _set_tab_count('glossary')
+                return
+            stats = dialog._pm_glossary_counts.get(_pm_file_key(key))  # the built panel's live legend
+            provider = dialog._pm_glossary_count_providers.get(_pm_file_key(key))
+            if not isinstance(stats, dict) and callable(provider):
+                try:
+                    # None: no glossary progress; _PM_COUNT_LOADING: the first count is still building
+                    stats = provider(on_ready=lambda: _call_on_ui(_update_glossary_count))
+                except Exception as exc:
+                    print(f"\u26a0\ufe0f Glossary tab count failed: {exc}")
+                    stats = None
+            elif not isinstance(stats, dict) and _page_pending(key):
+                stats = _PM_COUNT_LOADING
+            if stats is _PM_COUNT_LOADING:
+                _set_tab_loading('glossary')
+                return
+            total = stats.get('total', 0) if isinstance(stats, dict) else 0
+            total = max(0, total - (stats.get('skipped', 0) if isinstance(stats, dict) else 0))  # skipped: not counted
+            done = stats.get('completed', 0) if isinstance(stats, dict) else 0
+            _set_tab_count('glossary', f"{done}/{total}" if total else None)
+
+        images_jobs = set()
+        images_waiters = {}
+
+        def _images_count_text(folder, on_ready=None):
+            """The folder's Interactive Images count text (``tab_count_text``), or
+            _PM_COUNT_LOADING while its first count builds. The images model is built on a
+            worker thread whenever the progress files change: its first build reads every
+            chapter file of the book (seconds on a long book). ``on_ready`` runs on the UI
+            thread when a build finishes."""
+            import interactive_images_progress_core as ipc
+            signature = ipc.book_signature(folder)
+            cached = dialog._pm_images_counts.get(folder)
+            if cached is not None and cached[0] == signature:
+                return cached[1]
+            if callable(on_ready):
+                images_waiters.setdefault(folder, []).append(on_ready)
+            if folder not in images_jobs:
+                images_jobs.add(folder)
+                rules = ipc.glossary_skip_rules(getattr(self, 'config', None), self)
+
+                def _build_count():
+                    try:
+                        model = ipc.open_progress(folder, rules)
+                        text = ipc.tab_count_text(ipc.image_stats(model))
+                    except Exception as exc:
+                        print(f"\u26a0\ufe0f Interactive Images tab count failed: {exc}")
+                        text = cached[1] if cached is not None else None
+
+                    def _done():
+                        dialog._pm_images_counts[folder] = (signature, text)
+                        images_jobs.discard(folder)
+                        for callback in images_waiters.pop(folder, []):
+                            _run_on_ui(callback)
+                        _update_images_count()
+
+                    _call_on_ui(_done)
+
+                threading.Thread(target=_build_count, name="images-tab-count", daemon=True).start()
+            return cached[1] if cached is not None else _PM_COUNT_LOADING
+
+        def _images_ready(folder, on_ready):
+            """True when the folder's images data has loaded once in this window (the
+            Interactive Images page then builds its panel at once); else starts the load on
+            a worker thread and calls ``on_ready`` on the UI thread when it is done."""
+            if folder in dialog._pm_images_counts:
+                return True
+            try:
+                _images_count_text(folder, on_ready)
+            except Exception as exc:
+                print(f"\u26a0\ufe0f Interactive Images load failed: {exc}")
+                return True
+            return False
+
+        def _update_images_count():
+            """Interactive Images tab label before the tab is built (the built tab reports its
+            own numbers): built/total over the listed chapters, the shared tab_count_text,
+            built on a worker thread ("Loading Interactive\u2026" until the first count is ready)."""
+            if 'images' not in pages or built.get('images'):
+                return
+            key = _current_file()
+            folder = dialog._pm_images_output_dirs.get(_pm_file_key(key)) if key is not None else None
+            if not folder and _page_pending(key):
+                _set_tab_loading('images')
+                return
+            if not folder or not os.path.isdir(folder):
+                _set_tab_count('images')
+                return
+            try:
+                text = _images_count_text(folder)
+            except Exception as exc:
+                print(f"\u26a0\ufe0f Interactive Images tab count failed: {exc}")
+                text = None
+            if text is _PM_COUNT_LOADING:
+                _set_tab_loading('images')
+            else:
+                _set_tab_count('images', text)
+
+        def _set_glossary_count(key, stats):
+            """A file's built glossary panel reports its legend numbers (on every change)."""
+            dialog._pm_glossary_counts[_pm_file_key(key)] = dict(stats) if isinstance(stats, dict) else None
+            current = _current_file()
+            if current is not None and _pm_file_key(current) == _pm_file_key(key):
+                _update_glossary_count()
+
+        def _update_tab_counts():
+            _update_translation_count()
+            _update_glossary_count()
+            _update_images_count()
+        def _notify_tab(name, shown):
+            callbacks = dialog._pm_tab_callbacks.get(name)
+            if not callbacks:
+                return
+            callback = callbacks[0 if shown else 1]
+            if callable(callback):
+                try:
+                    callback()
+                except Exception as exc:
+                    print(f"⚠️ Progress Manager tab '{name}' update failed: {exc}")
+
+        def _ensure_tab_built(name):
+            if built.get(name):
+                return True
+            factory = dialog._pm_tab_factories.get(name)
+            page = pages.get(name)
+            if page is None or not callable(factory):
+                return False
+            built[name] = True
+            placeholder = getattr(page, '_pm_placeholder', None)
+            if placeholder is not None:
+                try:
+                    page.layout().removeWidget(placeholder)
+                    placeholder.setParent(None)
+                    placeholder.deleteLater()
+                except RuntimeError:
+                    pass
+                page._pm_placeholder = None
+            try:
+                factory(dialog, page)
+            except Exception as exc:
+                print(f"⚠️ Could not build the Progress Manager '{name}' tab: {exc}")
+                traceback.print_exc()
+            return True
+
+        def _add_file(key, label, widget=None):
+            if any(_pm_file_key(existing) == _pm_file_key(key) for existing in dialog._pm_files):
+                return
+            dialog._pm_files.append(key)
+            if translation_stack is not None:
+                translation_stack.addWidget(widget if widget is not None else QWidget())
+            combo.addItem(str(label))
+            combo.setItemData(combo.count() - 1, str(key), Qt.ToolTipRole)
+            _update_nav()
+
+        def _select_file(key):
+            if key is None:
+                return False
+            wanted = _pm_file_key(key)
+            for idx, existing in enumerate(dialog._pm_files):
+                if _pm_file_key(existing) == wanted:
+                    if combo.currentIndex() != idx:
+                        combo.setCurrentIndex(idx)
+                    return True
+            return False
+
+        def _on_file_changed(idx):
+            if translation_stack is not None and 0 <= idx < translation_stack.count():
+                translation_stack.setCurrentIndex(idx)
+            _update_nav()
+            key = _current_file()
+            for callback in list(dialog._pm_file_changed_callbacks):
+                try:
+                    callback(key)
+                except Exception as exc:
+                    print(f"⚠️ Progress Manager file switch failed: {exc}")
+            populate_current = getattr(dialog, '_populate_current_progress_tab', None)
+            if callable(populate_current) and _current_tab_name() == 'translation':
+                QTimer.singleShot(0, populate_current)
+            _update_tab_counts()
+
+        combo.currentIndexChanged.connect(_on_file_changed)
+
+        def _on_tab_changed(_idx):
+            previous = state['tab']
+            current = _current_tab_name()
+            state['tab'] = current
+            if previous and previous != current:
+                _notify_tab(previous, False)
+            if current:
+                _ensure_tab_built(current)
+            if current == 'translation' and previous and previous != current:
+                # The pages ignore refreshes while hidden: catch up now.
+                populate_current = getattr(dialog, '_populate_current_progress_tab', None)
+                if callable(populate_current):
+                    QTimer.singleShot(0, populate_current)
+                for refresher in list(getattr(dialog, '_progress_show_refreshers', ())):
+                    QTimer.singleShot(0, refresher)
+            if current and dialog.isVisible():
+                _notify_tab(current, True)
+            _update_tab_counts()
+
+        state['tab'] = _current_tab_name()
+        tabs.currentChanged.connect(_on_tab_changed)
+
+        def _on_visibility(visible):
+            current = _current_tab_name()
+            if current:
+                _notify_tab(current, visible)
+            if visible:
+                _update_tab_counts()
+
+        visibility_filter = _ProgressWindowEventFilter(_on_visibility, dialog)
+        dialog.installEventFilter(visibility_filter)
+        dialog._pm_event_filter = visibility_filter
+
+        def _show_tab(name, fp=None):
+            page = pages.get(name)
+            if page is None:
+                return False
+            if fp is not None:
+                _select_file(fp)
+            was_visible = dialog.isVisible()
+            was_current = tabs.currentWidget() is page
+            _ensure_tab_built(name)
+            tabs.setCurrentWidget(page)
+            dialog.setWindowState((dialog.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+            if was_visible and was_current:
+                _notify_tab(name, True)
+            return True
+
+        def _register_tab_factory(name, factory):
+            if name not in pages or callable(dialog._pm_tab_factories.get(name)):
+                return
+            dialog._pm_tab_factories[name] = factory
+            if _current_tab_name() == name and not built.get(name):
+                _ensure_tab_built(name)
+                if dialog.isVisible():
+                    _notify_tab(name, True)
+
+        def _register_glossary(key, builder, page_factory, count_provider=None):
+            """A file's page registers its own glossary panel builder (its own output
+            folder, progress data and locator), the shared Glossary page factory and the
+            provider of the file's legend numbers for the tab label (before its panel
+            is built)."""
+            dialog._gp_panel_builders[_pm_file_key(key)] = builder
+            if callable(count_provider):
+                dialog._pm_glossary_count_providers[_pm_file_key(key)] = count_provider
+            dialog._pm_registered_files.add(_pm_file_key(key))
+            _register_tab_factory('glossary', page_factory)
+            added = getattr(dialog, '_pm_glossary_builder_added', None)
+            if callable(added):
+                added(key)
+            QTimer.singleShot(0, _update_glossary_count)
+
+        def _window_gp_refresh_visible(*args, **kwargs):
+            # Glossary Manager toggles refresh every visible window that has this.
+            if _current_tab_name() != 'glossary':
+                return
+            refresh_visible = getattr(getattr(dialog, '_pm_glossary_page', None), '_gp_refresh_visible', None)
+            if callable(refresh_visible):
+                refresh_visible(*args, **kwargs)
+
+        def _build_images_placeholder(window, host):
+            icon = QLabel("🖼")
+            icon.setAlignment(Qt.AlignCenter)
+            icon.setStyleSheet("font-size: 28pt; padding-top: 24px;")
+            message = QLabel("No interactive images yet")
+            message.setAlignment(Qt.AlignCenter)
+            message.setStyleSheet("color: #7a8a9e; font-size: 10pt; font-weight: bold;")
+            host.layout().addWidget(icon)
+            host.layout().addWidget(message)
+            host.layout().addStretch(1)
+
+        dialog._pm_current_file = _current_file
+        dialog._pm_current_tab_name = _current_tab_name
+        dialog._pm_add_file = _add_file
+        dialog._pm_select_file = _select_file
+        dialog._pm_show_tab = _show_tab
+        dialog._pm_set_tab_count = _set_tab_count
+        dialog._pm_set_tab_loading = _set_tab_loading
+        dialog._pm_images_ready = _images_ready
+        dialog._pm_update_nav = _update_nav
+        dialog._pm_update_translation_count = _update_translation_count
+        dialog._pm_update_glossary_count = _update_glossary_count
+        dialog._pm_set_glossary_count = _set_glossary_count
+        dialog._pm_update_tab_counts = _update_tab_counts
+        dialog._pm_update_images_count = _update_images_count
+        dialog._pm_register_tab_factory = _register_tab_factory
+        dialog._pm_register_glossary = _register_glossary
+        if 'glossary' in pages:
+            dialog._gp_refresh_visible = _window_gp_refresh_visible
+        dialog._pm_images_output_dirs = {}
+        dialog._pm_images_counts = {}
+
+        def _register_images(key, output_dir):
+            # A file's page registers its output folder for the Interactive Images tab.
+            dialog._pm_registered_files.add(_pm_file_key(key))
+            if output_dir:
+                dialog._pm_images_output_dirs[_pm_file_key(key)] = output_dir
+                QTimer.singleShot(0, _update_images_count)
+
+        def _build_images_page(window, host):
+            try:
+                from interactive_images_gui import build_images_page
+            except Exception as exc:
+                print(f"⚠️ Interactive Images tab unavailable: {exc}")
+                _build_images_placeholder(window, host)
+                return
+            build_images_page(self, window, host)
+
+        dialog._pm_register_images = _register_images
+        if 'images' in pages:
+            dialog._pm_tab_factories['images'] = _build_images_page
+
+        def _build_update_epub_page(window, host):
+            from update_epub_tab import build_update_epub_page
+            build_update_epub_page(self, window, host)
+
+        if 'update_epub' in pages:
+            from update_epub_tab import halgakos_icon
+            tabs.setTabIcon(tabs.indexOf(pages['update_epub']), halgakos_icon())
+            dialog._pm_tab_factories['update_epub'] = _build_update_epub_page
+
+        count_timer = QTimer(dialog)
+        count_timer.setInterval(3000)
+        count_timer.timeout.connect(lambda: dialog.isVisible() and _update_tab_counts())
+        count_timer.start()
+        dialog._pm_count_timer = count_timer
+
+        def closeEvent(event):
+            event.ignore()
+            dialog.hide()
+
+        dialog.closeEvent = closeEvent
+        return dialog
+
     def _show_retranslation_shell_then_build(
         self,
         file_path,
@@ -9568,15 +8839,28 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         glossary_progress_source_path=None,
         glossary_progress_source_filenames=None,
     ):
-        dialog, dialog_layout, loading_widget, loading_label = self._create_retranslation_shell_dialog("Progress Manager")
+        tab_names = ('translation', 'glossary', 'images')
+        if str(file_path).lower().endswith('.epub'):
+            tab_names += ('update_epub',)
+        dialog = self._build_progress_manager_window("Progress Manager", tab_names=tab_names)
         self._stamp_progress_manager_input_signature(dialog)
         file_key = cache_key or os.path.abspath(file_path)
-
-        def closeEvent(event):
-            event.ignore()
-            dialog.hide()
-
-        dialog.closeEvent = closeEvent
+        page_key = os.path.abspath(file_path)
+        loading_widget = dialog._pm_loading_widget
+        loading_label = dialog._pm_loading_label
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.addWidget(loading_widget)
+        loading_widget.show()
+        spin_timer = getattr(dialog, '_loading_icon_timer', None)
+        if spin_timer is not None:
+            spin_timer.start(45)
+        dialog._pm_add_file(
+            page_key,
+            os.path.splitext(os.path.basename(file_path))[0] or file_path,
+            page,
+        )
         dialog.show()
         try:
             from PySide6.QtWidgets import QApplication
@@ -9588,7 +8872,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             try:
                 if getattr(dialog, '_progress_input_retired', False):
                     return
-                content = QWidget(dialog)
+                content = QWidget(page)
                 content_layout = QVBoxLayout(content)
                 content_layout.setContentsMargins(0, 0, 0, 0)
 
@@ -9604,6 +8888,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         glossary_progress_source_filenames
                     ),
                 )
+                dialog._pm_pages_settled = True  # the tab labels stop waiting for the page
                 if not result:
                     dialog.hide()
                     pending = getattr(self, '_subtitle_bundle_progress_shell', None)
@@ -9616,9 +8901,11 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     timer.stop()
                 loading_widget.hide()
                 loading_widget.deleteLater()
-                dialog_layout.addWidget(content)
+                page_layout.addWidget(content)
+                dialog._pm_page_data[page_key] = result
+                dialog._pm_update_translation_count()
 
-                dialog.setWindowTitle("Progress Manager - OPF Based" if result.get('spine_chapters') else "Progress Manager")
+                dialog.setWindowTitle(self._progress_manager_title(result.get('spine_chapters')))
                 if not hasattr(self, '_retranslation_dialog_cache'):
                     self._retranslation_dialog_cache = {}
                 self._retranslation_dialog_cache[file_key] = result
@@ -9784,6 +9071,12 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         }
         return dialog
 
+    @staticmethod
+    def _progress_manager_title(spine_chapters):
+        if spine_chapters and rpgmaker_file_of(spine_chapters[0]):
+            return "Progress Manager - RPG Maker"
+        return "Progress Manager - OPF Based" if spine_chapters else "Progress Manager"
+
     def force_retranslation(self):
         """Force retranslation of specific chapters or images with improved display"""
 
@@ -9811,20 +9104,24 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 )
                 return
 
-        subtitle_bundle_target = self._selected_subtitle_bundle_progress_target()
+        # The user's selection: while a multi-instance run translates, selected_files holds only
+        # instance 1's files, and the Progress Manager shows every file of the run
+        selected_files = user_selection(self)
+
+        subtitle_bundle_target = self._selected_subtitle_bundle_progress_target(selected_files)
         if subtitle_bundle_target:
             self._open_subtitle_bundle_progress_manager(subtitle_bundle_target)
             return
 
-        # Check for multiple file selection first
-        if hasattr(self, 'selected_files') and len(self.selected_files) > 1:
-            self._force_retranslation_multiple_files()
+        # Check for multiple file selection first (a video has a page of its own and one per language)
+        if len(selected_files) > 1 or any(video_subtitle_job.is_media(path) for path in selected_files):
+            self._force_retranslation_multiple_files(selected_files)
             return
-        
+
         # Check if it's a folder selection (for images)
-        if hasattr(self, 'selected_files') and len(self.selected_files) > 0:
+        if len(selected_files) > 0:
             # Check if the first selected file is actually a folder
-            first_item = self.selected_files[0]
+            first_item = selected_files[0]
             if os.path.isdir(first_item):
                 self._force_retranslation_images_folder(first_item)
                 return
@@ -9862,7 +9159,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         override_dir = self.config.get('output_directory')
                     except Exception:
                         override_dir = None
-                expected_output_dir = os.path.join(override_dir, epub_base) if override_dir else epub_base
+                game_output_dir = rpgmaker_progress_dir(input_path)
+                expected_output_dir = game_output_dir or (
+                    os.path.join(override_dir, epub_base) if override_dir else epub_base)
                 # On macOS .app bundles, cwd can be '/' (read-only root).
                 # Resolve relative output paths against the input file's directory.
                 # Only on macOS — on Windows this would change the output dir and break progress tracking.
@@ -9909,8 +9208,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         self._show_message('info', "Info", "No progress tracking found. Existing translations will be auto-discovered.")
                         del self._retranslation_dialog_cache[file_key]
                     else:
-                        _persist_progress_manager_source_link(
-                            input_path, output_dir)
+                        if not game_output_dir:
+                            _persist_progress_manager_source_link(
+                                input_path, output_dir)
                         dialog = cached_data['dialog']
                         dialog.show()
                         dialog.raise_()
@@ -9935,7 +9235,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         # Get current toggle state if it exists, or default based on file type
         # Subtitle files and subtitle ZIPs are non-EPUB progress sources.
         show_special_extensions = (
-            '.txt', '.pdf', '.csv', '.json', '.srt', '.ass', '.lrc', '.zip'
+            '.txt', '.pdf', '.csv', '.json', *SUBTITLE_EXTENSIONS, '.zip'
         )
         show_special = input_path.lower().endswith(show_special_extensions)
         
@@ -10035,7 +9335,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             # dark stylesheet and will fall back to the OS theme (white on some Win10 setups).
             parent_widget = self if isinstance(self, QWidget) else None
             dialog = QDialog(parent_widget)
-            dialog.setWindowTitle("Progress Manager - OPF Based" if spine_chapters else "Progress Manager")
+            dialog.setWindowTitle(self._progress_manager_title(spine_chapters))
             # Keep above the translator window but allow interaction with it
             # Parent-child windowing keeps this above the translator GUI
             dialog.setWindowModality(Qt.NonModal)
@@ -10082,7 +9382,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         title_layout = QHBoxLayout(title_row)
         title_layout.setContentsMargins(0, 0, 0, 0)
         
-        if spine_chapters:
+        if spine_chapters and rpgmaker_file_of(spine_chapters[0]):
+            title_text = "Game files (in translation order):"
+        elif spine_chapters:
             title_text = "Chapters from the OPF package (in reading order):"
         elif (
             str(file_path).lower().endswith('.pdf')
@@ -10094,10 +9396,11 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             title_text = "PDF bookmark sections:"
         else:
             title_text = "Select chapters to retranslate:"
-        title_label = QLabel(title_text)
-        title_font = QFont('Arial', 12 if not tab_frame else 11)
-        title_font.setBold(True)
-        title_label.setFont(title_font)
+        title_label = _OneLineTitleLabel(title_text)
+        # A stylesheet size (not QFont) so the GUI Font Scale applies.
+        title_label.setStyleSheet(
+            f"font-family: Arial; font-size: {12 if not tab_frame else 10}pt; font-weight: bold;"
+        )
         title_layout.addWidget(title_label)
         
         title_layout.addStretch()
@@ -10277,30 +9580,35 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         _glossary_refinement_expected_entries = _gp_locator._glossary_refinement_expected_entries
         _find_glossary_for_refinement = _gp_locator._find_glossary_for_refinement
         
-        glossary_progress_btn = QPushButton("📊 Glossary Progress")
-        glossary_progress_btn.setCursor(Qt.PointingHandCursor)
-        glossary_progress_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #2d6a4f;
-                color: #d8f3dc;
-                border: 1px solid #40916c;
-                border-radius: 4px;
-                padding: 3px 10px;
-                font-size: 9pt;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #40916c;
-                border-color: #52b788;
-            }
-        """)
-        # Always show; the dialog has an empty-state panel until progress exists.
-        _initial_glossary_progress_file = _find_glossary_progress_file()
-        glossary_progress_btn.setVisible(True)
-        if _initial_glossary_progress_file:
-            glossary_progress_btn.setToolTip(f"View glossary extraction progress\n{_initial_glossary_progress_file}")
-        else:
-            glossary_progress_btn.setToolTip("View glossary extraction progress")
+        # The Progress Manager window's Glossary tab shows this page: the title-row button is only for a page
+        # shown outside a window that has one (its _show_glossary_progress opens a one-tab window).
+        _has_glossary_tab = 'glossary' in (getattr(parent_dialog, '_pm_tab_pages', None) or {})
+        glossary_progress_btn = None
+        if not _has_glossary_tab:
+            glossary_progress_btn = QPushButton("📊 Glossary Progress")
+            glossary_progress_btn.setCursor(Qt.PointingHandCursor)
+            glossary_progress_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #2d6a4f;
+                    color: #d8f3dc;
+                    border: 1px solid #40916c;
+                    border-radius: 4px;
+                    padding: 3px 10px;
+                    font-size: 9pt;
+                    font-weight: bold;
+                }
+                QPushButton:hover {
+                    background-color: #40916c;
+                    border-color: #52b788;
+                }
+            """)
+            # Always show; the dialog has an empty-state panel until progress exists.
+            _initial_glossary_progress_file = _find_glossary_progress_file()
+            glossary_progress_btn.setVisible(True)
+            if _initial_glossary_progress_file:
+                glossary_progress_btn.setToolTip(f"View glossary extraction progress\n{_initial_glossary_progress_file}")
+            else:
+                glossary_progress_btn.setToolTip("View glossary extraction progress")
 
         def _sdlxliff_sidecar_paths_for_output_dir(_output_dir):
             sidecar_dir = os.path.join(_output_dir or "", "SDLXLIFF")
@@ -11475,6 +10783,19 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 execution_plan,
             )
         
+        def _gp_model_kwargs():
+            """The make_glossary_progress_model arguments of this file's glossary panel
+            (also used for the Glossary tab's pre-build count)."""
+            return dict(
+                glossary_progress_source_path=glossary_progress_source_path,
+                glossary_progress_source_filenames=glossary_progress_source_filenames,
+                output_dir=output_dir,
+                prog=prog,
+                find_gp_for_file=_find_gp_for_file,
+                glossary_refinement_expected_entries=_glossary_refinement_expected_entries,
+                refinement_type_key=_refinement_type_key,
+            )
+
         def _build_gp_panel(fp, gp_path, parent_widget, pump_loading=None):
             """Build a glossary progress panel for a single EPUB. Returns (panel_widget, refresh_func)."""
             from PySide6.QtWidgets import QStackedWidget, QComboBox
@@ -11484,14 +10805,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 fp,
                 gp_path,
                 pump_loading=pump_loading,
-                glossary_progress_source_path=glossary_progress_source_path,
-                glossary_progress_source_filenames=glossary_progress_source_filenames,
-                output_dir=output_dir,
-                prog=prog,
-                find_gp_for_file=_find_gp_for_file,
-                glossary_refinement_expected_entries=_glossary_refinement_expected_entries,
-                refinement_type_key=_refinement_type_key,
                 current_gp_data=lambda: gp_data,
+                **_gp_model_kwargs(),
             )
             _pump_loading_frame = _gp_model._pump_loading_frame
             _gp_load_progress_dict = _gp_model._gp_load_progress_dict
@@ -11560,17 +10875,26 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             _gp_collect_footnotes = _gp_model._gp_collect_footnotes
             _find_glossary_file = _gp_model._find_glossary_file
             _gp_apply_remove_from_progress = _gp_model._gp_apply_remove_from_progress
+
+            def _report_gp_count(stats):
+                # The Progress Manager window's Glossary tab label shows these legend numbers
+                owner_window = (
+                    parent_dialog
+                    if callable(getattr(parent_dialog, '_pm_set_glossary_count', None))
+                    else getattr(dialog, '_pm_glossary_window', None)
+                )
+                if callable(getattr(owner_window, '_pm_set_glossary_count', None)):
+                    try:
+                        owner_window._pm_set_glossary_count(fp, stats)
+                    except RuntimeError:
+                        pass
             
             panel = QWidget(parent_widget)
             p_layout = QVBoxLayout(panel)
             p_layout.setContentsMargins(4, 4, 4, 4)
             
-            if book_title:
-                bt_label = QLabel(f"📖 {book_title}")
-                bt_label.setStyleSheet("color: #94a3b8; font-style: italic; font-size: 10pt;")
-                p_layout.addWidget(bt_label)
-            else:
-                bt_label = None
+            # No book-title line: the window's file list already names the book (owner 2026-12-06).
+            bt_label = None
 
             missing_progress_label = QLabel(
                 "⚠️ Progress file was deleted. Waiting for a new glossary progress file…"
@@ -11616,6 +10940,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             n_in_progress = _legend_stats_init['in_progress']
             n_not_refined = _legend_stats_init['not_refined']
             n_refine_failed = _legend_stats_init['refine_failed']
+            _report_gp_count(_legend_stats_init)
             
             gp_stats_frame = QWidget()
             gp_stats_layout = QHBoxLayout(gp_stats_frame)
@@ -11909,6 +11234,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 lbl_gp_not_refined.setVisible(not_refined > 0)
                 lbl_gp_refine_failed.setText(f"💀 Refine Failed: {refine_failed}")
                 lbl_gp_refine_failed.setVisible(refine_failed > 0)
+                _report_gp_count(stats)
 
             # Helper to refresh stats labels from a loaded progress dict
             def _refresh_stats_from_dict(_d):
@@ -12513,6 +11839,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     )
                     return
                 if mark_action is not None and chosen == mark_action:
+                    if self._refuse_progress_write_while_job_runs(gp_listbox):
+                        return
                     _gp_mark_targets_completed(mark_completed_targets)
                     return
                 if footnote_action is not None and chosen == footnote_action:
@@ -12526,7 +11854,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     return
                 if remove_action is None or chosen != remove_action:
                     return
-                
+                if self._refuse_progress_write_while_job_runs(gp_listbox):
+                    return
+
                 # Remove from progress JSON
                 try:
                     _rp = _find_gp_for_file(fp)
@@ -13131,86 +12461,329 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
             return panel, _refresh
         
-        def _show_glossary_progress():
-            """Show glossary extraction progress for all EPUBs (with or without progress files)."""
+        def _build_gp_empty_panel(fp, parent_widget):
+            """Build a placeholder panel for an EPUB without glossary progress yet.
+            Returns (panel_widget, refresh_func) — refresh auto-upgrades to full panel."""
+            epub_base = os.path.splitext(os.path.basename(fp))[0]
+            
+            panel = QWidget(parent_widget)
+            p_layout = QVBoxLayout(panel)
+            p_layout.setContentsMargins(12, 20, 12, 20)
+            
+            empty_icon = QLabel("📊")
+            empty_icon.setAlignment(Qt.AlignCenter)
+            empty_icon.setStyleSheet("font-size: 36pt;")
+            p_layout.addWidget(empty_icon)
+
+            glossary_path = _find_glossary_for_refinement(fp)
             try:
-                # Reuse cached dialog if it still exists
-                _cached = getattr(dialog, '_glossary_progress_dialog', None)
-                if _cached is not None:
-                    try:
-                        _cached.show()
-                        _cached.raise_()
-                        _cached.activateWindow()
-                        # Restart auto-refresh timer if it was stopped on hide
-                        _gpt = getattr(_cached, '_gp_auto_refresh_timer', None)
-                        if _gpt is not None and not _gpt.isActive():
-                            _gpt.start()
+                empty_glossary_entries = parse_glossary_file(glossary_path) if glossary_path else []
+            except Exception:
+                empty_glossary_entries = []
+            expected_refinement = _glossary_refinement_expected_entries(empty_glossary_entries)
+            empty_label = QLabel(f"No glossary extraction progress found for:\n{epub_base}")
+            empty_label.setAlignment(Qt.AlignCenter)
+            empty_label.setStyleSheet("color: #7a8a9e; font-size: 11pt;")
+            empty_label.setWordWrap(True)
+            p_layout.addWidget(empty_label)
+            
+            hint_text = "Run glossary extraction to see chapter progress. Refinement entry types are listed below."
+            hint_label = QLabel(hint_text)
+            hint_label.setAlignment(Qt.AlignCenter)
+            hint_label.setStyleSheet("color: #555; font-size: 9pt; font-style: italic;")
+            p_layout.addWidget(hint_label)
 
-                        def _refresh_cached_gp_panels():
-                            refresh_visible = getattr(_cached, '_gp_refresh_visible', None)
-                            if callable(refresh_visible):
-                                refresh_visible()
-
-                        QTimer.singleShot(0, _refresh_cached_gp_panels)
-                        return
-                    except RuntimeError:
-                        # Widget was deleted
-                        dialog._glossary_progress_dialog = None
-                        dialog._gp_refresh_funcs = []
-                
-                # Gather all EPUB paths from multi-file dialog or just this file
-                all_files = [file_path]
-                if parent_dialog and hasattr(parent_dialog, '_epub_files_in_dialog'):
-                    all_files = [f for f in parent_dialog._epub_files_in_dialog if str(f).lower().endswith('.epub')]
-                if not all_files:
-                    all_files = [file_path]
-                
-                # Build entries for ALL EPUBs — gp_path is None when no progress file exists
-                all_file_entries = []
-                for fp in all_files:
-                    gp = _find_gp_for_file(fp)
-                    if gp and os.path.isfile(gp):
-                        all_file_entries.append((fp, gp))
+            if expected_refinement:
+                ref_list = QListWidget(panel)
+                ref_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+                ref_list.setContextMenuPolicy(Qt.CustomContextMenu)
+                ref_list.setSpacing(0)
+                ref_list.setUniformItemSizes(True)
+                ref_list.setStyleSheet("""
+                    QListWidget {
+                        background-color: #1f1f1f;
+                        color: white;
+                        border: 1px solid #4a5568;
+                        border-radius: 4px;
+                        padding: 4px;
+                    }
+                    QListWidget::item {
+                        margin: 0px;
+                        padding: 0px 4px;
+                    }
+                """)
+                ref_list.setMaximumHeight(160)
+                for _ref_key, ref_info in expected_refinement.items():
+                    entry_type = str(ref_info.get('entry_type') or _ref_key.replace('type::', '')).strip() or 'entry type'
+                    ref_status = str(ref_info.get('status') or 'not_refined')
+                    if ref_status == 'skipped':
+                        display = f"Refinement | ⏭️ Skipped - No Entries | {entry_type}"
+                        color = '#94a3b8'
                     else:
-                        all_file_entries.append((fp, None))
-                
-                # Create dialog
-                gp_dialog = QDialog(dialog)
-                gp_dialog.setAttribute(Qt.WA_DeleteOnClose, False)
-                n_files = len(all_file_entries)
-                if n_files == 1:
-                    gp_dialog.setWindowTitle(f"Glossary Extraction Progress — {os.path.basename(all_file_entries[0][0])}")
-                else:
-                    gp_dialog.setWindowTitle(f"Glossary Extraction Progress — {n_files} files")
-                gp_dialog.setWindowModality(Qt.NonModal)
-                gp_title_text = gp_dialog.windowTitle()
+                        display = f"Refinement | \u2728 Not Refined          | {entry_type}"
+                        color = '#5a9fd4'
+                    item = QListWidgetItem(display)
+                    item.setForeground(QColor(color))
+                    item.setData(Qt.UserRole, ref_status)
+                    item.setData(Qt.UserRole + 3, _ref_key)
+                    self._add_compact_inline_list_item(ref_list, item)
+
+                def _empty_refinement_menu(pos):
+                    clicked = ref_list.itemAt(pos)
+                    if clicked is not None and not clicked.isSelected():
+                        ref_list.clearSelection()
+                        clicked.setSelected(True)
+                    selected_items = [
+                        item for item in ref_list.selectedItems()
+                        if item.data(Qt.UserRole + 3)
+                    ]
+                    if not selected_items:
+                        return
+                    selected_keys = [str(item.data(Qt.UserRole + 3)) for item in selected_items]
+                    aggregate_selected = any(key.startswith('all::') for key in selected_keys)
+                    active_types = _active_glossary_refinement_types()
+                    selected_types = _normalize_glossary_refinement_selection(
+                        selected_keys,
+                        active_types,
+                    )
+                    counts = Counter(
+                        _refinement_type_key(entry.get('type'))
+                        for entry in empty_glossary_entries
+                        if isinstance(entry, dict)
+                    )
+                    eligible = sum(counts.get(_refinement_type_key(name), 0) for name in selected_types)
+                    context_menu = QMenu(ref_list)
+                    context_menu.setStyleSheet(
+                        "QMenu { background-color: #2d2d2d; color: white; border: 1px solid #555; padding: 4px 8px 4px 4px; }"
+                        "QMenu::item { padding: 6px 24px 6px 6px; }"
+                        "QMenu::item:selected { background-color: #c0392b; }"
+                        "QMenu::item:disabled { color: #6b7280; background-color: transparent; }"
+                    )
+                    if aggregate_selected or len(selected_items) == 1:
+                        refine_action = context_menu.addAction('✨ Refine this')
+                    else:
+                        refine_action = context_menu.addAction(
+                            f'✨ Refine selected entry types ({len(selected_types)})'
+                        )
+                    refine_action.setEnabled(eligible > 0)
+                    if context_menu.exec(ref_list.viewport().mapToGlobal(pos)) != refine_action:
+                        return
+                    target_progress = os.path.join(
+                        os.path.dirname(glossary_path),
+                        f'{epub_base}_glossary_progress.json',
+                    ) if glossary_path else None
+                    _confirm_manual_glossary_refinement(
+                        panel,
+                        fp,
+                        target_progress,
+                        selected_types,
+                    )
+
+                ref_list.customContextMenuRequested.connect(_empty_refinement_menu)
+                p_layout.addWidget(ref_list)
+            
+            p_layout.addStretch()
+            
+            # State container for upgrade tracking
+            _state = {'upgraded': False}
+            
+            def _empty_refresh(force=False, on_complete=None):
+                """Check if a progress file appeared and upgrade the panel in-place."""
+                if _state['upgraded']:
+                    # After the upgrade this panel refreshes like the real one.
+                    real_refresh = _state.get('refresh')
+                    if callable(real_refresh):
+                        real_refresh(force=force, on_complete=on_complete)
+                    elif callable(on_complete):
+                        on_complete()
+                    return
+                gp = _find_gp_for_file(fp)
+                if gp and os.path.isfile(gp):
+                    _state['upgraded'] = True
+                    # Clear placeholder content
+                    while p_layout.count():
+                        item = p_layout.takeAt(0)
+                        if item and item.widget():
+                            item.widget().deleteLater()
+                    # Build the real panel content inside this existing panel
+                    real_panel, real_refresh = _build_gp_panel(fp, gp, panel)
+                    p_layout.addWidget(real_panel)
+                    # Later refreshes go to the real panel
+                    _state['refresh'] = real_refresh
+                    if force:
+                        real_refresh(force=True, on_complete=on_complete)
+                        return
+                if callable(on_complete):
+                    on_complete()
+            
+            return panel, _empty_refresh
+
+        def _build_gp_file_panel(parent_widget, pump_loading=None):
+            """This file's Glossary tab panel: the progress panel, or the placeholder that
+            upgrades itself once a progress file appears. Bound to this file's own output
+            folder, progress data and locator (each file of the window registers its own)."""
+            gp = _find_gp_for_file(file_path)
+            if gp and os.path.isfile(gp):
+                return _build_gp_panel(file_path, gp, parent_widget, pump_loading=pump_loading)
+            return _build_gp_empty_panel(file_path, parent_widget)
+
+        _gp_count_cache = {}
+        _gp_count_jobs = set()
+
+        def _gp_count_stats(on_ready=None):
+            """This file's legend numbers from its progress file, without building the
+            panel (the panel's own model). Never blocks the UI: the model is rebuilt on a
+            worker thread when the progress file changes (or after 30 s); ``on_ready`` (a
+            thread-safe callback) runs when a build is done, and the Progress Manager's
+            count timer also shows the new numbers on its next tick. _PM_COUNT_LOADING
+            until the first build finishes; None when the file has no glossary progress."""
+            gp = _find_gp_for_file(file_path)
+            if not gp or not os.path.isfile(gp):
+                return None
+            signature = glossary_progress_signature(gp)
+            cached = _gp_count_cache.get(gp)
+            fresh = bool(cached) and cached[0] == signature and time.time() - cached[1] < 30
+            if not fresh and gp not in _gp_count_jobs:
+                _gp_count_jobs.add(gp)
+                kwargs = _gp_model_kwargs()
+
+                def _build_count():
+                    try:
+                        stats = glossary_progress_legend_stats(self, file_path, gp, **kwargs)
+                    except Exception as exc:
+                        print(f"⚠️ Glossary tab count failed: {exc}")
+                        stats = cached[2] if cached else None
+                    _gp_count_cache[gp] = (signature, time.time(), stats)
+                    _gp_count_jobs.discard(gp)
+                    if callable(on_ready):
+                        on_ready()
+
+                threading.Thread(target=_build_count, name="glossary-tab-count", daemon=True).start()
+            return cached[2] if cached else _PM_COUNT_LOADING
+
+        def _show_glossary_progress():
+            """Show glossary extraction progress on the Progress Manager's Glossary tab."""
+            try:
+                window = parent_dialog if callable(getattr(parent_dialog, '_pm_show_tab', None)) else None
+                if window is None:
+                    # Standalone Progress Manager: the same Glossary page in a one-tab window.
+                    window = getattr(dialog, '_pm_glossary_window', None)
+                    try:
+                        if window is not None:
+                            window.isVisible()
+                    except RuntimeError:
+                        window = None
+                    if window is None:
+                        window = self._build_progress_manager_window(
+                            f"Glossary Extraction Progress — {os.path.basename(file_path)}",
+                            tab_names=('glossary',),
+                            width_ratio=0.39,
+                            height_ratio=0.45,
+                        )
+                        window._pm_add_file(
+                            os.path.abspath(file_path),
+                            os.path.splitext(os.path.basename(file_path))[0] or file_path,
+                        )
+                        window._pm_register_glossary(
+                            file_path, _build_gp_file_panel, _build_glossary_page, _gp_count_stats
+                        )
+                        dialog._pm_glossary_window = window
+                window._pm_show_tab('glossary')
+            except Exception as e:
+                print(f"⚠️ Error showing glossary progress: {e}")
+                import traceback
+                traceback.print_exc()
+
+        def _build_glossary_page(window, host):
+            """The Glossary tab, built on its first open. Each file of the window gets its
+            panel from its own registered builder the first time it is selected there."""
+            gp_content = QWidget(host)
+            gp_content_layout = QVBoxLayout(gp_content)
+            gp_content_layout.setContentsMargins(0, 0, 0, 0)
+            gp_content_layout.setSpacing(6)
+            host.layout().addWidget(gp_content)
+
+            # One header line: title + the modes it tracks
+            gp_title = QLabel(
+                "<span style='color:#52b788; font-size:11pt; font-weight:bold;'>Glossary Extraction Progress</span>"
+                "<span style='color:#7a8a9e; font-size:8pt; font-style:italic;'>"
+                " &nbsp;·&nbsp; Balanced / Full auto modes</span>"
+            )
+            gp_title.setTextFormat(Qt.RichText)
+            gp_content_layout.addWidget(gp_title)
+
+            # One page per file of the window, built when the file is first selected.
+            gp_stack = QStackedWidget(gp_content)
+            gp_content_layout.addWidget(gp_stack, 1)
+            gp_slots = {}
+            all_refresh_funcs = {}
+            gp_waiting = set()
+
+            def _gp_slot_for(key):
+                slot = gp_slots.get(_pm_file_key(key))
+                if slot is None:
+                    slot = QWidget()
+                    slot_layout = QVBoxLayout(slot)
+                    slot_layout.setContentsMargins(0, 0, 0, 0)
+                    gp_stack.addWidget(slot)
+                    gp_slots[_pm_file_key(key)] = slot
+                return slot
+
+            def _gp_eligible(key):
+                # One file shows its panel whatever its type; with several files only
+                # the EPUBs have glossary progress (as in the old Glossary Progress window).
+                return len(window._pm_files) == 1 or str(key).lower().endswith('.epub')
+
+            def _gp_drop_widget(slot, widget):
+                if widget is None:
+                    return
                 try:
-                    gp_dialog.deleteLater()
-                except Exception:
+                    slot.layout().removeWidget(widget)
+                    widget.setParent(None)
+                    widget.deleteLater()
+                except RuntimeError:
                     pass
-                gp_dialog, gp_main_layout, loading_widget, loading_label = self._create_retranslation_shell_dialog(
-                    gp_title_text,
-                    width_ratio=0.39,
-                    height_ratio=0.45,
-                )
-                gp_dialog.setAttribute(Qt.WA_DeleteOnClose, False)
-                gp_dialog.setWindowModality(Qt.NonModal)
-                loading_label.setText("Loading glossary progress...")
-                # Cache and show the shell before building the heavier panels.
-                dialog._glossary_progress_dialog = gp_dialog
-                dialog._gp_refresh_funcs = []
-                gp_dialog.show()
-                try:
-                    from PySide6.QtWidgets import QApplication
-                    QApplication.processEvents(QEventLoop.AllEvents, 50)
-                except Exception:
-                    pass
+
+            def _gp_slot_message(slot, text):
+                message = QLabel(text)
+                message.setAlignment(Qt.AlignCenter)
+                message.setWordWrap(True)
+                message.setStyleSheet("color: #94a3b8; font-size: 10pt; font-weight: bold; padding: 18px;")
+                slot.layout().addWidget(message)
+                return message
+
+            def _gp_build_slot(key):
+                slot = _gp_slot_for(key)
+                if getattr(slot, '_gp_built', False):
+                    return slot
+                name = os.path.splitext(os.path.basename(str(key)))[0] or str(key)
+                if not _gp_eligible(key):
+                    slot._gp_built = True
+                    _gp_slot_message(
+                        slot,
+                        "No glossary progress for text files"
+                        if os.path.isfile(str(key))
+                        else "No glossary progress for this item",
+                    )
+                    return slot
+                builder = window._gp_panel_builders.get(_pm_file_key(key))
+                if not callable(builder):
+                    # This file's page is still being built; its builder arrives with it.
+                    if getattr(slot, '_gp_waiting_label', None) is None:
+                        slot._gp_waiting_label = _gp_slot_message(slot, f"Loading {name}...")
+                    gp_waiting.add(_pm_file_key(key))
+                    return slot
+                _gp_drop_widget(slot, getattr(slot, '_gp_waiting_label', None))
+                slot._gp_waiting_label = None
+                gp_waiting.discard(_pm_file_key(key))
+                slot._gp_built = True
+                loading = _gp_slot_message(slot, f"Loading {name}...")
 
                 def _pump_gp_loading(msg=None):
                     try:
-                        if msg and loading_label is not None:
-                            loading_label.setText(msg)
-                        advance = getattr(gp_dialog, '_advance_loading_icon', None)
+                        if msg:
+                            loading.setText(msg)
+                        advance = getattr(window, '_advance_loading_icon', None)
                         if callable(advance):
                             advance()
                         from PySide6.QtWidgets import QApplication
@@ -13218,491 +12791,165 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     except Exception:
                         pass
 
-                gp_content = QWidget(gp_dialog)
-                gp_content.hide()
-                gp_content_layout = QVBoxLayout(gp_content)
-                gp_content_layout.setContentsMargins(0, 0, 0, 0)
-                gp_content_layout.setSpacing(6)
-                gp_main_layout.addWidget(gp_content)
-                
-                # Title + note
-                gp_title = QLabel("Glossary Extraction Progress")
-                gp_title_font = QFont('Arial', 12)
-                gp_title_font.setBold(True)
-                gp_title.setFont(gp_title_font)
-                gp_title.setStyleSheet("color: #52b788;")
-                gp_content_layout.addWidget(gp_title)
-                
-                gp_note = QLabel("ℹ️ Tracks Balanced / Full auto glossary modes (Extract Glossary logic)")
-                gp_note.setStyleSheet("color: #7a8a9e; font-size: 8pt; font-style: italic;")
-                gp_note.setWordWrap(True)
-                gp_content_layout.addWidget(gp_note)
-                _pump_gp_loading()
-                
-                # Build panels and collect refresh functions
-                all_refresh_funcs = []
-                gp_navigation_widget = None
-                
-                def _build_gp_empty_panel(fp, parent_widget):
-                    """Build a placeholder panel for an EPUB without glossary progress yet.
-                    Returns (panel_widget, refresh_func) — refresh auto-upgrades to full panel."""
-                    epub_base = os.path.splitext(os.path.basename(fp))[0]
-                    
-                    panel = QWidget(parent_widget)
-                    p_layout = QVBoxLayout(panel)
-                    p_layout.setContentsMargins(12, 20, 12, 20)
-                    
-                    empty_icon = QLabel("📊")
-                    empty_icon.setAlignment(Qt.AlignCenter)
-                    empty_icon.setStyleSheet("font-size: 36pt;")
-                    p_layout.addWidget(empty_icon)
+                try:
+                    panel, refresh_fn = builder(slot, pump_loading=_pump_gp_loading)
+                finally:
+                    _gp_drop_widget(slot, loading)
+                slot.layout().addWidget(panel)
+                all_refresh_funcs[_pm_file_key(key)] = refresh_fn
+                dialog._gp_refresh_funcs = list(all_refresh_funcs.values())
+                return slot
 
-                    glossary_path = _find_glossary_for_refinement(fp)
-                    try:
-                        empty_glossary_entries = parse_glossary_file(glossary_path) if glossary_path else []
-                    except Exception:
-                        empty_glossary_entries = []
-                    expected_refinement = _glossary_refinement_expected_entries(empty_glossary_entries)
-                    empty_label = QLabel(f"No glossary extraction progress found for:\n{epub_base}")
-                    empty_label.setAlignment(Qt.AlignCenter)
-                    empty_label.setStyleSheet("color: #7a8a9e; font-size: 11pt;")
-                    empty_label.setWordWrap(True)
-                    p_layout.addWidget(empty_label)
-                    
-                    hint_text = "Run glossary extraction to see chapter progress. Refinement entry types are listed below."
-                    hint_label = QLabel(hint_text)
-                    hint_label.setAlignment(Qt.AlignCenter)
-                    hint_label.setStyleSheet("color: #555; font-size: 9pt; font-style: italic;")
-                    p_layout.addWidget(hint_label)
+            def _gp_select_current():
+                key = window._pm_current_file()
+                if key is None:
+                    return
+                try:
+                    slot = _gp_build_slot(key)
+                except Exception as exc:
+                    print(f"⚠️ Error showing glossary progress: {exc}")
+                    import traceback
+                    traceback.print_exc()
+                    return
+                gp_stack.setCurrentWidget(slot)
 
-                    if expected_refinement:
-                        ref_list = QListWidget(panel)
-                        ref_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
-                        ref_list.setContextMenuPolicy(Qt.CustomContextMenu)
-                        ref_list.setSpacing(0)
-                        ref_list.setUniformItemSizes(True)
-                        ref_list.setStyleSheet("""
-                            QListWidget {
-                                background-color: #1f1f1f;
-                                color: white;
-                                border: 1px solid #4a5568;
-                                border-radius: 4px;
-                                padding: 4px;
-                            }
-                            QListWidget::item {
-                                margin: 0px;
-                                padding: 0px 4px;
-                            }
-                        """)
-                        ref_list.setMaximumHeight(160)
-                        for _ref_key, ref_info in expected_refinement.items():
-                            entry_type = str(ref_info.get('entry_type') or _ref_key.replace('type::', '')).strip() or 'entry type'
-                            ref_status = str(ref_info.get('status') or 'not_refined')
-                            if ref_status == 'skipped':
-                                display = f"Refinement | ⏭️ Skipped - No Entries | {entry_type}"
-                                color = '#94a3b8'
-                            else:
-                                display = f"Refinement | \u2728 Not Refined          | {entry_type}"
-                                color = '#5a9fd4'
-                            item = QListWidgetItem(display)
-                            item.setForeground(QColor(color))
-                            item.setData(Qt.UserRole, ref_status)
-                            item.setData(Qt.UserRole + 3, _ref_key)
-                            self._add_compact_inline_list_item(ref_list, item)
+            def _gp_refresh_visible(force=False, on_complete=None):
+                key = window._pm_current_file()
+                refresh_func = all_refresh_funcs.get(_pm_file_key(key)) if key is not None else None
+                if not callable(refresh_func):
+                    if callable(on_complete):
+                        on_complete()
+                    return
+                refresh_func(force=force, on_complete=on_complete)
 
-                        def _empty_refinement_menu(pos):
-                            clicked = ref_list.itemAt(pos)
-                            if clicked is not None and not clicked.isSelected():
-                                ref_list.clearSelection()
-                                clicked.setSelected(True)
-                            selected_items = [
-                                item for item in ref_list.selectedItems()
-                                if item.data(Qt.UserRole + 3)
-                            ]
-                            if not selected_items:
-                                return
-                            selected_keys = [str(item.data(Qt.UserRole + 3)) for item in selected_items]
-                            aggregate_selected = any(key.startswith('all::') for key in selected_keys)
-                            active_types = _active_glossary_refinement_types()
-                            selected_types = _normalize_glossary_refinement_selection(
-                                selected_keys,
-                                active_types,
-                            )
-                            counts = Counter(
-                                _refinement_type_key(entry.get('type'))
-                                for entry in empty_glossary_entries
-                                if isinstance(entry, dict)
-                            )
-                            eligible = sum(counts.get(_refinement_type_key(name), 0) for name in selected_types)
-                            context_menu = QMenu(ref_list)
-                            context_menu.setStyleSheet(
-                                "QMenu { background-color: #2d2d2d; color: white; border: 1px solid #555; padding: 4px 8px 4px 4px; }"
-                                "QMenu::item { padding: 6px 24px 6px 6px; }"
-                                "QMenu::item:selected { background-color: #c0392b; }"
-                                "QMenu::item:disabled { color: #6b7280; background-color: transparent; }"
-                            )
-                            if aggregate_selected or len(selected_items) == 1:
-                                refine_action = context_menu.addAction('✨ Refine this')
-                            else:
-                                refine_action = context_menu.addAction(
-                                    f'✨ Refine selected entry types ({len(selected_types)})'
-                                )
-                            refine_action.setEnabled(eligible > 0)
-                            if context_menu.exec(ref_list.viewport().mapToGlobal(pos)) != refine_action:
-                                return
-                            target_progress = os.path.join(
-                                os.path.dirname(glossary_path),
-                                f'{epub_base}_glossary_progress.json',
-                            ) if glossary_path else None
-                            _confirm_manual_glossary_refinement(
-                                panel,
-                                fp,
-                                target_progress,
-                                selected_types,
-                            )
+            def _gp_on_file_changed(_key):
+                if window._pm_current_tab_name() == 'glossary' and window.isVisible():
+                    _gp_select_current()
+                    QTimer.singleShot(0, _gp_refresh_visible)
 
-                        ref_list.customContextMenuRequested.connect(_empty_refinement_menu)
-                        p_layout.addWidget(ref_list)
-                    
-                    p_layout.addStretch()
-                    
-                    # State container for upgrade tracking
-                    _state = {'upgraded': False}
-                    
-                    def _empty_refresh(force=False, on_complete=None):
-                        """Check if a progress file appeared and upgrade the panel in-place."""
-                        if _state['upgraded']:
-                            if callable(on_complete):
-                                on_complete()
-                            return
-                        gp = _find_gp_for_file(fp)
-                        if gp and os.path.isfile(gp):
-                            _state['upgraded'] = True
-                            # Clear placeholder content
-                            while p_layout.count():
-                                item = p_layout.takeAt(0)
-                                if item and item.widget():
-                                    item.widget().deleteLater()
-                            # Build the real panel content inside this existing panel
-                            real_panel, real_refresh = _build_gp_panel(fp, gp, panel)
-                            p_layout.addWidget(real_panel)
-                            # Replace this refresh func in the parent list
-                            try:
-                                idx = all_refresh_funcs.index(_empty_refresh)
-                                all_refresh_funcs[idx] = real_refresh
-                            except ValueError:
-                                all_refresh_funcs.append(real_refresh)
-                            if force:
-                                real_refresh(force=True, on_complete=on_complete)
-                                return
-                        if callable(on_complete):
-                            on_complete()
-                    
-                    return panel, _empty_refresh
-                
-                if n_files == 1:
-                    # Single file — no tabs needed
-                    _pump_gp_loading("Building glossary panel...")
-                    fp, gp = all_file_entries[0]
-                    if gp:
-                        panel, refresh_fn = _build_gp_panel(fp, gp, gp_dialog, pump_loading=_pump_gp_loading)
+            def _gp_builder_added(key):
+                current = window._pm_current_file()
+                if (
+                    _pm_file_key(key) in gp_waiting
+                    and current is not None
+                    and _pm_file_key(current) == _pm_file_key(key)
+                    and window._pm_current_tab_name() == 'glossary'
+                ):
+                    _gp_select_current()
+                    QTimer.singleShot(0, _gp_refresh_visible)
+
+            window._pm_file_changed_callbacks.append(_gp_on_file_changed)
+            window._pm_glossary_builder_added = _gp_builder_added
+
+            # Explicit refresh bypasses signatures and rebuilds the
+            # visible panel. Hidden books remain untouched so large
+            # multi-book windows stay responsive.
+            action_row = QHBoxLayout()
+            action_row.addStretch()
+            refresh_btn = AnimatedRefreshButton("  Refresh")
+            refresh_btn.setCursor(Qt.PointingHandCursor)
+            refresh_btn.setMinimumHeight(32)
+            refresh_btn.setToolTip("Reload and rebuild the visible glossary progress panel from disk")
+            refresh_btn.setStyleSheet(
+                "QPushButton { "
+                "background-color: #17a2b8; "
+                "color: white; "
+                "padding: 6px 16px; "
+                "font-weight: bold; "
+                "font-size: 10pt; "
+                "}"
+                "QPushButton[refreshActive=\"true\"] { "
+                "background-color: #138496; "
+                "}"
+            )
+
+            def _gp_full_refresh():
+                if not refresh_btn.isEnabled():
+                    return
+                refresh_btn.start_animation()
+                refresh_btn.setEnabled(False)
+                start_time = time.time()
+                min_animation_duration = 0.8
+
+                def _finish_refresh_animation():
+                    elapsed = time.time() - start_time
+                    remaining = max(0, min_animation_duration - elapsed)
+
+                    def _stop_animation():
+                        try:
+                            refresh_btn.stop_animation()
+                            refresh_btn.setEnabled(True)
+                        except RuntimeError:
+                            pass
+
+                    if remaining > 0:
+                        QTimer.singleShot(int(remaining * 1000), _stop_animation)
                     else:
-                        panel, refresh_fn = _build_gp_empty_panel(fp, gp_dialog)
-                    gp_content_layout.addWidget(panel)
-                    all_refresh_funcs.append(refresh_fn)
-                    _pump_gp_loading()
-                
-                elif n_files <= 3:
-                    # Tabs for ≤3 files
-                    _pump_gp_loading(f"Building glossary panels ({n_files} files)...")
-                    notebook = QTabWidget()
-                    notebook.setStyleSheet("""
-                        QTabWidget::pane {
-                            border: 2px solid #40916c;
-                            border-radius: 4px;
-                            background-color: #2d2d2d;
-                        }
-                        QTabBar::tab {
-                            background-color: #3a3a3a;
-                            color: white;
-                            padding: 8px 16px;
-                            margin-right: 2px;
-                            border: 1px solid #40916c;
-                            border-bottom: none;
-                            border-top-left-radius: 4px;
-                            border-top-right-radius: 4px;
-                            font-size: 10pt;
-                        }
-                        QTabBar::tab:selected {
-                            background-color: #2d6a4f;
-                            color: #d8f3dc;
-                            font-weight: bold;
-                        }
-                        QTabBar::tab:hover { background-color: #40916c; }
-                    """)
-                    for fp, gp in all_file_entries:
-                        epub_base = os.path.splitext(os.path.basename(fp))[0]
-                        if gp:
-                            panel, refresh_fn = _build_gp_panel(fp, gp, notebook, pump_loading=_pump_gp_loading)
-                        else:
-                            panel, refresh_fn = _build_gp_empty_panel(fp, notebook)
-                        notebook.addTab(panel, epub_base)
-                        all_refresh_funcs.append(refresh_fn)
-                        _pump_gp_loading()
-                    gp_content_layout.addWidget(notebook)
-                    gp_navigation_widget = notebook
-                
-                else:
-                    # Dropdown navigation for >3 files
-                    _pump_gp_loading(f"Building glossary panels ({n_files} files)...")
-                    
-                    nav_row = QHBoxLayout()
-                    nav_row.setSpacing(6)
-                    
-                    nav_prev = QPushButton("◀")
-                    nav_prev.setFixedWidth(36)
-                    nav_prev.setStyleSheet(
-                        "QPushButton { background-color:#3a3a3a; color:white; font-weight:bold; "
-                        "font-size:13pt; border:1px solid #5a9fd4; border-radius:4px; padding:4px; }"
-                        "QPushButton:hover { background-color:#4a8fc4; }"
-                        "QPushButton:disabled { color:#666; background-color:#2a2a2a; }"
-                    )
-                    
-                    combo = QComboBox()
-                    combo.setStyleSheet(
-                        "QComboBox { background-color:#3a3a3a; color:white; font-weight:bold; "
-                        "font-size:11pt; padding:6px 10px; border:1px solid #5a9fd4; border-radius:4px; }"
-                        "QComboBox::drop-down { border:none; }"
-                        "QComboBox QAbstractItemView { background-color:#2d2d2d; color:white; "
-                        "selection-background-color:#5a9fd4; }"
-                    )
-                    
-                    nav_counter = QLabel("1 / 1")
-                    nav_counter.setStyleSheet("color:#94a3b8; font-size:10pt; font-weight:bold;")
-                    nav_counter.setFixedWidth(60)
-                    nav_counter.setAlignment(Qt.AlignCenter)
-                    
-                    nav_next = QPushButton("▶")
-                    nav_next.setFixedWidth(36)
-                    nav_next.setStyleSheet(nav_prev.styleSheet())
-                    
-                    nav_row.addWidget(nav_prev)
-                    nav_row.addWidget(combo, stretch=1)
-                    nav_row.addWidget(nav_counter)
-                    nav_row.addWidget(nav_next)
-                    gp_content_layout.addLayout(nav_row)
-                    
-                    stack = QStackedWidget()
-                    
-                    for fp, gp in all_file_entries:
-                        epub_base = os.path.splitext(os.path.basename(fp))[0]
-                        if gp:
-                            panel, refresh_fn = _build_gp_panel(fp, gp, stack, pump_loading=_pump_gp_loading)
-                        else:
-                            panel, refresh_fn = _build_gp_empty_panel(fp, stack)
-                        stack.addWidget(panel)
-                        combo.addItem(epub_base)
-                        all_refresh_funcs.append(refresh_fn)
-                        _pump_gp_loading()
-                    
-                    def _update_nav():
-                        idx = combo.currentIndex()
-                        n = combo.count()
-                        nav_prev.setEnabled(idx > 0)
-                        nav_next.setEnabled(idx < n - 1)
-                        nav_counter.setText(f"{idx + 1} / {n}")
-                        stack.setCurrentIndex(idx)
-                    
-                    combo.currentIndexChanged.connect(lambda _: _update_nav())
-                    nav_prev.clicked.connect(lambda: combo.setCurrentIndex(combo.currentIndex() - 1))
-                    nav_next.clicked.connect(lambda: combo.setCurrentIndex(combo.currentIndex() + 1))
-                    _update_nav()
-                    
-                    gp_content_layout.addWidget(stack)
-                    gp_navigation_widget = stack
+                        _stop_animation()
 
-                def _gp_active_refresh_index():
-                    if gp_navigation_widget is None:
-                        return 0
-                    try:
-                        return max(0, gp_navigation_widget.currentIndex())
-                    except (AttributeError, RuntimeError):
-                        return 0
-
-                def _invoke_gp_refresher(refresh_func, force=False, on_complete=None):
-                    refresh_func(force=force, on_complete=on_complete)
-
-                def _gp_refresh_visible(force=False, on_complete=None):
-                    if not all_refresh_funcs:
-                        if callable(on_complete):
-                            on_complete()
-                        return
-                    idx = min(_gp_active_refresh_index(), len(all_refresh_funcs) - 1)
-                    _invoke_gp_refresher(
-                        all_refresh_funcs[idx],
-                        force=force,
-                        on_complete=on_complete,
-                    )
-
-                if isinstance(gp_navigation_widget, QTabWidget):
-                    gp_navigation_widget.currentChanged.connect(
-                        lambda _idx: QTimer.singleShot(0, _gp_refresh_visible)
-                    )
-                elif isinstance(gp_navigation_widget, QStackedWidget):
-                    gp_navigation_widget.currentChanged.connect(
-                        lambda _idx: QTimer.singleShot(0, _gp_refresh_visible)
-                    )
-
-                # Explicit refresh bypasses signatures and rebuilds the
-                # visible panel. Hidden books remain untouched so large
-                # multi-book dialogs stay responsive.
-                action_row = QHBoxLayout()
-                action_row.addStretch()
-                refresh_btn = AnimatedRefreshButton("  Refresh")
-                refresh_btn.setCursor(Qt.PointingHandCursor)
-                refresh_btn.setMinimumHeight(32)
-                refresh_btn.setToolTip("Reload and rebuild the visible glossary progress panel from disk")
-                refresh_btn.setStyleSheet(
-                    "QPushButton { "
-                    "background-color: #17a2b8; "
-                    "color: white; "
-                    "padding: 6px 16px; "
-                    "font-weight: bold; "
-                    "font-size: 10pt; "
-                    "}"
-                    "QPushButton[refreshActive=\"true\"] { "
-                    "background-color: #138496; "
-                    "}"
+                QTimer.singleShot(
+                    50,
+                    lambda: _gp_refresh_visible(
+                        force=True,
+                        on_complete=_finish_refresh_animation,
+                    ),
                 )
 
-                def _gp_full_refresh():
-                    if not refresh_btn.isEnabled():
+            refresh_btn.clicked.connect(_gp_full_refresh)
+            action_row.addWidget(refresh_btn)
+            action_row.addStretch()
+            gp_content_layout.addLayout(action_row)
+
+            # Slow reliability fallback. Filesystem watcher events provide
+            # the real-time path and normal ticks refresh only the active page.
+            def _gp_refresh_all():
+                try:
+                    if not window.isVisible() or window._pm_current_tab_name() != 'glossary':
                         return
-                    refresh_btn.start_animation()
-                    refresh_btn.setEnabled(False)
-                    start_time = time.time()
-                    min_animation_duration = 0.8
-
-                    def _finish_refresh_animation():
-                        elapsed = time.time() - start_time
-                        remaining = max(0, min_animation_duration - elapsed)
-
-                        def _stop_animation():
-                            try:
-                                refresh_btn.stop_animation()
-                                refresh_btn.setEnabled(True)
-                            except RuntimeError:
-                                pass
-
-                        if remaining > 0:
-                            QTimer.singleShot(int(remaining * 1000), _stop_animation)
-                        else:
-                            _stop_animation()
-
-                    QTimer.singleShot(
-                        50,
-                        lambda: _gp_refresh_visible(
-                            force=True,
-                            on_complete=_finish_refresh_animation,
-                        ),
-                    )
-
-                refresh_btn.clicked.connect(_gp_full_refresh)
-                action_row.addWidget(refresh_btn)
-
-                close_btn = QPushButton("Close")
-                close_btn.setStyleSheet(
-                    "QPushButton { background-color: #555; color: white; padding: 6px 20px; "
-                    "border-radius: 4px; font-size: 10pt; } "
-                    "QPushButton:hover { background-color: #666; }"
-                )
-                close_btn.clicked.connect(gp_dialog.hide)
-                action_row.addWidget(close_btn)
-                action_row.addStretch()
-                gp_content_layout.addLayout(action_row)
-
-                try:
-                    loading_timer = getattr(gp_dialog, '_loading_icon_timer', None)
-                    if loading_timer is not None:
-                        loading_timer.stop()
+                    _gp_refresh_visible()
                 except Exception:
                     pass
-                try:
-                    gp_main_layout.removeWidget(loading_widget)
-                    loading_widget.hide()
-                    loading_widget.setParent(None)
-                    loading_widget.deleteLater()
-                except Exception:
-                    pass
-                gp_content.show()
-                try:
-                    from PySide6.QtWidgets import QApplication
-                    QApplication.processEvents(QEventLoop.AllEvents, 50)
-                except Exception:
-                    pass
-                
-                # Slow reliability fallback. Filesystem watcher events provide
-                # the real-time path and normal ticks refresh only the active page.
-                def _gp_refresh_all():
-                    try:
-                        if not gp_dialog.isVisible():
-                            return
-                        _gp_refresh_visible()
-                    except Exception:
-                        pass
 
-                _gp_timer = QTimer(gp_dialog)
-                _gp_timer.setInterval(2000)
-                _gp_timer.timeout.connect(_gp_refresh_all)
-                _gp_timer.start()
-                gp_dialog._gp_auto_refresh_timer = _gp_timer
-                gp_dialog._gp_refresh_visible = _gp_refresh_visible
-                gp_dialog._gp_full_refresh = _gp_full_refresh
+            _gp_timer = QTimer(gp_content)
+            _gp_timer.setInterval(2000)
+            _gp_timer.timeout.connect(_gp_refresh_all)
+            gp_content._gp_auto_refresh_timer = _gp_timer
+            gp_content._gp_refresh_visible = _gp_refresh_visible
+            gp_content._gp_full_refresh = _gp_full_refresh
 
-                # Stop auto-refresh timer when dialog is hidden to avoid
-                # main-thread JSON parsing lag during translation
-                _original_gp_hide_event = gp_dialog.hideEvent
-                def _gp_hide_event(event):
-                    try:
-                        if _gp_timer.isActive():
-                            _gp_timer.stop()
-                    except Exception:
-                        pass
-                    _original_gp_hide_event(event)
-                gp_dialog.hideEvent = _gp_hide_event
+            # The timer runs only while the window is visible and this tab is
+            # current (it used to stop in the old dialog's hideEvent), so no
+            # main-thread JSON parsing lags a translation in the background.
+            def _gp_tab_shown():
+                _gp_select_current()
+                if not _gp_timer.isActive():
+                    _gp_timer.start()
+                QTimer.singleShot(0, _gp_refresh_all)
 
-                # Restart the timer and refresh the visible panel whenever the
-                # cached dialog becomes visible again. Without this the auto-
-                # refresh stayed dead after the first hide (hideEvent stops it
-                # and nothing restarted it), and re-shown panels were stale.
-                _original_gp_show_event = gp_dialog.showEvent
-                def _gp_show_event(event):
-                    try:
-                        _original_gp_show_event(event)
-                    except Exception:
-                        pass
-                    try:
-                        if not _gp_timer.isActive():
-                            _gp_timer.start()
-                        QTimer.singleShot(0, _gp_refresh_all)
-                    except Exception:
-                        pass
-                gp_dialog.showEvent = _gp_show_event
-                
-                # Cache on parent dialog so all tabs share the same instance
-                dialog._glossary_progress_dialog = gp_dialog
-                dialog._gp_refresh_funcs = all_refresh_funcs
-                
-                gp_dialog.show()
-            
-            except Exception as e:
-                print(f"⚠️ Error showing glossary progress: {e}")
-                import traceback
-                traceback.print_exc()
-        
+            def _gp_tab_hidden():
+                if _gp_timer.isActive():
+                    _gp_timer.stop()
+
+            window._pm_tab_callbacks['glossary'] = (_gp_tab_shown, _gp_tab_hidden)
+            window._pm_glossary_page = gp_content
+
+            # Cache on the Progress Manager so every file's button finds the page
+            dialog._glossary_progress_dialog = gp_content
+            dialog._gp_refresh_funcs = list(all_refresh_funcs.values())
+            return gp_content
+
         dialog._show_glossary_progress = _show_glossary_progress
-        glossary_progress_btn.clicked.connect(_show_glossary_progress)
-        title_layout.addWidget(glossary_progress_btn)
+        if callable(getattr(parent_dialog, '_pm_register_glossary', None)):
+            parent_dialog._pm_register_glossary(
+                file_path, _build_gp_file_panel, _build_glossary_page, _gp_count_stats
+            )
+        if glossary_progress_btn is not None:
+            glossary_progress_btn.clicked.connect(_show_glossary_progress)
+            title_layout.addWidget(glossary_progress_btn)
+
+        # ── Interactive Images: this file's output folder for the window's tab (the tab is the way in) ──
+        if callable(getattr(parent_dialog, '_pm_register_images', None)):
+            parent_dialog._pm_register_images(file_path, output_dir)
         
         # Periodic check: show/hide button based on file existence (3s)
         # Uses single-pass caching to avoid redundant filesystem scans
@@ -13728,18 +12975,22 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 gp_results = {fp: _find_gp_for_file(fp) for fp in all_epubs}
                 found_paths = {fp: gp for fp, gp in gp_results.items() if gp}
                 any_exists = bool(found_paths)
-                glossary_progress_btn.setVisible(True)
-                if any_exists:
-                    count = len(found_paths)
-                    if count == 1:
-                        gp = next(iter(found_paths.values()))
-                        glossary_progress_btn.setToolTip(f"View glossary extraction progress\n{gp}")
+                if callable(getattr(parent_dialog, '_pm_update_glossary_count', None)):
+                    # Glossary tab label: completed/total of the current file
+                    parent_dialog._pm_update_glossary_count()
+                if glossary_progress_btn is not None:   # absent inside a window that has the Glossary tab
+                    glossary_progress_btn.setVisible(True)
+                    if any_exists:
+                        count = len(found_paths)
+                        if count == 1:
+                            gp = next(iter(found_paths.values()))
+                            glossary_progress_btn.setToolTip(f"View glossary extraction progress\n{gp}")
+                        else:
+                            glossary_progress_btn.setToolTip(f"View glossary extraction progress ({count}/{len(all_epubs)} files)")
+                    elif is_multi:
+                        glossary_progress_btn.setToolTip(f"View glossary extraction progress ({len(all_epubs)} files)")
                     else:
-                        glossary_progress_btn.setToolTip(f"View glossary extraction progress ({count}/{len(all_epubs)} files)")
-                elif is_multi:
-                    glossary_progress_btn.setToolTip(f"View glossary extraction progress ({len(all_epubs)} files)")
-                else:
-                    glossary_progress_btn.setToolTip("View glossary extraction progress")
+                        glossary_progress_btn.setToolTip("View glossary extraction progress")
                 _update_text_analysis_button()
             except RuntimeError:
                 # Widget was deleted
@@ -13751,6 +13002,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         _gp_vis_timer.start()
         # Parent timer to container so it dies with the dialog
         _gp_vis_timer.setParent(container)
+        if callable(getattr(parent_dialog, '_pm_update_glossary_count', None)):
+            # The Glossary tab's count should not wait for the first 3 s tick
+            QTimer.singleShot(0, _check_glossary_btn_visibility)
         
         container_layout.addWidget(title_row)
         
@@ -13820,7 +13074,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                             # Dynamically re-evaluate is_special to respect current
                             # translate_all_numbered_html setting.
                             is_skipped_special = self._progress_entry_needs_special_visibility(
-                                item_data.get('info') or item_data
+                                item_data.get('info') or item_data,
+                                getattr(show_special_files_cb, '_progress_data_ref', built),
                             )
                             # Show all items if toggled on; otherwise hide special-only rows.
                             item.setHidden(is_skipped_special and not show_special_files[0])
@@ -13855,7 +13110,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         # Statistics - always show for both OPF and non-OPF files
         stats_frame = QWidget()
         stats_layout = QHBoxLayout(stats_frame)
-        stats_layout.setContentsMargins(0, 5, 0, 5)
+        # no bottom margin: with the list's top margin and the layout spacing it read as an empty third header row
+        stats_layout.setContentsMargins(0, 2, 0, 0)
         container_layout.addWidget(stats_frame)
         
         # Calculate stats from the appropriate source. Skipped special
@@ -13864,13 +13120,14 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         # status counts so they aren't double-counted as Not Translated.
         (total_chapters, chunk_count, completed, merged, in_progress, pending,
          missing, failed, skipped) = self._progress_initial_statistics(
-            prog, chapter_display_info, spine_chapters
+            prog, chapter_display_info, spine_chapters, data=built
         )
 
         # Create labels (outside the if/else so they always appear)
         stats_font = QFont('Arial', 9)
         
-        lbl_total = QLabel(_progress_total_label(total_chapters, chunk_count))
+        lbl_total = QLabel(_progress_total_label(
+            total_chapters, chunk_count, progress_image_row_count(chapter_display_info)))
         lbl_total.setFont(stats_font)
         title_layout.insertWidget(1, lbl_total)
         
@@ -13905,6 +13162,18 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         stats_layout.addWidget(lbl_pending)
         if pending == 0:
             lbl_pending.setVisible(False)
+
+        # Pending translation: an image-only ZIP page that is OCR'd but not
+        # translated yet (always create, hide if 0)
+        pending_translation = progress_pending_translation_count(self, chapter_display_info, built)
+        lbl_pending_translation = QLabel(f"📝 Pending translation: {pending_translation} | ")
+        lbl_pending_translation.setFont(stats_font)
+        lbl_pending_translation.setStyleSheet("color: #e0b84c;")
+        lbl_pending_translation.setCursor(Qt.PointingHandCursor)
+        lbl_pending_translation.setToolTip("Images that are OCR'd but not translated yet.")
+        stats_layout.addWidget(lbl_pending_translation)
+        if pending_translation == 0:
+            lbl_pending_translation.setVisible(False)
         
         # Not Translated: unique emoji/color (distinct from failures)
         _current_output_mode = self._current_progress_output_mode({'prog': prog})
@@ -13924,15 +13193,25 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         lbl_failed.setCursor(Qt.PointingHandCursor)
         stats_layout.addWidget(lbl_failed)
 
-        # Skipped: special files excluded from translation — the rows the
-        # "Show skipped files" toggle reveals. Hidden when none exist.
+        # QA ignored: QA failures the user ignored (pink like their rows, hidden at 0). They also
+        # count in Completed, since they are treated as completed.
+        qa_ignored = progress_qa_ignored_count(self, chapter_display_info, built)
+        lbl_qa_ignored = QLabel(f"🙈 QA ignored: {qa_ignored} | ")
+        lbl_qa_ignored.setFont(stats_font)
+        lbl_qa_ignored.setStyleSheet(f"color: {progress_status_color('qa_ignored')};")
+        lbl_qa_ignored.setCursor(Qt.PointingHandCursor)
+        lbl_qa_ignored.setToolTip("QA failures marked as ignored. They also count as Completed.")
+        stats_layout.addWidget(lbl_qa_ignored)
+        if qa_ignored == 0:
+            lbl_qa_ignored.setVisible(False)
+
+        # Skipped includes chapters without images in EPUB Image output.
         lbl_skipped = QLabel(f"⏭️ Skipped: {skipped}")
         lbl_skipped.setFont(stats_font)
         lbl_skipped.setStyleSheet("color: #9aa0a6;")
         lbl_skipped.setCursor(Qt.PointingHandCursor)
         lbl_skipped.setToolTip(
-            "Special files the translation pipeline skips\n"
-            "(toggle visibility with “Show skipped files”).")
+            "Skipped special files and EPUB chapters with no images in Image output.")
         stats_layout.addWidget(lbl_skipped)
         if skipped == 0:
             lbl_skipped.setVisible(False)
@@ -13958,7 +13237,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         # Main frame for listbox
         main_frame = QWidget()
         main_layout = QVBoxLayout(main_frame)
-        main_layout.setContentsMargins(10 if not tab_frame else 5, 5, 10 if not tab_frame else 5, 5)
+        main_layout.setContentsMargins(10 if not tab_frame else 5, 0, 10 if not tab_frame else 5, 5)
         container_layout.addWidget(main_frame)
         
         # Create listbox (QListWidget has built-in scrollbars)
@@ -14004,12 +13283,14 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 lb.scrollToItem(lb.item(nxt), QListWidget.PositionAtCenter)
             return _handler
 
-        lbl_completed.mousePressEvent   = _make_cycle_handler(('completed',))
+        lbl_completed.mousePressEvent   = _make_cycle_handler(('completed', 'qa_ignored'))
         lbl_in_progress.mousePressEvent = _make_cycle_handler(('in_progress',))
         lbl_pending.mousePressEvent     = _make_cycle_handler(('pending',))
+        lbl_pending_translation.mousePressEvent = _make_cycle_handler(('pending_translation',))
         lbl_missing.mousePressEvent     = _make_cycle_handler(('not_translated', 'not_refined', 'no_tts'))
         lbl_failed.mousePressEvent      = _make_cycle_handler(('failed', 'qa_failed', 'refine_failed'))
-        lbl_skipped.mousePressEvent     = _make_cycle_handler(('skipped',))
+        lbl_qa_ignored.mousePressEvent  = _make_cycle_handler(('qa_ignored',))
+        lbl_skipped.mousePressEvent    = _make_cycle_handler(('skipped',))
         
         # Large progress lists are populated after result setup so the dialog can paint first.
         
@@ -14034,6 +13315,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             'progress_source_is_subtitle': progress_source_is_subtitle,
             'spine_chapters': spine_chapters,
             'opf_chapter_order': opf_chapter_order,
+            '_epub_image_chapters': built.get('_epub_image_chapters'),
             'chapter_display_info': chapter_display_info,
             'listbox': listbox,
             'selection_count_label': selection_count_label,
@@ -14059,6 +13341,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             None,
         )
         show_model_info_cb._progress_data_ref = result
+        show_special_files_cb._progress_data_ref = result
         manual_editing_cb._progress_data_ref = result
         
         # If standalone (no parent), add buttons and show dialog
@@ -14153,15 +13436,18 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
 
         def restore_in_progress_marks():
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
             selected_items = data['listbox'].selectedItems()
             if not selected_items:
                 self._styled_msgbox(QMessageBox.Warning, data.get('dialog', self), "No Selection", "Please select at least one chapter.")
                 return
 
             selected_indices = [data['listbox'].row(item) for item in selected_items]
-            selected_chapters = [
+            # Image rows of an image ZIP chapter act on their chapter (once)
+            selected_chapters = collapse_image_page_rows([
                 data['chapter_display_info'][i] for i in selected_indices
-            ]
+            ], data['chapter_display_info'])
             in_progress_chapters = [ch for ch in selected_chapters if ch.get('status') == 'in_progress']
 
             if not in_progress_chapters:
@@ -14189,6 +13475,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             self._styled_msgbox(QMessageBox.Information, data.get('dialog', self), "In Progress Restored", message)
         
         def remove_pending_marks(selected_infos):
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
             try:
                 result = _remove_pending_marks(
                     data['progress_file'], data['output_dir'], selected_infos
@@ -14209,6 +13497,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             )
 
         def remove_qa_failed_mark():
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
             selected_items = data['listbox'].selectedItems()
             if not selected_items:
                 self._styled_msgbox(QMessageBox.Warning, data.get('dialog', self), "No Selection", "Please select at least one chapter.")
@@ -14218,9 +13508,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             
 
             selected_indices = [data['listbox'].row(item) for item in selected_items]
-            selected_chapters = [
+            # Image rows of an image ZIP chapter act on their chapter (once)
+            selected_chapters = collapse_image_page_rows([
                 data['chapter_display_info'][i] for i in selected_indices
-            ]
+            ], data['chapter_display_info'])
 
             failed_chapters = plan_remove_qa_marks(data['prog'], selected_chapters)
 
@@ -14247,7 +13538,44 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             
             self._styled_msgbox(QMessageBox.Information, data.get('dialog', self), "Success", f"Removed failed mark from {cleared_count} chapters.")
 
+        def set_qa_failure_ignored(ignore):
+            """Ignore QA failure / Unignore on the selected QA-failed rows."""
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
+            selected_items = data['listbox'].selectedItems()
+            if not selected_items:
+                self._styled_msgbox(QMessageBox.Warning, data.get('dialog', self), "No Selection", "Please select at least one chapter.")
+                return
+            selected_indices = [data['listbox'].row(item) for item in selected_items]
+            selected_chapters = collapse_image_page_rows([
+                data['chapter_display_info'][i] for i in selected_indices
+            ], data['chapter_display_info'])
+            targets = plan_qa_ignore(data['prog'], selected_chapters, ignore)
+            title = "Ignore QA failure" if ignore else "Unignore"
+            if not targets:
+                self._styled_msgbox(
+                    QMessageBox.Warning, data.get('dialog', self), title,
+                    "None of the selected chapters are QA failed." if ignore
+                    else "None of the selected chapters have an ignored QA failure.",
+                )
+                return
+            try:
+                result = set_qa_ignored(data['progress_file'], targets, ignore)
+            except (OSError, ValueError, TypeError) as error:
+                self._styled_msgbox(
+                    QMessageBox.Warning, data.get('dialog', self), title,
+                    f"Could not update progress: {error}",
+                )
+                return
+            self._refresh_retranslation_data(data)
+            self._styled_msgbox(
+                QMessageBox.Information, data.get('dialog', self), title,
+                qa_ignore_message(result, ignore),
+            )
+
         def remove_refinement_status():
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
             selected_items = data['listbox'].selectedItems()
             if not selected_items:
                 self._styled_msgbox(
@@ -14343,6 +13671,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 )
                 if reply != QMessageBox.Yes:
                     return
+                if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                    return
 
                 _tts_result = reset_tts(
                     self, data['progress_file'], data['output_dir'], selected_chapters
@@ -14388,6 +13718,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 )
                 if reply != QMessageBox.Yes:
                     return
+
+            # A job started while the confirmation was open would undo the reset.
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
 
             # Everything above this point reads Qt selection state and displays
             # confirmation UI.  The caller resumes the generator below on a
@@ -14565,6 +13899,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         btn_remove_qa.setStyleSheet("QPushButton { background-color: #28a745; color: white; padding: 6px 16px; font-weight: bold; font-size: 10pt; }")
         btn_remove_qa.clicked.connect(remove_qa_failed_mark)
         button_layout.addWidget(btn_remove_qa, 1, 2, 1, 1)
+        data['_job_state_timer'] = _follow_job_state(self, btn_retranslate, [btn_retranslate, btn_remove_qa])
         
         # Add animated refresh button
         btn_refresh = AnimatedRefreshButton("  Refresh")  # Double space for icon padding
@@ -14641,8 +13976,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                                     pass
 
                                 if selection is not None:
-                                    self.selected_files = selection
-                                    self._force_retranslation_multiple_files()
+                                    self._force_retranslation_multiple_files(selection)
                             except Exception as e:
                                 print(f"Error during multi-file rebuild: {e}")
 
@@ -15567,6 +14901,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 self._show_message('error', "Open Failed", str(e), parent=data.get('dialog', self))
 
         def _delete_audio_file_for_item(display_info):
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
             audio_path = _find_audio_file_for_item(display_info)
             if not audio_path:
                 self._show_message('info', "Audio Missing", "No generated audio file was found for this HTML entry.", parent=data.get('dialog', self))
@@ -15795,9 +15131,11 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             act_resolve_qa = None
             act_insert_img = act_remove_qa = act_remove_refinement = None
             act_remove_pending = None
+            act_ignore_qa = act_unignore_qa = None
             act_restore_in_progress = None
             act_copy_qa = act_open_epub_reader = None
             selected_infos = []
+            image_qa_infos = []
             pending_selected_infos = []
 
             if _skip_keyword:
@@ -15823,25 +15161,56 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         "📖 Open in EPUB reader"
                     )
                 act_retranslate = menu.addAction("🔁 Retranslate Selected")
-                if has_raw_foreign_text_qa or has_llm_token_qa:
-                    act_resolve_qa = menu.addAction("⚠️ Resolve QA issue")
-
-                if has_missing_images:
-                    act_insert_img = menu.addAction("🖼️ Insert Missing Image")
-
-                act_remove_qa = menu.addAction("🧹 Remove QA Failed Mark")
-                if _pending_mark_output_path(display_info, data['output_dir']):
-                    act_remove_pending = menu.addAction("🧽 Remove Pending Mark")
-                act_remove_refinement = menu.addAction(
-                    "⭐ Remove refinement status"
-                )
-
                 try:
                     for selected_item in listbox.selectedItems():
                         wrapper = selected_item.data(Qt.UserRole) or {}
                         selected_infos.append(wrapper.get('info', {}))
                 except RuntimeError:
                     selected_infos = [display_info]
+                # Image rows of an image ZIP chapter act on their chapter (once)
+                selected_infos = collapse_image_page_rows(
+                    selected_infos, data.get('chapter_display_info') or [])
+                # Every selected row with an image QA mark (missing, extra,
+                # changed references) or a link target mark: Resolve QA
+                # issue repairs their image links and linked pictures.
+                image_qa_infos = [
+                    selected for selected in selected_infos
+                    if _progress_entry_has_image_reference_qa(
+                        (selected or {}).get('info', {})
+                    ) or (
+                        not (selected or {}).get('is_chunk_progress')
+                        and _progress_entry_has_link_target_qa(
+                            (selected or {}).get('info', {})
+                        )
+                    )
+                ]
+                if has_raw_foreign_text_qa or has_llm_token_qa or image_qa_infos:
+                    act_resolve_qa = menu.addAction("⚠️ Resolve QA issue")
+
+                if has_missing_images:
+                    act_insert_img = menu.addAction("🖼️ Insert Missing Image")
+
+                act_remove_qa = menu.addAction("🧹 Remove QA Failed Mark")
+                # Ignore keeps the QA failure and its message but counts the
+                # chapter as completed (pink); Unignore brings the failure back.
+                _ignore_count = len(plan_qa_ignore(data['prog'], selected_infos, True))
+                _unignore_count = len(plan_qa_ignore(data['prog'], selected_infos, False))
+                act_ignore_qa = menu.addAction(
+                    f"🙈 Ignore QA failure ({_ignore_count})" if _ignore_count
+                    else "🙈 Ignore QA failure"
+                )
+                act_ignore_qa.setVisible(bool(_ignore_count))
+                act_unignore_qa = menu.addAction(
+                    f"👁️ Unignore ({_unignore_count})" if _unignore_count
+                    else "👁️ Unignore"
+                )
+                act_unignore_qa.setVisible(bool(_unignore_count))
+                if _pending_mark_output_path(display_info, data['output_dir']):
+                    act_remove_pending = menu.addAction("🧽 Remove Pending Mark")
+                act_remove_refinement = menu.addAction(
+                    "⭐ Remove refinement status"
+                )
+
                 pending_selected_infos = [
                     {key: selected.get(key) for key in (
                         'progress_key', 'key', 'output_file', 'is_chunk_progress',
@@ -15898,16 +15267,47 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             elif chosen == act_retranslate:
                 _launch_retranslate_selected()
             elif act_resolve_qa and chosen == act_resolve_qa:
+                if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                    return
                 if has_llm_token_qa:
                     _resolve_llm_token_qa_issue(
                         display_info,
                         qa_file_path,
                     )
                 else:
-                    self._start_single_progress_qa_resolution(
-                        data, display_info
-                    )
+                    refreshed = False
+                    if image_qa_infos:
+                        # Repair the image links of every selected row first;
+                        # images are inserted only where some are still
+                        # missing, and pictures go back inside their source
+                        # links.
+                        # It may extract the source EPUB's images again first,
+                        # which takes a while on a large book.
+                        QApplication.setOverrideCursor(Qt.WaitCursor)
+                        try:
+                            kind, title, message, refreshed = resolve_image_qa(
+                                data, image_qa_infos
+                            )
+                        finally:
+                            QApplication.restoreOverrideCursor()
+                        if refreshed:
+                            self._refresh_retranslation_data(data)
+                        # A repair that had nothing left to do does not stand
+                        # in the way of the foreign-text resolution of the row.
+                        if refreshed or not has_raw_foreign_text_qa:
+                            self._show_message(
+                                kind, title, message,
+                                parent=data.get('dialog', self),
+                            )
+                    if not refreshed and (
+                        has_raw_foreign_text_qa or not image_qa_infos
+                    ):
+                        self._start_single_progress_qa_resolution(
+                            data, display_info
+                        )
             elif act_insert_img and chosen == act_insert_img:
+                if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                    return
                 # IN-PLACE RESTORATION LOGIC using ContentProcessor
                 kind, title, message, refreshed = insert_missing_images(
                     data, display_info
@@ -15937,6 +15337,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 remove_pending_marks(pending_selected_infos)
             elif chosen == act_remove_qa:
                 remove_qa_failed_mark()
+            elif act_ignore_qa and chosen == act_ignore_qa:
+                set_qa_failure_ignored(True)
+            elif act_unignore_qa and chosen == act_unignore_qa:
+                set_qa_failure_ignored(False)
             elif chosen == act_remove_refinement:
                 remove_refinement_status()
             elif act_notepad_qa and chosen == act_notepad_qa:
@@ -15999,6 +15403,60 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         btn_cancel.setStyleSheet("QPushButton { background-color: #6c757d; color: white; padding: 6px 16px; font-weight: bold; font-size: 10pt; }")
         btn_cancel.clicked.connect(lambda: data['dialog'].close() if data.get('dialog') else None)
         button_layout.addWidget(btn_cancel, 1, 4, 1, 1)
+
+        # A book converted from an image-only ZIP: reopen its reading-order dialog
+        # (the order saved in <book>.content.opf; confirming rebuilds the EPUB).
+        try:
+            from image_order_dialog import image_order_available, reopen_image_order
+        except Exception:
+            image_order_available = reopen_image_order = None
+        if image_order_available and image_order_available(str(data.get('file_path') or '')):
+            btn_image_order = QPushButton("🖼️ Image Order")
+            btn_image_order.setMinimumHeight(32)
+            btn_image_order.setToolTip("Review or change the reading order of this book's images.")
+            btn_image_order.setStyleSheet("QPushButton { background-color: #5a67d8; color: white; padding: 6px 16px; font-weight: bold; font-size: 10pt; }")
+
+            def _reset_image_order_progress():
+                # The book's chapters go back to pending like Retranslate Selected
+                infos = data.get('chapter_display_info') or []
+                parent_keys = {
+                    info.get('parent_progress_key') for info in infos
+                    if isinstance(info, dict) and info.get('is_image_page')
+                }
+                rows = [
+                    index for index, info in enumerate(infos)
+                    if isinstance(info, dict) and not info.get('is_image_page')
+                    and not info.get('is_chunk_progress')
+                    and info.get('progress_key') in parent_keys
+                    and info.get('status') not in ('pending', 'not_translated')
+                ]
+                if not rows:
+                    return
+                _plan, result = retranslate_rows(
+                    data, rows, {'manual_editing': False},
+                    linked_choice='selected_only', owner=self)
+                merged = getattr(result, 'merged_progress', None)
+                if isinstance(merged, dict):
+                    data['prog'].clear()
+                    data['prog'].update(merged)
+
+            def _reopen_image_order():
+                # Any running job (the Stop buttons' state): it would undo the reset
+                if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                    return
+                if reopen_image_order(
+                    data.get('dialog') or self, data.get('file_path'),
+                    output_dir=data.get('output_dir') or '',
+                    reset_progress=_reset_image_order_progress,
+                ):
+                    data.pop('_image_archive_pages_cache', None)
+                    data['_prefetch_dirty'] = True
+                    refresh = data.get('refresh_func')
+                    if callable(refresh):
+                        refresh()
+
+            btn_image_order.clicked.connect(_reopen_image_order)
+            button_layout.addWidget(btn_image_order, 1, 5, 1, 1)
 
         # The builder has just read and matched this progress snapshot, so an
         # immediate second full refresh only duplicates large-EPUB work.  The
@@ -16197,9 +15655,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
     def _apply_progress_list_item_visuals(self, item, status):
         item.setForeground(QColor(progress_status_color(status)))
 
-    def _set_progress_list_item_metadata(self, item, info, status, show_special_files):
+    def _set_progress_list_item_metadata(self, item, info, status, show_special_files, data=None):
         is_special = info.get('is_special', False)
-        is_skipped_special = self._progress_entry_needs_special_visibility(info)
+        is_skipped_special = self._progress_entry_needs_special_visibility(info, data)
         item.setToolTip("")
         item.setData(Qt.UserRole, {
             'is_special': is_special,
@@ -16241,6 +15699,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         data['_progress_list_view_revision'] = (
             self._progress_list_show_special(data),
             bool(data.get('show_model_info_state')),
+            self._current_progress_output_mode(data),
+            ((data.get('prog') or {}).get('image_gen') or {}).get('last_updated'),
         )
 
         selected_keys = set()
@@ -16346,13 +15806,13 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         item.setText(display)
                     self._set_compact_inline_item_size(listbox, item)
                     self._apply_progress_list_item_visuals(item, status)
-                    self._set_progress_list_item_metadata(item, info, status, show_special_files)
+                    self._set_progress_list_item_metadata(item, info, status, show_special_files, data)
                     item.setData(
                         Qt.UserRole + 4,
                         (
                             display,
                             status,
-                            self._progress_entry_needs_special_visibility(info)
+                            self._progress_entry_needs_special_visibility(info, data)
                             and not show_special_files,
                         ),
                     )
@@ -16404,6 +15864,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         view_revision = (
             show_special_files,
             bool(data.get('show_model_info_state')),
+            self._current_progress_output_mode(data),
+            ((data.get('prog') or {}).get('image_gen') or {}).get('last_updated'),
         )
 
         # Reject unchanged rows using only compact Python tuples before doing
@@ -16474,7 +15936,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 max_output_len,
             )
             hidden = (
-                self._progress_entry_needs_special_visibility(info)
+                self._progress_entry_needs_special_visibility(info, data)
                 and not show_special_files
             )
             fingerprint = (display, display_status, hidden)
@@ -16507,7 +15969,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     or old_fingerprint[1] != display_status
                 ):
                     self._apply_progress_list_item_visuals(item, display_status)
-                self._set_progress_list_item_metadata(item, info, display_status, show_special_files)
+                self._set_progress_list_item_metadata(item, info, display_status, show_special_files, data)
                 if old_fingerprint != fingerprint:
                     item.setData(Qt.UserRole + 4, fingerprint)
             if identity_changed:
@@ -16547,10 +16009,14 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                             labels['in_progress'] = child
                         elif text.startswith('❓ Pending:'):
                             labels['pending'] = child
+                        elif text.startswith('📝 Pending translation:'):
+                            labels['pending_translation'] = child
                         elif text.startswith('⬜ Not Translated:') or text.startswith('✨ Not Refined:') or text.startswith('🔊 No TTS:'):
                             labels['missing'] = child
                         elif text.startswith('❌ Failed:') or text.startswith('💀 Refine Failed:'):
                             labels['failed'] = child
+                        elif text.startswith('🙈 QA ignored:'):
+                            labels['qa_ignored'] = child
                         elif text.startswith('⏭️ Skipped:'):
                             labels['skipped'] = child
                     
@@ -16567,6 +16033,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             # Recalculate statistics from chapter_display_info (works for both OPF and non-OPF)
             (total_chapters, chunk_count, completed, merged, in_progress, pending,
              missing, failed, skipped, mode) = self._progress_statistics(data)
+            _rows = data.get('chapter_display_info', [])
+            image_rows = progress_image_row_count(_rows)
+            pending_translation = progress_pending_translation_count(self, _rows, data) if image_rows else 0
+            qa_ignored = progress_qa_ignored_count(self, _rows, data)
             stats_fingerprint = (
                 total_chapters,
                 chunk_count,
@@ -16578,6 +16048,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 failed,
                 skipped,
                 mode,
+                image_rows,
+                pending_translation,
+                qa_ignored,
             )
             if stats_fingerprint == data.get('_stats_fingerprint'):
                 return
@@ -16585,7 +16058,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
             # Update labels
             if 'total' in stats_labels:
-                stats_labels['total'].setText(_progress_total_label(total_chapters, chunk_count))
+                stats_labels['total'].setText(_progress_total_label(total_chapters, chunk_count, image_rows))
             if 'completed' in stats_labels:
                 stats_labels['completed'].setText(f"✅ Completed: {completed} | ")
             if 'merged' in stats_labels:
@@ -16606,12 +16079,18 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     stats_labels['pending'].setVisible(True)
                 else:
                     stats_labels['pending'].setVisible(False)
+            if 'pending_translation' in stats_labels:
+                stats_labels['pending_translation'].setText(f"📝 Pending translation: {pending_translation} | ")
+                stats_labels['pending_translation'].setVisible(pending_translation > 0)
             missing_label, failed_icon, failed_label, failed_color = progress_stats_labels(mode)
             if 'missing' in stats_labels:
                 stats_labels['missing'].setText(f"{missing_label}: {missing} | ")
             if 'failed' in stats_labels:
                 stats_labels['failed'].setText(f"{failed_icon} {failed_label}: {failed} | ")
                 stats_labels['failed'].setStyleSheet(f"color: {failed_color};")
+            if 'qa_ignored' in stats_labels:
+                stats_labels['qa_ignored'].setText(f"🙈 QA ignored: {qa_ignored} | ")
+                stats_labels['qa_ignored'].setVisible(qa_ignored > 0)
             if 'skipped' in stats_labels:
                 stats_labels['skipped'].setText(f"⏭️ Skipped: {skipped}")
                 stats_labels['skipped'].setVisible(skipped > 0)
@@ -16636,7 +16115,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             progress_file = data['progress_file']
             folder_path = data['folder_path']
             
-            scanned = scan_image_folder(output_dir, progress_file)
+            scanned = scan_image_folder(output_dir, progress_file, source_path=folder_path)
             file_info = scanned['file_info']
             progress_data = scanned['progress_data']
             html_files = scanned['html_files']
@@ -16685,25 +16164,28 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             import traceback
             traceback.print_exc()
 
-    def _force_retranslation_multiple_files(self):
-        """Handle force retranslation when multiple files are selected - now uses shared logic"""
-        try:
-            print(f"[DEBUG] _force_retranslation_multiple_files called with {len(self.selected_files)} files")
+    def _force_retranslation_multiple_files(self, selected_files=None):
+        """Handle force retranslation when multiple files are selected - now uses shared logic
 
-            subtitle_bundle_target = self._selected_subtitle_bundle_progress_target()
+        *selected_files*: the files to show (default: the user's selection, ``user_selection``)."""
+        try:
+            selected_files = list(selected_files) if selected_files is not None else user_selection(self)
+            print(f"[DEBUG] _force_retranslation_multiple_files called with {len(selected_files)} files")
+
+            subtitle_bundle_target = self._selected_subtitle_bundle_progress_target(selected_files)
             if subtitle_bundle_target:
                 self._open_subtitle_bundle_progress_manager(subtitle_bundle_target)
                 return
 
             # First, check if all selected files are images from the same folder
             # This handles the case where folder selection results in individual file selections
-            if len(self.selected_files) > 1:
+            if len(selected_files) > 1:
                 all_images = True
                 parent_dirs = set()
                 
                 image_extensions = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp')
                 
-                for file_path in self.selected_files:
+                for file_path in selected_files:
                     if os.path.isfile(file_path) and file_path.lower().endswith(image_extensions):
                         parent_dirs.add(os.path.dirname(file_path))
                     else:
@@ -16713,7 +16195,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 # If all files are images from the same directory, treat it as a folder selection
                 if all_images and len(parent_dirs) == 1:
                     folder_path = parent_dirs.pop()
-                    print(f"[DEBUG] Detected {len(self.selected_files)} images from same folder: {folder_path}")
+                    print(f"[DEBUG] Detected {len(selected_files)} images from same folder: {folder_path}")
                     print(f"[DEBUG] Treating as folder selection")
                     self._force_retranslation_images_folder(folder_path)
                     return
@@ -16721,20 +16203,27 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             # Otherwise, continue with normal categorization
             epub_files = []
             text_files = []
+            game_files = []
             image_files = []
             folders = []
+            videos = []  # (path, output folder, its record)
             
             image_extensions = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp')
             
-            for file_path in self.selected_files:
+            for file_path in selected_files:
                 if os.path.isdir(file_path):
                     folders.append(file_path)
+                elif video_subtitle_job.is_media(file_path):
+                    folder = os.path.abspath(self._resolve_translation_output_dir(file_path))
+                    videos.append((file_path, folder, video_subtitle_job.load_record(folder)))
                 elif file_path.lower().endswith('.epub'):
                     epub_files.append(file_path)
-                elif file_path.lower().endswith(('.txt', '.srt', '.ass', '.lrc', '.zip')):
+                elif file_path.lower().endswith(('.txt', *SUBTITLE_EXTENSIONS, '.zip')):
                     text_files.append(file_path)
                 elif file_path.lower().endswith(image_extensions):
                     image_files.append(file_path)
+                elif rpgmaker_progress_dir(file_path):
+                    game_files.append(file_path)
             
             # Build summary
             summary_parts = []
@@ -16742,17 +16231,22 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 summary_parts.append(f"{len(epub_files)} EPUB file(s)")
             if text_files:
                 summary_parts.append(f"{len(text_files)} text file(s)")
+            if game_files:
+                summary_parts.append(f"{len(game_files)} RPG Maker game(s)")
+                text_files += game_files  # same tab as a text file's
             if image_files:
                 summary_parts.append(f"{len(image_files)} image file(s)")
             if folders:
                 summary_parts.append(f"{len(folders)} folder(s)")
+            if videos:
+                summary_parts.append(f"{len(videos)} video/audio file(s)")
             
             if not summary_parts:
                 self._styled_msgbox(QMessageBox.Information, self, "Info", "No valid files selected.")
                 return
             
             # Create a unique key for the current selection
-            selection_key = tuple(sorted(self.selected_files))
+            selection_key = tuple(sorted(selected_files))
             
             # Check if we already have a cached dialog for this exact selection
             if (hasattr(self, '_multi_file_retranslation_dialog') and 
@@ -16774,172 +16268,32 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 self._multi_file_retranslation_dialog.deleteLater()
                 self._multi_file_retranslation_dialog = None
             
-            # Create main dialog
-            dialog = QDialog(self)
+            # One Progress Manager window: the shared file dropdown + the
+            # Translation / Glossary / Interactive Images tabs (+ Update EPUB with an EPUB).
+            dialog = self._build_progress_manager_window(
+                "Progress Manager - Multiple Files" if len(selected_files) > 1 else "Progress Manager",
+                tab_names=(('translation',) if len(videos) == len(selected_files)
+                           else ('translation', 'glossary', 'images'))
+                + (('update_epub',) if epub_files else ()),
+                summary_text=f"Selected: {', '.join(summary_parts)}",
+                width_ratio=0.44,
+                height_ratio=0.45,
+            )
             self._stamp_progress_manager_input_signature(dialog)
-            dialog.setWindowTitle("Progress Manager - Multiple Files")
-            # Parent-child windowing keeps this above the translator GUI
-            dialog.setWindowModality(Qt.NonModal)
             # Store the list of EPUBs in the dialog for cross-tab state updates
             dialog._epub_files_in_dialog = epub_files + text_files
-            # Increased height from 18% to 25% for better visibility
-            width, height = self._get_dialog_size(0.25, 0.45)
-            dialog.resize(width, height)
-            
-            # Set icon
+            # The spinner belongs to single-file windows; each file page here shows
+            # its own "Loading ..." line.
             try:
-                from PySide6.QtGui import QIcon
-                if hasattr(self, 'base_dir'):
-                    base_dir = self.base_dir
-                else:
-                    base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-                ico_path = os.path.join(base_dir, 'Halgakos.ico')
-                if os.path.isfile(ico_path):
-                    dialog.setWindowIcon(QIcon(ico_path))
-            except Exception as e:
-                print(f"Failed to load icon: {e}")
-            
-            dialog_layout = QVBoxLayout(dialog)
-            
-            # Summary label
-            summary_label = QLabel(f"Selected: {', '.join(summary_parts)}")
-            summary_font = QFont('Arial', 12)
-            summary_font.setBold(True)
-            summary_label.setFont(summary_font)
-            dialog_layout.addWidget(summary_label)
-            
-            # Count total files for UI decision
-            total_files = len(epub_files) + len(text_files) + len(folders) + len(image_files)
-            use_dropdown = total_files > 3
+                spinner_timer = getattr(dialog, '_loading_icon_timer', None)
+                if spinner_timer is not None:
+                    spinner_timer.stop()
+                dialog._pm_loading_widget.deleteLater()
+            except Exception:
+                pass
+            dialog._advance_loading_icon = None
+            notebook = dialog._pm_notebook
 
-            if use_dropdown:
-                # ── Dropdown + arrows for many files ──
-                from PySide6.QtWidgets import QComboBox, QStackedWidget
-
-                nav_row = QHBoxLayout()
-                nav_row.setSpacing(6)
-
-                nav_prev = QPushButton("◀")
-                nav_prev.setFixedWidth(36)
-                nav_prev.setStyleSheet(
-                    "QPushButton { background-color:#3a3a3a; color:white; font-weight:bold; "
-                    "font-size:13pt; border:1px solid #5a9fd4; border-radius:4px; padding:4px; }"
-                    "QPushButton:hover { background-color:#4a8fc4; }"
-                    "QPushButton:disabled { color:#666; background-color:#2a2a2a; }"
-                )
-
-                combo = QComboBox()
-                combo.setStyleSheet(
-                    "QComboBox { background-color:#3a3a3a; color:white; font-weight:bold; "
-                    "font-size:11pt; padding:6px 10px; border:1px solid #5a9fd4; border-radius:4px; }"
-                    "QComboBox::drop-down { border:none; }"
-                    "QComboBox QAbstractItemView { background-color:#2d2d2d; color:white; "
-                    "selection-background-color:#5a9fd4; }"
-                )
-
-                nav_counter = QLabel("1 / 1")
-                nav_counter.setStyleSheet("color:#94a3b8; font-size:10pt; font-weight:bold;")
-                nav_counter.setFixedWidth(60)
-                nav_counter.setAlignment(Qt.AlignCenter)
-
-                nav_next = QPushButton("▶")
-                nav_next.setFixedWidth(36)
-                nav_next.setStyleSheet(nav_prev.styleSheet())
-
-                nav_row.addWidget(nav_prev)
-                nav_row.addWidget(combo, stretch=1)
-                nav_row.addWidget(nav_counter)
-                nav_row.addWidget(nav_next)
-                dialog_layout.addLayout(nav_row)
-
-                stack = QStackedWidget()
-                dialog_layout.addWidget(stack)
-
-                def _update_nav():
-                    idx = combo.currentIndex()
-                    n = combo.count()
-                    nav_prev.setEnabled(idx > 0)
-                    nav_next.setEnabled(idx < n - 1)
-                    nav_counter.setText(f"{idx + 1} / {n}")
-                    stack.setCurrentIndex(idx)
-                    populate_current = getattr(dialog, '_populate_current_progress_tab', None)
-                    if callable(populate_current):
-                        QTimer.singleShot(0, populate_current)
-
-                combo.currentIndexChanged.connect(lambda _: _update_nav())
-                nav_prev.clicked.connect(lambda: combo.setCurrentIndex(combo.currentIndex() - 1))
-                nav_next.clicked.connect(lambda: combo.setCurrentIndex(combo.currentIndex() + 1))
-
-                # Wrap stack+combo to behave like QTabWidget for the rest of the code
-                class _DropdownNotebook:
-                    """Thin adapter so addTab() works the same as QTabWidget."""
-                    def __init__(self, stack, combo):
-                        self._stack = stack
-                        self._combo = combo
-                    def addTab(self, widget, label):
-                        self._stack.addWidget(widget)
-                        self._combo.addItem(label)
-                    def currentIndex(self):
-                        return self._combo.currentIndex()
-                    def setCurrentIndex(self, idx):
-                        self._combo.setCurrentIndex(idx)
-
-                notebook = _DropdownNotebook(stack, combo)
-                dialog._dropdown_update_nav = _update_nav
-            else:
-                # ── Standard tabs for ≤7 files ──
-                notebook = QTabWidget()
-                notebook.setStyleSheet("""
-                    QTabWidget::pane {
-                        border: 2px solid transparent;
-                        border-radius: 4px;
-                        background-color: #2d2d2d;
-                    }
-                    QTabBar::tab {
-                        background-color: #3a3a3a;
-                        color: white;
-                        padding: 8px 16px;
-                        margin-right: 2px;
-                        border: 1px solid #5a9fd4;
-                        border-bottom: none;
-                        border-top-left-radius: 4px;
-                        border-top-right-radius: 4px;
-                        font-weight: bold;
-                        font-size: 11pt;
-                    }
-                    QTabBar::tab:selected {
-                        background-color: #5a9fd4;
-                        color: white;
-                    }
-                    QTabBar::tab:hover {
-                        background-color: #4a8fc4;
-                    }
-                    QTabBar QToolButton {
-                        background-color: #3a3a3a;
-                        border: 1px solid #5a9fd4;
-                        border-radius: 3px;
-                        color: white;
-                        font-weight: bold;
-                        font-size: 14pt;
-                        width: 36px;
-                        padding: 4px;
-                        margin: 2px 4px;
-                    }
-                    QTabBar QToolButton:hover {
-                        background-color: #4a8fc4;
-                    }
-                    QTabBar::scroller {
-                        width: 52px;
-                    }
-                """)
-                dialog_layout.addWidget(notebook)
-                notebook.currentChanged.connect(
-                    lambda _idx: QTimer.singleShot(
-                        0,
-                        getattr(dialog, '_populate_current_progress_tab', lambda: None),
-                    )
-                )
-            
             # Track all tab data
             tab_data = []
             tabs_created = False
@@ -16974,7 +16328,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             
             # Get the global show_special state from the first file that has it cached
             # Default to True if any text files are present, False otherwise
-            global_show_special = True if text_files else False
+            global_show_special = True if text_files or videos else False
             
             for file_path in epub_files + text_files:
                 file_key = os.path.abspath(file_path)
@@ -16996,27 +16350,25 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             # each EPUB/text tab on its own event-loop turn.
             self._add_multi_file_buttons(dialog, notebook, tab_data)
 
-            def closeEvent(event):
-                event.ignore()
-                dialog.hide()
-
-            dialog.closeEvent = closeEvent
             self._multi_file_retranslation_dialog = dialog
             self._multi_file_selection_key = selection_key
 
             def _update_dropdown_nav_safe():
-                if hasattr(dialog, '_dropdown_update_nav'):
-                    try:
-                        dialog._dropdown_update_nav()
-                    except RuntimeError:
-                        pass
+                try:
+                    dialog._pm_update_nav()
+                except RuntimeError:
+                    pass
 
             build_tasks = []
             for file_path in epub_files + text_files:
                 file_base = os.path.splitext(os.path.basename(file_path))[0]
+                game_output_dir = rpgmaker_progress_dir(file_path)
+                if game_output_dir:  # every game's file is Game.exe
+                    file_base = os.path.basename(os.path.dirname(game_output_dir)) or file_base
                 print(f"[DEBUG] Queueing EPUB/text tab: {file_base}")
 
-                output_dir = os.path.join(override_dir, file_base) if override_dir else file_base
+                output_dir = game_output_dir or (
+                    os.path.join(override_dir, file_base) if override_dir else file_base)
                 if not os.path.exists(output_dir):
                     print(f"[DEBUG] Output folder missing for {file_base}; will create via tab builder: {output_dir}")
 
@@ -17028,15 +16380,39 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 loading_label.setStyleSheet("color: #94a3b8; font-size: 10pt; font-weight: bold; padding: 18px;")
                 tab_layout.addWidget(loading_label)
 
-                tab_name = file_base if use_dropdown else (file_base[:20] + "..." if len(file_base) > 20 else file_base)
-                notebook.addTab(tab_frame, tab_name)
-                _update_dropdown_nav_safe()
-                build_tasks.append(('epub_text', file_path, file_base, tab_frame, loading_label))
+                notebook.addTab(tab_frame, file_base, key=os.path.abspath(file_path))
+                build_tasks.append(('epub_text', file_path, file_base, tab_frame, loading_label, None))
+
+            def _add_language_pages(file_base, views):
+                """A page for each language of a video that has none yet: its page calls this when it opens and
+                again while a run writes the transcript or adds a language."""
+                for language, source, work_folder in views:
+                    if work_folder in dialog._pm_files:
+                        continue
+                    tab_frame = QWidget()
+                    QVBoxLayout(tab_frame).setContentsMargins(0, 0, 0, 0)
+                    loading_label = QLabel(f"Loading {language}...")
+                    loading_label.setAlignment(Qt.AlignCenter)
+                    loading_label.setStyleSheet("color: #94a3b8; font-size: 10pt; font-weight: bold; padding: 18px;")
+                    tab_frame.layout().addWidget(loading_label)
+                    notebook.addTab(tab_frame, f"{file_base} · {language}", key=work_folder)
+                    build_tasks.append(('epub_text', source, f"{file_base} · {language}", tab_frame, loading_label,
+                                        work_folder))
+                    if not dialog._multi_file_tabs_building:   # the window is ready: build the new page now
+                        dialog._multi_file_tabs_building = True
+                        QTimer.singleShot(0, _build_next_tab)
+
+            dialog._multi_file_tabs_building = True
+            for file_path, folder, _record in videos:
+                from video_subtitle_dialogs import VideoPage
+                file_base = os.path.basename(file_path)
+                notebook.addTab(VideoPage(self, folder, dialog, _add_language_pages), f"🎬 {file_base}",
+                                key=os.path.abspath(file_path))
 
             for folder_path in folders:
-                build_tasks.append(('folder', folder_path, os.path.basename(folder_path) or folder_path, None, None))
+                build_tasks.append(('folder', folder_path, os.path.basename(folder_path) or folder_path, None, None, None))
 
-            build_state = {'idx': 0, 'tabs_created': False}
+            build_state = {'idx': 0, 'tabs_created': bool(videos)}
             dialog._multi_file_tabs_building = True
 
             def _refresh_tabs_streamed(idx=0):
@@ -17053,6 +16429,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
             def _finish_streamed_tabs():
                 dialog._multi_file_tabs_building = False
+                dialog._pm_pages_settled = True  # the tab labels stop waiting for the pages
 
                 if image_files and not build_state['tabs_created']:
                     image_tab_result = self._create_individual_images_tab(
@@ -17106,7 +16483,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     _finish_streamed_tabs()
                     return
 
-                kind, path, label, tab_frame, tab_loading_label = build_tasks[build_state['idx']]
+                kind, path, label, tab_frame, tab_loading_label, work_folder = build_tasks[build_state['idx']]
                 build_state['idx'] += 1
 
                 if kind == 'epub_text':
@@ -17120,12 +16497,15 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                             tab_frame=tab_frame,
                             show_special_files_state=global_show_special,
                             _loading_label=tab_loading_label,
+                            resolved_output_dir=work_folder,
                         )
                         if tab_result:
                             cdi = tab_result.get('chapter_display_info', [])
                             completed = sum(1 for info in cdi if info.get('status') == 'completed')
                             in_progress = sum(1 for info in cdi if info.get('status') == 'in_progress')
                             tab_data.append(tab_result)
+                            dialog._pm_page_data[work_folder or os.path.abspath(path)] = tab_result
+                            dialog._pm_update_translation_count()
                             build_state['tabs_created'] = True
                             QTimer.singleShot(0, _populate_current_progress_tab)
                             print(f"[DEBUG] Successfully created tab for {label} (progress: {completed} done, {in_progress} in-progress)")
@@ -17155,156 +16535,6 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             QTimer.singleShot(50, _build_next_tab)
             return
 
-            # Create tabs for EPUB/text files using shared logic
-            pending_tabs = []  # Collect before sorting
-            for file_path in epub_files + text_files:
-                file_base = os.path.splitext(os.path.basename(file_path))[0]
-                
-                print(f"[DEBUG] Checking EPUB/text: {file_base}")
-                
-                # Quick check if output exists (respect override output directory)
-                # NOTE: For multi-file, don't skip when missing — the tab builder will
-                # create the output folder (same as single-file behavior).
-                output_dir = os.path.join(override_dir, file_base) if override_dir else file_base
-                if not os.path.exists(output_dir):
-                    print(f"[DEBUG] Output folder missing for {file_base}; will create via tab builder: {output_dir}")
-                
-                print(f"[DEBUG] Creating tab for {file_base}")
-                
-                # Create tab
-                tab_frame = QWidget()
-                tab_layout = QVBoxLayout(tab_frame)
-                tab_name = file_base if use_dropdown else (file_base[:20] + "..." if len(file_base) > 20 else file_base)
-                
-                # Use shared logic to populate the tab with global state
-                tab_result = self._force_retranslation_epub_or_text(
-                    file_path, 
-                    parent_dialog=dialog, 
-                    tab_frame=tab_frame,
-                    show_special_files_state=global_show_special
-                )
-                
-                # Only keep the tab if content was successfully created
-                if tab_result:
-                    # Count progress for sorting
-                    cdi = tab_result.get('chapter_display_info', [])
-                    completed = sum(1 for info in cdi if info.get('status') == 'completed')
-                    in_progress = sum(1 for info in cdi if info.get('status') == 'in_progress')
-                    progress_score = completed + in_progress
-                    pending_tabs.append((progress_score, tab_frame, tab_name, tab_result))
-                    print(f"[DEBUG] Successfully created tab for {file_base} (progress: {completed} done, {in_progress} in-progress)")
-                else:
-                    print(f"[DEBUG] Failed to create content for {file_base}")
-            
-            # Sort tabs: most progress first
-            pending_tabs.sort(key=lambda t: t[0], reverse=True)
-            for _score, tab_frame, tab_name, tab_result in pending_tabs:
-                notebook.addTab(tab_frame, tab_name)
-                tab_data.append(tab_result)
-                tabs_created = True
-            
-            # Create tabs for image folders (keeping existing logic for now)
-            for folder_path in folders:
-                folder_result = self._create_image_folder_tab(
-                    folder_path, 
-                    notebook, 
-                    dialog
-                )
-                if folder_result:
-                    tab_data.append(folder_result)
-                    tabs_created = True
-            
-            # If only individual image files selected and no tabs created yet
-            if image_files and not tabs_created:
-                # Create a single tab for all individual images
-                image_tab_result = self._create_individual_images_tab(
-                    image_files,
-                    notebook,
-                    dialog
-                )
-                if image_tab_result:
-                    tab_data.append(image_tab_result)
-                    tabs_created = True
-            
-            # If no tabs were created from folders, try scanning folders for individual images
-            if not tabs_created and folders:
-                # Scan folders for individual image files
-                scanned_images = []
-                for folder_path in folders:
-                    if os.path.isdir(folder_path):
-                        try:
-                            for file in os.listdir(folder_path):
-                                file_path = os.path.join(folder_path, file)
-                                if os.path.isfile(file_path) and file.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp')):
-                                    scanned_images.append(file_path)
-                        except:
-                            pass
-                
-                # If we found images, create a tab for them
-                if scanned_images:
-                    image_tab_result = self._create_individual_images_tab(
-                        scanned_images,
-                        notebook,
-                        dialog
-                    )
-                    if image_tab_result:
-                        tab_data.append(image_tab_result)
-                        tabs_created = True
-            
-            # If still no tabs were created, show error
-            if not tabs_created:
-                self._styled_msgbox(QMessageBox.Information, self, "Info", 
-                    "No translation output found for any of the selected files.\n\n"
-                    "Make sure the output folders exist in your script directory.")
-                dialog.close()
-                return
-        
-            # Add unified button bar that works across all tabs
-            self._add_multi_file_buttons(dialog, notebook, tab_data)
-            
-            # Override close event to minimize instead of destroy
-            def closeEvent(event):
-                event.ignore()  # Ignore the close event
-                dialog.hide()   # Just hide (minimize) the dialog
-            
-            dialog.closeEvent = closeEvent
-            
-            # Cache the dialog and selection key for reuse
-            self._multi_file_retranslation_dialog = dialog
-            self._multi_file_selection_key = selection_key
-            
-            # Update dropdown nav state after all tabs are added
-            if hasattr(dialog, '_dropdown_update_nav'):
-                dialog._dropdown_update_nav()
-
-            # Show the dialog (non-modal to allow interaction with other windows)
-            dialog.show()
-
-            def _populate_tabs_after_show():
-                for _idx, _td in enumerate(tab_data):
-                    if _td:
-                        QTimer.singleShot(
-                            _idx * 10,
-                            lambda td=_td: self._populate_progress_listbox_streamed(td),
-                        )
-
-            # Trigger refresh after the dialog has painted so large tabs do not block opening.
-            def _refresh_tabs_after_show():
-                if tab_data:
-                    print(f"[DEBUG] Auto-clicking refresh on all {len(tab_data)} tabs on dialog open...")
-                    for _td in tab_data:
-                        _rf = _td.get('refresh_func') if _td else None
-                        if callable(_rf):
-                            try:
-                                _rf()
-                            except Exception as _e:
-                                print(f"[WARN] Auto-refresh failed for a tab: {_e}")
-                else:
-                    print(f"[WARN] No tab data to refresh on dialog open")
-
-            QTimer.singleShot(50, _populate_tabs_after_show)
-            QTimer.singleShot(150, _refresh_tabs_after_show)
-            
         except Exception as e:
             print(f"[ERROR] _force_retranslation_multiple_files failed: {e}")
             import traceback
@@ -17593,81 +16823,15 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         
         print(f"Progress tracking: {has_progress_tracking} at {progress_file}")
         
-        # Find all HTML files in the output directory
-        html_files = []
-        _html_seen = set()
-        image_files = []
-        progress_data = None
+        # The same scan the Refresh button runs: progress outputs (image_job records them
+        # relative to the working directory), HTML / generated images in the output folder,
+        # the selection's untranslated images and the skipped ones in images/
+        scanned = scan_image_folder(output_dir, progress_file, source_path=folder_path)
+        progress_data = scanned['progress_data']
         
-        if has_progress_tracking:
-            # Load progress data for image translations
-            try:
-                with open(progress_file, 'r', encoding='utf-8') as f:
-                    progress_data = json.load(f)
-                    print(f"Loaded progress data with {len(progress_data)} entries")
-                    
-                # Extract files from progress data
-                # The structure appears to use hash keys at the root level
-                for key, value in progress_data.items():
-                    if isinstance(value, dict) and 'output_file' in value:
-                        output_file = value['output_file']
-                        if not output_file:
-                            continue
-                        # Normalize path
-                        output_norm = os.path.normpath(str(output_file))
-                        # If absolute and under output_dir, store as relative
-                        try:
-                            if os.path.isabs(output_norm) and output_dir:
-                                outdir_norm = os.path.normpath(output_dir)
-                                if output_norm.startswith(outdir_norm):
-                                    output_norm = os.path.relpath(output_norm, outdir_norm)
-                        except Exception:
-                            pass
-                        if output_norm in _html_seen:
-                            continue
-                        _html_seen.add(output_norm)
-                        html_files.append(output_norm)
-                        print(f"Found tracked file: {output_norm}")
-            except Exception as e:
-                print(f"Error loading progress file: {e}")
-                import traceback
-                traceback.print_exc()
-                has_progress_tracking = False
+        print(f"Total files found: {len(scanned['html_files'])} translated, {len(scanned['image_files'])} images")
         
-            # Also scan directory for any HTML files not in progress
-            # Include all .html/.xhtml/.htm files plus generated image files
-        try:
-            for file in os.listdir(output_dir):
-                file_path = os.path.join(output_dir, file)
-                # Include HTML files (any name)
-                if (os.path.isfile(file_path) and 
-                    file.lower().endswith(('.html', '.xhtml', '.htm')) and 
-                    file not in html_files and file not in _html_seen):
-                    _html_seen.add(file)
-                    html_files.append(file)
-                    print(f"Found HTML file: {file}")
-                # Also include generated image files (not in images/ subdirectory)
-                elif (os.path.isfile(file_path) and 
-                      file.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif')) and
-                      file not in html_files):
-                    html_files.append(file)  # Add to html_files for now, will be handled separately
-                    print(f"Found generated image file: {file}")
-        except Exception as e:
-            print(f"Error scanning directory: {e}")
-        
-        # Check for images subdirectory (cover images)
-        images_dir = os.path.join(output_dir, "images")
-        if os.path.exists(images_dir):
-            try:
-                for file in os.listdir(images_dir):
-                    if file.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp')):
-                        image_files.append(file)
-            except Exception as e:
-                print(f"Error scanning images directory: {e}")
-        
-        print(f"Total files found: {len(html_files)} HTML, {len(image_files)} images")
-        
-        if not html_files and not image_files:
+        if not scanned['file_info']:
             self._styled_msgbox(QMessageBox.Information, self, "Info", 
                 f"No translated files found in: {output_dir}\n\n"
                 f"Progress tracking: {'Yes' if has_progress_tracking else 'No'}")
@@ -17708,59 +16872,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         dialog_layout.addWidget(listbox)
         
         # Keep track of file info
-        file_info = []
-        
-        progress_data_current = progress_data
-        
-        # Add translated HTML files
-        for html_file in sorted(set(html_files)):  # Use set to avoid duplicates
-            display_name = os.path.basename(html_file)
-            # Extract original image name from HTML filename
-            # Expected format: response_001_imagename.html
-            match = re.match(r'response_(\d+)_(.+)\.html', display_name)
-            if match:
-                index = match.group(1)
-                base_name = match.group(2)
-                display = f"📄 Image {index} | {base_name} | ✅ Completed"
-            else:
-                display = f"📄 {display_name} | ✅ Completed"
-            
-            self._add_compact_inline_list_item(listbox, display)
-            
-            # Find the hash key for this file if progress tracking exists
-            hash_key = None
-            if progress_data_current:
-                for key, value in progress_data_current.items():
-                    if isinstance(value, dict) and 'output_file' in value:
-                        outp = str(value.get('output_file') or '')
-                        if html_file == outp or display_name == os.path.basename(outp) or html_file in outp:
-                            hash_key = key
-                            break
-            
-            # Build absolute path (preserve subfolders if present)
-            if os.path.isabs(html_file):
-                abs_path = html_file
-            else:
-                abs_path = os.path.join(output_dir, html_file)
-            file_info.append({
-                'type': 'translated',
-                'file': html_file,  # may include subfolders relative to output_dir
-                'path': abs_path,
-                'hash_key': hash_key,
-                'output_dir': output_dir  # Store for later use
-            })
-        
-        # Add cover images
-        for img_file in sorted(image_files):
-            display = f"🖼️ Cover | {img_file} | ⏭️ Skipped (cover)"
-            self._add_compact_inline_list_item(listbox, display)
-            file_info.append({
-                'type': 'cover',
-                'file': img_file,
-                'path': os.path.join(images_dir, img_file),
-                'hash_key': None,
-                'output_dir': output_dir
-            })
+        file_info = scanned['file_info']
+        for info in file_info:
+            self._add_compact_inline_list_item(listbox, image_folder_row_text(info))
         
         # Selection count label
         selection_count_label = QLabel("Selected: 0")
@@ -17831,6 +16945,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         
         def mark_as_skipped():
             """Move selected images to the images folder to be skipped"""
+            if self._refuse_progress_write_while_job_runs(dialog):
+                return
             selected_items = listbox.selectedItems()
             if not selected_items:
                 self._styled_msgbox(QMessageBox.Warning, dialog, "No Selection", "Please select at least one image to mark as skipped.")
@@ -17882,6 +16998,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 dialog, result_title, result_message)
         
         def retranslate_selected():
+            if self._refuse_progress_write_while_job_runs(dialog):
+                return
             selected_items = listbox.selectedItems()
             if not selected_items:
                 self._styled_msgbox(QMessageBox.Warning, dialog, "No Selection", "Please select at least one file.")
@@ -17938,6 +17056,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         btn_delete.setStyleSheet("QPushButton { background-color: #dc3545; color: white; padding: 5px 15px; font-weight: bold; }")
         btn_delete.clicked.connect(retranslate_selected)
         button_layout.addWidget(btn_delete, 1, 0, 1, 1)
+        btn_delete._job_state_timer = _follow_job_state(self, btn_delete, [btn_mark_skipped, btn_delete])
         
         # Add animated refresh button
         btn_refresh = AnimatedRefreshButton("  Refresh")  # Double space for icon padding

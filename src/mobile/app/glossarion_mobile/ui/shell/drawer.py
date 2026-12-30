@@ -55,9 +55,10 @@ import flet as ft
 from glossarion_mobile.state.app_state import AppState
 from glossarion_mobile.state.chat_index import ChatSummary
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.context_menu import context_menu
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_AVATAR
 from glossarion_mobile.ui.components.status import count_badge
-from glossarion_mobile.ui.theme import HIT_TARGET, icon_data, semantic
+from glossarion_mobile.ui.theme import HIT_TARGET, icon_data, pane_bgcolor, semantic
 
 __all__ = ["DESTINATIONS", "ChatDrawer", "KEYS_ROUTE", "SEARCH_DEBOUNCE", "SEARCH_GROUPS", "SEARCH_LIMIT",
            "SearchHit", "drawer_status"]
@@ -154,7 +155,12 @@ class ChatDrawer:
             padding=ft.Padding.only(left=16, right=4),
             content=ft.Row(
                 [
-                    ft.CircleAvatar(foreground_image_src=HALGAKOS_AVATAR, radius=tokens.SIZES["avatar_small"] / 2),
+                    ft.IconButton(
+                        icon=ft.CircleAvatar(foreground_image_src=HALGAKOS_AVATAR,
+                                             radius=tokens.SIZES["avatar_small"] / 2),
+                        tooltip="Settings", on_click=on_settings, size_constraints=HIT_TARGET,
+                        key="drawer-avatar-settings",
+                    ),
                     ft.Container(  # the title, with the row's 56 dp minimum height (it grows at 200 % text)
                         content=ft.Row([ft.Container(width=0, height=tokens.SIZES["drawer_header"]),
                                         ft.Text("Glossarion", theme_style=ft.TextThemeStyle.TITLE_MEDIUM,
@@ -205,7 +211,7 @@ class ChatDrawer:
         self.help_button = ft.IconButton(icon=ft.Icons.HELP_OUTLINE, tooltip="Help", on_click=on_help,
                                          size_constraints=HIT_TARGET, key="drawer-help")
         self.footer = ft.Container(
-            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            bgcolor=pane_bgcolor(),
             padding=ft.Padding.only(left=8, right=4),
             content=ft.Row(
                 [ft.Container(content=self.status_chip, expand=True), self.settings_button, self.keys_button,
@@ -262,6 +268,10 @@ class ChatDrawer:
 
     # ---- subscriptions -----------------------------------------------------------
 
+    def keyboard_search(self) -> Any:
+        """Ctrl+F on the chat (``ui.keyboard``): focus the chat list's search field (sidebar / drawer)."""
+        return self.search_field.focus()
+
     def attach(self) -> None:
         """Follow the app state (call once the drawer is part of the page)."""
         if self._unsubs:
@@ -307,7 +317,8 @@ class ChatDrawer:
         if chat.pinned:
             trailing.append(ft.Icon(ft.Icons.PUSH_PIN, size=16, color=ft.Colors.ON_SURFACE_VARIANT))
         row = ft.ListTile(
-            title=ft.Text(chat.title, theme_style=ft.TextThemeStyle.BODY_MEDIUM, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+            title=context_menu(ft.Text(chat.title, theme_style=ft.TextThemeStyle.BODY_MEDIUM, max_lines=1,
+                                       overflow=ft.TextOverflow.ELLIPSIS), lambda e, c=chat: self._long_press(c)),
             trailing=ft.Row(trailing, spacing=6, tight=True) if trailing else None,
             selected=chat.cid == self.state.current_chat.value,
             selected_tile_color=ft.Colors.SECONDARY_CONTAINER,

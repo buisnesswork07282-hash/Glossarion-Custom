@@ -498,7 +498,7 @@ def test_authchatgpt_logged_out_runs_on_the_native_page(harness):
     thread.join(30)
     assert (box.get("result") or {}).get("content") == "Title", box.get("error")
     (page,) = h.fake.created
-    assert page.loads == [gpt.BASE_URL + "/"] and page.site.prompts == 1
+    assert page.loads == [gpt.CHAT_URL] and page.site.prompts == 1
     assert not any("again" in line for line in logs)
     assert _wait_for(lambda: not h.fake.pages)
 
@@ -1332,7 +1332,13 @@ def test_eval_script_wraps_every_route_script(tmp_path):
         authnd_auth.CAPTCHA_STATE_SCRIPT,
         gemini_free._ai_mode_set_prompt_script("User:\nhello \"quoted\" `tick` ${x}"),
         gemini_free.AI_MODE_CLICK_SEND_SCRIPT,
-        gemini_free._page_snapshot_script("User:\nhello"),
+        gemini_free.AI_MODE_SNAPSHOT_SCRIPT,
+        gemini_free.AI_MODE_MENU_SCRIPT,
+        gemini_free.AI_MODE_CLOSE_MENU_SCRIPT,
+        gemini_free._ai_mode_select_model_script("4 carbon"),
+        gemini_free._ai_mode_stage_file_script(0, "chapter \"1\" `x` ${y}.html", "text/plain", "file", "QUJD"),
+        gemini_free._ai_mode_attach_script("image"),
+        gemini_free._ai_mode_upload_state_script(["chapter.html", "image001.png"]),
         gpt._frame_script({"token": "t", "prompt": "p", "model": "auto", "images": 0, "temporary": True,
                            "imageOutput": False}),
         gpt._POLL, gpt._COMPOSER, gpt._TYPE, gpt._SEND, webview_check.TYPE_SCRIPT,

@@ -68,6 +68,7 @@ def _format_plain_decimal_setting(value, default="0.0001"):
         text = text.rstrip("0").rstrip(".")
     return text or "0"
 
+
 MULTIPASS_REFINEMENT_MODES = ("full", "full_with_raw", "failed", "partial", "partial.b", "partial.b2")
 REFINEMENT_RAW_PROMPT_ROLES = ("assistant", "system", "user")
 
@@ -99,6 +100,7 @@ class RunEnvMixin:
     _CUSTOM_PREFIX_ENDPOINT_TYPES = (
         "/chat/completions",
         "/images/generations",
+        "/images/edits",
         "/v1/messages",
         "/v1/ocr",
         "/{model_id}",
@@ -398,10 +400,12 @@ class RunEnvMixin:
             '': '/chat/completions',
             'openai_chat': '/chat/completions',
             'openai_images': '/images/generations',
+            'openai_image_edits': '/images/edits',
             'anthropic_messages': '/v1/messages',
             'mistral_ocr': '/v1/ocr',
             '{base_url}/chat/completions': '/chat/completions',
             '{base_url}/images/generations': '/images/generations',
+            '{base_url}/images/edits': '/images/edits',
             '{base_url}/v1/messages': '/v1/messages',
             '{base_url}/v1/ocr': '/v1/ocr',
             '{base_url}/{model_id}': '/{model_id}',
@@ -604,7 +608,7 @@ class RunEnvMixin:
             'glossary_enable_chapter_split_checkbox',
             'glossary_enable_chapter_split_var',
             'glossary_enable_chapter_split',
-            False,
+            True,
         )
         if force_balanced_request_merging:
             return '1', '99', '1' if chapter_split else '0'
@@ -1083,6 +1087,48 @@ class RunEnvMixin:
 
         return ''
 
+    def _glossary_shared_dir(self):
+        """The shared ``Glossary`` folder translation puts in ``GLOSSARY_SHARED_DIR``: under the output
+        override when there is one, else under the app folder."""
+        override = os.environ.get('OUTPUT_DIRECTORY') or self.config.get('output_directory')
+        if override:
+            return os.path.join(os.path.abspath(override), 'Glossary')
+        return os.path.join(_get_app_dir(), 'Glossary')
+
+    def _resolve_book_glossary(self, output_dir, source_path=None):
+        """The glossary file translation uses for the book whose output folder is ``output_dir`` right now, or
+        None. The same inputs ``_get_environment_variables`` hands the engine: the glossary the Load Glossary
+        button / the auto-load put in effect (``_resolve_glossary_for_env``: the per-book map, else
+        ``manual_glossary_path``), the Glossary Mode (``_current_auto_glossary_mode``: no glossary, Balanced /
+        Full / single pass prefer the auto-glossary output), the output override and the shared folder, then the
+        engine's own ``find_glossary_file``. Nothing is loaded or changed. ``source_path``: the book's source
+        file (default: the one recorded in the output folder)."""
+        from TransateKRtoEN import find_glossary_file
+        source_path, settings = self._book_glossary_inputs(output_dir, source_path)
+        return find_glossary_file(output_dir, source_path=source_path or None, settings=settings)
+
+    def _book_glossary_inputs(self, output_dir, source_path=None):
+        """``(source_path, settings)`` for ``find_glossary_file``: the cheap part of ``_resolve_book_glossary``
+        (reads this window's settings, so it runs on the GUI thread); the folder scan can then run on a worker
+        thread (``interactive_images_core.book_glossary_lookup``)."""
+        if not source_path:
+            try:
+                from library_core import _read_source_epub_pointer
+                source_path = _read_source_epub_pointer(output_dir)
+            except Exception:
+                source_path = None
+        mode = self._current_auto_glossary_mode()
+        override = os.environ.get('OUTPUT_DIRECTORY') or self.config.get('output_directory')
+        settings = {
+            'AUTO_GLOSSARY_MODE': mode,
+            'SINGLE_PASS_GLOSSARY_MODE': '1' if mode == 'single_pass' else '',
+            'OUTPUT_DIRECTORY': os.path.abspath(override) if override else '',
+            'GLOSSARY_SHARED_DIR': self._glossary_shared_dir(),
+            'GLOSSARY_SOURCE_PATH': str(source_path or ''),
+            'MANUAL_GLOSSARY': self._resolve_glossary_for_env(str(source_path or '')),
+        }
+        return source_path, settings
+
     def _get_environment_variables(self, epub_path, api_key):
         """Get all environment variables for translation/glossary"""
 
@@ -1434,6 +1480,10 @@ class RunEnvMixin:
             'GLOSSARY_REFINEMENT_SKIP_DEDUPE': '1' if self.config.get('glossary_refinement_skip_dedupe', False) else '0',
             'GLOSSARY_REFINEMENT_WAIT_FOR_COMPLETION': '1' if self.config.get('glossary_refinement_wait_for_completion', False) else '0',
             'GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE': '1' if self.config.get('glossary_refinement_reopen_on_source_change', False) else '0',
+            'GLOSSARY_DESCRIPTION_TRACKER': '1' if self.config.get('glossary_description_tracker', False) else '0',
+            'GLOSSARY_DESCRIPTION_TRACKER_MODE': self.config.get('glossary_description_tracker_mode', 'characters'),
+            'GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES': ','.join(self.config.get('glossary_description_tracker_custom_types', []) or []),
+            'GLOSSARY_DESCRIPTION_TRACKER_MAX': str(self.config.get('glossary_description_tracker_max', 3)),
             'APPEND_GLOSSARY_PROMPT': self.append_glossary_prompt if hasattr(self, 'append_glossary_prompt') and self.append_glossary_prompt else '- Follow this reference glossary for consistent translation (Do not output any raw entries):\n',
             'GLOSSARY_TRANSLATION_PROMPT': self.glossary_translation_prompt if hasattr(self, 'glossary_translation_prompt') else '',
             'GLOSSARY_FORMAT_INSTRUCTIONS': self.glossary_format_instructions if hasattr(self, 'glossary_format_instructions') else '',
@@ -1442,6 +1492,11 @@ class RunEnvMixin:
             'GLOSSARY_SKIP_GENDER_TRACKING': '1' if getattr(self, 'glossary_skip_gender_tracking_var', False) else '0',
             'GLOSSARY_GENDER_NOISE_THRESHOLD': str(getattr(self, 'glossary_gender_noise_threshold_var', self.config.get('glossary_gender_noise_threshold', 10))),
             'GLOSSARY_GENDER_TRACKING_BIAS': str(getattr(self, 'glossary_gender_tracking_bias_var', self.config.get('glossary_gender_tracking_bias', 'none'))),
+            'GLOSSARY_ENABLE_RELATIONS_TRACKER': '1' if getattr(self, 'glossary_enable_relations_tracker_var', False) else '0',
+            'GLOSSARY_RELATIONS_HISTORY_MODE': str(getattr(self, 'glossary_relations_history_mode_var', self.config.get('glossary_relations_history_mode', 'previous'))),
+            'GLOSSARY_RELATIONS_FIELD': str(self.config.get('glossary_relations_field_name', 'relations')),
+            'GLOSSARY_PLACEHOLDER_TEXTS': json.dumps(self.config.get('glossary_placeholder_texts') or {}, ensure_ascii=False),
+            'GLOSSARY_MINIMAL_INCLUDE_RELATIONS': '1' if getattr(self, 'glossary_minimal_include_relations_var', False) else '0',
             'GLOSSARY_PARTIAL_RATIO_GENDER_ONLY': '1' if getattr(self, 'glossary_partial_ratio_gender_only_var', False) else '0',
             'GLOSSARY_ALIAS_AWARE_NAME_MATCHING': '1' if getattr(self, 'glossary_alias_aware_name_matching_var', False) else '0',
             'GLOSSARY_ALIAS_AWARE_GENDER_ONLY': '1' if getattr(self, 'glossary_alias_aware_gender_only_var', True) else '0',
@@ -1451,29 +1506,17 @@ class RunEnvMixin:
             'GLOSSARY_CUSTOM_FIELDS': json.dumps(getattr(self, 'custom_glossary_fields', self.config.get('custom_glossary_fields', []))),
             'OUTPUT_MODE': output_mode,
             'VISION_OCR_FIRST': '1' if output_mode == 'vision' else '0',
-            'ENABLE_STREAMING': '1' if bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', False))) else '0',
-            'ALLOW_BATCH_STREAM_LOGS': '1' if bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', False))) else '0',
-            'ALLOW_AUTHGPT_BATCH_STREAM_LOGS': '1' if bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', False))) else '0',
-            'STREAM_THINKING_LOGS': '1' if bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', False))) else '0',
+            'ENABLE_STREAMING': '1' if bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', True))) else '0',
+            'ALLOW_BATCH_STREAM_LOGS': '1' if bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', True))) else '0',
+            'ALLOW_AUTHGPT_BATCH_STREAM_LOGS': '1' if bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', True))) else '0',
+            'STREAM_THINKING_LOGS': '1' if bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', True))) else '0',
             'AUTHZA_USE_GENERAL_API': '1' if bool(getattr(self, 'authza_use_general_api_var', self.config.get('authza_use_general_api', False))) else '0',
             'AUTHND_TOKEN_CONCURRENCY_AUTO': authnd_auto_flag,
             'AUTHND_TOKEN_CONCURRENCY': authnd_token_limit,
             'AUTHND_TOKEN_SUBPROCESS_CONCURRENCY': authnd_subprocess_limit,
             'AUTHND_TOKEN_TIMEOUT': _bounded_config_int('authnd_token_timeout_var', 'authnd_token_timeout', 180, 30, 600),
             'ORDERED_BATCH_DISPATCH_TIMEOUT': _bounded_config_int('dispatch_order_timeout_var', 'dispatch_order_timeout', 3, 0, 120),
-            'GEMINI_FREE_ADAPTIVE_SPLIT': '1' if _bool_config_value('gemini_free_adaptive_split_var', 'gemini_free_adaptive_split', True) else '0',
             'GLOSSARION_TOR_ENABLED': '1' if _bool_config_value('tor_proxy_enabled_var', 'tor_proxy_enabled', False) else '0',
-            'GEMINI_FREE_HTML_TEXT_NODE_TRANSPORT': '1' if _bool_config_value('gemini_free_html_text_node_transport_var', 'gemini_free_html_text_node_transport', True) else '0',
-            'GEMINI_FREE_SUBCHUNK_PROMPT_CHARS': _bounded_config_int('gemini_free_subchunk_prompt_chars_var', 'gemini_free_subchunk_prompt_chars', 7000, 300, 7000),
-            'GEMINI_FREE_SUBCHUNK_URL_CHARS': _bounded_config_int('gemini_free_subchunk_url_chars_var', 'gemini_free_subchunk_url_chars', 14500, 1000, 200000),
-            'GEMINI_FREE_SUBCHUNK_SAFETY_CHARS': _bounded_config_int('gemini_free_subchunk_safety_chars_var', 'gemini_free_subchunk_safety_chars', 600, 0, 20000),
-            'GEMINI_FREE_MIN_SUBCHUNK_BODY_CHARS': _bounded_config_int('gemini_free_min_subchunk_body_chars_var', 'gemini_free_min_subchunk_body_chars', 80, 1, 50000),
-            'GEMINI_FREE_SUBCHUNK_CONCURRENCY': _bounded_config_int('gemini_free_subchunk_concurrency_var', 'gemini_free_subchunk_concurrency', 0, 0, 64),
-            'GEMINI_FREE_SUBCHUNK_START_DELAY': _bounded_config_float('gemini_free_subchunk_start_delay_var', 'gemini_free_subchunk_start_delay', 5.0, 0.0, 60.0),
-            'GEMINI_FREE_SUBCHUNK_TIMEOUT': _bounded_config_int('gemini_free_subchunk_timeout_var', 'gemini_free_subchunk_timeout', 0, 0, 7200),
-            'GEMINI_FREE_SUBCHUNK_PAYLOAD_FORMAT': _choice_config_value('gemini_free_subchunk_payload_format_var', 'gemini_free_subchunk_payload_format', 'auto', {'auto', 'html', 'text'}),
-            'GEMINI_FREE_HTML_SPLITTER': _choice_config_value('gemini_free_html_splitter_var', 'gemini_free_html_splitter', 'beautifulsoup4', {'beautifulsoup4', 'regex'}),
-            'GEMINI_FREE_SUBCHUNK_BALANCER': _choice_config_value('gemini_free_subchunk_balancer_var', 'gemini_free_subchunk_balancer', 'balanced', {'balanced', 'greedy'}),
             'VISION_OCR_PROMPT': str(getattr(self, 'vision_ocr_prompt', self.config.get('vision_ocr_prompt', ''))),
             'VISION_OCR_USER_PROMPT': str(getattr(self, 'vision_ocr_user_prompt', self.config.get('vision_ocr_user_prompt', ''))),
             'VISION_OCR_COMBINED_CONTEXT_PROMPT': str(getattr(self, 'vision_ocr_combined_context_prompt', self.config.get('vision_ocr_combined_context_prompt', ''))),
@@ -1491,6 +1534,8 @@ class RunEnvMixin:
             'REFINEMENT_FULL_WITH_RAW_RAW_ROLE': str(getattr(self, 'refinement_full_with_raw_raw_role_var', self.config.get('refinement_full_with_raw_raw_role', 'assistant')) or 'assistant').strip().lower(),
             'REFINEMENT_FULL_WITH_RAW_RAW_HEADER': _explicit_blank_prompt_value('refinement_full_with_raw_raw_header', 'refinement_full_with_raw_raw_header', 'default_refinement_full_with_raw_raw_header'),
             'REFINEMENT_FULL_WITH_RAW_RAW_FOOTER': _explicit_blank_prompt_value('refinement_full_with_raw_raw_footer', 'refinement_full_with_raw_raw_footer', 'default_refinement_full_with_raw_raw_footer'),
+            'REFINEMENT_ENHANCED_SYSTEM_PROMPT': _explicit_blank_prompt_value('refinement_enhanced_system_prompt', 'refinement_enhanced_system_prompt', 'default_refinement_enhanced_system_prompt'),
+            'REFINEMENT_ENHANCED_USER_PREFIX': _explicit_blank_prompt_value('refinement_enhanced_user_prefix', 'refinement_enhanced_user_prefix', 'default_refinement_enhanced_user_prefix'),
             'REFINEMENT_FAILED_SYSTEM_PROMPT': getattr(self, 'refinement_failed_system_prompt', None) or self.config.get('refinement_failed_system_prompt') or getattr(self, 'default_refinement_failed_system_prompt', ''),
             'REFINEMENT_FAILED_USER_PROMPT': getattr(self, 'refinement_failed_user_prompt', self.config.get('refinement_failed_user_prompt', getattr(self, 'default_refinement_failed_user_prompt', ''))),
             'REFINEMENT_PARTIAL_SYSTEM_PROMPT': getattr(self, 'refinement_partial_system_prompt', None) or self.config.get('refinement_partial_system_prompt') or getattr(self, 'default_refinement_partial_system_prompt', ''),
@@ -1527,6 +1572,7 @@ class RunEnvMixin:
             'RESPECT_RETRY_AFTER': '1' if getattr(self, 'respect_retry_after_var', True) else '0',
             'REMOVE_EXCESSIVE_EMPTY_TAGS_ON_DEVICE': '1' if getattr(self, 'remove_excessive_empty_tags_on_device_var', True) else '0',
             'REMOVE_EXCESSIVE_EMPTY_TAGS_ALL_MODELS': '1' if getattr(self, 'remove_excessive_empty_tags_all_models_var', False) else '0',
+            'FIX_MISSING_TAG_BRACKET': '1' if getattr(self, 'fix_missing_tag_bracket_var', True) else '0',
             # Scanning/QA settings
             'SCAN_PHASE_ENABLED': '1' if getattr(self, 'scan_phase_enabled_var', self.config.get('scan_phase_enabled', False)) else '0',
             'SCAN_PHASE_MODE': self._get_scan_phase_mode(),
@@ -1629,10 +1675,9 @@ class RunEnvMixin:
             'EMERGENCY_GLOSSARY_COMPLIANCE_CUSTOM_TYPES': json.dumps(getattr(self, 'emergency_glossary_compliance_custom_types_var', [])),
             'EMERGENCY_GLOSSARY_COMPLIANCE_MIN_CHARS': str(getattr(self, 'emergency_glossary_compliance_min_chars_var', 3)),
             'GLOSSARY_NAME_CHECK': "1" if (getattr(self, 'glossary_name_check_var', False) and auto_glossary_mode != 'no_glossary') else "0",
-            'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'auto')),
+            'GLOSSARY_NAME_CHECK_MODE': str(getattr(self, 'glossary_name_check_mode_var', 'review')),
             'GLOSSARY_NAME_CHECK_MIN_CHARS': str(getattr(self, 'glossary_name_check_min_chars_var', 2)),
             'GLOSSARY_NAME_CHECK_AUTOFIX_LEVEL': str(getattr(self, 'glossary_name_check_autofix_level_var', 1)),
-            'GLOSSARY_NAME_CHECK_USE_NER': "1" if getattr(self, 'glossary_name_check_use_ner_var', True) else "0",
             'GLOSSARY_NAME_CHECK_MATCH_NUMBERS': "1" if getattr(self, 'glossary_name_check_match_numbers_var', True) else "0",
             'GLOSSARY_NAME_CHECK_PLURAL_EXCLUSION': "1" if getattr(self, 'glossary_name_check_plural_exclusion_var', True) else "0",
             'GLOSSARY_NAME_CHECK_TENSE_EXCLUSION': "1" if getattr(self, 'glossary_name_check_tense_exclusion_var', False) else "0",
@@ -1653,6 +1698,7 @@ class RunEnvMixin:
             'THINKING_BUDGET': self.thinking_budget_var if self.enable_gemini_thinking_var else '0',
             'GEMINI_THINKING_LEVEL': getattr(self, 'thinking_level_var', 'high'),
             'GEMINI_SERVICE_TIER': getattr(self, 'gemini_service_tier_var', 'off'),
+            'GEMINI_LONG_DECODE': getattr(self, 'gemini_long_decode_var', 'auto'),
             'FORCE_SERVICE_TIER_UNKNOWN_ROUTES': '1' if self.force_service_tier_unknown_routes_var else '0',
             # GPT/OpenRouter reasoning
             'ENABLE_GPT_THINKING': "1" if self.enable_gpt_thinking_var else "0",
@@ -1679,6 +1725,7 @@ class RunEnvMixin:
             'OPENROUTER_PREFERRED_PROVIDER': self.config.get('openrouter_preferred_provider', 'Auto'),
             # Custom API endpoints
             'OPENAI_CUSTOM_BASE_URL': self.openai_base_url_var if self.openai_base_url_var else '',
+            'OPENAI_CUSTOM_ENDPOINT_TYPE': self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions')),
             'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',
             'CUSTOM_IMAGE_EDIT_BASE_URL': getattr(self, 'custom_image_edit_endpoint_var', '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '',
             'OPENAI_IMAGE_EDIT_BASE_URL': getattr(self, 'custom_image_edit_endpoint_var', '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '',
@@ -1774,6 +1821,12 @@ class RunEnvMixin:
             'LOGIT_BIAS_STRENGTH': str(self.logit_bias_strength_var) if hasattr(self, 'logit_bias_strength_var') else '-0.5',
             'BIAS_COMMON_WORDS': '1' if hasattr(self, 'bias_common_words_var') and self.bias_common_words_var else '0',
             'BIAS_REPETITIVE_PHRASES': '1' if hasattr(self, 'bias_repetitive_phrases_var') and self.bias_repetitive_phrases_var else '0',
+            'BLOCK_OTHER_SCRIPTS': '1' if getattr(self, 'block_other_scripts_var', False) else '0',
+            'SCRIPT_BAN_ALLOW_KAOMOJI': '1' if getattr(self, 'script_ban_allow_kaomoji_var', False) else '0',
+            'SCRIPT_BAN_WHITELIST_SOURCE': '1' if getattr(self, 'script_ban_whitelist_source_var', False) else '0',
+            'FORCED_TRUNCATION': '1' if getattr(self, 'forced_truncation_enabled_var', False) else '0',
+            'FORCED_TRUNCATION_SECONDS': str(getattr(self, 'forced_truncation_seconds_var', 3)),
+            'MARK_GLOSSARY_FORCED_TRUNCATION_COMPLETE': '1' if getattr(self, 'mark_glossary_forced_truncation_complete_var', False) else '0',
             'GOOGLE_APPLICATION_CREDENTIALS': os.environ.get('GOOGLE_APPLICATION_CREDENTIALS', ''),
             'GOOGLE_CLOUD_PROJECT': google_cloud_project,  # Now properly set from credentials
             'VERTEX_AI_LOCATION': self.vertex_location_var if hasattr(self, 'vertex_location_var') and isinstance(self.vertex_location_var, str) else (self.vertex_location_var.text() if hasattr(self, 'vertex_location_var') and hasattr(self.vertex_location_var, 'text') else 'us-east5'),
@@ -1890,6 +1943,10 @@ class RunEnvMixin:
             ('GLOSSARY_REFINEMENT_SKIP_DEDUPE', '1' if self.config.get('glossary_refinement_skip_dedupe', False) else '0'),
             ('GLOSSARY_REFINEMENT_WAIT_FOR_COMPLETION', '1' if self.config.get('glossary_refinement_wait_for_completion', False) else '0'),
             ('GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE', '1' if self.config.get('glossary_refinement_reopen_on_source_change', False) else '0'),
+            ('GLOSSARY_DESCRIPTION_TRACKER', '1' if self.config.get('glossary_description_tracker', False) else '0'),
+            ('GLOSSARY_DESCRIPTION_TRACKER_MODE', self.config.get('glossary_description_tracker_mode', 'characters')),
+            ('GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES', ','.join(self.config.get('glossary_description_tracker_custom_types', []) or [])),
+            ('GLOSSARY_DESCRIPTION_TRACKER_MAX', str(self.config.get('glossary_description_tracker_max', 3))),
             ('APPEND_GLOSSARY_PROMPT', self.config.get('append_glossary_prompt', '') or '- Follow this reference glossary for consistent translation (Do not output any raw entries):\n'),
             ('APPEND_GLOSSARY', '0' if self.config.get('auto_glossary_mode', 'off') == 'no_glossary' else ('1' if self.config.get('append_glossary') else '0')),
             ('ADD_ADDITIONAL_GLOSSARY', '1' if self.config.get('add_additional_glossary') else '0'),
@@ -1915,6 +1972,11 @@ class RunEnvMixin:
             ('GLOSSARY_SKIP_GENDER_TRACKING', '1' if self.config.get('glossary_skip_gender_tracking', False) else '0'),
             ('GLOSSARY_GENDER_NOISE_THRESHOLD', str(self.config.get('glossary_gender_noise_threshold', 10))),
             ('GLOSSARY_GENDER_TRACKING_BIAS', str(self.config.get('glossary_gender_tracking_bias', 'none'))),
+            ('GLOSSARY_ENABLE_RELATIONS_TRACKER', '1' if self.config.get('glossary_enable_relations_tracker', False) else '0'),
+            ('GLOSSARY_RELATIONS_HISTORY_MODE', str(self.config.get('glossary_relations_history_mode', 'previous'))),
+            ('GLOSSARY_RELATIONS_FIELD', str(self.config.get('glossary_relations_field_name', 'relations'))),
+            ('GLOSSARY_PLACEHOLDER_TEXTS', json.dumps(self.config.get('glossary_placeholder_texts') or {}, ensure_ascii=False)),
+            ('GLOSSARY_MINIMAL_INCLUDE_RELATIONS', '1' if self.config.get('glossary_minimal_include_relations', False) else '0'),
             ('GLOSSARY_USE_SMART_FILTER', '1' if self.config.get('glossary_use_smart_filter', True) else '0'),
             ('GLOSSARY_MAX_SENTENCES', str(self.config.get('glossary_max_sentences', 200))),
             ('COMPRESS_GLOSSARY_PROMPT', '1' if self.config.get('compress_glossary_prompt') else '0'),
@@ -2035,6 +2097,7 @@ class RunEnvMixin:
             # AI Model settings
             'ENABLE_GEMINI_THINKING': 'Enable Gemini thinking mode',
             'THINKING_BUDGET': 'Gemini thinking budget',
+            'GEMINI_LONG_DECODE': 'Gemini 4 Long Decode (auto / off / on)',
             'ENABLE_GPT_THINKING': 'Enable GPT-4o reasoning',
             'GPT_REASONING_TOKENS': 'GPT reasoning effort tokens',
             'GPT_EFFORT': 'GPT reasoning effort level',
@@ -2046,6 +2109,7 @@ class RunEnvMixin:
             
             # API Endpoints
             'OPENAI_CUSTOM_BASE_URL': 'Custom OpenAI API base URL',
+            'OPENAI_CUSTOM_ENDPOINT_TYPE': 'Custom OpenAI endpoint type',
             'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': 'Use custom image/video output and manga image edit endpoint',
             'CUSTOM_IMAGE_EDIT_BASE_URL': 'Custom image/video output and manga image edit base URL',
             'OPENAI_IMAGE_EDIT_BASE_URL': 'Alias for custom image edit base URL',
@@ -2118,6 +2182,12 @@ class RunEnvMixin:
             'LOGIT_BIAS_STRENGTH': 'Logit bias strength',
             'BIAS_COMMON_WORDS': 'Bias against common words',
             'BIAS_REPETITIVE_PHRASES': 'Bias against repetitive phrases',
+            'BLOCK_OTHER_SCRIPTS': 'Block other scripts in translations',
+            'SCRIPT_BAN_ALLOW_KAOMOJI': 'Allow emoticons from other scripts (kaomoji)',
+            'SCRIPT_BAN_WHITELIST_SOURCE': 'Whitelist source text',
+            'FORCED_TRUNCATION': 'Forced Truncation',
+            'FORCED_TRUNCATION_SECONDS': 'Forced Truncation seconds',
+            'MARK_GLOSSARY_FORCED_TRUNCATION_COMPLETE': 'Mark glossary forced truncation as complete',
             
             # Azure
             'AZURE_API_VERSION': 'Azure API version',
@@ -2325,6 +2395,10 @@ class RunEnvMixin:
                 ('GLOSSARY_REFINEMENT_SKIP_DEDUPE', '1' if self.config.get('glossary_refinement_skip_dedupe', False) else '0'),
                 ('GLOSSARY_REFINEMENT_WAIT_FOR_COMPLETION', '1' if self.config.get('glossary_refinement_wait_for_completion', False) else '0'),
                 ('GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE', '1' if self.config.get('glossary_refinement_reopen_on_source_change', False) else '0'),
+                ('GLOSSARY_DESCRIPTION_TRACKER', '1' if self.config.get('glossary_description_tracker', False) else '0'),
+                ('GLOSSARY_DESCRIPTION_TRACKER_MODE', self.config.get('glossary_description_tracker_mode', 'characters')),
+                ('GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES', ','.join(self.config.get('glossary_description_tracker_custom_types', []) or [])),
+                ('GLOSSARY_DESCRIPTION_TRACKER_MAX', str(self.config.get('glossary_description_tracker_max', 3))),
                 ('GLOSSARY_DISABLE_HONORIFICS_FILTER', '1' if self.config.get('glossary_disable_honorifics_filter', False) else '0'),
                 ('GLOSSARY_STRIP_HONORIFICS', '1' if self.config.get('strip_honorifics', False) else '0'),
                 ('GLOSSARY_FUZZY_THRESHOLD', str(self.config.get('glossary_fuzzy_threshold', 0.90))),
@@ -2342,12 +2416,13 @@ class RunEnvMixin:
                 # Thinking toggles
                 ('ENABLE_DEEPSEEK_THINKING', '1' if self.config.get('enable_deepseek_thinking', True) else '0'),
                 ('DEEPSEEK_USE_RESPONSES_API', '1' if self.config.get('deepseek_use_responses_api', False) else '0'),
-                ('ENABLE_STREAMING', '1' if bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', False))) else '0'),
-                ('ALLOW_BATCH_STREAM_LOGS', '1' if bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', False))) else '0'),
-                ('ALLOW_AUTHGPT_BATCH_STREAM_LOGS', '1' if bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', False))) else '0'),
+                ('ENABLE_STREAMING', '1' if bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', True))) else '0'),
+                ('ALLOW_BATCH_STREAM_LOGS', '1' if bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', True))) else '0'),
+                ('ALLOW_AUTHGPT_BATCH_STREAM_LOGS', '1' if bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', True))) else '0'),
                 ('ENABLE_THOUGHTS', '1' if self.config.get('enable_thoughts', True) else '0'),
                 ('GEMINI_SERVICE_TIER', str(self.config.get('gemini_service_tier', 'off') or 'off')),
-                ('STREAM_THINKING_LOGS', '1' if bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', False))) else '0'),
+                ('GEMINI_LONG_DECODE', str(self.config.get('gemini_long_decode', 'auto') or 'auto')),
+                ('STREAM_THINKING_LOGS', '1' if bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', True))) else '0'),
                 ('AUTHZA_USE_GENERAL_API', '1' if _bool_config('authza_use_general_api', False) else '0'),
                 ('HTML2TEXT_ESCAPE_SNOB', '1' if self.config.get('html2text_escape_snob', False) else '0'),
                 ('CONVERT_BR_TO_PARAGRAPHS', '1' if self.config.get('convert_br_to_paragraphs', True) else '0'),
@@ -2370,19 +2445,7 @@ class RunEnvMixin:
                 ('AUTHND_TOKEN_SUBPROCESS_CONCURRENCY', str(authnd_subprocess_limit)),
                 ('AUTHND_TOKEN_TIMEOUT', _int_config('authnd_token_timeout', 180, 30, 600)),
                 ('ORDERED_BATCH_DISPATCH_TIMEOUT', _int_config('dispatch_order_timeout', 3, 0, 120)),
-                ('GEMINI_FREE_ADAPTIVE_SPLIT', '1' if _bool_config('gemini_free_adaptive_split', True) else '0'),
                 ('GLOSSARION_TOR_ENABLED', '1' if _bool_config('tor_proxy_enabled', False) else '0'),
-                ('GEMINI_FREE_HTML_TEXT_NODE_TRANSPORT', '1' if _bool_config('gemini_free_html_text_node_transport', True) else '0'),
-                ('GEMINI_FREE_SUBCHUNK_PROMPT_CHARS', _int_config('gemini_free_subchunk_prompt_chars', 7000, 300, 7000)),
-                ('GEMINI_FREE_SUBCHUNK_URL_CHARS', _int_config('gemini_free_subchunk_url_chars', 14500, 1000, 200000)),
-                ('GEMINI_FREE_SUBCHUNK_SAFETY_CHARS', _int_config('gemini_free_subchunk_safety_chars', 600, 0, 20000)),
-                ('GEMINI_FREE_MIN_SUBCHUNK_BODY_CHARS', _int_config('gemini_free_min_subchunk_body_chars', 80, 1, 50000)),
-                ('GEMINI_FREE_SUBCHUNK_CONCURRENCY', _int_config('gemini_free_subchunk_concurrency', 0, 0, 64)),
-                ('GEMINI_FREE_SUBCHUNK_START_DELAY', _float_config('gemini_free_subchunk_start_delay', 5.0, 0.0, 60.0)),
-                ('GEMINI_FREE_SUBCHUNK_TIMEOUT', _int_config('gemini_free_subchunk_timeout', 0, 0, 7200)),
-                ('GEMINI_FREE_SUBCHUNK_PAYLOAD_FORMAT', _choice_config('gemini_free_subchunk_payload_format', 'auto', {'auto', 'html', 'text'})),
-                ('GEMINI_FREE_HTML_SPLITTER', _choice_config('gemini_free_html_splitter', 'beautifulsoup4', {'beautifulsoup4', 'regex'})),
-                ('GEMINI_FREE_SUBCHUNK_BALANCER', _choice_config('gemini_free_subchunk_balancer', 'balanced', {'balanced', 'greedy'})),
             ]
             
             # Add QA Scanner environment variables
@@ -2596,6 +2659,7 @@ class RunEnvMixin:
                 ('RESPECT_RETRY_AFTER', '1' if getattr(self, 'respect_retry_after_var', True) else '0'),
                 ('REMOVE_EXCESSIVE_EMPTY_TAGS_ON_DEVICE', '1' if getattr(self, 'remove_excessive_empty_tags_on_device_var', True) else '0'),
                 ('REMOVE_EXCESSIVE_EMPTY_TAGS_ALL_MODELS', '1' if getattr(self, 'remove_excessive_empty_tags_all_models_var', False) else '0'),
+                ('FIX_MISSING_TAG_BRACKET', '1' if getattr(self, 'fix_missing_tag_bracket_var', True) else '0'),
 
                 # Post-translation scanning phase
                 ('SCAN_PHASE_ENABLED', '1' if getattr(self, 'scan_phase_enabled_var', False) else '0'),
@@ -2701,6 +2765,8 @@ class RunEnvMixin:
                 ('REFINEMENT_FULL_WITH_RAW_RAW_ROLE', str(getattr(self, 'refinement_full_with_raw_raw_role_var', self.config.get('refinement_full_with_raw_raw_role', 'assistant')) or 'assistant').strip().lower()),
                 ('REFINEMENT_FULL_WITH_RAW_RAW_HEADER', _explicit_blank_prompt_value('refinement_full_with_raw_raw_header', 'refinement_full_with_raw_raw_header', 'default_refinement_full_with_raw_raw_header')),
                 ('REFINEMENT_FULL_WITH_RAW_RAW_FOOTER', _explicit_blank_prompt_value('refinement_full_with_raw_raw_footer', 'refinement_full_with_raw_raw_footer', 'default_refinement_full_with_raw_raw_footer')),
+                ('REFINEMENT_ENHANCED_SYSTEM_PROMPT', _explicit_blank_prompt_value('refinement_enhanced_system_prompt', 'refinement_enhanced_system_prompt', 'default_refinement_enhanced_system_prompt')),
+                ('REFINEMENT_ENHANCED_USER_PREFIX', _explicit_blank_prompt_value('refinement_enhanced_user_prefix', 'refinement_enhanced_user_prefix', 'default_refinement_enhanced_user_prefix')),
                 ('REFINEMENT_FAILED_SYSTEM_PROMPT', getattr(self, 'refinement_failed_system_prompt', None) or self.config.get('refinement_failed_system_prompt') or getattr(self, 'default_refinement_failed_system_prompt', '')),
                 ('REFINEMENT_FAILED_USER_PROMPT', getattr(self, 'refinement_failed_user_prompt', self.config.get('refinement_failed_user_prompt', getattr(self, 'default_refinement_failed_user_prompt', '')))),
                 ('REFINEMENT_PARTIAL_SYSTEM_PROMPT', getattr(self, 'refinement_partial_system_prompt', None) or self.config.get('refinement_partial_system_prompt') or getattr(self, 'default_refinement_partial_system_prompt', '')),
@@ -2745,6 +2811,7 @@ class RunEnvMixin:
                 ('ENABLE_GEMINI_THINKING', '1' if getattr(self, 'enable_gemini_thinking_var', True) else '0'),
                 ('THINKING_BUDGET', str(getattr(self, 'thinking_budget_var', '-1')) if getattr(self, 'enable_gemini_thinking_var', True) else '0'),
                 ('GEMINI_THINKING_LEVEL', getattr(self, 'thinking_level_var', 'high')),
+                ('GEMINI_LONG_DECODE', getattr(self, 'gemini_long_decode_var', 'auto')),
                 ('ENABLE_GPT_THINKING', '1' if getattr(self, 'enable_gpt_thinking_var', True) else '0'),
                 ('GPT_REASONING_TOKENS', str(getattr(self, 'gpt_reasoning_tokens_var', '2000')) if getattr(self, 'enable_gpt_thinking_var', True) else ''),
                 ('GPT_EFFORT', getattr(self, 'gpt_effort_var', 'medium')),
@@ -2754,6 +2821,7 @@ class RunEnvMixin:
 
                 # Custom API endpoints
                 ('OPENAI_CUSTOM_BASE_URL', getattr(self, 'openai_base_url_var', '')),
+                ('OPENAI_CUSTOM_ENDPOINT_TYPE', self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions'))),
                 ('USE_CUSTOM_IMAGE_EDIT_ENDPOINT', '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0'),
                 ('CUSTOM_IMAGE_EDIT_BASE_URL', getattr(self, 'custom_image_edit_endpoint_var', '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else ''),
                 ('OPENAI_IMAGE_EDIT_BASE_URL', getattr(self, 'custom_image_edit_endpoint_var', '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else ''),
@@ -2853,6 +2921,12 @@ class RunEnvMixin:
                 ('LOGIT_BIAS_STRENGTH', str(getattr(self, 'logit_bias_strength_var', '-0.5'))),
                 ('BIAS_COMMON_WORDS', '1' if getattr(self, 'bias_common_words_var', False) else '0'),
                 ('BIAS_REPETITIVE_PHRASES', '1' if getattr(self, 'bias_repetitive_phrases_var', False) else '0'),
+                ('BLOCK_OTHER_SCRIPTS', '1' if getattr(self, 'block_other_scripts_var', False) else '0'),
+                ('SCRIPT_BAN_ALLOW_KAOMOJI', '1' if getattr(self, 'script_ban_allow_kaomoji_var', False) else '0'),
+                ('SCRIPT_BAN_WHITELIST_SOURCE', '1' if getattr(self, 'script_ban_whitelist_source_var', False) else '0'),
+                ('FORCED_TRUNCATION', '1' if getattr(self, 'forced_truncation_enabled_var', False) else '0'),
+                ('FORCED_TRUNCATION_SECONDS', str(getattr(self, 'forced_truncation_seconds_var', 3))),
+                ('MARK_GLOSSARY_FORCED_TRUNCATION_COMPLETE', '1' if getattr(self, 'mark_glossary_forced_truncation_complete_var', False) else '0'),
 
                 # Azure API version
                 ('AZURE_API_VERSION', self.config.get('azure_api_version', '2025-01-01-preview')),
@@ -3096,6 +3170,11 @@ class RunEnvMixin:
             'GLOSSARY_SKIP_GENDER_TRACKING': '1' if getattr(self, 'glossary_skip_gender_tracking_var', False) else '0',
             'GLOSSARY_GENDER_NOISE_THRESHOLD': str(getattr(self, 'glossary_gender_noise_threshold_var', self.config.get('glossary_gender_noise_threshold', 10))),
             'GLOSSARY_GENDER_TRACKING_BIAS': str(getattr(self, 'glossary_gender_tracking_bias_var', self.config.get('glossary_gender_tracking_bias', 'none'))),
+            'GLOSSARY_ENABLE_RELATIONS_TRACKER': '1' if getattr(self, 'glossary_enable_relations_tracker_var', False) else '0',
+            'GLOSSARY_RELATIONS_HISTORY_MODE': str(getattr(self, 'glossary_relations_history_mode_var', self.config.get('glossary_relations_history_mode', 'previous'))),
+            'GLOSSARY_RELATIONS_FIELD': str(self.config.get('glossary_relations_field_name', 'relations')),
+            'GLOSSARY_PLACEHOLDER_TEXTS': json.dumps(self.config.get('glossary_placeholder_texts') or {}, ensure_ascii=False),
+            'GLOSSARY_MINIMAL_INCLUDE_RELATIONS': '1' if getattr(self, 'glossary_minimal_include_relations_var', False) else '0',
             'GLOSSARY_PARTIAL_RATIO_GENDER_ONLY': '1' if getattr(self, 'glossary_partial_ratio_gender_only_var', False) else '0',
             'GLOSSARY_ALIAS_AWARE_NAME_MATCHING': '1' if getattr(self, 'glossary_alias_aware_name_matching_var', False) else '0',
             'GLOSSARY_ALIAS_AWARE_GENDER_ONLY': '1' if getattr(self, 'glossary_alias_aware_gender_only_var', True) else '0',
@@ -3145,6 +3224,7 @@ class RunEnvMixin:
             'OVERRIDE_GEMMA_FOR_CUSTOM_ENDPOINT': '1' if getattr(self, 'override_gemma_for_custom_endpoint_var', True) else '0',
             'USE_CUSTOM_OPENAI_ENDPOINT': '1' if getattr(self, 'use_custom_openai_endpoint_var', False) else '0',
             'OPENAI_CUSTOM_BASE_URL': getattr(self, 'openai_base_url_var', '') or '',
+            'OPENAI_CUSTOM_ENDPOINT_TYPE': self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions')),
             'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',
             'CUSTOM_IMAGE_EDIT_BASE_URL': (getattr(self, 'custom_image_edit_endpoint_var', '') or '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '',
             'OPENAI_IMAGE_EDIT_BASE_URL': (getattr(self, 'custom_image_edit_endpoint_var', '') or '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '',
@@ -3171,6 +3251,11 @@ class RunEnvMixin:
                 except:
                     pass
 
+        # The glossary refinement settings from the live config: os.environ can hold an older value, because a
+        # run that ends restores the environment it started with and so undoes a save made while it ran (a
+        # Reset to default of the refinement prompt then still sent the old prompt).
+        env_updates.update({key: str(value or '') for key, value in self._glossary_env_mappings()
+                            if key.startswith('GLOSSARY_REFINEMENT_')})
         if self.custom_glossary_fields:
             env_updates['GLOSSARY_CUSTOM_FIELDS'] = json.dumps(self.custom_glossary_fields)
         return env_updates, resolved_glossary_tokens, glossary_token_cfg, cjk_script_filter_enabled
@@ -3269,7 +3354,7 @@ class RunEnvMixin:
             "Translate these chapter titles to {target_lang}.\n"
             "- For titles with parenthetical text, translate both the main title and the parenthetical content.\n"
             "- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n"
-            "- Preserve the chapter number format exactly as shown.\n"
+            "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n"
             "Return ONLY a JSON object with chapter numbers as keys.\n"
             "Format: {\"1\": \"translated title\", \"2\": \"translated title\"}"
         ).replace('{target_lang}', output_lang)
@@ -3496,3 +3581,14 @@ def build_pdf_compile_env(owner):
 def build_startup_env(owner):
     """Startup env delta (``owner.initialize_environment_variables``) without leaving it applied."""
     return capture_env_delta(owner.initialize_environment_variables)
+
+
+class GlossaryResolver(RunEnvMixin):
+    """A side-effect-free stand-in owner that answers ``_resolve_book_glossary`` from a config snapshot (the
+    mobile screens: no HeadlessOwner start-up, no environment writes). ``manual_glossary_path`` /
+    ``manual_glossary_map``: what the Load Glossary button put in effect (None: nothing was loaded)."""
+
+    def __init__(self, config, manual_glossary_path=None, manual_glossary_map=None):
+        self.config = config if isinstance(config, dict) else {}
+        self.manual_glossary_path = manual_glossary_path
+        self.manual_glossary_map = manual_glossary_map or {}

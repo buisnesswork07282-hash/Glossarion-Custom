@@ -66,7 +66,8 @@ __all__ = [
     "iter_enabled_key_pool_models", "is_vertex_route", "model_needs_google_creds",
     "has_google_creds_model_in_key_pools", "has_vertex_model_in_key_pools",
     "has_authgpt_in_key_pools", "has_authgrok_in_key_pools", "has_authgem_in_key_pools",
-    "has_authgem_vertex_in_key_pools", "has_authcd_in_key_pools", "has_authnan_in_key_pools",
+    "has_authgem_vertex_in_key_pools", "has_authgem_web_in_key_pools", "has_authcd_in_key_pools",
+    "has_authnan_in_key_pools", "google_login_needed",
     "authgpt_pool_route_requested", "authgrok_pool_route_requested", "authgem_vertex_control_model", "authnan_pool_route_requested",
     "collect_auth_account_ids_from_pools", "model_account_ids",
     "google_credentials_route", "google_creds_ready_text", "google_creds_missing_text", "google_creds_status",
@@ -96,7 +97,7 @@ __all__ = [
     # thinking (other_settings)
     "THOUGHTS_LOCK_KEYS", "THOUGHTS_LOCK_REASON", "thoughts_lock_state", "apply_thoughts_lock", "thoughts_lock",
     # streaming (other_settings texts; the Glossarion Mobile Streaming switch)
-    "STREAMING_TRUNCATION_WARNING", "FORCED_STREAM_NOTE", "STREAMING_ENV", "STREAMING_KEYS", "streaming_states",
+    "STREAMING_TRUNCATION_WARNING", "FORCED_STREAM_NOTE", "STREAMING_ENV", "STREAMING_KEYS", "STREAMING_DEFAULT", "streaming_states",
     "streaming_mode", "apply_streaming",
     # Retry-After policy (other_settings + Multi API Key Manager; the mobile Retries group)
     "RETRY_AFTER_COOLDOWN_HINT",
@@ -137,11 +138,12 @@ ENABLED_KEY_POOL_TOGGLES = {
     'truncation_retry_keys': 'use_truncation_retry_keys',
     'inpainter_keys': 'use_inpainter_keys',
     'tts_keys': 'use_tts_keys',
+    'transcription_keys': 'use_transcription_keys',
 }
 
 #: The six pools the login-route scans read (TranslatorGUI._has_authgpt_in_key_pools,
 #: _has_authgem_in_key_pools, _has_authgem_vertex_in_key_pools, _has_authcd_in_key_pools,
-#: _collect_auth_account_ids_from_pools): chat pools only, not metadata/QA/inpainter/TTS.
+#: _collect_auth_account_ids_from_pools): chat pools only, not metadata/QA/inpainter/TTS/transcription.
 LOGIN_KEY_POOL_TOGGLES = {
     'multi_api_keys': 'use_multi_api_keys',
     'fallback_keys': 'use_fallback_keys',
@@ -650,11 +652,45 @@ def authcd_login_needed(model, config=None, *, in_key_pools=None):
     return needs_authcd
 
 
-def authgem_login_needed(model, config=None, *, vertex_model=None, in_key_pools=None):
-    """``(needs_authgem, needs_vertex)``: Gemini (AuthGem) login, and its GCP project picker.
+def has_authgem_web_in_key_pools(config):
+    """Whether an enabled key pool holds an enabled authgem/ (Gemini app) model."""
+    try:
+        for pool_key, toggle_key in LOGIN_KEY_POOL_TOGGLES.items():
+            if config.get(toggle_key, False):
+                for key_data in config.get(pool_key, []):
+                    if isinstance(key_data, dict):
+                        if not key_data.get('enabled', True):
+                            continue
+                        m = key_data.get('model', '')
+                    else:
+                        m = getattr(key_data, 'model', '')
+                    if re.match(r'^authgem\d{0,4}/', str(m or '').strip(), re.I):
+                        return True
+    except Exception:
+        pass
+    return False
 
-    The project picker is ONLY needed for authgem-vertex/ (Vertex AI); authgem/ uses AI
-    Studio, which needs no GCP project. *vertex_model* is a zero-argument callable (desktop:
+
+def google_login_needed(model, config=None, *, in_key_pools=None):
+    """Whether the Google Login control applies to *model* (on_model_change).
+
+    search/gemini and authgem/ share one Google sign-in: search/gemini runs AI Mode signed in
+    with it, authgem/ sends the Gemini app's requests with its cookies.
+    """
+    if in_key_pools is None:
+        def in_key_pools():
+            return has_authgem_web_in_key_pools(config)
+    value = str(model or '').strip().lower()
+    if value.startswith('search/gemini') or re.match(r'^authgem\d{0,4}/', value):
+        return True
+    return bool(in_key_pools())
+
+
+def authgem_login_needed(model, config=None, *, vertex_model=None, in_key_pools=None):
+    """``(needs_authgem, needs_vertex)``: Gemini OAuth (AuthGem) login, and its GCP project picker.
+
+    Only authgem-vertex/ uses the OAuth login (authgem/ uses the Google Login,
+    ``google_login_needed``). *vertex_model* is a zero-argument callable (desktop:
     ``_authgem_vertex_control_model``) evaluated after the route test, as on desktop.
     """
     if vertex_model is None:
@@ -662,8 +698,8 @@ def authgem_login_needed(model, config=None, *, vertex_model=None, in_key_pools=
             return authgem_vertex_control_model(model, '', config)
     if in_key_pools is None:
         def in_key_pools():
-            return has_authgem_in_key_pools(config)
-    _ag_match = re.match(r'^authgem(?:-vertex)?\d{0,4}/', model)
+            return has_authgem_vertex_in_key_pools(config)
+    _ag_match = re.match(r'^authgem-vertex\d{0,4}/', model)
     vertex = vertex_model()
     needs_authgem = _ag_match is not None or bool(vertex)
 
@@ -788,6 +824,8 @@ def route_controls(model, config=None, *, platform='mobile', hints=None, api_key
     needs_authgem, needs_vertex = authgem_login_needed(model, config, vertex_model=vertex_model)
     if needs_authgem:
         logins.append('authgem')
+    if google_login_needed(model, config):
+        logins.append('google')
     ids = model_account_ids(model, config)
     return RouteControls(
         model=model,
@@ -1541,15 +1579,18 @@ STREAMING_ENV = {
     'allow_authgpt_batch_stream_logs': 'ALLOW_AUTHGPT_BATCH_STREAM_LOGS',
 }
 STREAMING_KEYS = tuple(STREAMING_ENV)
+#: What an absent streaming toggle means (run_env / translation_pipeline / other_settings fall back to
+#: it, the welcome screen's Enable Streaming card starts from it). On since 2026-12-17.
+STREAMING_DEFAULT = True
 
 
-def streaming_states(config, unset=False):
+def streaming_states(config, unset=STREAMING_DEFAULT):
     """``{key: bool}`` of the four streaming toggles as a run reads them (``bool(config.get(key,
-    unset))``, run_env / translation_pipeline); *unset* is what an absent key means (desktop: False)."""
+    unset))``, run_env / translation_pipeline); *unset* is what an absent key means (STREAMING_DEFAULT)."""
     return {key: bool(config.get(key, unset)) for key in STREAMING_KEYS}
 
 
-def streaming_mode(config, unset=False):
+def streaming_mode(config, unset=STREAMING_DEFAULT):
     """'on' (all four toggles on), 'off' (all off) or 'custom' (they differ)."""
     states = streaming_states(config, unset)
     if all(states.values()):
@@ -1559,7 +1600,7 @@ def streaming_mode(config, unset=False):
     return 'custom'
 
 
-def apply_streaming(config, on, unset=False):
+def apply_streaming(config, on, unset=STREAMING_DEFAULT):
     """Every streaming toggle to *on* (in place), each the way its desktop checkbox writes it; returns
     the env exports.
 
@@ -1567,7 +1608,7 @@ def apply_streaming(config, on, unset=False):
     stream thinking logs runs the thoughts lock (``_change_stream_thinking``: OFF also unchecks Enable
     thoughts) even when its own value does not change. Turning on always applies stream thinking, so
     the lock is re-applied the way the dialog does when it opens with stream thinking on (that never
-    unchecks thoughts). *unset*: what an absent key means (desktop False).
+    unchecks thoughts). *unset*: what an absent key means (STREAMING_DEFAULT).
     """
     on = bool(on)
     states = streaming_states(config, unset)
@@ -1600,23 +1641,30 @@ _PLAIN_NUMBER_RE = re.compile(r'^(\d+(?:\.\d*)?|\.\d+)$')
 _DELAY_RANGE_RE = re.compile(r'^\s*(\d+(?:\.\d*)?|\.\d+)\s*(?:[-–—]\s*(\d+(?:\.\d*)?|\.\d+)?\s*)?$')
 
 
-def parse_delay_range(value):
+def parse_delay_range(value, integers=False):
     """``(min, max)`` from a delay field's text: "5" -> (5, 5), "5-7" / "5 – 7" / "5—7" -> (5, 7),
     "5-" -> (5, 5), "7-5" -> (7, 7) (the max never below the min). A number is (n, n). None for
-    blank or anything else (negative numbers included)."""
+    blank or anything else (negative numbers included). ``integers``: a field of whole numbers (a
+    count, e.g. Interactive Images' skip range): a fraction is None too and the ends are ints."""
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
         number = float(value)
-        return (number, number) if number >= 0 and math.isfinite(number) else None
-    match = _DELAY_RANGE_RE.match(str(value))
-    if not match:
-        return None
-    low = float(match.group(1))
-    high = float(match.group(2)) if match.group(2) is not None else low
-    if not (math.isfinite(low) and math.isfinite(high)):
-        return None
-    return low, max(low, high)
+        parsed = (number, number) if number >= 0 and math.isfinite(number) else None
+    else:
+        match = _DELAY_RANGE_RE.match(str(value))
+        if not match:
+            return None
+        low = float(match.group(1))
+        high = float(match.group(2)) if match.group(2) is not None else low
+        if not (math.isfinite(low) and math.isfinite(high)):
+            return None
+        parsed = low, max(low, high)
+    if integers and parsed is not None:
+        if not (parsed[0].is_integer() and parsed[1].is_integer()):
+            return None
+        return int(parsed[0]), int(parsed[1])
+    return parsed
 
 
 def format_delay_number(value):
@@ -1693,12 +1741,16 @@ def delay_range_max(value):
     return clamp_delay_max(*parsed) if parsed is not None else ''
 
 
-def delay_range_values(value, key='delay'):
-    """``{key: min, key_max: max or ''}`` for a field's text / number, or None when it is no delay."""
-    parsed = parse_delay_range(value)
+def delay_range_values(value, key='delay', integers=False):
+    """``{key: min, key_max: max or ''}`` for a field's text / number, or None when it is no delay.
+    ``integers``: whole numbers only (:func:`parse_delay_range`), stored as ints."""
+    parsed = parse_delay_range(value, integers)
     if parsed is None:
         return None
-    return {key: parsed[0], key + DELAY_MAX_SUFFIX: clamp_delay_max(*parsed)}
+    high = clamp_delay_max(*parsed)
+    if integers and high != '':
+        high = int(high)
+    return {key: parsed[0], key + DELAY_MAX_SUFFIX: high}
 
 
 def delay_env(text):
@@ -2434,6 +2486,17 @@ def _extraction_method_rule(method):
     return predicate
 
 
+def _subtitle_ocr_rule(part):
+    # Subtitles > Picture subtitles (OCR): the language is for the automatic model, the detector for the models on this
+    # computer. What only Vision Keys uses (the prompts, "Pictures at once", the delay) can always be set.
+    def predicate(config):
+        import subtitle_ocr
+
+        settings = subtitle_ocr.load(config)
+        return {'auto': settings.model == 'auto', 'local': not settings.uses_keys}[part]
+    return predicate
+
+
 def _glossary_append_prompt(config):
     # update_append_prompt_state: the append format prompt follows the Append Glossary toggle
     return _flag(config, 'append_glossary')
@@ -2453,7 +2516,9 @@ for _rule_id, _predicate in (
         ('glossary:targeted_extraction', _glossary_targeted),
         ('glossary:append_prompt', _glossary_append_prompt),
         ('extraction:standard', _extraction_method_rule('standard')),
-        ('extraction:enhanced', _extraction_method_rule('enhanced'))):
+        ('extraction:enhanced', _extraction_method_rule('enhanced')),
+        ('subtitle_ocr:auto', _subtitle_ocr_rule('auto')),
+        ('subtitle_ocr:local', _subtitle_ocr_rule('local'))):
     register_visibility_rule(_rule_id, _predicate)
 del _rule_id, _predicate
 

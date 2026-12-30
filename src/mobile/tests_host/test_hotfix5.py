@@ -258,28 +258,32 @@ def _values(control):
 def test_effort_runs_from_off_to_what_each_model_supports():
     gpt = _effort("gpt-5.2")
     assert (gpt.family, gpt.unknown, gpt.value) == ("gpt", False, "medium")
-    assert _values(gpt) == ["off", "low", "medium", "high", "xhigh", "max"]
-    assert [c.label for c in gpt.choices][4] == "Extra high"
+    assert _values(gpt) == ["off", "none", "low", "medium", "high", "xhigh", "max"]
+    assert [c.label for c in gpt.choices][1] == "None" and [c.label for c in gpt.choices][5] == "Extra high"
     assert gpt.choice("high").writes == (("enable_gpt_thinking", True), ("gpt_effort", "high"))
     assert gpt.choice("off").writes == (("enable_gpt_thinking", False),)
     assert _effort("gpt-5.2", enable_gpt_thinking=False).value == "off"
-    assert _effort("gpt-5.2", gpt_effort="none").value == "off"
-    # GPT-6 cannot turn reasoning off (the backend sends low for none)
+    assert _effort("gpt-5.2", gpt_effort="none").value == "none"  # desktop's none, apart from Off (hotfix 6)
+    assert gpt.choice("none").writes == (("enable_gpt_thinking", True), ("gpt_effort", "none"))
+    # authgpt / GPT-6: Off (the thinking switch) and None as well (v9.15.7 hotfix 6; the backend sends low for none)
     luna = _effort("authgpt/gpt-6-luna", enable_gpt_thinking=False)
-    assert "off" not in _values(luna) and luna.value == "low"
-    # Gemini 3+: levels, never off; Pro has no minimal
+    assert _values(luna)[:2] == ["off", "none"] and luna.value == "off"
+    assert _effort("authgpt/gpt-6-luna", gpt_effort="none").value == "none"
+    # Gemini 3+: Off then the levels the model accepts (Google's table): gemini-3-pro takes low / high only
     pro = _effort("authgem/gemini-3-pro")
-    assert (pro.family, _values(pro), pro.value) == ("gemini", ["low", "medium", "high"], "high")
-    assert _values(_effort("gemini-3-flash")) == ["minimal", "low", "medium", "high"]
-    assert _effort("gemini-3-flash", enable_gemini_thinking=False).value == "minimal"
-    assert pro.choice("medium").writes == (("enable_gemini_thinking", True), ("thinking_level", "medium"))
-    # Gemini 2.x: budgets; 2.5 Pro cannot turn it off (its lowest budget is 128)
+    assert (pro.family, _values(pro), pro.value) == ("gemini", ["off", "low", "high"], "high")
+    assert _values(_effort("gemini-3-flash")) == ["off", "minimal", "low", "medium", "high"]
+    assert _effort("gemini-3-flash", enable_gemini_thinking=False).value == "off"
+    assert pro.choice("low").writes == (("enable_gemini_thinking", True), ("thinking_level", "low"))
+    assert _effort("authgem/gemini-3-pro", thinking_level="medium").value == "high"     # sent as high there
+    assert _values(_effort("gemini-4-neon"))[-1] == "xhigh"
+    # Gemini 2.x: budgets; Off on 2.5 Pro too (the switch)
     flash = _effort("gemini-2.5-flash", thinking_budget=8192)
     assert _values(flash) == ["off", "dynamic", "budget:1024", "budget:8192", "budget:24576"]
     assert flash.value == "budget:8192"
     assert flash.choice("dynamic").writes == (("enable_gemini_thinking", True), ("thinking_budget", -1))
     old_pro = _effort("gemini-2.5-pro", enable_gemini_thinking=False)
-    assert "off" not in _values(old_pro) and old_pro.value == "budget:128"
+    assert _values(old_pro)[0] == "off" and old_pro.value == "off"
     # Claude: adaptive effort (4.7+), budgets before; a stored budget of its own is listed
     opus = _effort("authcd/claude-opus-4-7", enable_anthropic_thinking=True, anthropic_effort="xhigh")
     assert (_values(opus), opus.value) == (["off", "low", "medium", "high", "xhigh", "max"], "xhigh")
@@ -550,10 +554,15 @@ def test_a_log_opens_on_its_newest_lines_even_while_auto_scroll_is_paused(monkey
 
     monkeypatch.setitem(lc.SESSION, "following", False)  # paused earlier in this app session
     console = lc.LogConsole(buffer=_log_buffer(30), dispatcher=_LogDispatcher(), backlog=500)
-    assert not console.following and not console.list_view.auto_scroll
-    console.attach()  # the backlog arrives: the client pins it after layout, whatever the session's choice
-    assert console.visible_text().endswith("line 29")
-    assert console.list_view.auto_scroll is False  # no loop here: the paused choice applies at once afterwards
+    # v9.15.7 hotfix 1: auto_scroll is always on (changing it rebuilt the scroll view at the log's top)
+    assert not console.following and console.list_view.auto_scroll
+    console.attach()  # the backlog arrives and shows: the client pins it after layout
+    assert console.visible_text().endswith("line 29") and not console.pending
+    from glossarion_mobile.services.dispatcher import LogLine
+
+    console.on_lines([LogLine(31, 0.0, "line 30", "info")], 0)  # paused: a later line waits, the view stays
+    assert [line.text for line in console.pending] == ["line 30"] and console.jump_holder.visible
+    assert console.list_view.auto_scroll and console.visible_text().endswith("line 30")
     lc.SESSION["following"] = True
     following = lc.LogConsole(buffer=_log_buffer(5), dispatcher=_LogDispatcher())
     following.attach()
@@ -592,7 +601,7 @@ def test_scrolling_up_shows_the_jump_button_and_it_follows_again(monkeypatch):
     assert console.following and not console.jump_holder.visible
     # a pause with the auto-scroll button stays a pause at the end
     console.follow_button.on_click(None)
-    assert not console.following and lc.SESSION["following"] is False and not console.list_view.auto_scroll
+    assert not console.following and lc.SESSION["following"] is False and console.list_view.auto_scroll
     _scroll(console, 500, 1000)
     _scroll(console, 1000, 1000)
     assert not console.following
@@ -695,6 +704,31 @@ def test_share_export_offers_only_the_compiled_outputs(tmp_path):
     assert [k for _p, k in export_outputs(str(subs), "Episode.srt")] == ["subtitle"]
 
 
+def test_a_book_cards_result_never_shows_its_sdlxliff_sidecars(tmp_path):
+    from glossarion_mobile.ui.chat.chat_ops import card_outputs
+
+    book = tmp_path / "Novel"
+    book.mkdir()
+    for index in range(1, 11):
+        (book / f"response_chapter{index:04d}.html.sdlxliff").write_text("<xliff/>", encoding="utf-8")
+    # not compiled yet: the case the owner's screenshot showed, ten chips and nothing else
+    assert card_outputs(str(book), "Novel.epub") == []
+    (book / "glossary.csv").write_text("type,raw_name,translated_name\n", encoding="utf-8")
+    assert [k for _p, k in card_outputs(str(book), "Novel.epub")] == ["glossary"]
+    (book / "Novel.epub").write_bytes(b"PK epub")
+    assert {k for _p, k in card_outputs(str(book), "Novel.epub")} == {"epub", "glossary"}
+    assert all(k != "sdlxliff" for _p, k in card_outputs(str(book), ""))  # a turn without a known attachment
+    # an SDLXLIFF input: they are the run's own results
+    assert sum(k == "sdlxliff" for _p, k in card_outputs(str(book), "Project.SDLXLIFF")) == 10
+    # the card asks with the turn's own attachment
+    from glossarion_mobile.ui.chat.chat_view import ChatView
+
+    view = types.SimpleNamespace(bound=True, _job_workspace=lambda item: str(book), _turn_source=lambda item: "Novel.epub")
+    assert all(k != "sdlxliff" for _p, k in ChatView._outputs_for(view, None))
+    view._turn_source = lambda item: "Project.sdlxliff"
+    assert any(k == "sdlxliff" for _p, k in ChatView._outputs_for(view, None))
+
+
 def test_the_plan_cards_output_sheet_switches_modes():
     from glossarion_mobile.ui.chat.mode_options_sheet import ModeOptionsSheet
     from glossarion_mobile.ui.chat.output_modes import OUTPUT_MODES
@@ -713,12 +747,9 @@ def test_the_plan_cards_output_sheet_switches_modes():
 
 
 def test_the_plan_card_output_chip_opens_the_switching_sheet():
-    import inspect
-
     from glossarion_mobile.ui.chat.chat_view import ChatView
 
-    source = inspect.getsource(ChatView._plan_controls)
-    assert 'on_click=lambda e: self.open_plan_mode(plan), key="plan-output"' in source
+    # The chip's click is exercised by test_hotfix8_continue_card; check the sheet's saved choice here.
     opened: list = []
     plans: list = []
     view = types.SimpleNamespace(cid="7", _update_plan=lambda cid, created, **kw: plans.append((cid, created, kw)),

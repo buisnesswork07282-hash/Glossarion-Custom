@@ -80,7 +80,9 @@ def legacy_source():
 
     sha = BASE_SHA
     try:
-        return sha, freeze_legacy.git_show_text(sha, "src/translator_gui.py")
+        from parity.approved_changes import shared_subtitle_lists
+
+        return sha, shared_subtitle_lists(freeze_legacy.git_show_text(sha, "src/translator_gui.py").replace("\r\n", "\n"))
     except Exception as exc:  # pragma: no cover - shallow clone
         pytest.skip(f"git show {sha[:12]}:src/translator_gui.py unavailable: {exc}")
 
@@ -216,13 +218,18 @@ def test_process_text_file_is_moved_verbatim(legacy_tg):
     edits = _Edits(insert_before=[("if translation_main is None:\n    self.append_log('❌ Translation module is not available')\n    return False",
                                    "translation_main = self._backend_entry('translation_main')")],
                    **_SNAPSHOT_RESTORE)
+    # 2026-12-22: the subtitle run of one language of a video (video_subtitle_job)
+    direct_text = ("if getattr(self, '_input_output_run_active', False):\n"
+                   "    self._apply_direct_text_runtime_environment()")
+    edits.replace.append(([ast.unparse(s) for s in _stmt(direct_text)],
+                          direct_text + "\nself._apply_video_run_environment()"))
     # bedb340a (owner): plan-quota errors (entitlement_error) skip the traceback like config_error;
     # 2026-10-24: so do Arena's reCAPTCHA rejections (autharena_verification_error)
     edits.replace.append(([ast.unparse(s) for s in _stmt(
         "is_config_error = getattr(e, 'error_type', None) == 'config_error'")],
         "is_config_error = getattr(e, 'error_type', None) in ('config_error', 'entitlement_error', "
         "'autharena_verification_error')"))
-    _assert_moved(legacy_tg["_process_text_file"], new["_process_text_file"], edits, expected_hits=4)
+    _assert_moved(legacy_tg["_process_text_file"], new["_process_text_file"], edits, expected_hits=5)
     _assert_moved(legacy_tg["_run_parallel_metadata_files"], new["_run_parallel_metadata_files"])
 
 
@@ -236,13 +243,29 @@ def test_extract_glossary_is_moved_verbatim(legacy_tg):
             ("import traceback\nglossary_main(log_callback=self.append_log, stop_callback=enhanced_stop_callback)",
              "import traceback\nglossary_main = self._backend_entry('glossary_main')\n"
              "glossary_main(log_callback=self.append_log, stop_callback=enhanced_stop_callback)"),
+            # Scoped glossary runs load the instance's config snapshot.
+            ("sys.argv = ['extract_glossary_from_epub.py', '--epub', file_path, '--output', output_path, "
+             "'--config', CONFIG_FILE]",
+             "sys.argv = ['extract_glossary_from_epub.py', '--epub', file_path, '--output', output_path, "
+             "'--config', config_file]"),
+        ],
+        insert_before=[
+            ("os.environ.update(env_updates)",
+             # 2026-12-22: a video's glossary is in the first of its languages (video_subtitle_job)
+             "env_updates['GLOSSARY_TARGET_LANGUAGE'] = (self._video_glossary_language(file_path) "
+             "or env_updates['GLOSSARY_TARGET_LANGUAGE'])\n"
+             "config_file = CONFIG_FILE\n"
+             "if key_scope() is not None:\n"
+             "    config_file = os.environ.get('CONFIG_FILE') or config_file\n"
+             "    env_updates = {name: scoped_env(name, value, environ=env_updates) "
+             "for name, value in env_updates.items()}"),
         ],
         drop_def="enhanced_stop_callback",
         def_with="enhanced_stop_callback = make_glossary_stop_callback(lambda: self.stop_requested, "
                  "lambda: getattr(self, 'graceful_stop_active', False))",
     )
     _assert_moved(legacy_tg["_extract_glossary_from_text_file"], new["_extract_glossary_from_text_file"], edits,
-                  expected_hits=4)
+                  expected_hits=6)
 
 
 def _compile_core(legacy_runner):
@@ -275,22 +298,45 @@ def test_compile_runners_are_moved_verbatim(legacy_tg):
     epub_try = _compile_core(legacy_tg["run_epub_converter_direct"])
     edits = _Edits(
         replace=[
-            ("QTimer.singleShot(0, lambda p=compiled_path: QMessageBox.information(self, 'EPUB Compilation Success', f'Created: {p}'))",
-             "result.path = compiled_path\nself._notify_compile_result('epub', path=compiled_path)"),
-            ("QTimer.singleShot(0, lambda: QMessageBox.information(self, 'EPUB Compilation Success', f'Created: {out_file}'))",
-             "result.path = out_file\nself._notify_compile_result('epub', path=out_file)"),
+            ("compiled_path = fallback_compile_epub(folder, log_callback=self.append_log)",
+             # interactive styles replace Attach CSS, and the book carries the style chosen now
+             "try:\n"
+             "    import interactive_css_presets as _styles\n"
+             "    if _styles.exclude_attach_css(self):\n"
+             "        _style_name, _ = _styles.sync_book_stylesheet(self.config, folder)\n"
+             "        self.append_log(f'🎨 Interactive styles: {_style_name}')\n"
+             "except Exception as e:\n"
+             "    self.append_log(f'⚠️ Interactive styles not updated: {e}')\n"
+             "from epub_image_html import RAW_HTML_DIR\n"
+             "from output_workspace import workspace_source_format\n"
+             "has_raw_html = os.path.isdir(os.path.join(folder, RAW_HTML_DIR))\n"
+             "epub_source = workspace_source_format(folder) == 'EPUB'\n"
+             "image_mode = (has_raw_html or epub_source) and self._get_output_mode() == 'image'\n"
+             "fallback_compile_epub = self._backend_entry('fallback_compile_epub')\n"
+             "compile_options = {'raw_epub_html': True} if image_mode else {}\n"
+             "compiled_path = fallback_compile_epub(folder, log_callback=self.append_log, **compile_options)"),
             ("QTimer.singleShot(0, lambda: QMessageBox.critical(self, 'EPUB Converter Failed', f'Error: {error_str}'))",
              "self._notify_compile_result('epub', error=error_str)"),
             ("error_str = str(e)\nself.append_log(f'❌ EPUB Converter error: {error_str}')",
              "error_str = str(e)\nself.append_log(f'❌ EPUB Converter error: {error_str}')\nresult.error = error_str"),
         ],
-        insert_before=[("compiled_path = fallback_compile_epub(folder, log_callback=self.append_log)",
-                        "fallback_compile_epub = self._backend_entry('fallback_compile_epub')")],
     )
     epub_try = edits.visit(epub_try)
-    assert edits.hits == 5
+    assert edits.hits == 3
     stopped = next(s for s in epub_try.body if isinstance(s, ast.If) and ast.unparse(s.test) == "not self.stop_requested")
     assert not stopped.orelse
+    # Image and Text can coexist in one workspace. Only the new output is a
+    # successful compile, even when an EPUB from the other mode is present.
+    stopped.body = _stmt(
+        "if compiled_path and os.path.isfile(compiled_path):\n"
+        "    self.append_log('✅ EPUB Converter completed successfully!')\n"
+        "    result.path = compiled_path\n"
+        "    self._notify_compile_result('epub', path=compiled_path)\n"
+        "else:\n"
+        "    result.error = 'EPUB file was not created. Check the logs for details.'\n"
+        "    self.append_log(f'⚠️ {result.error}')\n"
+        "    self._notify_compile_result('epub', error=result.error)"
+    )
     stopped.orelse = _stmt("result.stopped = True")
     new_epub = new["_run_epub_compile"]
     assert [ast.unparse(s) for s in new_epub.body[1:3]] == [
@@ -312,7 +358,12 @@ def test_desktop_compile_runners_are_wrappers_with_the_original_finally(legacy_t
 def test_input_preparation_is_moved_verbatim(legacy_tg):
     tree = _tree("input_preparation")
     new = _methods(_class(tree, "InputPreparationMixin"))
-    _assert_moved(legacy_tg["_extract_subtitle_zip_input_if_needed"], new["_extract_subtitle_zip_input_if_needed"])
+    # 2026-11-02: a ZIP's batch work lives in the output folder, where a resumed run finds it
+    edits = _Edits(replace=[("bundle_work_dir = os.path.join(extraction_dir, '.glossarion_subtitle_bundle')",
+                             "bundle_work_dir = os.path.join(next(iter(output_plan.values()), {}).get('output_dir') or extraction_dir, "
+                             "'.glossarion_subtitle_bundle')")])
+    _assert_moved(legacy_tg["_extract_subtitle_zip_input_if_needed"], new["_extract_subtitle_zip_input_if_needed"],
+                  edits, expected_hits=1)
     _assert_moved(legacy_tg["_has_epub_conversion_inputs"], new["_has_epub_conversion_inputs"])
     edits = _Edits(replace=[("try:\n    self.input_files_updated_signal.emit(resolved)\nexcept Exception:\n    pass",
                              "try:\n    self._ui_request('input_files_updated', resolved)\nexcept Exception:\n    pass")])

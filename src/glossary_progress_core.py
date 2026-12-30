@@ -27,6 +27,7 @@ import copy
 import html as html_lib
 import json
 import os
+from urllib.parse import unquote
 import re
 import tempfile
 import threading
@@ -40,6 +41,7 @@ from typing import Any, List, Optional
 
 from chapter_display_numbering import nonreset_chapter_display_numbers
 from epub_package import find_epub_opf_member
+from epub_special_files import glossary_special_file_flags
 from glossary_usage import (
     CHECK_PREFIX,
     WARNING_PREFIX,
@@ -472,7 +474,10 @@ def _write_glossary_progress_atomic(path, data):
                 os.fsync(temp_f.fileno())
             except OSError:
                 pass
-        os.replace(temp_path, path)
+        # Windows refuses the replace while another handle reads the file (the GUI thread loading it as a worker
+        # saves, antivirus): retry for a moment instead of failing every save that follows
+        from gender_tracking import atomic_replace_file
+        atomic_replace_file(temp_path, path, max_retries=30, delay=0.1)
         temp_path = None
     finally:
         if temp_path and os.path.exists(temp_path):
@@ -733,6 +738,7 @@ def make_glossary_progress_model(
     glossary_refinement_expected_entries=None,
     refinement_type_key=None,
     current_gp_data=None,
+    special_files=None,
 ):
     """The Glossary Progress panel's data model for one source EPUB.
 
@@ -740,6 +746,13 @@ def make_glossary_progress_model(
     current progress dict (desktop: the panel's ``gp_data``, which its refresh
     rebinds); the moved closures fall back to it where they used ``gp_data``.
     Returns a namespace of the moved closures plus ``gp_data`` and ``panel_state``.
+
+    ``special_files`` (mobile; None keeps the desktop panel's rows): the glossary
+    extractor's special-file settings (``epub_special_files.glossary_special_file_settings``,
+    built from the user's settings).  The chapter rows then follow the extractor's own
+    decision, protect-interior rule included, so row ``i`` is the extractor's chapter ``i``;
+    the files it skips go to ``panel_state['special_rows']`` as ``(spine position, file)``
+    and ``glossary_rows`` lists them at their spine position as skipped special files.
     """
     _find_gp_for_file = find_gp_for_file
     _glossary_refinement_expected_entries = glossary_refinement_expected_entries
@@ -807,7 +820,8 @@ def make_glossary_progress_model(
         except (TypeError, ValueError):
             return default
 
-    gp_data = _gp_load_progress_dict(gp_path)
+    # '' (no file): the mobile list before any glossary progress file exists (``glossary_special_preview_rows``)
+    gp_data = _gp_load_progress_dict(gp_path) if gp_path else {}
 
     def _current_gp_data():
         if callable(current_gp_data):
@@ -1365,27 +1379,43 @@ def make_glossary_progress_model(
         panel_state['_glossary_path'] = None
         return []
 
-    def _gp_minimal_pass_toggle_enabled():
-        """Whether 'Add minimal glossary pass' is currently on.
+    def _gp_toggle_enabled(checkbox_attr, config_key, env_name):
+        """Whether a Glossary Manager toggle is currently on.
 
         Read live rather than cached: the dialog can be open while the
-        setting is flipped in Glossary Manager, and the row should
-        appear or vanish on the next refresh.
+        setting is flipped in Glossary Manager, and the rows and totals
+        should follow on the next refresh.
         """
         try:
-            checkbox = getattr(self, 'glossary_add_minimal_pass_checkbox', None)
+            checkbox = getattr(self, checkbox_attr, None)
             if checkbox is not None:
                 return bool(checkbox.isChecked())
         except Exception:
             pass
         try:
             config = getattr(self, 'config', None)
-            if isinstance(config, dict) and 'glossary_add_minimal_pass' in config:
-                return bool(config.get('glossary_add_minimal_pass'))
+            if isinstance(config, dict) and config_key in config:
+                return bool(config.get(config_key))
         except Exception:
             pass
-        return str(os.environ.get('GLOSSARY_ADD_MINIMAL_PASS', '0')).strip().lower() in (
+        return str(os.environ.get(env_name, '0')).strip().lower() in (
             '1', 'true', 'yes', 'on'
+        )
+
+    def _gp_minimal_pass_toggle_enabled():
+        """Whether 'Add minimal glossary pass' is currently on."""
+        return _gp_toggle_enabled(
+            'glossary_add_minimal_pass_checkbox',
+            'glossary_add_minimal_pass',
+            'GLOSSARY_ADD_MINIMAL_PASS',
+        )
+
+    def _gp_refinement_toggle_enabled():
+        """Whether 'Enable Glossary Refinement' is currently on."""
+        return _gp_toggle_enabled(
+            'glossary_refinement_enabled_checkbox',
+            'glossary_refinement_enabled',
+            'GLOSSARY_REFINEMENT_ENABLED',
         )
 
     def _gp_minimal_pass_row(_d):
@@ -1457,7 +1487,13 @@ def make_glossary_progress_model(
         status = str(row[2] or 'unknown').lower().replace(' ', '_')
         return {status: 1}
 
-    def _gp_refinement_rows(_d):
+    def _gp_refinement_rows(_d, include_unrun=True):
+        """Refinement rows for the panel.
+
+        include_unrun=False leaves out rows no refinement ever touched
+        (no saved progress), which is what the totals use while
+        'Enable Glossary Refinement' is off.
+        """
         from glossary_refinement import _find_type_refinement_progress
 
         refinement = _d.get('refinement', {}) if isinstance(_d, dict) else {}
@@ -1512,6 +1548,8 @@ def make_glossary_progress_model(
         for key, info in merged_rows.items():
             if not isinstance(info, dict):
                 continue
+            if not include_unrun and not info.get('_has_saved_progress'):
+                continue
             entry_type = str(info.get('entry_type') or key.replace('type::', '')).strip() or 'entry type'
             raw_status = str(info.get('status') or 'unknown').lower()
             status = 'refine_failed' if raw_status in ('failed', 'error') else raw_status
@@ -1543,8 +1581,12 @@ def make_glossary_progress_model(
         return rows
 
     def _gp_refinement_status_counts(_d):
+        # With refinement off, rows that never ran are not work the user
+        # asked for, so they stay out of Total/Completed; rows a manual
+        # "Refine this" (or an earlier run) touched still count.
         counts = {}
-        for _key, _display, status in _gp_refinement_rows(_d):
+        include_unrun = _gp_refinement_toggle_enabled()
+        for _key, _display, status in _gp_refinement_rows(_d, include_unrun):
             status = str(status or 'unknown').lower().replace(' ', '_')
             counts[status] = counts.get(status, 0) + 1
         return counts
@@ -1642,7 +1684,7 @@ def make_glossary_progress_model(
                 for manifest_idx, item in enumerate(opf_xml.findall('.//opf:manifest/opf:item', opf_ns)):
                     mid = item.get('id', '')
                     mtype = item.get('media-type', '')
-                    href = item.get('href', '')
+                    href = unquote(item.get('href', ''))
                     if mtype in html_types:
                         id_to_href[mid] = href
                     if manifest_idx and manifest_idx % 200 == 0:
@@ -2597,6 +2639,44 @@ def make_glossary_progress_model(
                 _write_glossary_progress_atomic(_rp, _d)
         return changed, _d, remove_minimal_pass
 
+    def _gp_special_display_for(opf_pos, fname):
+        """A skipped special file's row text, in the chapter rows' layout."""
+        ch_num = _gp_source_chapter_num(None, fname)
+        return (
+            f"[{opf_pos:03d}] Ch.{ch_num:03d} | {GLOSSARY_STATUS_ICONS['skipped_special']} "
+            f"{GLOSSARY_SPECIAL_SKIPPED_LABEL:14s} | {fname}"
+        )
+
+    def _gp_apply_special_files(settings):
+        """Mobile: re-map the chapter rows with the extractor's special-file flags (see the docstring)."""
+        full_map, _full_total, full_spine = _read_spine_map(fp, True)
+        if not full_map:
+            return False
+        order = sorted(full_map)
+        names = [full_map[index] for index in order]
+        flags = glossary_special_file_flags(names, settings)
+        cmap, spine_map, special_rows = {}, {}, []
+        for index, name, special in zip(order, names, flags):
+            position = full_spine.get(index, index + 1)
+            if special:
+                special_rows.append((position, name))
+                continue
+            ci = len(cmap)
+            cmap[ci] = name
+            spine_map[ci] = position
+        panel_state['chapter_map'] = cmap
+        panel_state['spine_index_map'] = spine_map
+        panel_state['total'] = len(cmap)
+        panel_state['translate_special'] = bool(settings.get('translate_special_files'))
+        panel_state['special_rows'] = special_rows
+        panel_state['special_file_settings'] = dict(settings)
+        _rebuild_reverse_lookups()
+        return True
+
+    # A Parallel EPUB pair's rows are the mapped raw chapters (their own source list): left as they are.
+    if special_files is not None and not glossary_progress_source_filenames:
+        _gp_apply_special_files(special_files)
+
     _namespace = dict(locals())
     _namespace.pop('self', None)
     return types.SimpleNamespace(**_namespace)
@@ -2630,10 +2710,12 @@ def glossary_refinement_expected(owner, glossary_entries, source_path=None):
 
 
 def open_glossary_progress(owner, source_path, gp_path=None, *, output_dir=None, prog=None,
-                           source_override=None, source_filenames=None):
+                           source_override=None, source_filenames=None, special_files=None):
     """Load the Glossary Progress model of a source (None when no progress file exists).
 
     ``source_filenames`` restricts and orders the chapter rows (Parallel EPUB Pair).
+    ``special_files``: the extractor's special-file settings the rows follow (mobile;
+    ``make_glossary_progress_model``); None keeps the desktop panel's rows.
     """
     locator = glossary_progress_locator(owner, source_path, source_override)
     if gp_path is None:
@@ -2651,7 +2733,31 @@ def open_glossary_progress(owner, source_path, gp_path=None, *, output_dir=None,
         find_gp_for_file=locator._find_gp_for_file,
         glossary_refinement_expected_entries=locator._glossary_refinement_expected_entries,
         refinement_type_key=locator._refinement_type_key,
+        special_files=special_files,
     )
+
+
+def glossary_special_preview_rows(owner, source_path, special_files):
+    """Mobile, before any glossary progress file exists: the rows of the files glossary extraction will skip as
+    special for ``special_files`` (the extractor's settings), at their spine position with the
+    ``skipped_special`` mark, exactly as ``glossary_rows`` lists them once a progress file exists.  Reads the
+    EPUB only; writes nothing.  ``[]`` for a source that is not an EPUB."""
+    if not special_files or not str(source_path or '').lower().endswith('.epub'):
+        return []
+    model = make_glossary_progress_model(owner, source_path, '', special_files=special_files)
+    return [row for row in glossary_rows(model, {}) if row.kind == 'special']
+
+
+def glossary_special_files_changed(model, special_files):
+    """Whether ``model`` (opened with ``special_files`` settings) was built with other settings, e.g. after the
+    user changed Translate special files or the keyword lists."""
+    state = getattr(model, 'panel_state', None) or {}
+    return 'special_file_settings' in state and state.get('special_file_settings') != special_files
+
+
+def apply_glossary_special_files(model, special_files):
+    """Re-map ``model``'s rows with new special-file settings (mobile; see ``make_glossary_progress_model``)."""
+    return model._gp_apply_special_files(special_files)
 
 
 def reload_glossary_progress(model):
@@ -2705,6 +2811,7 @@ GLOSSARY_STATUS_ICONS = {
     'skipped_empty': '📄',
     'skipped_image_only': '📸',
     'skipped_title_header_only': '🏷️',
+    'skipped_special': '⏭️',
     'failed': '❌',
     'qa_failed': '❌',
     'refine_failed': '💀',
@@ -2714,10 +2821,13 @@ GLOSSARY_STATUS_ICONS = {
     'not_refined': '✨',
     'not_completed': '⬜',
 }
-#: Legend groups of the Glossary tab chips (RG _gp_make_cycle targets 26296-26311).
+#: The status label of a file glossary extraction skips as special (``special_files`` rows; mobile).
+GLOSSARY_SPECIAL_SKIPPED_LABEL = 'Special file (Skipped)'
+#: Legend groups of the Glossary tab chips (RG _gp_make_cycle targets 26296-26311); ``skipped_special``
+#: is the mobile list's special-file row.
 GLOSSARY_STATUS_GROUPS = {
     'completed': ('completed',),
-    'skipped': ('skipped', 'skipped_empty', 'skipped_image_only', 'skipped_title_header_only'),
+    'skipped': ('skipped', 'skipped_empty', 'skipped_image_only', 'skipped_title_header_only', 'skipped_special'),
     'in_progress': ('in_progress', 'partially_in_progress'),
     'failed': ('failed', 'qa_failed'),
     'merged': ('merged',),
@@ -2753,12 +2863,25 @@ def glossary_rows(model, data=None):
                                 GLOSSARY_STATUS_ICONS.get(status, '⬜')))
     cache = model._gp_status_cache(data)
     chapter_map = model.panel_state.get('chapter_map') or {}
+    spine_index_map = model.panel_state.get('spine_index_map') or {}
+    # ``special_files`` models (mobile): the files extraction skips, each at its spine position
+    special = list(model.panel_state.get('special_rows') or ())
+
+    def add_special(before=None):
+        while special and (before is None or special[0][0] < before):
+            position, fname = special.pop(0)
+            status = 'skipped_special'
+            rows.append(GlossaryRow('special', position, model._gp_special_display_for(position, fname), status,
+                                    model._gp_color_for('skipped'), GLOSSARY_STATUS_ICONS[status], None, fname))
+
     for ci in range(model.panel_state.get('total', 0)):
         fname = chapter_map.get(ci, f'chapter {ci + 1}')
+        add_special(spine_index_map.get(ci, ci + 1))
         display, status = model._gp_display_for(ci, fname, data, cache)
         _status, issues = model._gp_status_for(ci, data, cache)
         rows.append(GlossaryRow('chapter', ci, display, status, model._gp_color_for(status),
                                 GLOSSARY_STATUS_ICONS.get(status, '⬜'), ci, fname, list(issues or [])))
+    add_special()
     for key, display, status in model._gp_refinement_rows(data):
         rows.append(GlossaryRow('refinement', key, display, status, model._gp_color_for(status),
                                 GLOSSARY_STATUS_ICONS.get(status, '⬜')))
@@ -2771,6 +2894,18 @@ def glossary_stats(model, data=None):
     return model._gp_stats_for_dict(data)
 
 
+def glossary_progress_legend_stats(owner, source_path, gp_path, **model_kwargs):
+    """The Glossary Progress legend numbers of a progress file without any panel.
+
+    Builds the same model the panel builds (same ``make_glossary_progress_model`` keyword
+    arguments) and returns its ``glossary_stats``, so the Progress Manager's Glossary tab
+    label shows, before the panel exists, exactly what the panel's legend will show.  None
+    when the progress file does not exist."""
+    if not gp_path or not os.path.isfile(gp_path):
+        return None
+    return glossary_stats(make_glossary_progress_model(owner, source_path, gp_path, **model_kwargs))
+
+
 def _target_specs(targets):
     specs = []
     for target in targets or []:
@@ -2779,6 +2914,8 @@ def _target_specs(targets):
                 specs.append(('chapter', target.chapter_index))
             elif target.kind == 'refinement':
                 specs.append(('refinement', target.key))
+            elif target.kind == 'special':
+                continue  # a skipped special file has no progress record (``special_files`` rows)
             else:
                 specs.append(('minimal_pass', target.key))
         else:
@@ -2909,6 +3046,36 @@ class ManualRefinementPreview:
         )
 
 
+def _live_refinement_limits(owner, config):
+    """``(output_tokens, compression_factor)`` a refinement started now would run with, or None each.
+
+    A run sets ``GLOSSARY_MAX_OUTPUT_TOKENS`` / ``GLOSSARY_REFINEMENT_COMPRESSION_FACTOR`` from the
+    owner's current values when it starts (``run_env``: the glossary output limit, or the main
+    Output Token Limit while it is -1, and the compression factor), so the environment still holds
+    the previous run's (or startup's) values until then. The preview reads the owner's values
+    instead; an owner without them (no GUI) keeps the environment.
+    """
+    output_tokens = None
+    glossary_cfg = config.get('glossary_max_output_tokens', -1)
+    try:
+        if str(glossary_cfg).strip() not in ('', '-1'):
+            output_tokens = int(glossary_cfg)
+        elif getattr(owner, 'max_output_tokens', None) is not None:
+            output_tokens = int(owner.max_output_tokens)
+    except (TypeError, ValueError):
+        output_tokens = None
+    if output_tokens is not None and output_tokens <= 0:
+        output_tokens = None
+    compression = None
+    raw_compression = getattr(owner, 'compression_factor_var', None)
+    if raw_compression not in (None, ''):
+        try:
+            compression = float(raw_compression)
+        except (TypeError, ValueError):
+            compression = None
+    return output_tokens, compression
+
+
 def prepare_manual_glossary_refinement(
     self,
     source_path,
@@ -2986,11 +3153,20 @@ def prepare_manual_glossary_refinement(
             plan_refinement,
         )
         config = getattr(self, 'config', {}) or {}
-        effective_output_tokens = extractor._effective_glossary_output_limit(config, model)
-        compression_factor = float(os.getenv(
-            'GLOSSARY_REFINEMENT_COMPRESSION_FACTOR',
-            os.getenv('COMPRESSION_FACTOR', str(config.get('compression_factor', 1.0))),
-        ))
+        live_output_tokens, live_compression = _live_refinement_limits(self, config)
+        live = live_output_tokens is not None  # a GUI owner: its config holds the key pools as shown now
+        effective_output_tokens = extractor._refinement_pool_output_limit(
+            config,
+            extractor._effective_glossary_output_limit(
+                config, model, output_tokens=live_output_tokens, from_config=live),
+            from_config=live)
+        if live_compression is not None:
+            compression_factor = live_compression
+        else:
+            compression_factor = float(os.getenv(
+                'GLOSSARY_REFINEMENT_COMPRESSION_FACTOR',
+                os.getenv('COMPRESSION_FACTOR', str(config.get('compression_factor', 1.0))),
+            ))
         safe_budget = extractor._compute_safe_input_tokens(
             effective_output_tokens,
             compression_factor,
@@ -3144,9 +3320,29 @@ def run_manual_glossary_refinement(
         'GLOSSARY_REFINEMENT_CHUNKING_MODE': options.chunking_mode or 'all',
         'GLOSSARY_REFINEMENT_SKIP_DEDUPE': '1' if config.get('glossary_refinement_skip_dedupe', False) else '0',
         'GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE': '1' if config.get('glossary_refinement_reopen_on_source_change', False) else '0',
+        'GLOSSARY_DESCRIPTION_TRACKER': '1' if config.get('glossary_description_tracker', False) else '0',
+        'GLOSSARY_DESCRIPTION_TRACKER_MODE': config.get('glossary_description_tracker_mode', 'characters'),
+        'GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES': ','.join(config.get('glossary_description_tracker_custom_types', []) or []),
+        'GLOSSARY_DESCRIPTION_TRACKER_MAX': str(config.get('glossary_description_tracker_max', 3)),
         'GLOSSARY_OUTPUT_LEGACY_JSON': '1' if config.get('glossary_output_legacy_json', False) else '0',
     }
+    # The current Output Token Limit / compression factor, set at run start as a glossary
+    # extraction run does (run_env._build_glossary_extraction_env), not the previous run's.
+    live_output_tokens, live_compression = _live_refinement_limits(self, config)
+    if live_output_tokens is not None:
+        env_updates['MAX_OUTPUT_TOKENS'] = str(live_output_tokens)
+        env_updates['GLOSSARY_MAX_OUTPUT_TOKENS'] = str(live_output_tokens)
+    if live_compression is not None:
+        env_updates['GLOSSARY_REFINEMENT_COMPRESSION_FACTOR'] = str(live_compression)
+    live = live_output_tokens is not None  # a GUI owner: its config holds the key pools as shown now
+    if live:
+        # the key pools as the Multi API Key Manager shows them now (the client reads these first)
+        env_updates['USE_MULTI_API_KEYS'] = '1' if config.get('use_multi_api_keys', False) else '0'
+        env_updates['GLOSSARY_API_KEYS'] = json.dumps(config.get('glossary_keys', []) or [])
     os.environ.update({key: str(value or '') for key, value in env_updates.items()})
+    if live:
+        import key_pools
+        key_pools.export_key_pool_env(config)
 
     entries = parse_glossary_file(glossary_path)
     if not entries:
@@ -3164,7 +3360,8 @@ def run_manual_glossary_refinement(
         config,
         context='glossary_refinement',
     )
-    effective_output_tokens = extractor._effective_glossary_output_limit(config, model)
+    effective_output_tokens = extractor._refinement_pool_output_limit(
+        config, extractor._effective_glossary_output_limit(config, model, from_config=live), from_config=live)
     compression_factor = float(os.getenv(
         'GLOSSARY_REFINEMENT_COMPRESSION_FACTOR',
         os.getenv('COMPRESSION_FACTOR', str(config.get('compression_factor', 1.0))),
@@ -3185,6 +3382,9 @@ def run_manual_glossary_refinement(
         return bool(getattr(self, 'stop_requested', False)) or extractor.is_stop_requested()
 
     original_entries = copy.deepcopy(entries)
+    import glossary_history  # the diff history: the glossary before the refinement first
+    history_path = glossary_history.glossary_file_for(glossary_path)
+    glossary_history.catch_up(history_path, config)
     refined = refine_glossary_entries(
         entries,
         client=client,
@@ -3216,6 +3416,7 @@ def run_manual_glossary_refinement(
     save_json = bool(config.get('glossary_output_legacy_json', False)) or os.getenv('GLOSSARY_OUTPUT_LEGACY_JSON', '0') == '1'
     if save_json:
         extractor.save_glossary_json(refined, json_path)
+    glossary_history.record(glossary_history.glossary_file_for(json_path), "refinement", config)
     if hasattr(self, 'append_log'):
         if stopped:
             self.append_log(f"⏹️ Manual glossary refinement stopped; completed entry types saved: {os.path.splitext(json_path)[0] + '.csv'}")
@@ -3224,6 +3425,7 @@ def run_manual_glossary_refinement(
 
 
 __all__ = [
+    'GLOSSARY_SPECIAL_SKIPPED_LABEL',
     'GLOSSARY_STATUS_GROUPS',
     'GLOSSARY_STATUS_ICONS',
     'GlossaryIndex',

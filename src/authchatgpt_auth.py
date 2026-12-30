@@ -32,6 +32,7 @@ from contextlib import contextmanager, nullcontext
 import browser_driver
 import cdp_browser
 import mobile_runtime
+import oauth_session
 from authds_auth import build_prompt as _build_prompt
 
 BASE_URL = "https://chatgpt.com"
@@ -48,6 +49,9 @@ _APP_COOKIE = {"name": "__Secure-next-auth.session-token", "value": "glossarion"
 # ``var value = (<script>);`` (webview_bridge.page_script), so no statement lists.
 _APP_COOKIE_JS = ("(document.cookie = '__Secure-next-auth.session-token=glossarion; Secure; Path=/; "
                   "SameSite=Lax', true)")
+# The regular app's "/" sends a session it does not recognise to the login page; its OAuth return
+# address (chatgpt.com keeps it on the regular app) opens the same chat without that check.
+CHAT_URL = BASE_URL + "/?oauth_return_surface=classic"
 _PLANS = {"free": "Free", "go": "Go", "plus": "Plus", "pro": "Pro", "prolite": "Pro", "team": "Team",
           "business": "Business", "enterprise": "Enterprise", "edu": "Edu", "guest": "Guest"}
 _cancel = threading.Event()
@@ -79,6 +83,13 @@ def _check(cancel_check=None):
 def profile_dir():
     return Path(os.environ.get("AUTHCHATGPT_PROFILE_DIR") or
                 (Path.home() / ".glossarion" / "authchatgpt_browser"))
+
+
+def _spare_profiles():
+    """Profiles for when another Glossarion window's browser has this one. They hold only
+    chatgpt.com's cookies (the login is the authgpt/ token), so any of them will do."""
+    first = profile_dir()
+    return [first.with_name(f"{first.name}_{number}") for number in range(2, 9)]
 
 
 def resolve_model(model):
@@ -167,6 +178,8 @@ def _access_token(log_fn):
             _announce_logged_out(log_fn)
             return None
         token = store.get_valid_access_token(auto_login=False)
+    except oauth_session.SignInCancelled as exc:  # Stop while the token was refreshed
+        raise AuthChatGPTError("AuthChatGPT: translation stopped by user", "cancelled") from exc
     except Exception:
         _announce("unusable", "🔓 AuthChatGPT: The saved ChatGPT login could not be refreshed. Using ChatGPT "
                   "logged out; click ChatGPT Login to sign in again.", log_fn)
@@ -181,17 +194,27 @@ def _access_token(log_fn):
 def _refreshed_token(rejected):
     """A new access token after chatgpt.com rejected ``rejected``, or None.
 
-    Runs under the token store's own lock: concurrent requests (batch translation) that all
-    got the rejection refresh once, and the others take that new token. Two refreshes with
-    the same refresh token would rotate it twice and lose the login."""
+    Runs once for all requests (the token store's shared refresh): concurrent requests (batch
+    translation) that all got the rejection refresh once, and the others take that new token. Two
+    refreshes with the same refresh token would rotate it twice and lose the login. Stop ends the
+    wait for it, not the refresh. The store's lock is not held meanwhile: the other requests take it
+    just to read the token, and Stop could not reach them there."""
+    def refresh():
+        tokens = store.load_tokens() or {}
+        if tokens.get("access_token") and tokens["access_token"] != rejected:
+            return tokens["access_token"]  # another request already refreshed it
+        refreshed = store._try_refresh(tokens) if tokens else None
+        return (refreshed or {}).get("access_token")
+
     try:
         store = _token_store()
+        shared = getattr(store, "_sign_in", None)
+        if shared is not None:
+            return shared.refresh(refresh)
         with getattr(store, "_lock", None) or nullcontext():
-            tokens = store.load_tokens() or {}
-            if tokens.get("access_token") and tokens["access_token"] != rejected:
-                return tokens["access_token"]  # another request already refreshed it
-            refreshed = store._try_refresh(tokens) if tokens else None
-            return (refreshed or {}).get("access_token")
+            return refresh()
+    except oauth_session.SignInCancelled as exc:
+        raise AuthChatGPTError("AuthChatGPT: translation stopped by user", "cancelled") from exc
     except Exception:
         return None
 
@@ -213,11 +236,12 @@ class _Page(cdp_browser.CdpPage):
 
 
 def _browser_binary():
-    found = cdp_browser.find_browser_binary(
-        "AUTHCHATGPT_BROWSER_BINARY", lambda message: AuthChatGPTError(message, "config_error"))
+    found = cdp_browser.ensure_browser_binary(
+        "AUTHCHATGPT_BROWSER_BINARY", lambda message: AuthChatGPTError(message, "config_error"),
+        "ChatGPT (authchatgpt/)")
     if found:
         return found
-    raise AuthChatGPTError("AuthChatGPT needs Google Chrome or Microsoft Edge installed. "
+    raise AuthChatGPTError(f"AuthChatGPT needs a browser ({cdp_browser.BROWSER_NAMES}) installed. "
                            "You can also set AUTHCHATGPT_BROWSER_BINARY.", "config_error")
 
 
@@ -233,7 +257,7 @@ def _launch_browser(*, visible=False, cancel_check=None):
             closed_message="AuthChatGPT browser closed. Try again.",
             connect_message="AuthChatGPT could not connect to its browser.", visible=visible,
             extra_args=("--disable-blink-features=AutomationControlled", "--window-size=1400,1000"),
-            cancel_check=cancel_check) as page:
+            cancel_check=cancel_check, spare_profiles=_spare_profiles()) as page:
         yield page
 
 
@@ -319,7 +343,7 @@ def _tab_ready(page, cancel_check):
 
 _LEASES = cdp_browser.BrowserLeases(
     launch=lambda **kwargs: _launch_browser(**kwargs), page_factory=lambda url, check: _Page(url, check),
-    check=_check, url=BASE_URL + "/", ready=_tab_ready)
+    check=_check, url=CHAT_URL, ready=_tab_ready)
 
 
 def _prepare(config):
@@ -465,7 +489,7 @@ def _frame_script(config):
             " const frame = document.createElement('iframe');"
             f" frame.id = '{_FRAME_ID}';"
             " frame.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:0;background:#fff';"
-            " frame.src = 'https://chatgpt.com/'; document.documentElement.appendChild(frame);"
+            f" frame.src = '{CHAT_URL}'; document.documentElement.appendChild(frame);"
             f" {_hook(config, 'frame.contentWindow')}; return true;}})()")
 
 
@@ -595,7 +619,7 @@ def _driver_frame(wrapped, config, cancel_check):
     _driver_load(wrapped, _HOST_URL, cancel_check)
     if not wrapped.evaluate("document.cookie.indexOf('oai-did=') >= 0"):
         # A first visit: chatgpt.com sets up its device cookies on a top-level page load.
-        _driver_load(wrapped, BASE_URL + "/", cancel_check)
+        _driver_load(wrapped, CHAT_URL, cancel_check)
         _driver_wait(wrapped, "document.cookie.indexOf('oai-did=') >= 0", cancel_check,
                      "chatgpt.com set no device cookie")
         _driver_load(wrapped, _HOST_URL, cancel_check)
@@ -649,17 +673,17 @@ def _driver_tab(config, cancel_check=None):
             else:
                 # Logged out, the app runs as the page itself (in the iframe chatgpt.com refuses a
                 # logged-out turn): the hook is added once it started, which logged-out chat allows.
-                _driver_load(wrapped, BASE_URL + "/", cancel_check)
+                _driver_load(wrapped, CHAT_URL, cancel_check)
                 if not wrapped.evaluate("document.cookie.indexOf('__Secure-next-auth.session-token=') >= 0"):
                     wrapped.evaluate(_APP_COOKIE_JS)
-                    _driver_load(wrapped, BASE_URL + "/", cancel_check)
+                    _driver_load(wrapped, CHAT_URL, cancel_check)
                 composer = "!!document.querySelector('#prompt-textarea')"
                 try:
                     _driver_wait(wrapped, composer, cancel_check, "the ChatGPT composer did not appear")
                 except AuthChatGPTError as exc:
                     if exc.error_type == "cancelled" or isinstance(exc, _PageLost):
                         raise
-                    _driver_load(wrapped, BASE_URL + "/", cancel_check)  # one reload before failing
+                    _driver_load(wrapped, CHAT_URL, cancel_check)  # one reload before failing
                     _driver_wait(wrapped, composer, cancel_check,
                                  "the ChatGPT composer did not appear after a reload")
                 wrapped.evaluate("(" + _hook(config) + ", true)")
@@ -723,14 +747,20 @@ _HOOK_SCRIPT = r"""((window) => {
     const data = await response.json();
     state.pollFailures = 0;
     state.pollFailure = null;
-    let best = null;
+    // the answer is the visible message; hidden ones are its segments (see StreamParser)
+    let best = null, bestHidden = null;
     for (const node of Object.values(data.mapping || {})) {
      const m = node && node.message, c = (m && m.content) || {};
      if (!m || !m.author || m.author.role !== 'assistant' || c.content_type !== 'text') continue;
      if ((m.recipient || 'all') !== 'all' || !(m.channel == null || m.channel === 'final')) continue;
      if (m.status !== 'finished_successfully' || m.end_turn === false) continue;
-     if (!best || (m.create_time || 0) >= (best.create_time || 0)) best = m;
+     const hidden = !!(m.metadata && m.metadata.is_visually_hidden_from_conversation);
+     if (hidden ? (!bestHidden || (m.create_time || 0) >= (bestHidden.create_time || 0))
+                : (!best || (m.create_time || 0) >= (best.create_time || 0))) {
+      if (hidden) bestHidden = m; else best = m;
+     }
     }
+    best = best || bestHidden;
     if (best) state.final = {text:(best.content.parts || []).filter(p => typeof p === 'string').join(''),
      model:(best.metadata || {}).resolved_model_slug || (best.metadata || {}).model_slug || null};
     // generated images: the image tool's multimodal messages (one per variant)
@@ -983,12 +1013,22 @@ class StreamParser:
 
     Only the assistant's visible text message is the answer; reasoning summaries, tool
     calls and system messages are kept out of it.
+
+    A frame's ``c`` is the index of the message it changes (frames without one keep the last).
+    Thinking models write one answer as several messages at once: hidden segments
+    (``is_visually_hidden_from_conversation``), each with one stretch of the text, and the
+    visible message that gets the whole text. Applying every frame to the newest message wove
+    them together, so the answer came back doubled, or cut to a part of it.
     """
 
     def __init__(self):
         self.buffer = ""
         self.message = None  # the message the patches apply to
+        self.messages = {}  # ``c`` index -> message
+        self.index = None  # the ``c`` of the message the next frames change
         self.answer = None  # the latest visible assistant text message
+        self.segments = []  # hidden answer segments, in order (the answer only if no visible one comes)
+        self.streamed = ""  # the answer text already returned by ``feed``
         self.path = None
         self.operation = None
         self.reasoning = ""
@@ -1001,23 +1041,35 @@ class StreamParser:
         self.handoff = False
         self.generated = []  # (generation index, asset pointer) of generated images
 
+    @staticmethod
+    def _text(message):
+        return "".join(p for p in message["content"].get("parts", []) if isinstance(p, str))
+
+    @property
+    def raw_content(self):
+        if self.answer:
+            return self._text(self.answer)
+        return "".join(self._text(m) for m in self.segments if self._visible(m, hidden=True))
+
     @property
     def content(self):
-        if not self.answer:
-            return ""
-        return clean_markup("".join(p for p in self.answer["content"].get("parts", []) if isinstance(p, str)))
+        return clean_markup(self.raw_content)
 
     @staticmethod
-    def _visible(message):
+    def _hidden(message):
+        return bool((message.get("metadata") or {}).get("is_visually_hidden_from_conversation"))
+
+    @classmethod
+    def _visible(cls, message, hidden=False):
         content = message.get("content")
         content = content if isinstance(content, dict) else {}
         return ((message.get("author") or {}).get("role") == "assistant" and
                 content.get("content_type") == "text" and message.get("recipient", "all") == "all" and
-                message.get("channel") in (None, "final"))
+                message.get("channel") in (None, "final") and (hidden or not cls._hidden(message)))
 
     def feed(self, text):
+        """Parse ``text``; returns the answer text added since the last call (as a list)."""
         self.buffer = (self.buffer + text).replace("\r\n", "\n")
-        outputs = []
         while "\n\n" in self.buffer:
             frame, self.buffer = self.buffer.split("\n\n", 1)
             if frame.startswith("event: delta_encoding"):
@@ -1034,40 +1086,47 @@ class StreamParser:
             except ValueError as exc:
                 raise AuthChatGPTError("AuthChatGPT returned an invalid stream frame.") from exc
             if isinstance(payload, dict):
-                outputs.extend(self._event(payload))
-        return outputs
+                self._event(payload)
+        # The log gets what the answer gained. An answer that is not a continuation of what was
+        # logged (another message took over) is logged from its current length on.
+        text = self.raw_content
+        added = text[len(self.streamed):] if text.startswith(self.streamed) else ""
+        self.streamed = text
+        return [added] if added else []
 
     def _event(self, payload):
         if payload.get("type") == "stream_handoff":
             self.handoff = True
-            return []
+            return
         if payload.get("type") == "message_stream_complete":
             self.finished = not self.handoff
-            return []
+            return
         if payload.get("error"):
             error = payload["error"]
             self.error = error if isinstance(error, str) else (error.get("message") if isinstance(error, dict) else None) or "error"
-            return []
+            return
         if "type" in payload and "v" not in payload:
-            return []  # markers, metadata, resume tokens
+            return  # markers, metadata, resume tokens
+        if "c" in payload:
+            self.index = payload["c"]
+            if self.index in self.messages:
+                self.message = self.messages[self.index]
         value = payload.get("v")
         if isinstance(value, dict) and isinstance(value.get("message"), dict):
-            return self._start(value["message"])
+            self._start(value["message"])
+            return
         if "p" in payload:
             self.path, self.operation = payload.get("p"), payload.get("o", self.operation)
         elif "o" in payload:
             self.operation = payload["o"]
         is_patch = isinstance(value, list) and value and all(isinstance(v, dict) and "p" in v for v in value)
         if isinstance(value, list) and (payload.get("o") == "patch" or ("p" not in payload and is_patch)):
-            outputs = []
             for patch in value:
                 if isinstance(patch, dict) and "p" in patch:
                     self.path, self.operation = patch["p"], patch.get("o", "replace")
-                    outputs.extend(self._apply(self.path, self.operation, patch.get("v")))
-            return outputs
-        if self.path is not None:
-            return self._apply(self.path, self.operation or "append", value)
-        return []
+                    self._apply(self.path, self.operation, patch.get("v"))
+        elif self.path is not None:
+            self._apply(self.path, self.operation or "append", value)
 
     def _collect_images(self, message):
         # the pointer shows up while the image is still being made: only a finished one is ready
@@ -1082,20 +1141,24 @@ class StreamParser:
 
     def _start(self, message):
         self.message = message
+        if self.index is not None:
+            self.messages[self.index] = message
         self.path = self.operation = None
         self._collect_images(message)
         metadata = message.get("metadata") or {}
         self.model = metadata.get("resolved_model_slug") or metadata.get("model_slug") or self.model
-        if not self._visible(message):
-            content = message.get("content")
-            if isinstance(content, dict) and content.get("content_type") == "thoughts":
-                self._thoughts(content.get("thoughts"))
-            elif isinstance(content, dict) and content.get("content_type") == "reasoning_recap":
-                self._thoughts([f"({content.get('content') or 'Finished reasoning'})\n"])  # e.g. "Worked for 48s"
-            return []
-        message.setdefault("content", {}).setdefault("parts", [""])
-        self.answer = message
-        return [p for p in message["content"]["parts"] if isinstance(p, str) and p]
+        if self._visible(message, hidden=True):
+            message.setdefault("content", {}).setdefault("parts", [""])
+            if self._hidden(message):
+                self.segments.append(message)
+            else:
+                self.answer = message
+            return
+        content = message.get("content")
+        if isinstance(content, dict) and content.get("content_type") == "thoughts":
+            self._thoughts(content.get("thoughts"))
+        elif isinstance(content, dict) and content.get("content_type") == "reasoning_recap":
+            self._thoughts([f"({content.get('content') or 'Finished reasoning'})\n"])  # e.g. "Worked for 48s"
 
     def _thoughts(self, thoughts):
         for thought in thoughts or ():
@@ -1107,24 +1170,24 @@ class StreamParser:
 
     def _apply(self, path, operation, value):
         if self.message is None or not isinstance(path, str) or not path.startswith("/message"):
-            return []
+            return
         keys = [k for k in path.split("/")[2:] if k != ""]
         if not keys:
-            return []
+            return
         node = self.message
         for key in keys[:-1]:
             if isinstance(node, list):
                 if not key.isdigit() or int(key) >= len(node):
-                    return []
+                    return
                 node = node[int(key)]
             elif isinstance(node, dict):
                 node = node.setdefault(key, {})
             else:
-                return []
+                return
         last = keys[-1]
         if isinstance(node, list):
             if not last.isdigit():
-                return []
+                return
             index = int(last)
             while len(node) <= index:
                 node.append("")
@@ -1132,38 +1195,35 @@ class StreamParser:
         elif isinstance(node, dict):
             current = node.get(last)
         else:
-            return []
-        if operation == "append" and isinstance(current, str) and isinstance(value, str):
-            new = current + value
-        elif operation == "append" and isinstance(current, list):
-            new = current + (value if isinstance(value, list) else [value])
-        elif operation == "append" and isinstance(current, dict) and isinstance(value, dict):
-            new = {**current, **value}
-        elif operation in ("append", "replace", "add"):
-            new = value
-        elif operation == "remove" and isinstance(node, dict):
-            node.pop(last, None)
-            return []
+            return
+        if operation == "remove" and isinstance(node, dict):
+            node.pop(last, None)  # e.g. the hidden flag of an answer that becomes the visible one
+        elif operation not in ("append", "replace", "add"):
+            return
         else:
-            return []
-        if isinstance(node, list):
-            node[int(last)] = new
-        else:
-            node[last] = new
-        if keys == ["content", "thoughts"] and operation == "append":
-            self._thoughts(value if isinstance(value, list) else [value])
-            return []
+            if operation == "append" and isinstance(current, str) and isinstance(value, str):
+                new = current + value
+            elif operation == "append" and isinstance(current, list):
+                new = current + (value if isinstance(value, list) else [value])
+            elif operation == "append" and isinstance(current, dict) and isinstance(value, dict):
+                new = {**current, **value}
+            else:
+                new = value
+            if isinstance(node, list):
+                node[int(last)] = new
+            else:
+                node[last] = new
+            if keys == ["content", "thoughts"] and operation == "append":
+                self._thoughts(value if isinstance(value, list) else [value])
+                return
         if keys[:2] == ["content", "parts"] or keys == ["status"]:
             self._collect_images(self.message)
-        text = value if isinstance(value, str) and operation == "append" else ""
         if self._visible(self.message):
             self.answer = self.message
-            return [text] if text and keys[:2] == ["content", "parts"] else []
-        if text and "thoughts" in keys:
-            self.reasoning += text
+        elif operation == "append" and isinstance(value, str) and value and "thoughts" in keys:
+            self.reasoning += value
             if self.on_thinking:
-                self.on_thinking(text)
-        return []
+                self.on_thinking(value)
 
 
 def _thought_text(thought):

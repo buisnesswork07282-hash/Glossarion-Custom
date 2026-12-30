@@ -297,6 +297,9 @@ def fake_auth(tmp_path):
         "authcd": FakeAuthModule("authcd", token_dir),
         "authgem": FakeAuthModule("authgem", token_dir),
         "authgrok": FakeDeviceModule(token_dir),
+        # Keep every supported provider in the fixture: sign-out-everywhere must
+        # never import a real provider or inspect the developer's saved accounts.
+        "authnan": FakeAuthModule("authnan", token_dir),
     }
     opener = Opener()
     bridge = OAuthBridge(auth_modules=modules, opener=opener, timeout=5, safe_root=str(tmp_path / "home"))
@@ -481,9 +484,8 @@ def test_gemini_projects_status_and_project_cache(fake_auth):
     assert bridge.gemini_projects(0) == [("p-billed", "billed"), ("p-unknown", "unknown"), ("p-unbilled", "unbilled")]
     bridge.set_gemini_project("p-billed", 2)
     assert gem._cached_project_id[2] == "p-billed" and gem._project_set_by_gui[2] is True
-    assert bridge.gemini_status(0)["sub_label"] == "Pro"
-    with pytest.raises(RuntimeError, match="Not logged in"):
-        bridge.gemini_status(4)
+    # the Code Assist status (📊) went with authgem/'s OAuth route (Google retired it, Nov 2026)
+    assert not hasattr(bridge, "gemini_status")
 
 
 # ==========================================================================
@@ -727,8 +729,9 @@ def test_accounts_screen_cards_slots_actions_and_project_picker(fake_auth):
     body = screen.get_body()
     keys = [getattr(c, "key", None) for c in body.controls]
     # U12 item 1: the routes that cannot work on mobile are not listed
+    # U13; account-google: authgem/'s Google sign-in (the Gemini app, Nov 2026)
     assert keys == ["account-authgpt", "account-authgrok", "account-authcd", "account-authgem", "account-authnan",
-                    "account-authds", "account-antigravity", "account-zai", "accounts-experimental"]  # U13
+                    "account-authds", "account-google", "account-antigravity", "account-zai", "accounts-experimental"]
     assert body.controls[-1].title == f"Experimental ({len(EXPERIMENTAL_ACCOUNTS)})"
     fake_auth.modules["authgem"].get_store(2).save_tokens({"access_token": "g", "email": "gem@example.com",
                                                           "expires_at": time.time() + 3 * 3600 + 60})
@@ -739,7 +742,7 @@ def test_accounts_screen_cards_slots_actions_and_project_picker(fake_auth):
     assert isinstance(row.trailing, ft.IconButton)
     assert screen.slot_rows[("authgem", 0)].trailing.content == "Sign in"
     actions = screen.slot_actions("authgem", 2)
-    assert [item.label for item in actions.items] == ["Re-login", "📊 Status", "Log out"]
+    assert [item.label for item in actions.items] == ["Re-login", "Log out"]
     dialog = screen.confirm_sign_out("authgem", 2)
     assert "Currently logged in as: gem@example.com #2" in dialog.title + dialog.dialog.content.content.controls[0].value
     # + Add account takes the next free slot and opens its LoginSheet
@@ -754,12 +757,6 @@ def test_accounts_screen_cards_slots_actions_and_project_picker(fake_auth):
     assert screen.project_note.value == "Found 1 GCP project(s) with billing enabled"
     assert screen.select_project("p1") == "p1" and writes[-1] == {"authgem_project": "p1"}
     assert fake_auth.modules["authgem"]._cached_project_id[2] == "p1"
-    status_sheet = _run(screen.show_gemini_status(2))
-    assert "✅ Gemini #2: Account verified" in status_sheet.body and "gemini-pro: 10%" in status_sheet.body
-    fake_auth.modules["authgem"].status_result = {"verified": False, "verification_url": "https://verify.example",
-                                                  "verification_message": "Verify your account"}
-    status_sheet = _run(screen.show_gemini_status(2))
-    assert "⚠️ Gemini #2: Verify your account" in status_sheet.body
     # sign out through the screen
     assert _run(screen.sign_out("authgem", 2)) and signed == [False]
     assert screen.slot_rows[("authgem", 2)].subtitle.value == "Not signed in"
@@ -943,9 +940,10 @@ def test_welcome_step_two_sign_ins_and_local_ai(fake_auth):
     chosen: list = []
     polled: list = []
 
-    class Catalog:
-        snapshot = types.SimpleNamespace(models=("authgem/gemini-3.5-flash", "authgem/gemini-3.5-pro",
-                                                 "authgem/gemini-3-flash-preview", "authgpt/gpt-5.6-luna"))
+    class Catalog:  # authgem: the Vertex sign-in (authgem-vertex/); authgem/ is the Gemini subscription
+        snapshot = types.SimpleNamespace(models=("authgem-vertex/gemini-3.5-flash", "authgem-vertex/gemini-3.5-pro",
+                                                 "authgem-vertex/gemini-3-flash-preview", "authgem/gemini-4-neon",
+                                                 "authgpt/gpt-5.6-luna"))
 
         async def refresh(self, provider, explicit=True):
             polled.append(provider)
@@ -967,18 +965,20 @@ def test_welcome_step_two_sign_ins_and_local_ai(fake_auth):
     screen.go("sign_in")
     screen.provider_status["authgem"] = {"email": "gem@example.com"}
     screen.flow.signed_in = True
-    assert asyncio.run(screen.check_model("authgem")) == "authgem/gemini-3.5-flash"
-    assert polled == ["authgem"] and chosen == ["authgem/gemini-3.5-flash"] and queries == []
+    assert asyncio.run(screen.check_model("authgem")) == "authgem-vertex/gemini-3.5-flash"
+    assert polled == ["authgem"] and chosen == ["authgem-vertex/gemini-3.5-flash"] and queries == []
     rows = {getattr(c, "key", None): c for c in _welcome_controls(screen.page_area.content)}
     signed = rows["welcome-signed-authgem"]
     texts = [getattr(c, "value", "") for c in signed.controls]
     assert any("gemini-3.5-flash" in str(v) for v in texts), texts
-    use = next(c for c in signed.controls[0].controls if getattr(c, "key", None) == "welcome-use-authgem")
+    # hotfix 4: the provider's own button stays, with a checkmark; it opens the ModelSheet on its models
+    use = rows["welcome-use-authgem"]
+    assert "change model" in use.tooltip and "gem@example.com" in use.tooltip
     use.on_click(None)
-    assert queries == ["authgem"] and use.content == "Change model"
+    assert queries == ["authgem-vertex"]
     # the ModelSheet's pick (the global model, ChatView.open_model_sheet(global_scope=True)) comes back to that row
-    screen.model_chosen("authgem/gemini-3.5-pro")
-    assert screen.model_notes["authgem"] == "✓ Using authgem/gemini-3.5-pro" and screen.changing_provider is None
+    screen.model_chosen("authgem-vertex/gemini-3.5-pro")
+    assert screen.model_notes["authgem"] == "✓ Using authgem-vertex/gemini-3.5-pro" and screen.changing_provider is None
     # ChatGPT: the default GPT-6 Luna is gone from the catalog -> the newest Luna, said so
     assert asyncio.run(screen.check_model("authgpt")) == "authgpt/gpt-5.6-luna"
     assert "no longer offered" in screen.model_notes["authgpt"]
@@ -986,8 +986,9 @@ def test_welcome_step_two_sign_ins_and_local_ai(fake_auth):
     bare = WelcomeScreen(parse_route("/welcome"))
     bare.get_body()
     controls = _welcome_controls(bare.page_area.content)
+    # DeepSeek and Gemini sign in in the app itself (in-app browser / sign-in page), not through the bridge
     assert not any(str(getattr(c, "key", "")).startswith("welcome-signin") for c in controls
-                   if getattr(c, "key", None) != "welcome-signin-authds")  # DeepSeek: the in-app browser
+                   if getattr(c, "key", None) not in ("welcome-signin-authds", "welcome-signin-google"))
     assert any(getattr(c, "key", None) == "welcome-local" for c in controls)
 
 
@@ -1385,6 +1386,8 @@ def test_profiles_screens_flow(tmp_path, test_key):
 @needs_flet
 @needs_crypto
 def test_prefill_profiles_flow(tmp_path, test_key):
+    import flet as ft
+
     from glossarion_mobile.ui.router import parse_route
     from glossarion_mobile.ui.screens.prefill_profiles import PREFILL_CONFIG_KEYS, PrefillCore, PrefillScreen, PrefillService
 
@@ -1394,7 +1397,8 @@ def test_prefill_profiles_flow(tmp_path, test_key):
     assert listing.options == ["Default"] and listing.default_text == "legacy prefill"  # seeded from the old prefill
     ctx = Ctx(store)
     screen = PrefillScreen(parse_route("/settings/prefill"), ctx, service=service)
-    screen.get_body()
+    body = screen.get_body()
+    assert isinstance(body, ft.ListView) and not screen.dropdown.expand and not screen.editor.expand
     assert screen.editor.value == "legacy prefill" and screen.status_text.value.startswith("✓ Prefill is active")
     assert screen.new() == "New Profile #1"
     assert store.get("active_assistant_prompt_profile") == "New Profile #1" and store.get("assistant_prompt") == ""
@@ -1507,7 +1511,7 @@ def test_all_prompts_index_from_the_schema():
         assert key in keys, key
     assert len(keys) == len(entries) >= 30
     vision = filter_entries(entries, "vision ocr")
-    assert vision and all("vision" in (e.key + e.label + e.section_title).lower() for e in vision)
+    assert vision and all("vision" in (e.key + e.label + e.section_title + e.help).lower() for e in vision)
     assert filter_entries(entries, "") == entries
 
 
@@ -1622,6 +1626,68 @@ def test_appearance_prefs_apply_theme_scale_and_haptics():
     assert state.text_scale.value == 1.15 and haptics.enabled is False
     assert screen.accent_chips["desktop_blue"].selected and not screen.accent_chips["halgakos_rose"].selected
     assert apply_appearance(None, {"theme": "light"})["theme"] == "light"
+
+
+def test_custom_colours_theme_the_whole_app():
+    # user request 2026-12-07: a fully custom theme, colour pickers or hex codes per colour, and a preview
+    import flet as ft
+
+    from glossarion_mobile.ui import theme as th
+    from glossarion_mobile.ui import tokens
+    from glossarion_mobile.ui.components.color_picker import ColorPickerDialog, hex_to_hsl, hsl_to_hex
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.screens.appearance import AppearanceScreen, normalize_appearance
+
+    assert tokens.normalize_hex("#abc") == "#AABBCC" and tokens.normalize_hex("12ab9F") == "#12AB9F"
+    assert tokens.normalize_hex("#12345") is None and tokens.normalize_hex("zzzzzz") is None
+    # the Custom colours start from the Gold palette, and a bad value falls back to it
+    assert tokens.CUSTOM_DEFAULTS["background"] == "#1B1D21" and tokens.CUSTOM_DEFAULTS["accent"] == "#D7BC6D"
+    data = normalize_appearance({"accent": "custom", "custom": {"accent": "#ff0000", "card": "nope"}})
+    assert data["accent"] == "custom" and data["custom"]["accent"] == "#FF0000" and data["custom"]["card"] == "#232528"
+    assert "custom" not in normalize_appearance({"accent": "gold"})
+    roles = tokens.custom_roles({"background": "#FFFFFF", "text": "#111111", "accent": "#FFEE00"})
+    assert roles["surface"] == "#FFFFFF" and roles["on_primary"] == "#111111"  # dark ink on a yellow accent
+    assert hsl_to_hex(*hex_to_hsl("#3E4046")) == "#3E4046"
+
+    page = types.SimpleNamespace(theme=None, dark_theme=None, theme_mode=None, update=lambda: None, platform=None, web=False,
+                                 show_dialog=lambda d: setattr(d, "open", True))
+    prefs = FakePrefs()
+    ctx = Ctx(prefs=prefs)
+    ctx.page = page
+    screen = AppearanceScreen(parse_route("/settings/appearance"), ctx)
+    screen.get_body()
+    assert screen.custom_card.visible is False and screen.theme_buttons.disabled is False
+    screen.set_value("accent", "custom")
+    assert screen.custom_card.visible and screen.theme_buttons.disabled and screen.theme_note.visible
+    assert page.theme.color_scheme.surface == "#1B1D21" and page.theme_mode == ft.ThemeMode.DARK
+    assert th.pane_bgcolor() == ft.Colors.SURFACE_CONTAINER_LOWEST
+    # a hex code typed in a field
+    screen.color_fields["background"].value = "#fafafa"
+    screen.commit_hex("background")
+    assert prefs["appearance"]["custom"]["background"] == "#FAFAFA"
+    assert page.theme.color_scheme.surface == "#FAFAFA" and page.theme_mode == ft.ThemeMode.LIGHT
+    assert page.theme.scaffold_bgcolor == "#FAFAFA" and screen.color_swatches["background"].bgcolor == "#FAFAFA"
+    screen.color_fields["card"].value = "nope"
+    screen.commit_hex("card")
+    assert screen.color_fields["card"].error and prefs["appearance"]["custom"]["card"] == "#232528"
+    # the picker: nothing changes until Apply
+    picker = screen.open_picker("accent")
+    assert isinstance(picker, ColorPickerDialog) and picker.dialog.open
+    picker.set_color("#00ff88")
+    assert prefs["appearance"]["custom"]["accent"] == "#D7BC6D"
+    picker._apply()
+    assert prefs["appearance"]["custom"]["accent"] == "#00FF88" and page.theme.color_scheme.primary == "#00FF88"
+    assert screen.accent_chips["custom"].leading.bgcolor == "#00FF88"
+    # the preview is drawn in the colours themselves
+    assert screen.preview.content.content.controls[1].bgcolor == "#FAFAFA"
+    screen.reset_custom(light=True)
+    assert prefs["appearance"]["custom"] == tokens.CUSTOM_LIGHT and page.theme_mode == ft.ThemeMode.LIGHT
+    screen.reset_custom()
+    assert prefs["appearance"]["custom"] == tokens.CUSTOM_DEFAULTS and page.theme_mode == ft.ThemeMode.DARK
+    # another accent keeps the colours for later and gives the Theme choice back
+    screen.set_value("accent", "halgakos_rose")
+    assert prefs["appearance"]["custom"] == tokens.CUSTOM_DEFAULTS and not screen.theme_buttons.disabled
+    assert page.theme.color_scheme is None or page.theme.color_scheme.surface is None
 
 
 def test_storage_usage_clear_and_mirror(tmp_path):
@@ -1806,12 +1872,12 @@ def test_about_bundle_info_versions_and_licences(tmp_path):
 _RESET_ORDER = (
     "api_key", "multi_api_keys", "fallback_keys", "glossary_keys", "glossary_refinement_keys", "metadata_keys",
     "qa_scan_keys", "ai_truncation_detection_keys", "rolling_summary_keys", "truncation_retry_keys", "inpainter_keys",
-    "tts_keys", "replicate_api_key", "model", "azure_vision_key", "azure_vision_endpoint",
+    "tts_keys", "transcription_keys", "replicate_api_key", "model", "azure_vision_key", "azure_vision_endpoint",
     "azure_document_intelligence_key", "azure_document_intelligence_endpoint", "google_vision_credentials",
     "google_cloud_credentials", "prompt_profiles", "active_profile", "use_multi_api_keys", "use_fallback_keys",
     "use_glossary_keys", "use_glossary_refinement_keys", "use_metadata_keys", "use_qa_scan_keys",
     "use_ai_truncation_detection_keys", "use_rolling_summary_keys", "use_truncation_retry_keys",
-    "use_inpainter_keys", "use_tts_keys",
+    "use_inpainter_keys", "use_tts_keys", "use_transcription_keys",
 )
 
 
@@ -1851,7 +1917,13 @@ def test_reset_settings_and_wipe(tmp_path, test_key):
     assert kept == {"api_key": "sk-keep-me-0000000", "model": "m", "prompt_profiles": {"A": "a"},
                     "qa_scanner_settings": {"excluded_characters": "x"}}
     raw = json.loads(path.read_text(encoding="utf-8"))
-    assert set(raw) == set(kept) and raw["api_key"].startswith("ENC:") and "temperature" not in raw
+    # plus the fresh-config mark and the Relations Tracker toggles it seeds (setting_writes), and (2026-12-13,
+    # owner: "for new users remove the surname active entry type") the fresh entry types, Surnames off
+    fresh = {"glossary_relations_fresh_defaults", "glossary_enable_relations_tracker",
+             "glossary_minimal_include_relations", "custom_glossary_fields", "custom_entry_types"}
+    assert set(raw) == set(kept) | fresh and raw["api_key"].startswith("ENC:") and "temperature" not in raw
+    assert raw["glossary_enable_relations_tracker"] is True and "relations" in raw["custom_glossary_fields"]
+    assert raw["custom_entry_types"]["surnames"]["enabled"] is False
     assert list((path.parent / "config_backups").glob("config_*.json.bak"))
     store.close()
 

@@ -172,6 +172,94 @@ def type_for_section(section, type_map=None, default="terms"):
     return key
 
 
+def recover_glossary_row_breaks(text, known_types=()):
+    """Suggest repaired type-first CSV only when repeated type columns expose joined rows.
+
+    Callers must first parse normally and invoke this only for 0-1 valid entries,
+    then re-parse the suggestion through their usual validation. Quoted fields
+    are opaque, and every proposed row needs a type plus both names. A header,
+    when present, also supplies the minimum row width. No settings are read here.
+    """
+    import csv
+    import io
+
+    names = _known_type_names(known_types) | {
+        'character', 'term', 'location', 'skill', 'item', 'organization', 'title',
+    }
+    names |= {name + 's' for name in tuple(names) if not name.endswith('s')}
+    names |= {name[:-1] + 'ies' for name in tuple(names) if name.endswith('y')}
+    pattern = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    text = re.sub(r'<(?:thinking|think|thought)>.*?</(?:thinking|think|thought)>', '', str(text or ''),
+                  flags=re.DOTALL | re.IGNORECASE)
+    fenced = re.search(r'```(?:csv|text)?[ \t]*\r?\n?(.*?)```', text, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1)
+    text = text.strip(' \t\r\n')
+    text = text.replace('\\x1F', '\x1f').replace('\\x1f', '\x1f')
+    sep = '\x1f' if '\x1f' in text else ','
+    # Ignore introductory prose, but require an explicit type-first row/header.
+    start = re.search(r'(?im)^[ \t]*(?:"?(?:type|' + pattern + r')"?)[ \t]*' + re.escape(sep), text)
+    if start is None:
+        return None
+    text = text[start.start():]
+    quoted, outside, i = False, set(), 0
+    while i < len(text):
+        if not quoted:
+            outside.add(i)
+        if text[i] == '"':
+            if quoted and i + 1 < len(text) and text[i + 1] == '"':
+                i += 2
+                continue
+            quoted = not quoted
+        i += 1
+    if quoted:
+        return None  # an unterminated quoted field is not evidence of a new row
+    marker = re.compile(r'(?:"(?:' + pattern + r')"|(?:' + pattern + r'))[ \t]*(?=' + re.escape(sep) + ')', re.I)
+    positions = [m.start() for m in marker.finditer(text) if m.start() in outside]
+    if len(positions) < 2:
+        return None
+
+    def read_segment(segment, boundary=False):
+        tail = segment[len(segment.rstrip(' \t\r\n')):]
+        segment = segment.rstrip(' \t\r\n')
+        if boundary and '\n' not in tail and segment.endswith(sep):
+            segment = segment[:-1]  # replace the comma BETWEEN rows; keep an empty last field
+        try:
+            rows = list(csv.reader(io.StringIO(segment), delimiter=sep, skipinitialspace=True, strict=True))
+        except csv.Error:
+            return None
+        return [cell.strip() for cell in rows[0]] if len(rows) == 1 else None
+
+    header = None
+    prefix = text[:positions[0]]
+    if prefix.strip():
+        header = read_segment(prefix, boundary=True)
+        if not header or header[0].lower() != 'type' or header[1:3] != ['raw_name', 'translated_name']:
+            return None
+    width = len(header) if header else 3
+
+    def valid(row):
+        return (row is not None and len(row) >= width and row[0].lower() in names
+                and bool(row[1]) and bool(row[2])
+                and row[1:3] != ['raw_name', 'translated_name'])
+
+    rows, current = [], positions[0]
+    joined = bool(prefix.strip()) and '\n' not in prefix
+    for pos in positions[1:]:
+        segment = text[current:pos]
+        row = read_segment(segment, boundary=True)
+        if valid(row):
+            rows.append(row)
+            joined = joined or '\n' not in segment
+            current = pos
+    last = read_segment(text[current:])
+    if not valid(last) or not rows or not joined:
+        return None
+    rows.append(last)
+    # Unit Separator lets both existing parsers preserve quoted commas as data.
+    return '\n'.join('\x1f'.join(row) for row in ([header] if header else []) + rows)
+
+
 # ─── Legacy matcher ──────────────────────────────────────────────────────────
 
 def legacy_text_contains_term(text, term, is_character=False):
@@ -485,17 +573,24 @@ class MatchConfig:
     __slots__ = (
         "min_tier", "allow_weak_token", "weak_token_max_hits", "cjk_boundary",
         "short_cjk_len", "nfkc", "despaced", "despaced_latin", "honorific",
-        "honorific_min_residual", "derived_forms", "cache_key",
+        "honorific_min_residual", "derived_forms", "hangul_spaced", "cache_key",
     )
 
     def __init__(self, min_tier=TIER_TOKEN, allow_weak_token=True,
                  weak_token_max_hits=3, cjk_boundary=True, short_cjk_len=2,
                  nfkc=True, despaced=True, despaced_latin=False,
-                 honorific=True, honorific_min_residual=2, derived_forms=True):
+                 honorific=True, honorific_min_residual=2, derived_forms=True,
+                 hangul_spaced=True):
         self.min_tier = int(min_tier)
         self.allow_weak_token = bool(allow_weak_token)
         self.weak_token_max_hits = int(weak_token_max_hits)
         self.cjk_boundary = bool(cjk_boundary)
+        # Whether the source spaces its Korean words. The Hangul word-edge
+        # rule reads a neighbouring syllable as "same word"; that only holds
+        # in spaced prose. OCR text (manga) drops most spaces (부록의마왕,
+        # 먼저마왕잡으러), so there a 2+ syllable term counts wherever it
+        # occurs. One-syllable terms keep the edge rule either way.
+        self.hangul_spaced = bool(hangul_spaced)
         self.short_cjk_len = int(short_cjk_len)
         self.nfkc = bool(nfkc)
         self.despaced = bool(despaced)
@@ -539,6 +634,7 @@ class MatchConfig:
             honorific=flag("GLOSSARY_MATCH_HONORIFIC", "1"),
             honorific_min_residual=num("GLOSSARY_MATCH_HONORIFIC_MIN_RESIDUAL", 2),
             derived_forms=flag("GLOSSARY_MATCH_DERIVED_FORMS", "1"),
+            hangul_spaced=flag("GLOSSARY_MATCH_HANGUL_SPACED", "1"),
         )
 
 
@@ -690,7 +786,26 @@ def _right_is_clean(text, end, script, derived=False, term_len=2, relaxed=True):
     return True
 
 
-def _cjk_occurrence_is_clean(text, term, cfg, is_character=False, whole=True):
+@lru_cache(maxsize=16)
+def _has_japanese_prose(text):
+    """True when kana make up a real share (5%) of the kana and kanji in `text`.
+
+    Tells kanji terms in Japanese text from hanzi terms in Chinese text. The
+    middle dot is skipped: Chinese text uses it inside transliterated names.
+    """
+    kana = han = 0
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x3040:
+            continue
+        if cp != 0x30FB and _kana_kind(ch):
+            kana += 1
+        elif script_of(ch) == HAN:
+            han += 1
+    return kana > 0 and kana >= (kana + han) * 0.05
+
+
+def _cjk_occurrence_is_clean(text, term, cfg, is_character=False, whole=True, full_term=True):
     """True when `term` occurs in `text` at least once without being glued
     inside a longer word.
 
@@ -698,11 +813,27 @@ def _cjk_occurrence_is_clean(text, term, cfg, is_character=False, whole=True):
     longer one is rare enough that the recall risk outweighs the precision
     gain. Scans occurrences with early exit, so the cost is proportional to
     the number of hits, not the length of the text.
+
+    ``full_term`` is False for a shortened form of the glossary term (a name
+    part, or the term minus an honorific: 아가씨 -> 아가); unspaced Hangul
+    text never relaxes the edge rule for those (아가 in 돌아가).
     """
     script = term_script(term)
     if script not in _CJK_SCRIPTS:
         return True
     if not cfg.cjk_boundary or len(term) > cfg.short_cjk_len:
+        return term in text
+    if (
+        script == HANGUL and full_term and len(term) >= 2
+        and not getattr(cfg, "hangul_spaced", True)
+    ):
+        return term in text
+    if script == HAN and len(term) >= 2 and not _has_japanese_prose(text):
+        # Chinese is written without spaces, and what may follow a name is open
+        # ended: a table of verbs and particles drops real names (利奥 in
+        # 利奥拔出长剑). Only one-character names keep the edge rule. A name that
+        # is there only as a piece of a longer glossary name is left out later,
+        # by glossary_compressor.drop_covered_names.
         return term in text
     single, compound = _chinese_surnames() if script == HAN else (frozenset(), frozenset())
     # Verb endings and noun affixes never attach to a person's name, and one of
@@ -751,7 +882,7 @@ def build_term_pattern(term):
     return re.compile(left + re.escape(term) + right)
 
 
-def text_contains_variant(text, variant, cfg, is_character=False, whole=True):
+def text_contains_variant(text, variant, cfg, is_character=False, whole=True, full_term=True):
     """Does `variant` appear in `text` under the script-appropriate rule?"""
     if not variant or not text:
         return False
@@ -759,7 +890,7 @@ def text_contains_variant(text, variant, cfg, is_character=False, whole=True):
         return False
     script = term_script(variant)
     if script in _CJK_SCRIPTS:
-        return _cjk_occurrence_is_clean(text, variant, cfg, is_character, whole)
+        return _cjk_occurrence_is_clean(text, variant, cfg, is_character, whole, full_term)
     # Latin (and anything else): require word boundaries so "Al" stops
     # matching inside "Already".
     return build_term_pattern(variant).search(text) is not None
@@ -982,7 +1113,8 @@ def match_term(prepared, term, is_character=False, cfg=None, token_filter=None):
         if _cheap_reject(prepared, variant):
             continue
         found = any(
-            text_contains_variant(hay, variant, cfg, is_character, whole=tier > TIER_TOKEN)
+            text_contains_variant(hay, variant, cfg, is_character, whole=tier > TIER_TOKEN,
+                                  full_term=tier >= TIER_DESPACED)
             for hay in _haystacks(prepared, tier)
         )
         if not found:

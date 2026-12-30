@@ -20,11 +20,15 @@ from contextlib import contextmanager
 import browser_driver
 import cdp_browser
 import mobile_runtime
+import oauth_session
 
 BASE_URL = "https://chat.deepseek.com"
 POW_WORKER_URL = "https://fe-static.deepseek.com/chat/static/76608.8f2a9fa413.js"
 _cancel = threading.Event()
 _login_gate = threading.Lock()
+LOGIN_TIMEOUT_SECONDS = 300
+#: Remembers a run's failed login: its other requests fail with it instead of each opening the window again.
+_shared_login = oauth_session.SharedSignIn("AuthDS", wait_seconds=LOGIN_TIMEOUT_SECONDS)
 # A muted account fails every chat until DeepSeek lifts the mute: remembered for the session,
 # so later requests fail at once instead of opening DeepSeek again.
 _muted = {"until": 0.0, "message": ""}
@@ -63,12 +67,57 @@ def has_session():
     return (profile_dir() / ".signed_in").exists()
 
 
+#: Seconds a hidden in-app page (Glossarion Mobile) is given to show the saved DeepSeek session before a
+#: request says it is not signed in, and the default for the Accounts / Welcome sign-in check.
+DRIVER_SESSION_SECONDS = 20.0
+DRIVER_CHECK_SECONDS = 10.0
+#: Seconds a mobile "not signed in" answer is remembered: the next chapters of a job fail at once instead
+#: of opening a hidden DeepSeek page each. A sign-in check that finds a session forgets it.
+NO_SESSION_SECONDS = 60.0
+_no_session = {"at": None}
+
+
+def _mark_session(present):
+    """The ``.signed_in`` hint: written (its folder too: on Glossarion Mobile no browser profile creates
+    it) when a DeepSeek session was seen, removed when none was."""
+    marker = profile_dir() / ".signed_in"
+    if present:
+        _no_session["at"] = None
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch(mode=0o600)
+    else:
+        marker.unlink(missing_ok=True)
+
+
+def _not_signed_in_error():
+    return AuthDSError(f"AuthDS: not signed in. {MOBILE_SIGN_IN_HINT}", "auth_error")
+
+
+def _driver_token_present(page, cancel_check=None, timeout=None):
+    """Whether a hidden in-app page shows a DeepSeek session within ``timeout`` seconds (default
+    ``DRIVER_SESSION_SECONDS``). Asked again until then: the page's first answer can be late (None) or
+    come before the site has read its storage."""
+    deadline = time.monotonic() + float(DRIVER_SESSION_SECONDS if timeout is None else timeout)
+    while True:
+        _check(cancel_check)
+        try:
+            if page.evaluate(_TOKEN_PRESENT):
+                return True
+        except AuthDSError as exc:
+            if exc.error_type == "cancelled":
+                raise
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.3)
+
+
 def _browser_binary():
-    found = cdp_browser.find_browser_binary(
-        "AUTHDS_BROWSER_BINARY", lambda message: AuthDSError(message, "config_error"))
+    found = cdp_browser.ensure_browser_binary(
+        "AUTHDS_BROWSER_BINARY", lambda message: AuthDSError(message, "config_error"), "DeepSeek (authds/)")
     if found:
         return found
-    raise AuthDSError("AuthDS needs Google Chrome or Microsoft Edge installed. You can also set AUTHDS_BROWSER_BINARY.", "config_error")
+    raise AuthDSError(f"AuthDS needs a browser ({cdp_browser.BROWSER_NAMES}) installed. You can also set "
+                      "AUTHDS_BROWSER_BINARY.", "config_error")
 
 class _Page(cdp_browser.CdpPage):
     command_failed = "AuthDS browser command failed."
@@ -159,16 +208,13 @@ def _driver_page(cancel_check=None):
         page.close()
 
 
-def driver_session_present(cancel_check=None):
-    """Mobile sign-in check: whether the in-app WebView storage holds a DeepSeek session (marks it)."""
+def driver_session_present(cancel_check=None, timeout=None):
+    """Mobile sign-in check: whether the in-app WebView storage holds a DeepSeek session within ``timeout``
+    seconds (default ``DRIVER_CHECK_SECONDS``); marks it, so Accounts and the translate route agree."""
     with _driver_page(cancel_check) as page:
-        present = bool(page.evaluate(_TOKEN_PRESENT))
-    marker = profile_dir() / ".signed_in"
-    if present:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.touch(mode=0o600)
-    else:
-        marker.unlink(missing_ok=True)
+        present = _driver_token_present(page, cancel_check,
+                                        DRIVER_CHECK_SECONDS if timeout is None else timeout)
+    _mark_session(present)
     return present
 
 
@@ -215,10 +261,14 @@ _gate = _LEASES.gate
 
 
 @contextmanager
-def _open_browser(*, visible=False, cancel_check=None):
+def _open_browser(*, visible=False, cancel_check=None, interactive=False):
     """Lease an independent tab; only browser/profile management is serialized."""
     if browser_driver.use_driver("AUTHDS_MODE") or not mobile_runtime.subprocesses_available():
         with _launch_browser(visible=visible, cancel_check=cancel_check) as page:
+            yield page
+        return
+    if interactive:
+        with _LEASES.open_interactive(cancel_check) as page:
             yield page
         return
     with _LEASES.open(visible=visible, cancel_check=cancel_check) as page:
@@ -237,38 +287,88 @@ _TOKEN_PRESENT = """(() => {
 })()"""
 
 
-def _wait_login(page, log_fn, cancel_check=None, timeout=300):
+def _desktop_login_token_present(page, cancel_check):
+    def token_present(target):
+        try:
+            return bool(target.evaluate(_TOKEN_PRESENT))
+        except AuthDSError as exc:
+            if exc.error_type not in ("browser_error", "timeout"):
+                raise
+            return False  # Redirects can replace the JS context.
+
+    if token_present(page):
+        return True
+
+    # The login may return to DeepSeek in another tab or a Google sign-in popup.
+    debugger_url = getattr(page, "debugger_url", None)
+    if not debugger_url:
+        return False
+    try:
+        targets = page.call("Target.getTargets", timeout=2).get("targetInfos", [])
+    except AuthDSError as exc:
+        if exc.error_type not in ("browser_error", "timeout"):
+            raise
+        return False
+    from urllib.parse import urlsplit
+
+    endpoint, current_id = debugger_url.rsplit("/", 1)
+    for target in targets:
+        target_id = target.get("targetId")
+        url = urlsplit(target.get("url", ""))
+        if (
+            target.get("type") != "page" or not target_id or target_id == current_id
+            or url.scheme != "https" or url.netloc != "chat.deepseek.com"
+        ):
+            continue
+        import websocket
+        try:
+            other_page = _Page(f"{endpoint}/{target_id}", cancel_check)
+        except (OSError, websocket.WebSocketException):
+            continue  # The popup closed between listing it and connecting.
+        try:
+            if token_present(other_page):
+                return True
+        except (OSError, websocket.WebSocketException):
+            continue
+        finally:
+            other_page.ws.close()
+    return False
+
+
+def _raise_if_login_failed():
+    try:
+        _shared_login.raise_if_failed()
+    except oauth_session.SignInFailed as exc:
+        raise AuthDSError(str(exc), "auth_error") from exc
+
+
+def _wait_login(page, log_fn, cancel_check=None, timeout=LOGIN_TIMEOUT_SECONDS):
     if getattr(page, "driver", False):
         # a hidden in-app page cannot show DeepSeek's login: only an existing session counts
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            _check(cancel_check)
-            if page.evaluate(_TOKEN_PRESENT):
-                (profile_dir() / ".signed_in").touch(mode=0o600)
-                return
-            time.sleep(.3)
-        (profile_dir() / ".signed_in").unlink(missing_ok=True)
-        raise AuthDSError(f"AuthDS: not signed in. {MOBILE_SIGN_IN_HINT}", "auth_error")
-    log_fn("AuthDS: Sign in on the DeepSeek browser window. You can choose Continue with Google; Glossarion does not receive your Google password.")
+        if _driver_token_present(page, cancel_check):
+            _mark_session(True)
+            return
+        _mark_session(False)
+        _no_session["at"] = time.monotonic()
+        raise _not_signed_in_error()
+    log_fn("AuthDS: Sign in on the DeepSeek browser window. You can choose Continue with Google; Glossarion does not receive your Google password. "
+           f"It waits up to {max(1, round(timeout / 60))} minutes for it; Stop cancels it.")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         _check(cancel_check)
-        try:
-            present = page.evaluate(_TOKEN_PRESENT)
-        except AuthDSError as exc:
-            if exc.error_type != "browser_error":
-                raise
-            present = False  # Google sign-in redirects replace the JS context.
-        if present:
-            (profile_dir() / ".signed_in").touch(mode=0o600)
+        if _desktop_login_token_present(page, cancel_check):
+            _mark_session(True)
+            _shared_login.forget_failure()
             return
         time.sleep(.5)
-    raise AuthDSError("AuthDS login timed out. Select DeepSeek Login and try again.", "auth_error")
+    error = AuthDSError("AuthDS login timed out. Select DeepSeek Login and try again.", "auth_error")
+    _shared_login.record_failure(error)
+    raise error
 
 
 def login(log_fn=print, cancel_check=None):
     global _login_generation
-    with _open_browser(visible=True, cancel_check=cancel_check) as page:
+    with _open_browser(visible=True, cancel_check=cancel_check, interactive=True) as page:
         with _serialized(cancel_check, _login_gate):
             _wait_login(page, log_fn, cancel_check)
             _login_generation += 1
@@ -351,7 +451,9 @@ class StreamParser:
     """Incremental SSE parser; thinking is never mistaken for translated output."""
     def __init__(self):
         self.buffer = ""
-        self.channel = "THINK"
+        self.fragments = {}
+        self.path = ""
+        self.operation = "SET"
         self.content = ""
         self.reasoning = ""
         self.tokens = None
@@ -360,7 +462,6 @@ class StreamParser:
 
     def feed(self, text):
         self.buffer = (self.buffer + text).replace("\r\n", "\n")
-        outputs = []
         while "\n\n" in self.buffer:
             frame, self.buffer = self.buffer.split("\n\n", 1)
             event = ""
@@ -386,47 +487,77 @@ class StreamParser:
                 raise AuthDSError("AuthDS rejected the chat request. Check your session or account limits.")
             if event in ("ready", "title"):
                 continue
-            outputs.extend(self._patch(payload))
-        return outputs
+            if "p" in payload:
+                self.path = str(payload["p"]).strip("/")
+                self.operation = "SET"
+            if "o" in payload:
+                self.operation = payload["o"]
+            value = payload.get("v")
+            if isinstance(value, str) and "p" not in payload and self.path in ("", "response/fragments"):
+                # Older streams send an implicit append to the latest fragment.
+                self._patch("response/fragments/-1/content", "APPEND", value)
+            else:
+                self._patch(self.path, self.operation, value)
 
-    def _fragment(self, fragment):
-        self.channel = fragment.get("type", self.channel)
-        text = fragment.get("content", "")
-        return self._append(text) if isinstance(text, str) else []
-
-    def _append(self, text):
-        if self.channel == "RESPONSE":
-            self.content += text
-            return [text] if text else []
-        if self.channel == "THINK":
-            self.reasoning += text
-            if text and self.on_thinking:
-                self.on_thinking(text)
+        previous_content, previous_reasoning = self.content, self.reasoning
+        self.content = self._channel_text("RESPONSE")
+        self.reasoning = self._channel_text("THINK")
+        if self.on_thinking and self.reasoning.startswith(previous_reasoning):
+            delta = self.reasoning[len(previous_reasoning):]
+            if delta:
+                self.on_thinking(delta)
+        if self.content.startswith(previous_content):
+            delta = self.content[len(previous_content):]
+            return [delta] if delta else []
         return []
 
-    def _patch(self, payload):
-        path, operation, value = payload.get("p"), payload.get("o"), payload.get("v")
-        outputs = []
-        if isinstance(value, dict) and isinstance(value.get("response"), dict):
-            response = value["response"]
-            for fragment in response.get("fragments", []):
-                outputs.extend(self._fragment(fragment))
-            self.tokens = response.get("accumulated_token_usage", self.tokens)
-        elif path == "response/fragments" and operation == "APPEND" and isinstance(value, list):
-            for fragment in value:
-                outputs.extend(self._fragment(fragment))
-        elif isinstance(value, str) and (path is None or path.endswith("/content")):
-            outputs.extend(self._append(value))
-        elif path == "response" and operation == "BATCH" and isinstance(value, list):
+    def _channel_text(self, channel):
+        return "".join(
+            fragment["content"] for _, fragment in sorted(self.fragments.items())
+            if fragment.get("type") == channel and isinstance(fragment.get("content"), str)
+        )
+
+    def _patch(self, path, operation, value):
+        if operation == "BATCH" and isinstance(value, list):
             for patch in value:
-                patch = dict(patch)
-                patch["p"] = "response/" + patch.get("p", "")
-                outputs.extend(self._patch(patch))
+                if isinstance(patch, dict) and isinstance(patch.get("p"), str):
+                    child_path = "/".join(part for part in (path, patch["p"].strip("/")) if part)
+                    self._patch(child_path, patch.get("o", "SET"), patch.get("v"))
+            return
+
+        response = None
+        if isinstance(value, dict):
+            response = value if path == "response" and "response" not in value else value.get("response")
+        if isinstance(response, dict):
+            self._patch("response/fragments", "SET", response.get("fragments"))
+            self.tokens = response.get("accumulated_token_usage", self.tokens)
+            if response.get("status") in ("FINISHED", "finished"):
+                self.finished = True
+        elif path == "response/fragments" and isinstance(value, list):
+            if operation == "SET":
+                self.fragments.clear()
+            start = max(self.fragments, default=-1) + 1
+            for index, fragment in enumerate(value, start):
+                if isinstance(fragment, dict):
+                    self.fragments[index] = dict(fragment)
+        elif match := re.fullmatch(r"response/fragments/(-?\d+)(?:/(type|content))?", path):
+            index = int(match[1])
+            if index < 0:
+                index += max(self.fragments, default=-1) + 1
+            if index < 0:
+                return
+            field = match[2]
+            if field is None and isinstance(value, dict):
+                self.fragments[index] = dict(value)
+            elif field and isinstance(value, str):
+                fragment = self.fragments.setdefault(index, {})
+                if field == "content" and operation == "APPEND":
+                    value = str(fragment.get(field) or "") + value
+                fragment[field] = value
         elif path == "response/accumulated_token_usage":
             self.tokens = value
         elif path == "response/status" and value in ("FINISHED", "finished"):
             self.finished = True
-        return outputs
 
 
 # Async work stays in the authenticated origin; polling drains a bounded chunk queue.
@@ -640,13 +771,21 @@ def send_chat_completion(*, messages, model="flash", timeout=300, log_fn=print,
     build_prompt(messages, images=[])
     if time.time() < _muted["until"]:
         raise AuthDSError(_muted["message"], "rate_limit", retry_after=math.inf)
+    # Glossarion Mobile, found signed out a moment ago: fail at once (it cannot show DeepSeek's login).
+    missing_since = _no_session["at"]
+    if (missing_since is not None and time.monotonic() - missing_since < NO_SESSION_SECONDS
+            and not has_session() and browser_driver.use_driver("AUTHDS_MODE")):
+        raise _not_signed_in_error()
     login_generation = _login_generation
     # Try the saved session once, then permit an interactive re-login once.
     for attempt in range(2):
         visible = not has_session() or attempt == 1
+        if visible:
+            _raise_if_login_failed()  # before another window opens
         with _open_browser(visible=visible, cancel_check=cancel_check) as page:
             if visible:
                 with _serialized(cancel_check, _login_gate):
+                    _raise_if_login_failed()  # the request before this one waited in vain
                     if attempt and _login_generation == login_generation and not getattr(page, "driver", False):
                         _clear_page_token(page)
                     _wait_login(page, log_fn, cancel_check)

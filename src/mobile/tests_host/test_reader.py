@@ -495,7 +495,8 @@ def test_resolve_settings_defaults_overrides_and_clamps():
     settings = rm.resolve_settings(config.get)
     assert (settings.font_size, settings.line_spacing, settings.theme, settings.font_family, settings.layout) == \
         (14, 1.8, 0, "Embedded CSS", "single_page")
-    assert settings.embedded_css and not settings.show_raw and settings.tap_zones and settings.margins == 16
+    assert settings.embedded_css and not settings.show_raw and not settings.tap_zones and settings.margins == 16
+    assert settings.style_preset == ""  # no interactive style preset forced: the book's own CSS
     config = {"epub_reader_font_size": 40, "epub_reader_line_spacing": 0.2, "epub_reader_theme": 9,
               "epub_reader_font_family": "Sans", "epub_reader_layout": "weird", "epub_reader_native_toc": 1}
     settings = rm.resolve_settings(config.get)
@@ -583,8 +584,7 @@ def test_position_from_pref_and_labels():
     assert rm.Position.from_pref(None, files) is None
     assert rm.Position().at_start and not rm.Position(chapter=0, page=2).at_start
     assert rm.book_percent(11, 0.43, 48) == 23 and rm.book_percent(47, 1.0, 48) == 100 and rm.book_percent(0, 0, 0) == 0
-    assert rm.progress_label(12, 48, 43) == "Ch 12/48 · 43%"
-    assert rm.page_label(2, 9) == "Page 3/9" and rm.page_label(0, 0) == "Page 1/1"
+    assert rm.page_position(2, 9) == "3/9" and rm.page_position(0, 0) == "1/1"
     assert rm.resume_label(12, 43) == "Resume at Ch 12 · 43%"
     assert rm.chapter_label(3, "") == "Chapter 3" and rm.chapter_label(3, "Rain") == "3. Rain"
 
@@ -963,7 +963,7 @@ def test_document_builder_pages_images_and_scroll_all(novel, server):
     assert "maximum-scale=1" in built.html and "100dvh" in built.html  # the shared mobile shell
     assert f'"{server.event_path}"' in built.html and "var INITIAL_PAGE = 1000000;" in built.html
     cfg = json.loads(built.html.split("window.__GLRDR_CFG=", 1)[1].split(";</script>", 1)[0])
-    assert cfg == {"doc": "d9", "layout": "single_page", "zones": True}
+    assert cfg == {"doc": "d9", "layout": "single_page", "zones": False}
     assert "font-family: Georgia, 'Noto Serif'" in built.html and "#0d1117" in built.html
     images = re.findall(r'src="(/[^"]+/img/[^"]+)"', built.html)
     assert images and all(i.startswith(server.base_path + "img/") for i in images)
@@ -1047,6 +1047,12 @@ class FakeJobs:
         return "graceful"
 
 
+def _slide_to(screen, index):
+    """The chapter slider released on ``index`` (the bars have no previous / next buttons any more)."""
+    screen.chrome.slider.value = index
+    screen.chrome._on_slider(types.SimpleNamespace(control=screen.chrome.slider))
+
+
 def _screen(novel, *, config=None, route="/reader/ab12cd34ef56"):
     from glossarion_mobile.services.library import SharedCore
     from glossarion_mobile.ui.reader.reader_view import ReaderDeps, ReaderScreen
@@ -1072,10 +1078,11 @@ def test_reader_screen_opens_natively_and_handles_page_events(novel):
         await screen.open()
         assert screen.state == "ready" and screen.renderer == "native" and screen.index == 1
         assert screen.session.plan.mode == "overlay" and len(screen.themes) == 6
-        assert screen.chrome.book_title.value == "Novel" and screen.chrome.mode_buttons.visible
-        assert screen.chrome.translate_button.visible  # chapter 2 is not translated yet
+        assert screen.chrome.book_title.value == "Novel" and screen.chrome.mode_button.visible
+        # chapter 2 is not translated yet: ⋯ offers to translate it
+        assert [i.label for i in screen._translate_items()] == ["Translate this chapter"]
         total = screen.session.count
-        assert screen.chrome.progress_text.value == f"Ch 2/{total} · {rm.book_percent(1, 0, total)}%"
+        assert screen.chrome.page_text.value == f"{rm.book_percent(1, 0, total)}%"  # no page count yet
         assert screen.fallback.list_view.controls  # the native renderer drew the chapter
         # the page's events (shared shell schema), as if the WebView had posted them
         screen.layout = rm.LAYOUT_SINGLE
@@ -1083,7 +1090,9 @@ def test_reader_screen_opens_natively_and_handles_page_events(novel):
         screen.handle_payload({"type": "ready", "seq": 1, "page": 2, "count": 5, "chapter": 1})
         screen.handle_payload({"type": "page", "seq": 2, "page": 4, "count": 5, "chapter": 1, "reason": "next"})
         assert (screen.page_no, screen.page_count, screen.last_page, screen.fraction) == (4, 5, True, 1.0)
-        assert screen.chrome.page_text.value == "Page 5/5"
+        # the counter is the whole book's page (chapter 0's pages estimated before chapter 1's five)
+        pages = screen.chrome.book_pages
+        assert pages[1] == 5 and screen.chrome.page_text.value == f"{sum(pages[:1]) + 5}/{sum(pages)}"
         assert screen.handle_payload({"type": "page", "seq": 2, "page": 4, "count": 5, "chapter": 1,
                                       "reason": "next"}) is None  # the fetch copy
         assert screen.handle_payload({"type": "page", "seq": 3, "page": 0, "chapter": 0}) is None  # stale page
@@ -1091,9 +1100,15 @@ def test_reader_screen_opens_natively_and_handles_page_events(novel):
         assert not screen.chrome.visible
         screen.handle_payload({"type": "selection", "seq": 5, "text": "rain", "chapter": 1})
         assert screen.selection.visible and screen.selection.text == "rain"
-        assert screen.selection.web_chip.label.value == "Define on web"
+        assert screen.selection.web_item.text == "Define on web"
         screen.handle_payload({"type": "selrect", "seq": 6, "doc": "d1", "x": 0.2, "y": 0.5, "w": 0.1, "h": 0.03})
-        assert screen.selection.container.top == pytest.approx(0.5 * 860 - 60)
+        from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, SEL_HANDLE_CLEARANCE, TOP_BAR_HEIGHT
+
+        # the page area sits between the bars: the rect is a fraction of it, moved down by the top bar; the chips
+        # go under the selection (the system text toolbar takes the space above it)
+        page_height = 860 - TOP_BAR_HEIGHT - BOTTOM_BAR_HEIGHT
+        assert screen.selection.container.top == pytest.approx(TOP_BAR_HEIGHT + 0.53 * page_height
+                                                               + SEL_HANDLE_CLEARANCE)
         screen.handle_payload({"type": "selection", "seq": 7, "text": "", "doc": "d1"})
         assert not screen.selection.visible
         screen.handle_payload({"type": "scale", "seq": 8, "scale": 1.3, "chapter": 1})  # +2 pt, saved
@@ -1158,7 +1173,10 @@ def test_reader_settings_scopes_and_resume(novel):
         assert screen.deps.prefs.reader_book_settings("ab12cd34ef56") == {"line_spacing": 2.4}
         screen._apply_settings({"tap_zones": False, "keep_screen_on": False}, "all")
         screen._flush_style()
-        assert screen.deps.prefs.get("reader_prefs") == {"tap_zones": False, "keep_screen_on": False}
+        stored = dict(screen.deps.prefs.get("reader_prefs"))
+        # the card's recent circles (the colour themes picked above, newest first) live beside the switches
+        assert stored.pop("recent_styles") == ["t:Sepia", "t:Forest"]
+        assert stored == {"version": rm.READER_PREFS_VERSION, "tap_zones": False, "keep_screen_on": False}
         await screen.set_mode(rm.TRANSLATED)
         assert screen.session.flavor == rm.TRANSLATED and screen.index == 1  # stays on the resumed chapter
         screen.dispose()
@@ -1181,7 +1199,7 @@ def test_reader_live_translation_flow(novel):
         assert spec.params == {"chapter_file": "chapter0002.xhtml", "force_stream_all": True}
         assert spec.inputs == (str(novel.raw),) and spec.origin["bid"] == "ab12cd34ef56"
         live = screen.live
-        assert live.active and screen.chrome.translate_button.content == "🛰️ Live view"
+        assert live.active and [i.label for i in screen._translate_items()] == ["Live view"]
         buffer = LogBuffer(100)
         jobs.buffers["job1"] = buffer
         buffer.extend(LIVE_LINES)
@@ -1235,6 +1253,47 @@ def test_reader_live_panel_does_not_wait_for_a_stream_when_streaming_is_off(nove
 
 
 @needs_flet
+@needs_live
+def test_a_reader_opened_while_its_live_translate_runs_rejoins_it(novel):
+    """The Jobs page shows the book's live translate, so the Reader does too, not "A translation is already
+    running" (owner 2026-10-31: the live view is in sync with the Jobs page)."""
+    from glossarion_mobile.services.jobs import JobSnapshot, JobSpec, JobState, Progress
+
+    def view(raw, chapter):
+        spec = JobSpec(kind="single_chapter", title="Book", inputs=(raw,), params={"chapter_file": chapter})
+        snap = JobSnapshot(id="job7", spec=spec, state=JobState.RUNNING, created=1.0, started=1.0,
+                           progress=Progress(total=9, completed=2))
+        return types.SimpleNamespace(active=snap, queue=())
+
+    async def scenario():
+        first = _screen(novel)
+        await first.open()
+        raw = first.session.translate_target(1)[0]
+        first.dispose()
+
+        screen = _screen(novel)
+        screen.deps.jobs.view = lambda: view(raw, "chapter0002.xhtml")
+        screen.deps.jobs.buffers["job7"] = types.SimpleNamespace(snapshot=lambda: list(LIVE_LINES))
+        await screen.open()
+        live = screen.live
+        assert live is not None and live.job_id == "job7" and live.row == 1 and live.chapter_file == "chapter0002.xhtml"
+        assert live.panel.feed.markdown().startswith("# Chapter 3") and live.panel.content_box.visible
+        assert live.panel.job_line.value == "Translating • 2/9"
+        assert not screen.deps.jobs.submitted
+        assert len(screen.deps.jobs.transitions) == 1
+        screen.dispose()
+
+        for other in (view("/elsewhere/another.epub", "chapter0002.xhtml"), view(raw, "not_in_this_book.xhtml")):
+            screen = _screen(novel)
+            screen.deps.jobs.view = lambda: other
+            await screen.open()
+            assert screen.live is None
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
 def test_completed_chapter_asks_before_retranslating(novel):
     async def scenario():
         screen = _screen(novel)
@@ -1277,10 +1336,13 @@ def test_fallback_page_live_panel_aa_sheet_and_drawer():
     controls = page.list_view.controls
     assert len(controls) == 4 and page.container.bgcolor == "#f4ecd8"
     assert controls[0].content.size == round(16 * 1.6) and controls[0].content.color == "#3e2c1c"
-    assert isinstance(controls[2].content, ft.Image) and isinstance(controls[3], ft.Divider)
+    # the image sits in a double-tap detector (the full-screen viewer); without on_image it does nothing
+    assert isinstance(controls[2], ft.GestureDetector) and isinstance(controls[2].content.content, ft.Image)
+    assert isinstance(controls[3], ft.Divider)
+    controls[2].on_double_tap(None)
     para = controls[1].content.content
     assert para.size == 16 and [s.text for s in para.spans] == ["a ", "b"]
-    controls[1].on_long_press(None)
+    controls[1].on_long_press_start(None)
     assert paragraphs == ["a b"]
     for x in (10, 150, 290):
         page._on_tap(types.SimpleNamespace(local_position=types.SimpleNamespace(x=x)))
@@ -1309,11 +1371,16 @@ def test_fallback_page_live_panel_aa_sheet_and_drawer():
                     on_change=lambda c, scope: changes.append((c, scope)))
     sheet._set_size(40)
     sheet._pick_theme(5)
-    assert changes == [({"font_size": 32}, "all"), ({"theme": 5, "follow_app_theme": False}, "all")]
-    assert [s.value for s in sheet.layout_buttons.segments] == ["single_page", "scroll", "all_scroll"]
-    assert len(sheet.swatch_row.controls) == 6 and sheet.swatch_row.controls[5].bgcolor == "#2e1a2e"
+    assert changes == [({"font_size": 32}, "all"),
+                       ({"theme": 5, "follow_app_theme": False, "style_preset": ""}, "all")]
+    assert [t.key for t in sheet.flow_row.controls] == ["aa-flow-single_page", "aa-flow-scroll", "aa-flow-all_scroll"]
+    # no presets and no book style: Default (the first colour theme), then the other colour themes that fit
+    assert [c.key for c in sheet.swatch_row.controls] == ["aa-theme-book"] + [f"aa-theme-{i}" for i in range(1, 5)]
+    styled = AaSheet(rm.ReaderSettings(style_preset="Rose"), DESKTOP_THEMES,
+                     presets=[{"name": "Rose", "bg": "#2e1a2e", "fg": "#fff"}])
+    assert len(styled.swatch_row.controls) == 5 and styled.swatch_row.controls[1].bgcolor == "#2e1a2e"
     tablet = AaSheet(rm.ReaderSettings(), DESKTOP_THEMES, double_allowed=True)
-    assert "double_page" in [s.value for s in tablet.layout_buttons.segments]
+    assert "aa-flow-double_page" in [t.key for t in tablet.flow_row.controls]
 
     opened = []
     drawer = ChaptersDrawer(on_open=opened.append)
@@ -1516,7 +1583,8 @@ def test_reader_in_app_shell_with_webview_and_server(android_shell, monkeypatch)
             assert (await asyncio.to_thread(_get, feature.server.origin + feature.server.event_path, data=payload,
                                             method="POST", headers={"Content-Type": "application/json"}))[0] == 204
             assert await android_shell.helpers._wait(lambda: screen.page_no == 3, 5)
-            assert screen.chrome.page_text.value == "Page 4/4"
+            pages = screen.chrome.book_pages  # whole-book page counter
+            assert pages[1] == 4 and screen.chrome.page_text.value == f"{sum(pages[:1]) + 4}/{sum(pages)}"
             doc, webview = screen.current_doc, screen.webview
             # owner's device report #1: past the last page the next chapter must really load in the WebView
             screen.handle_payload({"type": "edge", "seq": 3, "edge": "end", "chapter": 1})
@@ -1570,16 +1638,15 @@ def test_every_chapter_change_navigates_the_webview(android_shell):
                 assert screen.index == index
                 seen.append(loads[0])
 
-            await navigated(lambda: screen.chrome.next_button.on_click(None), 2)            # ▶
+            await navigated(lambda: _slide_to(screen, 2), 2)                                 # slider (next)
             # the outgoing chapter's late tap is dropped; the new page's tap toggles the chrome
             screen.chrome.set_visible(True)
             assert screen.handle_payload({"type": "tap", "seq": 40, "zone": "center", "chapter": 1}) is None
             assert screen.chrome.visible
             assert screen.handle_payload({"type": "tap", "seq": 41, "zone": "center", "chapter": 2}) is not None
             assert not screen.chrome.visible
-            await navigated(lambda: screen.chrome.prev_button.on_click(None), 1)            # ◀
-            screen.chrome.slider.value = 0
-            await navigated(lambda: screen.chrome._on_slider(types.SimpleNamespace(control=screen.chrome.slider)), 0)
+            await navigated(lambda: _slide_to(screen, 1), 1)                                 # slider (previous)
+            await navigated(lambda: _slide_to(screen, 0), 0)
             await navigated(lambda: screen._on_toc_row(rm.TocRow(2, "Three", 3)), 2)         # Chapters
             await navigated(lambda: screen.set_mode(rm.ORIGINAL), 2)                         # Original
             await navigated(lambda: screen._apply_settings({"layout": "scroll"}, SCOPE_ALL, save=False), 2)
@@ -1751,7 +1818,7 @@ def _all_texts(control) -> list:
 @needs_flet
 def test_fallback_text_is_not_selectable_so_taps_and_long_press_arrive():
     """A SelectableText wins the gesture arena: with it the tap zones and the paragraph long-press
-    sheet never fire. Every fallback text is plain, with tap zones on or off."""
+    menu never fire. Every fallback text is plain, with tap zones on or off."""
     from glossarion_mobile.ui.reader.fallback_view import FallbackPage
 
     paragraphs = []
@@ -1762,7 +1829,7 @@ def test_fallback_text_is_not_selectable_so_taps_and_long_press_arrive():
         page.render(blocks, theme=DESKTOP_THEMES[0], settings=rm.ReaderSettings(tap_zones=zones))
         texts = [t for c in page.list_view.controls for t in _all_texts(c)]
         assert len(texts) >= 4 and all(t.selectable is False for t in texts)
-    page.list_view.controls[1].on_long_press(None)
+    page.list_view.controls[1].on_long_press_start(None)
     assert paragraphs == ["one two"]
 
 
@@ -1848,6 +1915,7 @@ def test_native_reader_edge_taps_turn_chapters(novel, monkeypatch):
     import flet as ft
 
     from glossarion_mobile.ui.reader import fallback_view as fv
+    from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT
 
     monkeypatch.setattr(fv, "PAGE_SCROLL_MS", 5)
     monkeypatch.setattr(fv, "PAGE_SETTLE", 0.01)
@@ -1881,10 +1949,15 @@ def test_native_reader_edge_taps_turn_chapters(novel, monkeypatch):
         screen = _screen(novel, route="/reader/ab12cd34ef56?ch=0")
         holder["screen"] = screen
         await screen.open()
-        assert screen.renderer == "native" and screen.index == 0 and screen.settings.tap_zones
+        assert screen.renderer == "native" and screen.index == 0 and not screen.settings.tap_zones
+        screen._on_fallback_tap("next")                     # tap zones are off by default: a side tap is the chrome
+        assert screen.index == 0 and not screen.chrome.visible
+        screen.chrome.set_visible(True)
+        screen.settings = screen.settings.with_changes(tap_zones=True)  # the reader turned "Tap edges" on
         screen._on_fallback_tap("next")                     # a short chapter: the first tap turns it
         assert await settle(shown(1))
-        assert (None, 0.9 * 860) in list_state["calls"]
+        page_height = 860 - TOP_BAR_HEIGHT - BOTTOM_BAR_HEIGHT  # the page area between the bars
+        assert (None, 0.9 * page_height) in list_state["calls"]
         # a second quick tap while the next chapter is still being drawn never skips that chapter
         task = asyncio.ensure_future(screen.go_chapter(2))
         await asyncio.sleep(0)
@@ -1899,7 +1972,7 @@ def test_native_reader_edge_taps_turn_chapters(novel, monkeypatch):
         list_state["extent"] = 5000.0                       # a long chapter: the tap scrolls a screen
         screen._on_fallback_tap("next")
         await asyncio.sleep(0.2)
-        assert screen.index == 1 and list_state["pixels"] == pytest.approx(774.0)
+        assert screen.index == 1 and list_state["pixels"] == pytest.approx(0.9 * page_height)
         list_state["pixels"] = 5000.0                       # the reader reached its end
         screen.fallback._on_scroll(types.SimpleNamespace(pixels=5000.0, min_scroll_extent=0.0,
                                                          max_scroll_extent=5000.0))

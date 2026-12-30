@@ -32,6 +32,8 @@ import copy
 import hashlib
 import json
 import os
+from subtitle_processor import SUBTITLE_EXTENSIONS
+from urllib.parse import unquote
 import re
 import sys
 import threading
@@ -53,6 +55,10 @@ from chapter_chunk_progress import (
 )
 from chapter_display_numbering import nonreset_chapter_display_numbers
 from epub_package import find_epub_opf_member
+from epub_image_html import (
+    RAW_HTML_DIR, inspect_epub_image_chapters, list_chapter_html,
+    load_image_rename_map, migrate_legacy_image_html,
+)
 from metadata_progress import (
     METADATA_PROGRESS_KEY,
     build_metadata_progress_plan,
@@ -103,12 +109,52 @@ _MISSING_IMAGE_QA_RE = re.compile(
     r"(?:^|[^a-z0-9])missing[_\s-]*images?(?=$|[^a-z0-9])",
     re.IGNORECASE,
 )
+# Every image QA mark of the scanner's source comparison (missing, extra,
+# changed references): the rows whose image links Resolve QA issue repairs.
+_IMAGE_REFERENCE_QA_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:(?:missing|extra)[_\s-]*images?"
+    r"|changed[_\s-]*image[_\s-]*references?)(?=$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+# Lost or changed link targets: Resolve QA issue puts a picture back inside
+# the link that wraps it in the source.
+_LINK_TARGET_QA_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:missing|changed)[_\s-]*link[_\s-]*targets?(?=$|[^a-z0-9])",
+    re.IGNORECASE,
+)
 
 
-def _progress_total_label(total, chunks):
+def _progress_total_label(total, chunks, images=0):
+    if images:
+        parts = [f"{total - chunks - images} chapters"]
+        if chunks:
+            parts.append(f"{chunks} chunks")
+        parts.append(f"{images} images")
+        return f"Total: {total} ({' + '.join(parts)})"
     if chunks:
         return f"Total: {total} ({total - chunks} chapters + {chunks} chunks)"
     return f"Total: {total}"
+
+
+def progress_image_row_count(rows):
+    """Image rows (one per image of an image-only ZIP book) among Progress Manager rows."""
+    return sum(1 for info in rows or [] if isinstance(info, dict) and info.get('is_image_page'))
+
+
+def progress_pending_translation_count(owner, rows, data=None):
+    """Rows whose image is OCR'd but not translated yet (the 'Pending translation' legend)."""
+    return sum(
+        1 for info in rows or []
+        if isinstance(info, dict) and owner._progress_display_status(info, data) == 'pending_translation'
+    )
+
+
+def progress_qa_ignored_count(owner, rows, data=None):
+    """Rows whose QA failure is ignored (the pink 'QA ignored' legend; they also count as Completed)."""
+    return sum(
+        1 for info in rows or []
+        if isinstance(info, dict) and owner._progress_display_status(info, data) == 'qa_ignored'
+    )
 
 
 def _sync_parent_chunk_qa_summary(prog, parent_key, chunk_key, output_dir=None):
@@ -171,10 +217,28 @@ def _pending_mark_output_path(info, output_dir):
     return path if os.path.isfile(path) else None
 
 
+#: Progress-entry flag of a QA failure the user chose to ignore. The entry keeps
+#: ``status: "qa_failed"`` and every QA field next to it, so unignoring gives back
+#: exactly the QA-failed row; while it is set the chapter counts as completed.
+QA_IGNORED_FIELD = "qa_ignored"
+
 _QA_MARK_FIELDS = (
     "qa_issues", "qa_timestamp", "qa_issues_found", "qa_issue_previews",
-    "duplicate_confidence", "failure_reason", "error_message",
+    "duplicate_confidence", "failure_reason", "error_message", QA_IGNORED_FIELD,
 )
+
+
+def progress_entry_is_qa_ignored(entry):
+    """Whether a progress entry is a QA failure marked as ignored.
+
+    The flag only counts while the entry is still ``qa_failed``: a QA scan that
+    passes the chapter or a new translation of it ends the ignore.
+    """
+    return (
+        isinstance(entry, dict)
+        and bool(entry.get(QA_IGNORED_FIELD))
+        and str(entry.get("status") or "").strip().lower() == "qa_failed"
+    )
 _CHUNK_QA_MIRROR_FIELDS = (
     "has_chunk_qa_failures", "chunk_qa_summary", "chunk_qa_issues_found",
 )
@@ -344,6 +408,33 @@ def _progress_entry_has_missing_image_qa(entry):
                 return True
         current = current.get('previous_progress_entry')
     return False
+
+
+def _progress_entry_lists_qa_issue(entry, pattern):
+    """Return whether an entry or restorable snapshot lists a QA issue code
+    that starts with *pattern*."""
+    seen = set()
+    current = entry
+    while isinstance(current, dict) and id(current) not in seen:
+        seen.add(id(current))
+        found = current.get('qa_issues_found')
+        if isinstance(found, (list, tuple, set)) and any(
+            pattern.match(str(issue).strip()) for issue in found
+        ):
+            return True
+        current = current.get('previous_progress_entry')
+    return False
+
+
+def _progress_entry_has_image_reference_qa(entry):
+    """Return whether an entry lists an image QA mark (missing, extra or
+    changed references)."""
+    return _progress_entry_lists_qa_issue(entry, _IMAGE_REFERENCE_QA_RE)
+
+
+def _progress_entry_has_link_target_qa(entry):
+    """Return whether an entry lists a missing or changed link target QA mark."""
+    return _progress_entry_lists_qa_issue(entry, _LINK_TARGET_QA_RE)
 
 
 @lru_cache(maxsize=32768)
@@ -732,6 +823,33 @@ def _persist_progress_manager_source_link(file_path, output_dir, registry_cb=Non
     return linked
 
 
+def rpgmaker_progress_dir(file_path):
+    """``<game>/GTool_Translation`` of an RPG Maker game input (``rpgmaker_job.game_progress_dir``), else None."""
+    path = str(file_path or "")
+    if not path or not (path.lower().endswith(".exe") or os.path.isdir(path)):
+        return None
+    try:
+        from rpgmaker_job import game_progress_dir
+        return game_progress_dir(path)
+    except (ImportError, OSError):
+        return None
+
+
+def rpgmaker_file_of(info):
+    """The game file (``data/Map001.json``) of a row or progress entry of an RPG Maker game, else ''."""
+    if not isinstance(info, dict):
+        return ""
+    for source in (info, info.get("info"), info.get("progress_entry"), info.get("parent_info")):
+        if isinstance(source, dict) and source.get("rpgmaker_file"):
+            return str(source["rpgmaker_file"])
+    return ""
+
+
+def _is_rpgmaker_view(data):
+    spine = data.get("spine_chapters") if isinstance(data, dict) else None
+    return bool(spine) and bool(rpgmaker_file_of(spine[0]))
+
+
 def _progress_path_signature(path):
     """Cheap signature used to avoid parsing unchanged progress files."""
     try:
@@ -877,8 +995,8 @@ def _select_progress_entry_for_display(entries, display_status=None):
                 score += 100
             if _progress_entry_refined_for_display(entry):
                 score += 50
-        elif desired in ('failed', 'qa_failed'):
-            if status == desired:
+        elif desired in ('failed', 'qa_failed', 'qa_ignored'):
+            if status == desired or (desired == 'qa_ignored' and progress_entry_is_qa_ignored(entry)):
                 score += 100
             elif status in ('failed', 'qa_failed', 'error'):
                 score += 80
@@ -911,9 +1029,11 @@ PM_STATUS_ICONS = {
     'merged': '🔗',
     'failed': '❌',
     'qa_failed': '❌',
+    'qa_ignored': '🙈',
     'refine_failed': '💀',
     'in_progress': '🔄',
     'pending': '❓',
+    'pending_translation': '📝',
     'not_translated': '⬜',
     'not_refined': '✨',
     'no_tts': '🔊',
@@ -926,9 +1046,11 @@ PM_STATUS_LABELS = {
     'merged': 'Merged',
     'failed': 'Failed',
     'qa_failed': 'QA Failed',
+    'qa_ignored': 'QA Failed (ignored)',
     'refine_failed': 'Refine Failed',
     'in_progress': 'In Progress',
     'pending': 'Pending',
+    'pending_translation': 'Pending translation',
     'not_translated': 'Not Translated',
     'not_refined': 'Not Refined',
     'no_tts': 'No TTS',
@@ -941,12 +1063,16 @@ PM_STATUS_COLORS = {
     'merged': '#17a2b8',
     'failed': 'red',
     'qa_failed': 'red',
+    # a QA failure the user ignored: counts as completed, keeps its QA message
+    'qa_ignored': '#f9a8d4',
     'refine_failed': '#7f5f00',
     'not_translated': '#2b6cb0',
     'not_refined': '#8a63d2',
     'no_tts': '#8a63d2',
     'skipped': '#9aa0a6',
     'in_progress': 'orange',
+    # an image-only ZIP page that is OCR'd but not translated yet
+    'pending_translation': '#e0b84c',
 }
 #: (icon, label, colour) per display status: the vocabulary every surface binds to.
 STATUS_VOCAB = {
@@ -956,12 +1082,15 @@ STATUS_VOCAB = {
 STATUS_VOCAB['file_missing'] = ('❓', 'file_missing', 'white')
 #: Stats-chip groups (the clickable legend of the desktop statistics row).
 STATUS_GROUPS = {
-    'completed': ('completed',),
+    'completed': ('completed', 'qa_ignored'),
     'merged': ('merged',),
     'in_progress': ('in_progress',),
     'pending': ('pending',),
+    'pending_translation': ('pending_translation',),
     'missing': ('not_translated', 'not_refined', 'no_tts'),
     'failed': ('failed', 'qa_failed', 'refine_failed'),
+    # ignored QA failures: also inside 'completed' (they count as done); their own legend item and filter
+    'qa_ignored': ('qa_ignored',),
     'skipped': ('skipped',),
 }
 
@@ -1025,6 +1154,49 @@ def mutate_progress(path, fn, *, authoritative_chunk_resets=None):
                 authoritative_chunk_resets=authoritative_chunk_resets,
             )
         return result
+
+
+# ---------------------------------------------------------------------------
+# Progress Manager writes while a job runs (owner 2026-12-13)
+#
+# A running translation keeps translation_progress.json in memory and saves it
+# whole every few seconds, so a Progress Manager write made during the run is
+# overwritten ("the progress file undos my change").  Owner: "tie it to the
+# entire PySide6 stop logic, and the FletUI job process": every action that
+# writes a progress file is refused while any job runs.  The view's automatic
+# cleanup merges (``_commit_view_progress``) and read-only actions are not.
+# ---------------------------------------------------------------------------
+
+PROCESS_RUNNING_TITLE = "Process Running"
+PROCESS_RUNNING_MESSAGE = (
+    "Wait for the running job to finish (or stop it) first. "
+    "It saves its own copy of the progress and would undo this change."
+)
+
+
+def any_job_running(owner):
+    """True while the owner runs any job.
+
+    Desktop: the main window's ``_is_any_process_running`` (what makes its Stop
+    buttons active: translation, glossary extraction, QA scan, EPUB / PDF, every
+    instance of a multi-instance run, Interactive Images).  Flet: the Book page's
+    ``ProgressOwner`` answers from the job service (``job_running``, a job of any
+    instance runs).  An owner without either never refuses.
+    """
+    check = getattr(owner, '_is_any_process_running', None)
+    if not callable(check):
+        return False
+    try:
+        return bool(check())
+    except Exception:
+        return False
+
+
+def progress_write_refusal(owner):
+    """``(kind, title, message)`` refusing a Progress Manager write while a job runs, else None."""
+    if any_job_running(owner):
+        return ('info', PROCESS_RUNNING_TITLE, PROCESS_RUNNING_MESSAGE)
+    return None
 
 
 #: Retry budget of a view commit: the 20 attempts / backoff of the former
@@ -1379,10 +1551,15 @@ class ProgressViewMixin:
                 return False
         return True
 
-    def _progress_entry_is_skipped_special(self, ch):
+    def _progress_entry_is_skipped_special(self, ch, data=None):
         """True when a Progress Manager entry is a skipped special file —
         i.e. one of the rows the "Show skipped files" toggle reveals."""
         if not isinstance(ch, dict):
+            return False
+        # Actors.json, System.json ... are translated like the maps: the book rules do not apply
+        if rpgmaker_file_of(ch):
+            return False
+        if self._progress_epub_cover_status(ch, data) is not None:
             return False
         if self._is_translation_artifact_progress_info(ch):
             nested = ch.get('info') if isinstance(ch.get('info'), dict) else {}
@@ -1523,7 +1700,7 @@ class ProgressViewMixin:
     def _path_is_subtitle_progress_source(self, file_path):
         """Return whether a source path should use subtitle progress semantics."""
         extension = os.path.splitext(str(file_path or ''))[1].lower()
-        if extension in ('.srt', '.ass', '.lrc'):
+        if extension in SUBTITLE_EXTENSIONS:
             return True
         return extension == '.zip' and self._zip_is_subtitle_archive(file_path)
 
@@ -2045,7 +2222,7 @@ class ProgressViewMixin:
             entry or {'output_file': output_file},
         )
 
-    def _progress_entry_needs_special_visibility(self, info):
+    def _progress_entry_needs_special_visibility(self, info, data=None):
         """Return whether a row depends on the special-files visibility toggle."""
         if isinstance(info, dict) and info.get('is_subtitle'):
             return False
@@ -2065,7 +2242,7 @@ class ProgressViewMixin:
             # Active metadata is always visible. Disabled metadata behaves like
             # every other skipped special file and follows the visibility toggle.
             return not bool(enabled)
-        return self._progress_entry_is_skipped_special(info)
+        return self._progress_entry_is_skipped_special(info, data)
 
     @staticmethod
     def _is_subtitle_progress_entry(entry, output_file=''):
@@ -2084,7 +2261,7 @@ class ProgressViewMixin:
             entry.get('output_file'),
             entry.get('original_basename'),
         ):
-            if os.path.splitext(str(candidate or ''))[1].lower() in ('.srt', '.ass', '.lrc'):
+            if os.path.splitext(str(candidate or ''))[1].lower() in SUBTITLE_EXTENSIONS:
                 return True
         return False
 
@@ -2972,6 +3149,8 @@ class ProgressViewMixin:
         if not override_dir and hasattr(self, 'config'):
             override_dir = self.config.get('output_directory')
             
+        # An RPG Maker game keeps its progress in its own folder, whatever the output folder is
+        resolved_output_dir = resolved_output_dir or rpgmaker_progress_dir(file_path)
         if resolved_output_dir:
             output_dir = os.path.abspath(str(resolved_output_dir))
         elif override_dir:
@@ -3007,11 +3186,37 @@ class ProgressViewMixin:
                 return False
         return True
 
+    def _read_rpgmaker_progress_files(self, file_path):
+        """The rows of an RPG Maker game: its data files with text, in translation order ([] for other sources)."""
+        if not rpgmaker_progress_dir(file_path):
+            return []
+        from rpgmaker_job import game_progress_files, plugin_code_enabled
+        rows = []
+        for name, label in game_progress_files(file_path, plugin_code_enabled(self)).items():
+            position = len(rows)
+            rows.append({
+                'id': name,
+                'filename': label,
+                'href': name,
+                'position': position,
+                'file_chapter_num': position + 1,
+                'display_chapter_num': position + 1,
+                'status': 'unknown',  # Will be updated
+                'output_file': None,    # Will be updated
+                'is_special': False,
+                'rpgmaker_file': name,
+            })
+        return rows
+
     def _read_progress_view_spine(self, file_path):
         """Read the source EPUB's OPF spine (RG 21041-21146).
 
         Returns ``(spine_chapters, opf_chapter_order, is_epub, opf_parsed)``.
+        An RPG Maker game has no spine: its data files are listed in the same shape.
         """
+        game_files = self._read_rpgmaker_progress_files(file_path)
+        if game_files:
+            return game_files, {row['filename']: row['position'] for row in game_files}, False, True
         spine_chapters = []
         opf_chapter_order = {}
         is_epub = file_path.lower().endswith('.epub')
@@ -3045,7 +3250,7 @@ class ProgressViewMixin:
                         
                         for item in root.findall('.//opf:manifest/opf:item', ns):
                             item_id = item.get('id')
-                            href = item.get('href')
+                            href = unquote(item.get('href') or '')
                             media_type = item.get('media-type', '')
                             
                             if item_id and href and ('html' in media_type.lower() or href.endswith(('.html', '.xhtml', '.htm'))):
@@ -3156,9 +3361,13 @@ class ProgressViewMixin:
         # Persist its exact raw input now, before OPF parsing, so a Library
         # scan can recover this EPUB's cover and full spine even when no
         # translation run has started yet.
-        _persist_progress_manager_source_link(
-            file_path, output_dir, registry_cb=self._progress_raw_input_recorder()
-        )
+        if rpgmaker_progress_dir(file_path):  # a game is not a Library book
+            from rpgmaker_job import adopt_game_progress
+            adopt_game_progress(file_path)
+        else:
+            _persist_progress_manager_source_link(
+                file_path, output_dir, registry_cb=self._progress_raw_input_recorder()
+            )
         
         progress_file = os.path.join(output_dir, "translation_progress.json")
         if not os.path.exists(progress_file):
@@ -3189,6 +3398,8 @@ class ProgressViewMixin:
                 )
             except Exception as exc:
                 print(f"Warning: Could not save seeded subtitle progress: {exc}")
+
+        migrate_legacy_image_html(file_path, output_dir, prog)
 
         # Snapshot the output directory once.  Large EPUBs used to rescan and
         # restat this directory for every spine row, turning a 2,000-file book
@@ -3233,7 +3444,7 @@ class ProgressViewMixin:
                     )
                     is_subtitle_output = (
                         subtitle_source
-                        and os.path.splitext(fname)[1].lower() in ('.srt', '.ass', '.lrc')
+                        and os.path.splitext(fname)[1].lower() in SUBTITLE_EXTENSIONS
                     )
                     if is_subtitle_output:
                         subtitle_auto_index += 1
@@ -3826,6 +4037,8 @@ class ProgressViewMixin:
                     'is_special': spine_ch.get('is_special', False),
                     'progress_key': spine_ch.get('progress_key')
                 }
+                if spine_ch.get('rpgmaker_file'):
+                    display_info['rpgmaker_file'] = spine_ch['rpgmaker_file']
                 chapter_display_info.append(display_info)
         else:
             # Fallback to original logic if no OPF
@@ -4002,7 +4215,9 @@ class ProgressViewMixin:
                     except Exception:
                         override_dir = None
 
-                expected_output_dir = os.path.join(override_dir, epub_base) if override_dir else epub_base
+                expected_output_dir = rpgmaker_progress_dir(file_path) or (
+                    os.path.join(override_dir, epub_base) if override_dir else epub_base
+                )
                 # On macOS .app bundles, cwd can be '/' (read-only root).
                 # Resolve relative output paths against the input file's directory.
                 # Only on macOS — on Windows this would change the output dir and break progress tracking.
@@ -4121,12 +4336,12 @@ class ProgressViewMixin:
                     ]
                     subtitle_auto_index = 0
                     subtitle_source = str(data.get('file_path') or '').lower().endswith(
-                        ('.srt', '.ass', '.lrc', '.zip')
+                        (*SUBTITLE_EXTENSIONS, '.zip')
                     )
                     for fname in sorted(files):
                         is_subtitle_output = (
                             subtitle_source
-                            and os.path.splitext(fname)[1].lower() in ('.srt', '.ass', '.lrc')
+                            and os.path.splitext(fname)[1].lower() in SUBTITLE_EXTENSIONS
                         )
                         if is_subtitle_output:
                             subtitle_auto_index += 1
@@ -4245,6 +4460,7 @@ class ProgressViewMixin:
                 and not _progress_has_active_entries(data['prog'])):
             if self._progress_cleanup_ready():
                 before_cleanup = copy.deepcopy(data['prog'])
+                migrate_legacy_image_html(data.get('file_path'), data['output_dir'], data['prog'])
                 cleanup_missing_files(data['prog'], data['output_dir'])
 
                 # Save only if cleanup really changed the file. During active translation
@@ -4333,12 +4549,12 @@ class ProgressViewMixin:
             non_skipped = []
             skipped = 0
             for info in chapter_display_info:
-                if self._progress_entry_is_skipped_special(info):
+                if self._progress_entry_is_skipped_special(info, data) or self._progress_epub_no_images(info, data):
                     skipped += 1
                 else:
                     non_skipped.append(info)
             display_statuses = [self._progress_display_status(info, data) for info in non_skipped]
-            completed = sum(1 for status in display_statuses if status == 'completed')
+            completed = sum(1 for status in display_statuses if status in STATUS_GROUPS['completed'])
             merged = sum(1 for status in display_statuses if status == 'merged')
             in_progress = sum(1 for status in display_statuses if status == 'in_progress')
             pending = sum(1 for status in display_statuses if status == 'pending')
@@ -4359,23 +4575,23 @@ class ProgressViewMixin:
             mode,
         )
 
-    def _progress_initial_statistics(self, prog, chapter_display_info, spine_chapters):
+    def _progress_initial_statistics(self, prog, chapter_display_info, spine_chapters, *, data=None):
         """Legend values when the dialog is built (RG 27600-27621).
 
         Returns ``(total_chapters, chunk_count, completed, merged, in_progress, pending,
         missing, failed, skipped)``.
         """
-        _stats_data = {'prog': prog}
+        _stats_data = data if data is not None else {'prog': prog}
         _stats_entries = chapter_display_info or spine_chapters or []
         chunk_count = sum(bool(info.get("is_chunk_progress")) for info in _stats_entries)
         total_chapters = len(_stats_entries)
         completed = merged = in_progress = pending = missing = failed = skipped = 0
         for ch in _stats_entries:
-            if self._progress_entry_is_skipped_special(ch):
+            if self._progress_entry_is_skipped_special(ch, _stats_data) or self._progress_epub_no_images(ch, _stats_data):
                 skipped += 1
                 continue
             _st = self._progress_display_status(ch, _stats_data)
-            if _st == 'completed':
+            if _st in STATUS_GROUPS['completed']:
                 completed += 1
             elif _st == 'merged':
                 merged += 1
@@ -4768,6 +4984,8 @@ class ProgressViewMixin:
                 'is_special': spine_ch.get('is_special', False),
                 'progress_key': spine_ch.get('progress_key')
             }
+            if spine_ch.get('rpgmaker_file'):
+                display_info['rpgmaker_file'] = spine_ch['rpgmaker_file']
             chapter_display_info.append(display_info)
         
         if append_auxiliary:
@@ -4939,8 +5157,13 @@ class ProgressViewMixin:
             return
         chapter_chunks = prog.get("chapter_chunks", {})
         chapters = prog.get("chapters", {})
-        if not isinstance(chapter_chunks, dict) or not chapter_chunks:
+        # An EPUB built from an image-only ZIP lists its images (by original
+        # filename) under each chapter instead of the chapter's text chunks.
+        image_pages = self._image_archive_pages_for_view(data)
+        if (not isinstance(chapter_chunks, dict) or not chapter_chunks) and not image_pages:
             return
+        if not isinstance(chapter_chunks, dict):
+            chapter_chunks = {}
 
         expanded = []
         for parent in list(chapter_display_info or []):
@@ -4948,10 +5171,14 @@ class ProgressViewMixin:
             if (
                 parent.get("is_subtitle")
                 or parent.get("pdf_ocr")
+                or parent.get("is_image_page")
                 or self._is_metadata_progress_info(parent)
                 or self._is_translation_artifact_progress_info(parent)
             ):
                 continue
+            parent_images = image_pages.get(
+                _normalize_progress_match_name(parent.get("original_filename") or "")
+            ) if image_pages else None
             parent_key = parent.get("progress_key")
             if not parent_key:
                 fallback_key = parent.get("key")
@@ -4972,6 +5199,17 @@ class ProgressViewMixin:
                 or ""
             )
             chunk_entry = chapter_chunks.get(chunk_key)
+            if parent_images:
+                if is_multi_chunk_entry(chunk_entry):
+                    ensure_chunk_entry_schema(chunk_entry)
+                    parent["status"] = effective_parent_status(
+                        parent.get("status"),
+                        chunk_entry,
+                    )
+                self._append_image_archive_page_rows(
+                    data, parent, parent_key, parent_entry, parent_images, expanded
+                )
+                continue
             if not is_multi_chunk_entry(chunk_entry):
                 continue
             ensure_chunk_entry_schema(chunk_entry)
@@ -5012,6 +5250,116 @@ class ProgressViewMixin:
                     ),
                 })
         chapter_display_info[:] = expanded
+
+    # -- image-only ZIP books: one row per image ------------------------------
+
+    def _image_archive_pages_for_view(self, data):
+        """Images per chapter of an EPUB generated from an image-only ZIP.
+
+        Returns ``{normalized chapter name: [image dicts]}`` (image_archive_epub
+        .image_archive_epub_pages), cached on *data* until the EPUB or its
+        ``.content.opf`` order file changes; ``{}`` for every other source.
+        """
+        if not isinstance(data, dict):
+            return {}
+        file_path = str(data.get('file_path') or '')
+        if not file_path.lower().endswith('.epub') or not os.path.isfile(file_path):
+            return {}
+        try:
+            from image_archive_epub import image_archive_epub_pages, image_order_sidecar_path
+        except Exception:
+            return {}
+        sidecar = image_order_sidecar_path(file_path)
+        try:
+            signature = (
+                file_path,
+                os.path.getmtime(file_path),
+                os.path.getmtime(sidecar) if os.path.isfile(sidecar) else None,
+            )
+        except OSError:
+            return {}
+        cached = data.get('_image_archive_pages_cache')
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == signature:
+            return cached[1]
+        pages = {}
+        for page in image_archive_epub_pages(file_path):
+            if page.get('images'):
+                pages[_normalize_progress_match_name(page.get('chapter_file') or '')] = page['images']
+        data['_image_archive_pages_cache'] = (signature, pages)
+        return pages
+
+    def _image_archive_ocr_done_stems(self, data):
+        """Image stems with saved Vision OCR text (OCR/single, OCR/combined)."""
+        # OCR files are named [chNNN_][imgNN_]<ImageTranslator._safe_ocr_stem>.txt
+        from image_archive_epub import ocr_text_image_stems
+        output_dir = str((data or {}).get('output_dir') or '')
+        names = []
+        for kind in ('single', 'combined'):
+            try:
+                names.extend(os.listdir(os.path.join(output_dir, 'OCR', kind)))
+            except OSError:
+                continue
+        return ocr_text_image_stems(names)
+
+    def _image_archive_rename_map(self, data):
+        """EPUB image name -> extracted image name (image_rename_map.json of the output folder)."""
+        path = os.path.join(str((data or {}).get('output_dir') or ''), 'image_rename_map.json')
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                mapping = json.load(handle)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(mapping, dict):
+            return {}
+        return {os.path.basename(str(k)): os.path.basename(str(v)) for k, v in mapping.items() if k and v}
+
+    def _image_archive_page_status(self, parent_status, ocr_done):
+        """Status of one image: its chapter's translation state, else its OCR state."""
+        if parent_status in ('completed', 'merged', 'skipped', 'failed', 'qa_failed', 'refine_failed'):
+            return parent_status
+        return 'pending_translation' if ocr_done else 'pending'
+
+    def _append_image_archive_page_rows(self, data, parent, parent_key, parent_entry, images, expanded):
+        """Rows for each image of *parent* (an image ZIP chapter), in reading order."""
+        parent_status = self._progress_display_status(parent, data)
+        from image_archive_epub import safe_ocr_stem
+        ocr_stems = self._image_archive_ocr_done_stems(data)
+        renamed = self._image_archive_rename_map(data)
+        total = len(images)
+        for index, image in enumerate(images, 1):
+            basename = str(image.get('basename') or '')
+            # EPUB extraction may rename the image (image_rename_map.json); OCR files use that name
+            stems = {safe_ocr_stem(name).lower() for name in (basename, renamed.get(basename, '')) if name}
+            ocr_done = bool(stems & ocr_stems)
+            status = self._image_archive_page_status(parent_status, ocr_done)
+            name = str(image.get('name') or basename)
+            row_info = {
+                'status': status,
+                'is_image_page': True,
+                'image_name': name,
+                'image_basename': basename,
+                'ocr_done': ocr_done,
+            }
+            expanded.append({
+                'key': f"image:{parent_key or parent.get('original_filename', '')}:{basename}",
+                'num': parent.get('num'),
+                'display_num': parent.get('display_num', parent.get('num')),
+                'info': row_info,
+                'output_file': parent.get('output_file', ''),
+                'status': status,
+                'duplicate_count': 1,
+                'entries': [],
+                'original_filename': name,
+                'is_special': False,
+                'is_image_page': True,
+                'image_index': index,
+                'total_images': total,
+                'image_name': name,
+                'image_basename': basename,
+                'parent_progress_key': parent_key,
+                'parent_info': parent_entry,
+                'parent_original_filename': parent.get('original_filename', ''),
+            })
 
     def _append_pdf_ocr_display_info(self, data, chapter_display_info):
         """Add a lightweight summary row for PDF Vision OCR progress."""
@@ -5126,27 +5474,19 @@ class ProgressViewMixin:
         """Add a lightweight summary row for image generation progress (image output mode)."""
         try:
             prog = data.get('prog') or {}
-            image_gen = prog.get('image_gen')
-            if not isinstance(image_gen, dict):
+            image_gen = prog.get('image_gen') or {}
+            if self._current_progress_output_mode(data) != 'image':
                 return
-            # Hide the row when the user switches output mode away from 'image'.
-            # Check the live GUI combo directly — it's the most reliable source.
-            combo = getattr(self, '_output_mode_combo', None)
-            if combo is not None:
-                try:
-                    live_mode = {0: 'text', 1: 'vision', 2: 'image', 3: 'video', 4: 'audio', 5: 'refinement'}.get(combo.currentIndex(), 'text')
-                    if live_mode != 'image':
-                        return
-                except Exception:
-                    pass
-            # Verify the source is epub/pdf using the stored source_file or the current file.
-            source_file = str(image_gen.get('source_file') or data.get('file_path') or '')
+            source_file = str(data.get('file_path') or image_gen.get('source_file') or '')
             if source_file and not source_file.lower().endswith(('.epub', '.pdf')):
                 return
 
             total = int(image_gen.get('total') or 0)
             if total <= 0:
                 return
+            raw_count = 0
+            if source_file.lower().endswith('.epub') and data.get('output_dir'):
+                raw_count = len(list_chapter_html(os.path.join(data['output_dir'], RAW_HTML_DIR)))
             done = int(image_gen.get('done') or 0)
             success = int(image_gen.get('success') or 0)
             skipped = int(image_gen.get('skipped') or 0)
@@ -5157,7 +5497,7 @@ class ProgressViewMixin:
             elif status == 'cancelled':
                 status = 'failed'
 
-            source_file = os.path.basename(str(image_gen.get('source_file') or data.get('file_path') or 'EPUB'))
+            source_file = os.path.basename(source_file or 'EPUB')
             label_bits = [f"{min(done, total)}/{total} images"]
             if success:
                 label_bits.append(f"{success} generated")
@@ -5165,6 +5505,8 @@ class ProgressViewMixin:
                 label_bits.append(f"{skipped} skipped")
             if failed:
                 label_bits.append(f"{failed} failed")
+            if raw_count:
+                label_bits.append(f"{raw_count} source HTML files in RAW/")
             output_label = f"🎨 Image Generation: {source_file} ({', '.join(label_bits)})"
 
             info = dict(image_gen)
@@ -5191,6 +5533,8 @@ class ProgressViewMixin:
     
     def _current_progress_output_mode(self, data=None, entry=None):
         """Prefer the live GUI output mode over stale mode values saved in progress JSON."""
+        if rpgmaker_file_of(entry) or _is_rpgmaker_view(data):
+            return 'text'  # a game's text has no refinement or audio stage
         candidates = []
 
         combo = getattr(self, '_output_mode_combo', None)
@@ -5454,8 +5798,60 @@ class ProgressViewMixin:
                 changed = True
         return changed
 
+    def _progress_epub_image_chapters(self, info, data):
+        if info.get('opf_position') is None or not data:
+            return (), {}
+        source = str(data.get('file_path') or '')
+        spine = data.get('spine_chapters')
+        if not source.lower().endswith('.epub') or not spine or self._current_progress_output_mode(data) != 'image':
+            return (), {}
+        chapters = data.get('_epub_image_chapters')
+        if chapters is None:
+            chapters = inspect_epub_image_chapters(source, spine)
+            data['_epub_image_chapters'] = chapters
+        return chapters
+
+    def _progress_epub_no_images(self, info, data):
+        """Only show the image-mode skip for an untranslated EPUB spine row."""
+        if info.get('status') != 'not_translated':
+            return False
+        no_images, _ = self._progress_epub_image_chapters(info, data)
+        return info.get('opf_position') in no_images
+
+    def _progress_epub_cover_status(self, info, data):
+        """The cover's image edit is independent of its text translation."""
+        _, covers = self._progress_epub_image_chapters(info, data)
+        names = covers.get(info.get('opf_position'))
+        if names is None:
+            return None
+        output_dir = data.get('output_dir')
+        if not output_dir or not names:
+            return 'pending'
+        renames = {
+            name.casefold(): renamed for name, renamed in load_image_rename_map(output_dir).items()
+            if isinstance(renamed, str)
+        }
+        targets = [renames.get(name.casefold(), name) for name in names]
+        archived = os.path.join(output_dir, 'images_generated')
+        if all(os.path.isfile(os.path.join(archived, name)) for name in targets):
+            return 'completed'
+        targets = {name.casefold() for name in targets}
+        image_gen = (data.get('prog') or {}).get('image_gen') or {}
+        for record in (image_gen.get('images') or {}).values():
+            if (
+                isinstance(record, dict)
+                and str(record.get('image_file') or '').casefold() in targets
+                and record.get('status') == 'failed'
+            ):
+                return 'failed'
+        return 'pending'
+
     def _progress_display_status(self, info, data=None):
         """Derive the status shown in Progress Manager for post-processing modes."""
+        # Image rows of an image-only ZIP book carry their own status
+        # (chapter translation state, else whether the image is OCR'd).
+        if isinstance(info, dict) and info.get('is_image_page'):
+            return str(info.get('status') or 'pending')
         # Generated translation artifacts are translation phases, not chapter
         # post-processing items. Keep their own status in TTS/refine views.
         if (
@@ -5465,7 +5861,16 @@ class ProgressViewMixin:
             status = str(info.get('status') or 'pending').lower()
             if status in ('completed_empty', 'completed_image_only'):
                 return 'completed'
+            if status == 'qa_failed' and progress_entry_is_qa_ignored(
+                info.get('progress_entry') or info.get('info') or {}
+            ):
+                return 'qa_ignored'
             return status
+        cover_status = self._progress_epub_cover_status(info, data)
+        if cover_status is not None:
+            return cover_status
+        if self._progress_epub_no_images(info, data):
+            return 'skipped'
         # Skipped special files (the rows the "Show skipped files" toggle
         # reveals) get their own display status instead of masquerading
         # as Not Translated.
@@ -5504,6 +5909,8 @@ class ProgressViewMixin:
                 if resolved_path and os.path.exists(resolved_path):
                     return 'completed'
 
+        if status == 'qa_failed' and progress_entry_is_qa_ignored(entry):
+            return 'qa_ignored'
         if status in ('failed', 'qa_failed', 'in_progress', 'pending', 'merged', 'not_translated'):
             return status
         if mode == 'refinement':
@@ -5548,6 +5955,9 @@ class ProgressViewMixin:
         """Update chapter status information after refresh"""
         # Re-check file existence and update status for each chapter
         for info in data['chapter_display_info']:
+            if info.get("is_image_page"):
+                # Rebuilt with their chapter (_append_chunk_progress_display_info).
+                continue
             if info.get("is_chunk_progress"):
                 chunk_entry = data.get("prog", {}).get(
                     "chapter_chunks", {}
@@ -5739,6 +6149,8 @@ class ProgressViewMixin:
                 f"chunk:{info.get('chunk_progress_key')}:"
                 f"{info.get('chunk_index')}"
             )
+        if info.get("is_image_page"):
+            return str(info.get('key'))
         # A progress_key is transient for OPF rows: it appears when a chapter
         # enters progress and may disappear when its progress entry is removed.
         # Base identity on the source row so a status change never looks like a
@@ -5805,6 +6217,7 @@ class ProgressViewMixin:
 
         chapter_num = info.get('display_num', info['num'])
         status = self._progress_display_status(info, data)
+        no_images = status == 'skipped' and self._progress_epub_no_images(info, data)
         output_file = info['output_file']
         output_display = self._progress_model_column_text(info, data, output_file)
         show_model_info = bool(
@@ -5812,15 +6225,18 @@ class ProgressViewMixin:
         )
         hide_model_info = (
             show_model_info
-            and _progress_status_hides_model_for_display(status)
+            and (no_images or _progress_status_hides_model_for_display(status))
         )
         pipe_column_suffix = '' if hide_model_info else f" | {output_display}"
         arrow_column_suffix = '' if hide_model_info else f" -> {output_display}"
         icon = status_icons.get(status, '❓')
         status_label = status_labels.get(status, status)
-        if (
+        if no_images:
+            status_label = 'No Images'
+        elif (
             status == 'completed'
             and _progress_entry_is_completed_image_only_for_display(info)
+            and self._progress_epub_cover_status(info, data) is None
         ):
             icon = '📸'
             status_label = 'Image Only (Completed)'
@@ -5850,6 +6266,7 @@ class ProgressViewMixin:
             'arrow_column_suffix': arrow_column_suffix,
             'icon': icon,
             'status_label': status_label,
+            'no_images': no_images,
             'chapter_info': chapter_info,
             'ocr_progress': ocr_progress,
         }
@@ -5866,7 +6283,13 @@ class ProgressViewMixin:
         status_label = _parts['status_label']
         chapter_info = _parts['chapter_info']
 
-        if info.get("is_chunk_progress"):
+        if info.get("is_image_page"):
+            display = (
+                f"   ↳ [{int(info.get('image_index') or 0):03d}] "
+                f"{info.get('image_name') or info.get('original_filename', '')} | "
+                f"{icon} {status_label}"
+            )
+        elif info.get("is_chunk_progress"):
             try:
                 if info.get("pdf_toc_section"):
                     pdf_parent = float(chapter_num)
@@ -5875,6 +6298,8 @@ class ProgressViewMixin:
                         if pdf_parent.is_integer()
                         else f"Section {chapter_num}"
                     )
+                elif rpgmaker_file_of(info):
+                    chapter_label = info.get('original_filename')
                 else:
                     chapter_label = (
                         f"Ch.{int(chapter_num):03d}"
@@ -5943,6 +6368,8 @@ class ProgressViewMixin:
                 f"Section {section_label} | {icon} {status_label:14s} | "
                 f"{page_label}{pipe_column_suffix}"
             )
+        elif info.get('image_gen'):
+            display = f"{output_file} | {icon} {status_label}"
         elif info.get('pdf_ocr'):
             display = (
                 f"PDF OCR | {icon} {status_label:18s}"
@@ -5965,6 +6392,11 @@ class ProgressViewMixin:
                 f"Subtitle {int(chapter_num):03d} | {icon} {status_label:11s} | "
                 f"{original_file}{arrow_column_suffix}{batch_label}"
             )
+        elif rpgmaker_file_of(info) and 'opf_position' in info:
+            display = (
+                f"[{info['opf_position'] + 1:03d}] {icon} {status_label:11s} | "
+                f"{info.get('original_filename', ''):<{max_original_len}}{arrow_column_suffix}"
+            )
         elif 'opf_position' in info:
             original_file = info.get('original_filename', '')
             opf_pos = info['opf_position'] + 1
@@ -5986,7 +6418,7 @@ class ProgressViewMixin:
         if hide_model_info:
             display = display.rstrip()
 
-        if status == 'qa_failed':
+        if status in ('qa_failed', 'qa_ignored'):
             qa_issues = chapter_info.get('qa_issues_found', []) if isinstance(chapter_info, dict) else []
             if qa_issues:
                 qa_issue_previews = chapter_info.get('qa_issue_previews', {})
@@ -6024,6 +6456,8 @@ _PROGRESS_OWNER_VARS = (
     'special_file_keywords_var',
     'special_file_exact_var',
     'translate_all_numbered_html_var',
+    # the glossary extractor's protect-interior rule (epub_special_files.glossary_special_file_env)
+    'never_consider_in_between_files_as_special_var',
 )
 
 
@@ -6052,12 +6486,16 @@ class ProgressOwner(ProgressViewMixin):
     applies on the next refresh, like desktop).  The special-file rules are the
     translation pipeline's (``GlossaryPipelineMixin._is_special_file``) on attributes
     seeded through ``settings_rules`` (the values desktop start-up gives them);
-    ``save_config`` persists through the caller's callback.
+    ``save_config`` persists through the caller's callback.  ``job_running`` (a
+    callable, e.g. the Flet job service's "a job of any instance runs") is what
+    ``_is_any_process_running`` reports, so ``progress_write_refusal`` refuses the
+    Progress Manager writes while a job runs; without it the owner is idle.
     """
 
-    def __init__(self, config, *, save_config=None, **attrs):
+    def __init__(self, config, *, save_config=None, job_running=None, **attrs):
         self.config = config if isinstance(config, dict) else {}
         self._save_config_cb = save_config
+        self.job_running = job_running
         self._progress_notices = []
         self.reseed()
         for name, value in attrs.items():
@@ -6094,6 +6532,10 @@ class ProgressOwner(ProgressViewMixin):
     def _get_output_mode(self):
         from run_env import RunEnvMixin
         return RunEnvMixin._get_output_mode(self)
+
+    def _is_any_process_running(self):
+        """The desktop main window's contract (its Stop buttons): ``job_running()``."""
+        return bool(self.job_running()) if callable(self.job_running) else False
 
     def save_config(self, show_message=False):
         if callable(self._save_config_cb):
@@ -6211,6 +6653,8 @@ class RowPresentation:
 
 
 def _row_kind(owner, info):
+    if info.get('is_image_page'):
+        return 'image_page'
     if info.get('is_chunk_progress'):
         return 'chunk'
     if owner._is_metadata_progress_info(info):
@@ -6257,11 +6701,12 @@ def present_row(owner, info, data, *, show_special_files=None, widths=None):
     num = parts['chapter_num']
     if show_special_files is None:
         show_special_files = bool(data.get('show_special_files_state'))
-    hidden = bool(owner._progress_entry_needs_special_visibility(info) and not show_special_files)
+    hidden = bool(owner._progress_entry_needs_special_visibility(info, data) and not show_special_files)
 
     if kind == 'chunk':
         base = (
             _chapter_label(num, 'Section ') if info.get('pdf_toc_section')
+            else str(info.get('original_filename')) if rpgmaker_file_of(info)
             else _chapter_label(num)
         )
         title = f"↳ {base} · Chunk {info.get('chunk_index')}/{info.get('total_chunks')}"
@@ -6295,21 +6740,27 @@ def present_row(owner, info, data, *, show_special_files=None, widths=None):
             completed_batches = total_batches = 0
         if total_batches > 1:
             title += f" · Batches {completed_batches}/{total_batches}"
+    elif kind == 'chapter' and rpgmaker_file_of(info):
+        title = f"{_chapter_label(num, '')} · {info.get('original_filename', '')}"
     elif kind == 'chapter':
         title = f"{_chapter_label(num)} · {info.get('original_filename', '')}"
     else:
         title = f"{_chapter_label(num, 'Chapter ')}"
 
     model = ''
-    if not _progress_status_hides_model_for_display(status):
+    if not parts['no_images'] and not _progress_status_hides_model_for_display(status):
         model = owner._progress_entry_model_name(info, data)
     subtitle = '' if parts['hide_model_info'] else str(parts['output_display'] or '')
     if kind in ('pdf_ocr', 'image_gen'):
         subtitle = ''
 
     badges = []
-    label = PM_STATUS_LABELS.get(status, status)
-    if status == 'completed' and _progress_entry_is_completed_image_only_for_display(info):
+    label = parts['status_label'] if status == 'skipped' else PM_STATUS_LABELS.get(status, status)
+    if (
+        status == 'completed'
+        and _progress_entry_is_completed_image_only_for_display(info)
+        and owner._progress_epub_cover_status(info, data) is None
+    ):
         badges.append('📸')
     elif status == 'completed' and owner._progress_entry_refinement_failed(info):
         badges.append('💀')
@@ -6331,7 +6782,7 @@ def present_row(owner, info, data, *, show_special_files=None, widths=None):
 
     qa_issues = []
     qa_more = 0
-    if status == 'qa_failed':
+    if status in ('qa_failed', 'qa_ignored'):
         found = chapter_info.get('qa_issues_found', []) or []
         if isinstance(found, list) and found:
             previews = chapter_info.get('qa_issue_previews', {})
@@ -6401,6 +6852,11 @@ class ProgressStats:
     failed_icon: str
     failed_label: str
     failed_color: str
+    #: image rows of an image-only ZIP book, and those OCR'd but not translated yet
+    images: int = 0
+    pending_translation: int = 0
+    #: QA-failed rows the user ignored (already inside ``completed``)
+    qa_ignored: int = 0
 
     @property
     def done_fraction(self):
@@ -6414,6 +6870,8 @@ def compute_stats(owner, data):
     (total_chapters, chunk_count, completed, merged, in_progress, pending,
      missing, failed, skipped, mode) = owner._progress_statistics(data)
     missing_label, failed_icon, failed_label, failed_color = progress_stats_labels(mode)
+    rows = data.get('chapter_display_info', []) if isinstance(data, dict) else []
+    images = progress_image_row_count(rows)
     return ProgressStats(
         total=total_chapters,
         chunks=chunk_count,
@@ -6425,11 +6883,14 @@ def compute_stats(owner, data):
         failed=failed,
         skipped=skipped,
         mode=mode,
-        total_label=_progress_total_label(total_chapters, chunk_count),
+        total_label=_progress_total_label(total_chapters, chunk_count, images),
         missing_label=missing_label,
         failed_icon=failed_icon,
         failed_label=failed_label,
         failed_color=failed_color,
+        images=images,
+        pending_translation=progress_pending_translation_count(owner, rows, data) if images else 0,
+        qa_ignored=progress_qa_ignored_count(owner, rows, data),
     )
 
 
@@ -6606,7 +7067,7 @@ def build_book_progress(source_path, config=None, *, owner=None, fixed_output_di
         return None
     if show_special_files is None:
         show_special_files = str(source_path).lower().endswith(
-            ('.txt', '.pdf', '.csv', '.json', '.srt', '.ass', '.lrc', '.zip')
+            ('.txt', '.pdf', '.csv', '.json', *SUBTITLE_EXTENSIONS, '.zip')
         )
     if show_model_info is None:
         show_model_info = owner._get_retranslation_show_model_info_state()
@@ -6630,7 +7091,7 @@ def build_book_progress(source_path, config=None, *, owner=None, fixed_output_di
 
 
 def refresh_book_progress(book, *, read_only=True, force=False):
-    """Re-read a book's progress; returns ``book`` unchanged when nothing moved on disk.
+    """Re-read progress when the workspace or selected output mode changes.
 
     ``read_only`` is the desktop's silent tick (no writes); ``read_only=False`` is the
     explicit Refresh (seed, clean up, commit through the merge).
@@ -6640,7 +7101,8 @@ def refresh_book_progress(book, *, read_only=True, force=False):
     signature = snapshot_signature(
         data['progress_file'], data['output_dir'], include_tts=_include_tts_listing(owner, data)
     )
-    if not force and read_only and signature == book.signature:
+    mode = owner._current_progress_output_mode(data)
+    if not force and read_only and signature == book.signature and mode == book.stats.mode:
         return book
     if not reconcile_workspace(owner, data, read_only=read_only):
         return book
@@ -6709,6 +7171,38 @@ class BookSummary:
         return int(round(100 * self.chapters_completed / self.chapters_total)) if self.chapters_total else 0
 
 
+def read_only_view_data(owner, source_path, output_dir):
+    """The Progress Manager rows of ``source_path`` against ``output_dir``, never writing.
+
+    The read-only refresh the Library card uses: the source's spine matched against
+    the output folder's progress file with the Progress Manager's own rules.
+    ``source_path`` may be another file than the one the folder was made for
+    (Update EPUB matches a newer EPUB against the book's folder this way).
+    """
+    progress_file = os.path.join(output_dir, "translation_progress.json")
+    spine_chapters, opf_chapter_order = read_spine(owner, source_path)
+    data = {
+        'file_path': source_path,
+        'output_dir': output_dir,
+        'progress_file': progress_file,
+        'prog': load_progress(progress_file),
+        'spine_chapters': spine_chapters,
+        'opf_chapter_order': opf_chapter_order,
+        'chapter_display_info': [],
+        'fixed_output_dir': output_dir,
+        'progress_source_is_subtitle': owner._path_is_subtitle_progress_source(source_path),
+        '_prefetched_prog': None,
+    }
+    data['_prefetched_prog'] = data['prog']
+    data['_prefetched_prog_path'] = progress_file
+    data['_refresh_read_only'] = True
+    try:
+        owner._reload_progress_view_data(data)
+    finally:
+        data['_refresh_read_only'] = False
+    return data
+
+
 def compute_book_summary(source_path, config=None, *, owner=None, output_dir=None):
     """Card progress of a source, read-only (never writes, never creates folders).
 
@@ -6739,36 +7233,17 @@ def compute_book_summary(source_path, config=None, *, owner=None, output_dir=Non
     if not os.path.isdir(output_dir):
         summary = BookSummary(None, output_dir, progress_file, False, 0, 0, 0, 0, 0, signature)
     else:
-        spine_chapters, opf_chapter_order = read_spine(owner, source_path)
-        data = {
-            'file_path': source_path,
-            'output_dir': output_dir,
-            'progress_file': progress_file,
-            'prog': load_progress(progress_file),
-            'spine_chapters': spine_chapters,
-            'opf_chapter_order': opf_chapter_order,
-            'chapter_display_info': [],
-            'fixed_output_dir': output_dir,
-            'progress_source_is_subtitle': owner._path_is_subtitle_progress_source(source_path),
-            '_prefetched_prog': None,
-        }
-        data['_prefetched_prog'] = data['prog']
-        data['_prefetched_prog_path'] = progress_file
-        data['_refresh_read_only'] = True
-        try:
-            owner._reload_progress_view_data(data)
-        finally:
-            data['_refresh_read_only'] = False
+        data = read_only_view_data(owner, source_path, output_dir)
         stats = compute_stats(owner, data)
         chunk_failed = 0
         chapters_total = chapters_completed = chapters_failed = chapters_in_progress = 0
         chunks = (data['prog'].get('chapter_chunks') or {}) if isinstance(data['prog'], dict) else {}
         for info in data.get('chapter_display_info') or []:
-            if info.get('is_chunk_progress') or owner._progress_entry_is_skipped_special(info):
+            if info.get('is_chunk_progress') or owner._progress_entry_is_skipped_special(info, data):
                 continue
             status = owner._progress_display_status(info, data)
             chapters_total += 1
-            chapters_completed += status == 'completed'
+            chapters_completed += status in STATUS_GROUPS['completed']
             chapters_failed += status in STATUS_GROUPS['failed']
             chapters_in_progress += status == 'in_progress'
             entry = info.get('info') or {}
@@ -6805,6 +7280,9 @@ def compute_book_summary(source_path, config=None, *, owner=None, output_dir=Non
 # pre-2.1 flat / ``images`` progress layout (DISCREPANCIES U5 desktop bug 3: against a
 # v2.1 ``chapters`` file no hash key is ever found, so nothing is removed from it);
 # its two progress writes now go through ``mutate_progress`` (DISCREPANCIES U7).
+# 2026-11-06: the scan resolves image_job's working-directory-relative outputs, lists
+# generated images and the selection's untranslated images (DISCREPANCIES "Image
+# Progress Manager lists the image runner's outputs").
 # ---------------------------------------------------------------------------
 
 
@@ -6863,27 +7341,119 @@ def image_folder_not_found_message(folder_name, folder_path, script_dir, possibl
         f"Checked locations:\n" + "\n".join(f"- {d}" for d in possible_output_dirs))
 
 
-def scan_image_folder(output_dir, progress_file):
+#: Image extensions the image-folder view lists (sources, generated outputs, skipped images).
+_IMAGE_FOLDER_MEDIA_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp')
+#: ``response_<index>_<image stem>.<ext>``: the name the image runner gives its outputs.
+_IMAGE_FOLDER_OUTPUT_RE = re.compile(r'^response_(\d+)_(.+)\.[^.]+$', re.IGNORECASE)
+
+
+def _image_folder_progress_entries(progress_data):
+    """``{hash: entry}`` of an image progress file: the nested ``images`` dict
+    (``image_job``), else the older flat layout's entries with an ``output_file``."""
+    if not isinstance(progress_data, dict):
+        return {}
+    images_dict = progress_data.get('images', {})
+    if images_dict and isinstance(images_dict, dict):
+        return {key: value for key, value in images_dict.items() if isinstance(value, dict)}
+    return {key: value for key, value in progress_data.items()
+            if isinstance(value, dict) and 'output_file' in value}
+
+
+def _resolve_image_output_file(output_file, output_dir):
+    """``(name, exists)`` of a progress ``output_file`` as the view lists it.
+
+    ``image_job`` records ``os.path.join(output_dir, name)`` with the output folder as
+    the run opened it: relative to the working directory
+    (``<stem>\\response_001_<stem>.png``) unless an absolute output directory is set.
+    The path is tried relative to the output folder (older files), then to the working
+    directory and the output folder's parent (those two only when they land inside the
+    output folder).  ``name`` is relative to the output folder with ``/`` separators when
+    the file is inside it, absolute otherwise; a missing file keeps the recorded form.
+    """
+    if not output_file:
+        return None, False
+    normalized = str(output_file).replace('\\', '/')
+    out_abs = os.path.abspath(output_dir)
+
+    def _inside(candidate):
+        try:
+            rel = os.path.relpath(os.path.abspath(candidate), out_abs)
+        except ValueError:  # another drive (Windows)
+            return None
+        return None if rel == '..' or rel.startswith('..' + os.sep) or rel.startswith('../') else rel
+
+    if os.path.isabs(normalized):
+        if os.path.exists(normalized):
+            rel = _inside(normalized)
+            return (rel.replace('\\', '/') if rel else normalized), True
+        rel = _inside(normalized)
+        return (rel.replace('\\', '/') if rel else normalized), False
+    if os.path.exists(os.path.join(output_dir, normalized)):
+        return normalized, True
+    for candidate in (os.path.abspath(normalized), os.path.join(os.path.dirname(out_abs), normalized)):
+        if os.path.isfile(candidate):
+            rel = _inside(candidate)
+            if rel:
+                return rel.replace('\\', '/'), True
+    return normalized, False
+
+
+def _is_image_folder_generated_name(file_name):
+    """A generated image the runner saved in the output folder (``response_001_<stem>.png``,
+    ``<stem>_generated.png``), not the source copy kept next to an HTML translation."""
+    return bool(_IMAGE_FOLDER_OUTPUT_RE.match(file_name)) or \
+        os.path.splitext(file_name)[0].lower().endswith('_generated')
+
+
+def _image_folder_output_stem(file_name):
+    """The source image stem of an output name (``response_001_a.html`` -> ``a``)."""
+    base = os.path.basename(str(file_name or ''))
+    match = _IMAGE_FOLDER_OUTPUT_RE.match(base)
+    stem = match.group(2) if match else os.path.splitext(base)[0]
+    if stem.lower().endswith('_generated'):
+        stem = stem[:-len('_generated')]
+    return stem
+
+
+def _image_folder_sources(source_path):
+    """The source images of the selection: every image in a folder, or the image itself."""
+    if not source_path:
+        return []
+    source_path = str(source_path)
+    if os.path.isdir(source_path):
+        try:
+            names = sorted(os.listdir(source_path))
+        except OSError:
+            return []
+        return [os.path.join(source_path, name) for name in names
+                if name.lower().endswith(_IMAGE_FOLDER_MEDIA_EXTENSIONS)
+                and os.path.isfile(os.path.join(source_path, name))]
+    if os.path.isfile(source_path) and source_path.lower().endswith(_IMAGE_FOLDER_MEDIA_EXTENSIONS):
+        return [source_path]
+    return []
+
+
+#: Image progress status -> Progress Manager status of an image without a translation.
+_IMAGE_FOLDER_PENDING_STATUS = {
+    'in_progress': 'in_progress',
+    'error': 'failed',
+    'failed': 'failed',
+    'skipped_cover': 'skipped',
+}
+
+
+def scan_image_folder(output_dir, progress_file, source_path=None):
     """Rescan an image folder's output (RG 25236-25386): ``{'file_info', 'progress_data',
     'html_files', 'image_files'}``; ``file_info`` rows are ``{'type': 'translated' |
-    'cover', 'file', 'path', 'hash_key', 'output_dir'}`` in display order."""
-    def _normalize_output_file(output_file, output_dir):
-        if not output_file:
-            return None
-        # Normalize separators
-        normalized = str(output_file).replace('\\', '/')
-        # If absolute, try to store relative to output_dir when possible
-        if os.path.isabs(normalized):
-            try:
-                rel = os.path.relpath(normalized, output_dir)
-                if not rel.startswith('..'):
-                    return rel.replace('\\', '/')
-            except Exception:
-                pass
-            return normalized
-        # If it's a relative path, keep as-is (preserve subfolders)
-        return normalized
+    'pending' | 'cover', 'status', 'file', 'path', 'hash_key', 'output_dir'}`` in
+    display order.
 
+    Translated rows are the progress outputs found on disk (``image_job``'s
+    working-directory-relative paths included) plus the HTML and generated images in the
+    output folder; ``source_path`` (the selected image folder or image) adds a ``pending``
+    row (``path`` empty, ``source``: the image) for every source image without a
+    translation that is not in ``images/``, like the text view's untranslated chapters.
+    """
     # ALWAYS reload progress data from file to catch deletions
     progress_data = None
     html_files = []
@@ -6894,50 +7464,32 @@ def scan_image_folder(output_dir, progress_file):
             with open(progress_file, 'r', encoding='utf-8') as f:
                 progress_data = json.load(f)
             print(f"🔄 Reloaded progress file from disk")
-
-            # Extract files from progress data (primary source)
-            # Check if this is the newer nested structure with 'images' key
-            images_dict = progress_data.get('images', {})
-            if images_dict:
-                # Newer structure: progress_data['images'][hash] = {entry}
-                for key, value in images_dict.items():
-                    if isinstance(value, dict) and 'output_file' in value:
-                        output_file = _normalize_output_file(value['output_file'], output_dir)
-
-                        # Only include if file actually exists on disk
-                        if output_file and output_file not in html_files:
-                            full_path = output_file if os.path.isabs(output_file) else os.path.join(output_dir, output_file)
-                            if os.path.exists(full_path):
-                                html_files.append(output_file)
-                            else:
-                                #print(f"⚠️ File in progress but not on disk: {output_file}")
-                                pass
-            else:
-                # Older structure: progress_data[hash] = {entry}
-                for key, value in progress_data.items():
-                    if isinstance(value, dict) and 'output_file' in value:
-                        output_file = _normalize_output_file(value['output_file'], output_dir)
-
-                        # Only include if file actually exists on disk
-                        if output_file and output_file not in html_files:
-                            full_path = output_file if os.path.isabs(output_file) else os.path.join(output_dir, output_file)
-                            if os.path.exists(full_path):
-                                html_files.append(output_file)
-                            else:
-                                #print(f"⚠️ File in progress but not on disk: {output_file}")
-                                pass
         except Exception as e:
             print(f"Failed to load progress file: {e}")
             has_progress_tracking = False
 
-    # Also scan directory for any HTML files not in progress (fallback)
+    # Extract files from progress data (primary source): only outputs that exist on disk
+    entries = _image_folder_progress_entries(progress_data)
+    resolved = {}
+    for key, value in entries.items():
+        if 'output_file' not in value:
+            continue
+        output_file, exists = _resolve_image_output_file(value['output_file'], output_dir)
+        resolved[key] = output_file
+        if output_file and exists and output_file not in html_files:
+            html_files.append(output_file)
+
+    # Also scan directory for any HTML files / generated images not in progress (fallback)
     if os.path.exists(output_dir):
         try:
             for file in os.listdir(output_dir):
                 file_path = os.path.join(output_dir, file)
-                if (os.path.isfile(file_path) and 
-                    file.lower().endswith(('.html', '.xhtml', '.htm')) and 
-                    file not in html_files):
+                if not os.path.isfile(file_path) or file in html_files:
+                    continue
+                lower = file.lower()
+                if lower.endswith(('.html', '.xhtml', '.htm')):
+                    html_files.append(file)
+                elif lower.endswith(_IMAGE_FOLDER_MEDIA_EXTENSIONS) and _is_image_folder_generated_name(file):
                     html_files.append(file)
         except Exception as e:
             print(f"Error scanning directory: {e}")
@@ -6948,7 +7500,7 @@ def scan_image_folder(output_dir, progress_file):
     if os.path.exists(images_dir):
         try:
             for file in os.listdir(images_dir):
-                if file.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp')):
+                if file.lower().endswith(_IMAGE_FOLDER_MEDIA_EXTENSIONS):
                     image_files.append(file)
         except Exception as e:
             print(f"Error scanning images directory: {e}")
@@ -6958,53 +7510,69 @@ def scan_image_folder(output_dir, progress_file):
 
     # Add translated files (both HTML and generated images)
     for html_file in sorted(set(html_files)):
-        # Determine file type and extract info
-        file_name = os.path.basename(html_file)
-        is_html = file_name.lower().endswith(('.html', '.xhtml', '.htm'))
-        is_image = file_name.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif'))
-
-        if is_html:
-            match = re.match(r'response_(\d+)_(.+)\.html', file_name)
-            if match:
-                index = match.group(1)
-                base_name = match.group(2)
-        elif is_image:
-            # For generated images, just use the filename
-            base_name = os.path.splitext(file_name)[0]
-
         # Find hash key if progress tracking exists
         hash_key = None
-        if progress_data:
-            # Check nested structure first
-            images_dict = progress_data.get('images', {})
-            if images_dict:
-                for key, value in images_dict.items():
-                    if isinstance(value, dict) and 'output_file' in value:
-                        output_file = _normalize_output_file(value['output_file'], output_dir)
-                        if output_file and output_file == html_file:
-                            hash_key = key
-                            break
-            else:
-                # Check flat structure
-                for key, value in progress_data.items():
-                    if isinstance(value, dict) and 'output_file' in value:
-                        output_file = _normalize_output_file(value['output_file'], output_dir)
-                        if output_file and output_file == html_file:
-                            hash_key = key
-                            break
+        for key, output_file in resolved.items():
+            if output_file and output_file == html_file:
+                hash_key = key
+                break
 
         file_info.append({
             'type': 'translated',
+            'status': 'completed',
             'file': html_file,
             'path': html_file if os.path.isabs(html_file) else os.path.join(output_dir, html_file),
             'hash_key': hash_key,
             'output_dir': output_dir
         })
 
+    # Source images without a translation (the text view's untranslated rows)
+    sources = _image_folder_sources(source_path)
+    if sources:
+        skipped_names = {name.lower() for name in image_files}
+        done_keys = {info['hash_key'] for info in file_info if info['hash_key']}
+        # A translated row names its source through its progress entry; only an output
+        # without one is matched by stem (else a.jpg would read as done once a.png is)
+        done_names = set()
+        done_stems = set()
+        for info in file_info:
+            entry = (entries.get(info['hash_key']) or {}) if info['hash_key'] else {}
+            entry_name = str(entry.get('name') or os.path.basename(str(entry.get('path') or '')))
+            if entry_name:
+                done_names.add(entry_name.lower())
+            else:
+                done_stems.add(_image_folder_output_stem(info['file']).lower())
+        by_path = {}
+        by_name = {}
+        for key, value in entries.items():
+            if value.get('path'):
+                by_path.setdefault(os.path.normcase(os.path.abspath(str(value['path']))), key)
+            if value.get('name'):
+                by_name.setdefault(str(value['name']).lower(), key)
+        for source in sources:
+            name = os.path.basename(source)
+            if name.lower() in skipped_names:
+                continue  # listed as a skipped (images/) row
+            key = by_path.get(os.path.normcase(os.path.abspath(source))) or by_name.get(name.lower())
+            if key in done_keys or name.lower() in done_names \
+                    or os.path.splitext(name)[0].lower() in done_stems:
+                continue
+            entry_status = str((entries.get(key) or {}).get('status') or '') if key else ''
+            file_info.append({
+                'type': 'pending',
+                'status': _IMAGE_FOLDER_PENDING_STATUS.get(entry_status, 'not_translated'),
+                'file': name,
+                'path': '',
+                'source': source,
+                'hash_key': key,
+                'output_dir': output_dir
+            })
+
     # Add cover images
     for img_file in sorted(image_files):
         file_info.append({
             'type': 'cover',
+            'status': 'skipped',
             'file': img_file,
             'path': os.path.join(images_dir, img_file),
             'hash_key': None,
@@ -7024,7 +7592,7 @@ def image_folder_row_text(info):
         file_name = os.path.basename(info['file'])
         # Check if it's an HTML file or a generated image
         is_html = file_name.lower().endswith(('.html', '.xhtml', '.htm'))
-        is_image = file_name.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif'))
+        is_image = file_name.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'))
 
         if is_html:
             match = re.match(r'response_(\d+)_(.+)\.html', file_name)
@@ -7035,11 +7603,20 @@ def image_folder_row_text(info):
             else:
                 display = f"📄 {file_name} | ✅ Completed"
         elif is_image:
-            # Generated image file (e.g., Test1.png from imagen)
-            base_name = os.path.splitext(file_name)[0]
-            display = f"🖼️ {base_name} | ✅ Completed"
+            match = _IMAGE_FOLDER_OUTPUT_RE.match(file_name)
+            if match:
+                # Generated image (response_001_<stem>.png)
+                display = f"🖼️ Image {match.group(1)} | {match.group(2)} | ✅ Completed"
+            else:
+                # Generated image file (e.g., Test1_generated.png)
+                base_name = os.path.splitext(file_name)[0]
+                display = f"🖼️ {base_name} | ✅ Completed"
         else:
             display = f"📄 {file_name} | ✅ Completed"
+    elif info['type'] == 'pending':
+        status = info.get('status') or 'not_translated'
+        display = (f"🖼️ {info['file']} | {PM_STATUS_ICONS.get(status, '❓')} "
+                   f"{PM_STATUS_LABELS.get(status, status)}")
     elif info['type'] == 'cover':
         display = f"🖼️ Cover | {info['file']} | ⏭️ Skipped (cover)"
     else:
@@ -7084,6 +7661,7 @@ def mark_image_folder_items_skipped(folder_path, output_dir, progress_file, prog
     # Create images directory if it doesn't exist
     images_dir = os.path.join(output_dir, "images")
     os.makedirs(images_dir, exist_ok=True)
+    entries = _image_folder_progress_entries(progress_data_current)
 
     moved_count = 0
     failed_count = 0
@@ -7095,8 +7673,25 @@ def mark_image_folder_items_skipped(folder_path, output_dir, progress_file, prog
             html_file = item['file']
             html_base = os.path.basename(html_file)
             match = re.match(r'^response_\d+_([^\.]*)\.(?:html?|xhtml|htm)(?:\.xhtml)?$', html_base, re.IGNORECASE)
+            # The source image itself: an untranslated row's, or the one its progress entry names
+            source = item.get('source') or str((entries.get(item.get('hash_key')) or {}).get('path') or '')
+            if not (source and os.path.isfile(source)):
+                source = ''
+                if not match and html_base.lower().endswith(_IMAGE_FOLDER_MEDIA_EXTENSIONS) \
+                        and _is_image_folder_generated_name(html_base):
+                    # A generated image (response_001_<stem>.png, <stem>_generated.png):
+                    # look for <stem>.<ext>
+                    match = re.match(r'^(.+)$', _image_folder_output_stem(html_base))
 
-            if match:
+            if source:
+                base_name, ext = os.path.splitext(os.path.basename(source))
+                dest_path = os.path.join(images_dir, base_name + ext)
+                if not os.path.exists(dest_path):
+                    import shutil
+                    shutil.copy2(source, dest_path)
+                    print(f"Copied {base_name + ext} from {source} to images folder")
+                match = original_found = True
+            elif match:
                 base_name = match.group(1)
                 # Try to find the original image with common extensions
                 original_found = False
@@ -7132,7 +7727,7 @@ def mark_image_folder_items_skipped(folder_path, output_dir, progress_file, prog
                     # Even if source not found, we can still delete the HTML and mark it
 
             # Delete the HTML translation file
-            if os.path.exists(item['path']):
+            if item['path'] and os.path.exists(item['path']):
                 os.remove(item['path'])
                 print(f"Deleted translation: {item['path']}")
 
@@ -7187,6 +7782,7 @@ def image_folder_delete_confirmation(info_list, selected_indices):
     # Count types
     translated_count = sum(1 for i in selected_indices if info_list[i]['type'] == 'translated')
     cover_count = sum(1 for i in selected_indices if info_list[i]['type'] == 'cover')
+    pending_count = sum(1 for i in selected_indices if info_list[i]['type'] == 'pending')
 
     # Build confirmation message
     msg_parts = []
@@ -7194,6 +7790,9 @@ def image_folder_delete_confirmation(info_list, selected_indices):
         msg_parts.append(f"{translated_count} translated image(s)")
     if cover_count > 0:
         msg_parts.append(f"{cover_count} cover image(s)")
+    if pending_count > 0:
+        # nothing on disk: only their progress entries (the source images are kept)
+        msg_parts.append(f"the progress of {pending_count} untranslated image(s)")
 
     confirm_msg = f"This will delete {' and '.join(msg_parts)}.\n\nContinue?"
     return confirm_msg
@@ -7209,6 +7808,11 @@ def delete_image_folder_items(progress_file, progress_data_current, info_list, s
     for idx in selected_indices:
         info = info_list[idx]
         try:
+            if info['type'] == 'pending':
+                # no output on disk (its 'source' is the user's image): reset its progress only
+                if progress_data_current and info.get('hash_key'):
+                    removed_hash_keys.append(info['hash_key'])
+                continue
             if os.path.exists(info['path']):
                 os.remove(info['path'])
                 deleted_count += 1
@@ -7222,7 +7826,7 @@ def delete_image_folder_items(progress_file, progress_data_current, info_list, s
         except Exception as e:
             print(f"Failed to delete {info['path']}: {e}")
     # ALWAYS save progress file after any deletions
-    if deleted_count > 0 and progress_data_current:
+    if (deleted_count > 0 or removed_hash_keys) and progress_data_current:
         try:
             mutate_progress(progress_file, _drop_image_folder_progress_keys(removed_hash_keys, verbose=True))
             print(f"Updated progress tracking file")
@@ -7261,8 +7865,8 @@ def build_image_folder_progress(folder_path, config=None, *, owner=None, script_
         return None, ('info', "Info", image_folder_not_found_message(
             folder_name, folder_path, script_dir, possible_output_dirs))
     progress_file = os.path.join(output_dir, "translation_progress.json")
-    scanned = scan_image_folder(output_dir, progress_file)
-    if not scanned['html_files'] and not scanned['image_files']:
+    scanned = scan_image_folder(output_dir, progress_file, source_path=folder_path)
+    if not scanned['file_info']:
         return None, ('info', "Info",
             f"No translated files found in: {output_dir}\n\n"
             f"Progress tracking: {'Yes' if os.path.exists(progress_file) else 'No'}")
@@ -7282,6 +7886,8 @@ __all__ = [
     'BookProgress',
     'BookSummary',
     'METADATA_PROGRESS_KEY',
+    'PROCESS_RUNNING_MESSAGE',
+    'PROCESS_RUNNING_TITLE',
     'PM_STATUS_COLORS',
     'PM_STATUS_ICONS',
     'PM_STATUS_LABELS',
@@ -7292,6 +7898,7 @@ __all__ = [
     'RowPresentation',
     'STATUS_GROUPS',
     'STATUS_VOCAB',
+    'any_job_running',
     'append_aux_rows',
     'build_book_progress',
     'build_fallback_rows',
@@ -7318,6 +7925,7 @@ __all__ = [
     'progress_lock',
     'progress_stats_labels',
     'progress_status_color',
+    'progress_write_refusal',
     'read_spine',
     'reconcile_workspace',
     'refresh_book_progress',

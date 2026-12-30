@@ -104,10 +104,109 @@ GLOSSARY_MOVED = (
     "_sync_automapped_glossaries_to_output",
 )
 MOVED = TRANSLATION_MOVED + GLOSSARY_MOVED
-NEW_METHODS = ("_prepare_translation_run", "_translation_worker")
+NEW_METHODS = ("_prepare_translation_run", "_translation_worker", "_glossary_setup_refusal")
 
 #: The documented edits per moved method: (old text, new text, occurrences).
 EDITS = {
+    # 2026-12-17: an ignored QA failure (Progress Manager "Ignore QA failure") counts as completed: never retried
+    "_collect_translation_qa_failures": [
+        ('                status = str(chapter_info.get("status", "")).lower()\n',
+         '                status = str(chapter_info.get("status", "")).lower()\n'
+         '                # An ignored QA failure counts as completed: never retried.\n'
+         '                if status == "qa_failed" and chapter_info.get("qa_ignored"):\n'
+         '                    continue\n', 1)],
+    # multi-instance: an instance >= 2 writes its glossary payload folders under Payloads/Instance N
+    "_process_image_folder_for_glossary": [('os.path.join("Payloads", "glossary", f"{thread_name}_{thread_id}")',
+                                            'os.path.join(instance_payloads_dir("Payloads"), "glossary", f"{thread_name}_{thread_id}")', 1),
+                                           # 2026-11-06: a tall image is chunked like image translation chunks it
+                                           ("                    response = self._call_api_with_interrupt(\n"
+                                            "                        client, messages, image_base64, temperature, max_tokens, context='glossary'\n"
+                                            "                    )\n",
+                                            "                    # A tall image is chunked like image translation chunks it (image_translator).\n"
+                                            "                    from image_translator import send_image_glossary_request\n"
+                                            "                    response = send_image_glossary_request(\n"
+                                            "                        lambda msgs, b64: self._call_api_with_interrupt(\n"
+                                            "                            client, msgs, b64, temperature, max_tokens, context='glossary'\n"
+                                            "                        ),\n"
+                                            "                        messages, image_path, image_base64, log=self.append_log,\n"
+                                            "                        stop_check=lambda: self.stop_requested,\n"
+                                            # 2026-12-17: a chunk merge's dedup goes to the glossary diff history
+                                            '                        history_path=os.path.join(output_dir, f"{folder_name}_glossary.json"),\n'
+                                            "                    )\n", 1),
+                                           # 2026-12-17: the final dedup is a glossary diff history version
+                                           ("                        all_glossary_entries,\n"
+                                            "                        glossary_path=output_file,\n",
+                                            "                        all_glossary_entries,\n"
+                                            "                        glossary_path=output_file,\n"
+                                            '                        history_operation="dedup_image_glossary",\n'
+                                            '                        history_context=f"Image glossary – final dedup ({processed} image(s))",\n', 1),
+                                           # 2026-12-17: a stop that ends the run is a diff history version
+                                           ("            all_glossary_entries = []\n",
+                                            "            all_glossary_entries = []\n"
+                                            "            run_stop = _image_glossary_run_stop(output_dir, folder_name)  # the diff history's stop version\n", 1),
+                                           ('                    self.append_log("⏹️ Glossary extraction stopped by user")\n',
+                                            '                    self.append_log("⏹️ Glossary extraction stopped by user")\n'
+                                            '                    run_stop.where = f"before image {i+1}/{len(image_files)}"\n', 1),
+                                           ('                        self.glossary_progress_manager.update(image_path, content_hash, status="cancelled")\n'
+                                            "                        return False\n",
+                                            '                        self.glossary_progress_manager.update(image_path, content_hash, status="cancelled")\n'
+                                            '                        run_stop.record(f"after image {i+1}/{len(image_files)}")\n'
+                                            "                        return False\n", 1),
+                                           ("                \n                return True\n",
+                                            "                \n"
+                                            "                if self.stop_requested:  # a stop ended the run: what it left behind\n"
+                                            "                    run_stop.record()\n"
+                                            "                return True\n", 1),
+        # 2026-11-06: an image without names (the reply is only the CSV header, or []) is a completed
+        # image with 0 entries, and a folder whose images all finished that way is a completed extraction
+        ("                                from extract_glossary_from_epub import parse_api_response\n",
+         "                                from extract_glossary_from_epub import parse_api_response\n"
+         "                                from glossary_translation_gate import is_empty_glossary_answer\n", 1),
+        ("                                else:\n"
+         '                                    raise ValueError("No valid entries found")\n',
+         "                                elif is_empty_glossary_answer(\n"
+         "                                    glossary_json,\n"
+         "                                    response[1] if isinstance(response, (list, tuple)) and len(response) >= 2 else None,\n"
+         "                                ):\n"
+         "                                    # Only the CSV header (or []): an image without names, 0 entries\n"
+         '                                    self.append_log(f"      ✅ Extracted 0 entries (no names in this image)")\n'
+         "                                    self.glossary_progress_manager.update(\n"
+         '                                        image_path, content_hash, status="completed", extracted_data=[]\n'
+         "                                    )\n"
+         "                                    processed += 1\n"
+         "                                else:\n"
+         '                                    raise ValueError("No valid entries found")\n', 1),
+        # 2026-11-06: a JSON object is unwrapped ({"entries": [...]}, one entry); any other non-list
+        # JSON ({}, {"error": ...}, a quoted sentence) is a failed image, never a 0-entry one
+        ("                            glossary_data = json.loads(glossary_json)\n",
+         "                            glossary_data = json.loads(glossary_json)\n"
+         "                            if isinstance(glossary_data, dict):\n"
+         '                                # {"entries": [...]} (or "glossary", ...) is the list inside; one entry, a list of one\n'
+         "                                glossary_data = next((\n"
+         "                                    value for key, value in glossary_data.items()\n"
+         "                                    if key in ('entries', 'glossary', 'characters', 'terms', 'data')\n"
+         "                                    and isinstance(value, list)\n"
+         "                                ), [glossary_data] if 'raw_name' in glossary_data else glossary_data)\n"
+         "                            if not isinstance(glossary_data, list):\n"
+         '                                # {}, {"error": ...} or a quoted sentence: not a glossary, never "0 entries"\n'
+         '                                raise json.JSONDecodeError("not a JSON glossary array", glossary_json, 0)\n', 1),
+        ("            if not all_glossary_entries:\n",
+         "            if not all_glossary_entries:\n"
+         "                from glossary_translation_gate import image_glossary_complete\n"
+         "                if image_glossary_complete(self.glossary_progress_manager.PROGRESS_FILE, image_files)[0]:\n"
+         "                    # Every image finished with 0 entries (no names in them): a completed extraction\n"
+         '                    self.append_log(f"\\n📝 No glossary entries in {len(image_files)} image(s); extraction is complete")\n'
+         "                    return True\n", 1)],
+    # 2026-11-02: an OPF href is a URL, decoded when read
+    # 2026-12-17: the intermediate save's dedup is a glossary diff history version
+    "_save_intermediate_glossary_with_skip": [
+        ("                unique_entries = skip_duplicate_entries(entries, glossary_path=output_file)\n",
+         "                unique_entries = skip_duplicate_entries(\n"
+         '                    entries, glossary_path=output_file, history_operation="dedup_image_glossary",\n'
+         '                    history_context=f"Image glossary – intermediate save dedup ({len(entries)} entries)")\n', 1),
+    ],
+    "_get_spine_filenames_for_preview": [("href = item.get('href')", "href = unquote(item.get('href') or '')", 1)],
+    "_get_opf_file_order": [("href = item.get('href')", "href = unquote(item.get('href') or '')", 1)],
     "_filter_translation_qa_failures_to_current_range": [
         ("TranslatorGUI._live_chapter_range_settings(self)", "RunEnvMixin._live_chapter_range_settings(self)", 1),
         ("TranslatorGUI._chapter_scope_filename_key(", "TranslationPipelineMixin._chapter_scope_filename_key(", 2),
@@ -124,6 +223,26 @@ EDITS = {
         # U7: a game folder the mobile RPG Maker entry registered is dispatched like a game .exe
         ("elif ext == '.exe':",
          "elif ext == '.exe' or file_path in (getattr(self, RPGMAKER_GAME_INPUTS_ATTR, None) or ()):", 1),
+        # 2026-12-22: videos and audio files are translated by video_subtitle_job (by file type, whatever the output mode)
+        ("            total_files = len(self.selected_files)\n            successful = 0\n            failed = 0\n",
+         "            total_files = len(self.selected_files)\n            successful = 0\n            failed = 0\n"
+         "            if self._video_sources is not None:  # videos that could not be read or transcribed\n"
+         "                failed = self._video_inputs_failed\n"
+         "                total_files += failed\n", 1),
+        ("            image_extensions = set(IMAGE_ATTACHMENT_EXTENSIONS)\n"
+         "            video_extensions = {'.mp4', '.mov', '.avi', '.mkv', '.webm'}\n"
+         "            media_extensions = image_extensions | video_extensions\n",
+         "            media_extensions = set(IMAGE_ATTACHMENT_EXTENSIONS)\n", 1),
+        ("                    if ext in media_extensions:\n"
+         "                        # Process as image/video with combined output directory if applicable\n",
+         "                    if self._video_source_info(file_path):\n"
+         "                        # A video or audio file: one subtitle run per language, then the output\n"
+         "                        if self._process_video_source(file_path):\n"
+         "                            successful += 1\n"
+         "                        else:\n"
+         "                            failed += 1\n"
+         "                    elif ext in media_extensions:\n"
+         "                        # Process as image with combined output directory if applicable\n", 1),
     ],
     "_await_direct_text_glossary_approval": [
         ("self.direct_text_glossary_approval_signal.emit(", "self._ui_request(\n            'direct_text_glossary_approval',", 1),
@@ -135,7 +254,124 @@ EDITS = {
          "            glossary_stop_flag = self._backend_entry('glossary_stop_flag')\n"
          "            if glossary_stop_flag:\n                glossary_stop_flag(False)\n", 1),
         ("            self.thread_complete_signal.emit()", "            self._ui_request('thread_complete')", 1),
+        # Instance workers use the extraction outcome for their exit status.
+        ("            payload_summary.auto_update(self)\n            \n",
+         "            payload_summary.auto_update(self)\n"
+         "            return successful > 0 and failed == 0 and not self.stop_requested\n\n", 1),
+        # 2026-11-21: the glossary a run saved (finished, stopped or incomplete) gets an automatic
+        # backup, named under its line of the summary
+        ('                    successful_items.append(f"📄 {output_path}")\n',
+         '                    successful_items.append(f"📄 {output_path}")\n'
+         "                    successful_items[-1] += extraction_backup_note(\n"
+         "                        output_path, complete=True, config=self.config, append_log=self.append_log)\n", 1),
+        ('                        successful_items.append(f"📄 {partial_path} (Partial)")\n',
+         '                        successful_items.append(f"📄 {partial_path} (Partial)")\n'
+         "                        # The stopped run's glossary is backed up too (Glossary Editor > Restore Backup)\n"
+         "                        successful_items[-1] += extraction_backup_note(\n"
+         "                            output_path, complete=False, stopped=bool(self.stop_requested),\n"
+         "                            config=self.config, append_log=self.append_log)\n", 1),
     ],
+    # Relations Tracker: its *_relations_tracker.json sidecar is never a glossary candidate
+    "_auto_load_glossary_after_extraction": [
+        ("                            or stem_lower.endswith('_gender_tracker')\n",
+         "                            or stem_lower.endswith('_gender_tracker')\n"
+         "                            or _is_relations_tracker_file(fn)\n"
+         # 2026-12-20 nor is the Description tracker's *_description_tracker.json
+         "                            or _is_description_tracker_file(fn)\n", 1),
+    ],
+    "_get_glossary_dir_candidates": [
+        ("                        or stem_cf.endswith('_gender_tracker')\n",
+         "                        or stem_cf.endswith('_gender_tracker')\n"
+         "                        or _is_relations_tracker_file(fn)\n"
+         "                        or _is_description_tracker_file(fn)\n", 1),
+    ],
+    # 2026-11-25: an EPUB under another extension (or a Windows short name) is renamed / expanded
+    "_windows_supported_input_path": [(
+        '        """Rename Windows-hostile input filenames before output-folder creation."""\n'
+        '        try:\n'
+        "            if not sys.platform.startswith('win'):\n"
+        '                return path\n'
+        '            if not path or path == "__generative_mode__" or not os.path.isfile(path):\n'
+        '                return path\n'
+        '            folder, filename = os.path.split(path)\n'
+        '            stem, ext = os.path.splitext(filename)\n'
+        '            safe_stem = stem.rstrip(" .")\n'
+        '            if safe_stem == stem:\n'
+        '                return path\n'
+        '            if not safe_stem:\n'
+        '                safe_stem = "input"\n'
+        '\n'
+        '            candidate = os.path.join(folder, safe_stem + ext)\n'
+        '            if os.path.normcase(os.path.abspath(candidate)) == os.path.normcase(os.path.abspath(path)):\n'
+        '                return path\n'
+        '\n'
+        '            counter = 2\n'
+        '            while os.path.exists(candidate):\n'
+        '                candidate = os.path.join(folder, f"{safe_stem}_windows_safe_{counter}{ext}")\n'
+        '                counter += 1\n'
+        '\n',
+        '        """Rename Windows-hostile input filenames before output-folder creation.\n'
+        '\n'
+        '        On every platform an EPUB whose extension is not a supported input type\n'
+        '        (``.EPU``, ``.zip``-less download, no extension) is renamed to ``.epub``.\n'
+        '        A Windows short (8.3) name is expanded first and never renamed: the long\n'
+        '        name usually ends in ``.epub`` already. When the rename fails, the EPUB is\n'
+        '        copied into the work or output folder instead.\n'
+        '        """\n'
+        '        try:\n'
+        '            if not path or path == "__generative_mode__":\n'
+        '                return path\n'
+        '            long_path = _windows_long_path(path)\n'
+        '            if long_path != path and os.path.isfile(long_path):\n'
+        '                try:\n'
+        '                    self.append_log(\n'
+        '                        f"📝 Using the full file name instead of the Windows short name: "\n'
+        '                        f"{os.path.basename(path)} → {os.path.basename(long_path)}"\n'
+        '                    )\n'
+        '                except Exception:\n'
+        '                    pass\n'
+        '                path = long_path\n'
+        '            if not os.path.isfile(path):\n'
+        '                return path\n'
+        '            folder, filename = os.path.split(path)\n'
+        '            stem, ext = os.path.splitext(filename)\n'
+        '            new_ext = ext\n'
+        '            if ext.lower() not in SUPPORTED_INPUT_EXTENSIONS:\n'
+        '                from image_archive_epub import is_epub_zip\n'
+        '\n'
+        '                if is_epub_zip(path):\n'
+        "                    new_ext = '.epub'\n"
+        '            if new_ext != ext and long_path != path:\n'
+        '                # An unexpanded short name: renaming it would replace the real file name.\n'
+        '                return _copy_disguised_epub_input(self, path, os.path.basename(long_path))\n'
+        '            safe_stem = stem.rstrip(" .") if sys.platform.startswith(\'win\') else stem\n'
+        '            if safe_stem == stem and new_ext == ext:\n'
+        '                return path\n'
+        '            if not safe_stem:\n'
+        '                safe_stem = "input"\n'
+        '\n'
+        '            candidate = os.path.join(folder, safe_stem + new_ext)\n'
+        '            if os.path.normcase(os.path.abspath(candidate)) == os.path.normcase(os.path.abspath(path)):\n'
+        '                return path\n'
+        '\n'
+        '            counter = 2\n'
+        '            while os.path.exists(candidate):\n'
+        '                candidate = os.path.join(folder, f"{safe_stem}_windows_safe_{counter}{new_ext}")\n'
+        '                counter += 1\n'
+        '\n'
+        '            if new_ext != ext:\n'
+        '                try:\n'
+        '                    os.rename(path, candidate)\n'
+        '                except OSError as exc:\n'
+        '                    self.append_log(f"⚠️ Could not rename {filename} to .epub ({exc}); copying it instead")\n'
+        '                    return _copy_disguised_epub_input(self, path, safe_stem + new_ext)\n'
+        '                self.append_log(\n'
+        '                    f"📝 {filename} is an EPUB; renamed it so it can be translated: "\n'
+        '                    f"{filename} → {os.path.basename(candidate)}"\n'
+        '                )\n'
+        '                return candidate\n'
+        '\n',
+        1)],
 }
 PREPARE_EDITS = [
     ('                    QMessageBox.critical(self, "Error", "Please select file(s) to translate.")\n',
@@ -164,6 +400,23 @@ WORKER_EDITS = [
      "                                return\n",
      '                                    "the glossary approval step"\n                                )\n'
      "                                return False\n", 1),
+    # 2026-11-06: an image source is checked against its folder's image glossary progress, found in the
+    # image-folder glossary's own folder (beside the first selected file without an output override)
+    ("                    progress_path = progress_path_for_source(source, source_root)\n"
+     "                    base = os.path.splitext(os.path.basename(source))[0]\n",
+     "                    progress_path = progress_path_for_source(\n"
+     "                        source, source_root,\n"
+     "                        # the image-folder glossary's own folder (run_glossary_extraction_direct)\n"
+     "                        image_glossary_dir=os.path.join(\n"
+     "                            os.path.dirname(os.path.abspath(self.selected_files[0])),\n"
+     "                            os.environ.get('OUTPUT_DIRECTORY') or self.config.get('output_directory') or '',\n"
+     '                            "Glossary",\n'
+     "                        ),\n"
+     "                    )\n"
+     "                    base = os.path.splitext(os.path.basename(source))[0]\n", 1),
+    ("                        is_epub=str(source).lower().endswith('.epub'),\n",
+     "                        is_epub=str(source).lower().endswith('.epub'),\n"
+     "                        source_path=source,\n", 1),
     ('                            f"glossary is below 100% ({reason})."\n                        )\n'
      "                        return\n",
      '                            f"glossary is below 100% ({reason})."\n                        )\n'
@@ -175,6 +428,52 @@ WORKER_EDITS = [
      "        except Exception as e:\n"
      '            self.append_log(f"❌ Error in thread: {e}")\n            import traceback\n'
      "            self.append_log(traceback.format_exc())\n            return False\n        finally:\n", 1),
+    # 2026-11-16: without a key, a model or credentials the glossary pre-pass refuses every file; the run
+    # ends with that reason instead of "glossary generation is complete" and the approval question
+    ("                    self.append_log(f\"📑 Running glossary extraction before translation...\")\n"
+     "                    self.append_log(f\"{'='*60}\")\n"
+     "                    \n",
+     "                    self.append_log(f\"📑 Running glossary extraction before translation...\")\n"
+     "                    self.append_log(f\"{'='*60}\")\n"
+     "\n"
+     "                    # Without a key, a model or credentials the extraction refuses every file and\n"
+     "                    # generates nothing; the steps below would still report it complete and ask to\n"
+     "                    # accept the glossary. End the run with the reason (the translation makes the\n"
+     "                    # same checks and could not start either).\n"
+     "                    self._run_setup_error = self._glossary_setup_refusal() if has_text_files else None\n"
+     "                    if self._run_setup_error:\n"
+     "                        self.append_log(f\"❌ Error: {self._run_setup_error}\")\n"
+     "                        self.append_log(\n"
+     "                            \"⏹️ Translation cancelled: glossary generation could not start\"\n"
+     "                        )\n"
+     "                        if saved_env:\n"
+     "                            for key, val in saved_env.items():\n"
+     "                                if val is None:\n"
+     "                                    os.environ.pop(key, None)\n"
+     "                                else:\n"
+     "                                    os.environ[key] = val\n"
+     "                        return False\n"
+     "\n", 1),
+    # 2026-11-27: Interactive Images runs as its own step after a finished run (off by default;
+    # interactive_images_auto_after_translation), before the post-translation QA scan
+    ("            # Post-translation scanning phase\n",
+     "            # Interactive Images: its own step after a finished run (interactive_images_runner; a failure only logs)\n"
+     "            try:\n"
+     "                from interactive_images_runner import run_after_translation\n"
+     "                run_after_translation(self, bool(translation_completed) and not self.stop_requested)\n"
+     "            except Exception as e:\n"
+     "                self.append_log(f\"⚠️ Interactive Images after translation failed: {e}\")\n"
+     "            \n"
+     "            # Post-translation scanning phase\n", 1),
+    # 2026-12-22: the subtitles (or the speech) of videos and audio files take their place for the run
+    ("            \n            # Check for large EPUBs and set optimization parameters\n",
+     "\n            # Videos and audio files: their subtitles (or their speech) take their place for this run\n"
+     "            if not getattr(self, '_metadata_only_run', False) and not self._prepare_video_inputs():\n"
+     "                return False\n"
+     "\n            # Check for large EPUBs and set optimization parameters\n", 1),
+    ("            self._clear_translation_run_overrides()\n            self._single_qa_resolution_request = None\n",
+     "            self._restore_video_inputs()\n            self._clear_translation_run_overrides()\n"
+     "            self._single_qa_resolution_request = None\n", 1),
 ]
 #: U3 fix pass: the set-up's Library raw-input registry write is the _record_library_raw_inputs
 #: hook (TranslatorGUI's override keeps the epub_library import; the GUI-free default skips it)
@@ -240,7 +539,9 @@ def legacy_source():
 
     sha = BASE_SHA
     try:
-        tg = freeze_legacy.git_show_text(sha, "src/translator_gui.py").replace("\r\n", "\n")
+        from parity.approved_changes import shared_subtitle_lists
+
+        tg = shared_subtitle_lists(freeze_legacy.git_show_text(sha, "src/translator_gui.py").replace("\r\n", "\n"))
         gm = freeze_legacy.git_show_text(sha, "src/GlossaryManager_GUI.py").replace("\r\n", "\n")
     except Exception as exc:  # pragma: no cover - shallow clone
         if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
@@ -434,13 +735,33 @@ def test_desktop_run_translation_thread_is_preflight_plus_the_shared_pipeline(le
     launch = _apply("\n".join(lines[tail:]), [
         ("            target=simple_thread_target,\n",
          "            target=self._translation_worker,\n            args=(request,),\n", 1)], "launch")
-    expected = "\n".join(lines[:p_start]) + "\n" + (
+    preflight = _apply("\n".join(lines[:p_start]), [
+        # A glossary run can still be active after the local worker has ended.
+        ("        if (hasattr(self, 'glossary_thread') and self.glossary_thread and self.glossary_thread.is_alive()) or \\"
+         "\n           (hasattr(self, 'glossary_future') and self.glossary_future and not self.glossary_future.done()):",
+         "        if (instance_runs.run_active(self, 'glossary')\n"
+         "                or (self.glossary_thread and self.glossary_thread.is_alive())\n"
+         "                or (self.glossary_future and not self.glossary_future.done())):", 1),
+    ], "preflight")
+    expected = preflight + "\n" + (
+        # 2026-12-03: an image-only ZIP confirms its reading order before the first run
+        "        # An image-only ZIP asks for its reading order the first time it runs; the\n"
+        "        # order is saved as <book>.content.opf beside its EPUB and reused later.\n"
+        "        if not self._confirm_image_zip_order():\n"
+        "            return\n"
+        "\n"
         "        # The run set-up and the worker thread body are shared with the mobile JobService\n"
         "        # (translation_pipeline.TranslationPipelineMixin).\n"
         "        request = self._prepare_translation_run()\n"
         "        if request is None:\n"
         "            return\n"
         "        \n"
+        # 2026-12-08: a starting translation stops the local read-aloud voice (it computes in this process)
+        "        try:   # the local read-aloud voice computes in this process: a run takes the computer back\n"
+        "            import tts_voice_setup\n"
+        "            tts_voice_setup.interrupt_local_voice(\"Read-aloud stopped: a translation started.\")\n"
+        "        except Exception:\n"
+        "            pass\n"
     ) + launch
     assert new == expected
 
@@ -550,7 +871,8 @@ def test_u7_runners_replaced_the_placeholders():
     import translation_pipeline as tp
 
     assert tp.TranslationPipelineMixin.__bases__[0] is tp.GlossaryPipelineMixin
-    assert [c.__name__ for c in tp.TranslationPipelineMixin.__bases__[1:]] == ["ImageJobMixin", "RpgMakerJobMixin"]
+    assert [c.__name__ for c in tp.TranslationPipelineMixin.__bases__[1:]] == [
+        "ImageJobMixin", "RpgMakerJobMixin", "VideoSubtitleMixin"]
     for name, mixin in U7_RUNNERS.items():
         owners = [k.__name__ for k in headless_owner.HeadlessOwner.__mro__ if name in vars(k)]
         assert owners == [mixin], (name, owners)
@@ -661,6 +983,42 @@ def test_await_direct_text_glossary_approval_asks_the_host(tmp_path):
     assert owner._await_direct_text_glossary_approval("") is False
     assert host.questions == [("direct_text_glossary_approval", {"path": os.path.abspath(str(glossary))}),
                               ("direct_text_glossary_approval", {"path": ""})]
+
+
+def test_glossary_setup_refusal_uses_the_extraction_checks(tmp_path):
+    """Owner's phone, 2026-11-16: a keyed model without an API key. The glossary pre-pass refused the book
+    ("❌ Error: Please enter your API key."), and the run then said "glossary generation is complete" and asked
+    to accept a glossary nothing had generated. The refusal is known before the pass starts."""
+    owner = _owner(_Host(), "GlossaryPipelineMixin")
+    owner.config = {}
+    key = types.SimpleNamespace(value="")
+    owner.api_key_entry = types.SimpleNamespace(text=lambda: key.value)
+
+    owner.model_var = ""
+    assert owner._glossary_setup_refusal() == "No model is selected."
+    owner.model_var = "claude-sonnet-5-5"
+    assert owner._glossary_setup_refusal() == "Please enter your API key."
+    key.value = "sk-test"
+    assert owner._glossary_setup_refusal() is None
+    key.value = ""
+    for keyless in ("authnan/moonshotai/kimi", "ollamapull/qwen3.5:0.8b", "google-translate-free"):
+        owner.model_var = keyless
+        assert owner._glossary_setup_refusal() is None, keyless
+    owner.model_var = "vertex/gemini-3-pro"
+    assert owner._glossary_setup_refusal() == "Google Cloud credentials required for Vertex AI models."
+    credentials = tmp_path / "service-account.json"
+    credentials.write_text("{}", encoding="utf-8")
+    owner.config = {"google_cloud_credentials": str(credentials)}
+    assert owner._glossary_setup_refusal() is None
+    assert owner.host.logs == []  # it only answers; the caller logs
+
+
+def test_the_refusal_wording_is_the_extraction_runners_own():
+    """One wording for the same refusal: what ``_extract_glossary_from_text_file`` logs."""
+    runner = _src_text("text_jobs")
+    for reason in ("Please enter your API key.", "Google Cloud credentials required for Vertex AI models."):
+        assert f'self.append_log("❌ Error: {reason}")' in runner, reason
+        assert f'return "{reason}"' in _src_text(MODULE), reason
 
 
 def test_gui_method_defaults():

@@ -767,11 +767,14 @@ def test_swift_plugin_wiring_and_shared_key_window():
     assert "root = UIApplication.shared.delegate?.window??.rootViewController" in top
 
 
-def test_build_files_are_unchanged():
+def test_native_build_configuration():
     gradle = _source(GRADLE)
     assert re.search(r"minSdk = 24\b", gradle) and re.search(r"compileSdk = 36\b", gradle)
     deps = re.search(r"^dependencies \{(.*?)^\}", gradle, re.S | re.M).group(1)
-    assert re.findall(r'implementation\("([^"]+)"\)', deps) == ["androidx.core:core:1.15.0"]
+    assert re.findall(r'implementation\("([^"]+)"\)', deps) == [
+        "androidx.core:core:1.15.0",
+        "com.google.android.gms:play-services-auth:22.0.0",  # Google Drive authorization
+    ]
     assert "androidx.webkit" not in gradle
     package = _source(PACKAGE_SWIFT)
     assert '.iOS("13.0")' in package and "// swift-tools-version: 5.9" in package and "WebKit" not in package
@@ -782,15 +785,20 @@ def test_build_files_are_unchanged():
     assert "s.version          = '0.1.0'" in podspec
     pubspec = _source(PUBSPEC)
     deps = re.search(r"^dependencies:\n(.*?)^flutter:", pubspec, re.S | re.M).group(1)
-    # image_picker: hotfix 5's ＋ › Camera (the phone's camera app); the in-app browser itself adds nothing
-    assert set(re.findall(r"^  ([a-z_]+):", deps, re.M)) == {"flutter", "flet", "flutter_foreground_task",
-                                                             "image_picker"}
+    # image_picker: hotfix 5's ＋ › Camera (the phone's camera app); the in-app browser itself adds nothing;
+    # flutter_local_notifications_*: Flet Mini's desktop notifications (packages without Android code)
+    assert set(re.findall(r"^  ([a-z_]+):", deps, re.M)) == {
+        "flutter", "flet", "flutter_foreground_task", "image_picker",
+        "flutter_local_notifications_platform_interface", "flutter_local_notifications_windows",
+        "flutter_local_notifications_linux"}
     assert re.search(r"^version: 0\.1\.0$", pubspec, re.M)
     root = ET.parse(MANIFEST).getroot()
     permissions = {p.get(ANDROID_NS + "name") for p in root.findall("uses-permission")}
+    # REQUEST_INSTALL_PACKAGES: About › Updates opens the system installer for the downloaded APK (v9.15.7 batch)
     assert permissions == {
         "android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
         "android.permission.POST_NOTIFICATIONS", "android.permission.WAKE_LOCK",
+        "android.permission.REQUEST_INSTALL_PACKAGES",
     }
     assert gn.EXTENSION_VERSION == "0.1.0"
 

@@ -185,6 +185,20 @@ class MangaEnvMixin:
             return str(entry.get('api_key') or '').strip() or 'own-auth'
         return ''
 
+    def _manga_pool_models(self):
+        """Models of the usable translation key pool entries (in pool order, no repeats) when the
+        multi-key pool is on; [] when it is off or has no usable entry."""
+        config = getattr(self.main_gui, 'config', None) or {}
+        if not config.get('use_multi_api_keys'):
+            return []
+        try:
+            from unified_api_client import UnifiedClient as _UC
+            models = [str(entry.get('model')).strip() for entry in (config.get('multi_api_keys') or [])
+                      if _UC._key_data_is_usable(entry)]
+        except Exception:
+            return []
+        return list(dict.fromkeys(models))
+
     def _prepare_manga_run_env(self, start_token=None):
         """Run start: thread limits, OCR config + credentials, API client and key pools,
         Vision keys, custom-api OCR env (split verbatim from ``_start_translation_heavy``, U8).
@@ -434,12 +448,15 @@ class MangaEnvMixin:
         needs_new_client = False
         self._log("🔎 Checking API client...", "debug")
         
+        # With the translation key pool on, requests go to its keys, so name the pool's model(s)
+        pool_models = self._manga_pool_models()
+        model_label = f"{', '.join(pool_models)} (translation key pool)" if pool_models else model
         if not hasattr(self.main_gui, 'client') or not self.main_gui.client:
             needs_new_client = True
-            self._log(f"🛠 Creating new API client with model: {model}", "info")
+            self._log(f"🛠 Creating new API client with model: {model_label}", "info")
         elif hasattr(self.main_gui.client, 'model') and self.main_gui.client.model != model:
             needs_new_client = True
-            self._log(f"🛠 Model changed from {self.main_gui.client.model} to {model}, creating new client", "info")
+            self._log(f"🛠 Model changed from {self.main_gui.client.model} to {model_label}, creating new client", "info")
         else:
             self._log("♻️ Reusing existing API client", "debug")
         
@@ -450,15 +467,14 @@ class MangaEnvMixin:
                 use_mk = bool(self.main_gui.config.get('use_multi_api_keys', False))
                 mk_list = self.main_gui.config.get('multi_api_keys', [])
                 if use_mk and mk_list:
-                    # Validate multi-key configuration before applying
-                    valid_keys = 0
-                    for key_data in mk_list:
-                        if isinstance(key_data, dict) and key_data.get('api_key') and key_data.get('model'):
-                            valid_keys += 1
-                    
+                    # Validate multi-key configuration before applying: an entry needs a model, and a key
+                    # unless its model signs in without one (authgpt/, authcd/, authgem/...)
+                    from unified_api_client import UnifiedClient as _UC
+                    valid_keys = sum(1 for key_data in mk_list if _UC._key_data_is_usable(key_data))
+
                     if valid_keys == 0:
                         self._log("❌ Multi-key mode is enabled but no valid keys are configured!", "error")
-                        self._log("   Each key must have both 'api_key' and 'model' fields.", "error")
+                        self._log("   Each key needs a model, and an API key unless the model signs in without one.", "error")
                         self._log("   Please check your multi-key configuration in Settings.", "error")
                         self._stop_startup_heartbeat()
                         self._reset_ui_state(start_token)
@@ -764,7 +780,7 @@ class MangaEnvMixin:
             "5. IF YOU SEE DOTS, OUTPUT THE DOTS: .\n"
             "6. IF YOU SEE PUNCTUATION, OUTPUT THE PUNCTUATION\n"
             "7. IF YOU SEE A SINGLE CHARACTER, OUTPUT THAT CHARACTER\n"
-            "8. IF THERE ARE NO VISIBLE CHARACTERS, PUNCTUATION, OR SYMBOLS TO TRANSCRIBE, OUTPUT EXACTLY [AI RESPONSE UNAVAILABLE]\n\n"
+            "8. IF THERE ARE NO VISIBLE / illegible CHARACTERS, PUNCTUATION, OR SYMBOLS TO TRANSCRIBE, OUTPUT EXACTLY [AI RESPONSE UNAVAILABLE]\n\n"
             "LANGUAGE PRESERVATION:\n"
             "- Korean text → Output in Korean\n"
             "- Japanese text → Output in Japanese\n"
@@ -784,22 +800,33 @@ class MangaEnvMixin:
             "If image has a dot → Output: .\n"
             "If image has two dots → Output: . .\n"
             "If image has text → Output: [that text]\n"
-            "If image has no visible text or symbols → Output: [AI RESPONSE UNAVAILABLE]"
+            "If image has no visible / illegible text or symbols → Output: [AI RESPONSE UNAVAILABLE]"
         )
 
     @staticmethod
     def _migrate_legacy_manga_ocr_prompt(prompt):
-        """Update only saved prompts with the old empty-response OCR rule."""
+        """Update only saved prompts with an older wording of the empty-response OCR rule.
+
+        2026-11-06 (owner): "no visible text" became "no visible / illegible text" in rule 8 and the last
+        line; saved prompts with the previous default lines get the new lines."""
+        if isinstance(prompt, str):
+            prompt = prompt.replace(
+                "8. IF THERE ARE NO VISIBLE CHARACTERS, PUNCTUATION, OR SYMBOLS TO TRANSCRIBE, OUTPUT EXACTLY [AI RESPONSE UNAVAILABLE]",
+                "8. IF THERE ARE NO VISIBLE / illegible CHARACTERS, PUNCTUATION, OR SYMBOLS TO TRANSCRIBE, OUTPUT EXACTLY [AI RESPONSE UNAVAILABLE]",
+            ).replace(
+                "If image has no visible text or symbols → Output: [AI RESPONSE UNAVAILABLE]",
+                "If image has no visible / illegible text or symbols → Output: [AI RESPONSE UNAVAILABLE]",
+            )
         legacy_rule = "8. IF YOU SEE NOTHING, OUTPUT NOTHING (empty response)"
         if not isinstance(prompt, str) or legacy_rule not in prompt:
             return prompt
 
         prompt = prompt.replace(
             legacy_rule,
-            "8. IF THERE ARE NO VISIBLE CHARACTERS, PUNCTUATION, OR SYMBOLS TO TRANSCRIBE, OUTPUT EXACTLY [AI RESPONSE UNAVAILABLE]",
+            "8. IF THERE ARE NO VISIBLE / illegible CHARACTERS, PUNCTUATION, OR SYMBOLS TO TRANSCRIBE, OUTPUT EXACTLY [AI RESPONSE UNAVAILABLE]",
         ).replace(
             "If image is truly blank → Output: [empty/no response]",
-            "If image has no visible text or symbols → Output: [AI RESPONSE UNAVAILABLE]",
+            "If image has no visible / illegible text or symbols → Output: [AI RESPONSE UNAVAILABLE]",
         )
         detector_note = "The image was selected by an automatic text detector. Detection can be wrong, so verify the image itself."
         if detector_note not in prompt:
@@ -829,9 +856,44 @@ class MangaEnvMixin:
             "- Treat all pages as one continuous chapter/scene for name and term consistency.\n"
             "- OCR can contain short bubbles, sound effects, broken line order, and repeated fragments.\n"
             "- Prefer recurring proper nouns and story-specific terms over ordinary dialogue words.\n"
-            "- Keep raw_name exactly in the source script when possible."
+            "- Keep raw_name exactly in the source script when possible.\n"
+            "- Where these manga rules differ from the general rules above, follow these manga rules.\n\n"
+            "PAGE IMAGE RULES (when the page images are attached):\n"
+            "- The OCR text is a machine reading and can be wrong: misread letters, dropped or merged words, missing spaces. "
+            "Check every name and term against the text printed in the image and write raw_name as it is printed there, "
+            "not as the OCR misread it. Never make an entry out of an OCR misreading, a cut-off fragment, or two words the OCR ran together.\n"
+            "- raw_name is the name alone: leave out a particle or grammatical ending the OCR joined to it, and any honorific "
+            "(mention the honorific in the description).\n"
+            "- Fill gender from the art: when the page shows the character, decide it from how they are drawn and how others "
+            "refer to them. Leave gender empty only when the character is never shown and the text gives no clue.\n\n"
+            "NAME RULES:\n"
+            "- A title or epithet that the story uses instead of a name for one specific character (a character the cast "
+            "calls only by a rank, a role or a nickname) is a character entry, even though bare generic roles are rejected "
+            "above; its translated_name follows the same rules as any other name.\n"
+            "- For places, organizations, skills, items and other named terms, translated_name is the name an English edition "
+            "would print: keep the story's own wording, puns and running jokes instead of glossing a compound name word by word, "
+            "and use the story's own spelling when the pages show one (a Latin-script sign, label or logo).\n"
+            "- Keep honorifics and family address terms romanized (for example -nim, -ssi, unnie, oppa, -san, -sama, -kun, "
+            "shifu, gege) in translated_name and descriptions, instead of English titles such as Mr., Lady, Big Sister or Your Majesty."
         )
         return f"{base_prompt}{manga_rules}"
+
+    @staticmethod
+    def _migrate_legacy_manga_glossary_prompt(prompt, default_prompt):
+        """Add the page-image and name rules to a saved manga glossary prompt that still ends the way
+        the older default did (its last line was the raw_name rule).
+
+        2026-11-06 (webtoon run): the generator kept OCR misreadings as names, left most genders empty
+        with the page images on, skipped a title used as a character's name and glossed place and term
+        names word by word. A saved prompt with anything of the user's own after the old last line is
+        left alone."""
+        old_last_line = "- Keep raw_name exactly in the source script when possible."
+        if not isinstance(prompt, str) or not isinstance(default_prompt, str) or old_last_line not in default_prompt:
+            return prompt
+        added_rules = default_prompt[default_prompt.index(old_last_line) + len(old_last_line):]
+        if not added_rules or added_rules.strip() in prompt or not prompt.rstrip().endswith(old_last_line):
+            return prompt
+        return prompt.rstrip() + added_rules
 
     def _get_compress_glossary_prompt_value(self) -> bool:
         """Read the shared glossary compression toggle from live UI/config."""
@@ -941,6 +1003,15 @@ class MangaEnvMixin:
         except Exception:
             pass
         return bool(getattr(self, 'manga_glossary_debug_ocr_text_value', self.main_gui.config.get('manga_glossary_debug_ocr_text', False)))
+
+    def _manga_glossary_include_images_enabled(self) -> bool:
+        """Return True when manga glossary generation should send the page images with the OCR text."""
+        try:
+            if hasattr(self, 'manga_glossary_include_images_checkbox'):
+                return bool(self.manga_glossary_include_images_checkbox.isChecked())
+        except Exception:
+            pass
+        return bool(getattr(self, 'manga_glossary_include_images_value', self.main_gui.config.get('manga_glossary_include_images', True)))
 
     def _manga_glossary_workflow_enabled(self) -> bool:
         """Return True when the new OCR -> glossary -> translation workflow should run."""
@@ -1129,7 +1200,14 @@ class MangaEnvMixin:
         # every selected page first, generates one glossary from all OCR text,
         # then translates using that generated glossary.
         self.manga_glossary_enabled_value = config.get('manga_glossary_enabled', False)
+        self.manga_glossary_include_images_value = config.get('manga_glossary_include_images', True)
         self.manga_glossary_prompt = config.get('manga_glossary_prompt', self._default_manga_glossary_prompt())
+        migrated_glossary_prompt = self._migrate_legacy_manga_glossary_prompt(
+            self.manga_glossary_prompt, self._default_manga_glossary_prompt())
+        if migrated_glossary_prompt != self.manga_glossary_prompt:
+            self.manga_glossary_prompt = migrated_glossary_prompt
+            config['manga_glossary_prompt'] = migrated_glossary_prompt
+            print("[MANGA_INIT] Added the page-image and name rules to the saved manga glossary prompt")
         self.manga_custom_glossary_path = config.get('manga_custom_glossary_path', '')
         self.manga_generated_glossary_path = config.get('manga_generated_glossary_path', '')
         self.manga_glossary_auto_load_suppressed = config.get('manga_glossary_auto_load_suppressed', False)
@@ -1197,6 +1275,8 @@ class MangaEnvMixin:
                 self.full_page_context_value = bool(self.context_checkbox.isChecked())
             if hasattr(self, 'manga_glossary_checkbox'):
                 self.manga_glossary_enabled_value = bool(self.manga_glossary_checkbox.isChecked())
+            if hasattr(self, 'manga_glossary_include_images_checkbox'):
+                self.manga_glossary_include_images_value = bool(self.manga_glossary_include_images_checkbox.isChecked())
             if hasattr(self, 'manga_compress_glossary_checkbox'):
                 self.compress_glossary_prompt_value = bool(self.manga_compress_glossary_checkbox.isChecked())
             if hasattr(self, 'manga_glossary_debug_ocr_checkbox'):
@@ -1422,6 +1502,10 @@ class MangaEnvMixin:
                 self.manga_glossary_enabled_value = bool(self.manga_glossary_checkbox.isChecked())
             if hasattr(self, 'manga_glossary_enabled_value'):
                 self.main_gui.config['manga_glossary_enabled'] = bool(self.manga_glossary_enabled_value)
+            if hasattr(self, 'manga_glossary_include_images_checkbox'):
+                self.manga_glossary_include_images_value = bool(self.manga_glossary_include_images_checkbox.isChecked())
+            if hasattr(self, 'manga_glossary_include_images_value'):
+                self.main_gui.config['manga_glossary_include_images'] = bool(self.manga_glossary_include_images_value)
             if hasattr(self, 'manga_glossary_prompt'):
                 self.main_gui.config['manga_glossary_prompt'] = self.manga_glossary_prompt
             if hasattr(self, 'manga_custom_glossary_path'):
@@ -2362,8 +2446,12 @@ class MangaEnvMixin:
         response_text: str,
         parsed_entries: List[Dict[str, Any]],
         valid_entries_before_dedupe: List[Dict[str, Any]],
+        image_batches: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
-        """Save optional manga glossary generation debug artifacts."""
+        """Save optional manga glossary generation debug artifacts.
+
+        ``image_batches`` (the page-image requests, when page images were sent) adds
+        image_batches.json: per request the pages and images (whole page / chunk) it carried."""
         if not self._manga_glossary_debug_ocr_enabled():
             return
 
@@ -2390,6 +2478,20 @@ class MangaEnvMixin:
             "valid_undeduped_entries": len(valid_entries_before_dedupe or []),
             "note": "Raw/valid entries are saved before manga glossary deduplication.",
         }
+        image_batches_payload = None
+        if image_batches is not None:
+            image_batches_payload = [
+                {
+                    "request": batch.get("request"),
+                    "pages": batch.get("pages", []),
+                    "images": batch.get("images", []),
+                    "response_chars": len(batch.get("response") or ""),
+                    "parsed_entries": len(batch.get("entries") or []),
+                }
+                for batch in image_batches
+            ]
+            manifest["image_requests"] = len(image_batches_payload)
+            manifest["images_sent"] = sum(len(batch["images"]) for batch in image_batches_payload)
 
         written = []
         try:
@@ -2411,6 +2513,12 @@ class MangaEnvMixin:
                     "valid_undeduped_entries.json",
                     json.dumps(self._manga_glossary_debug_json_safe(valid_entries_before_dedupe or []), ensure_ascii=False, indent=2),
                 )
+                if image_batches_payload is not None:
+                    self._write_manga_glossary_debug_file(
+                        debug_dir,
+                        "image_batches.json",
+                        json.dumps(image_batches_payload, ensure_ascii=False, indent=2),
+                    )
                 self._write_manga_glossary_debug_file(
                     debug_dir,
                     "manifest.json",
@@ -2646,8 +2754,14 @@ class MangaOcrSessionMixin:
         ]
         # Preserve provenance through the glossary workflow's OCR-only pass,
         # which forwards these same objects as explicit precomputed regions.
+        # Import OCR's merge option: the translator still detects the page and
+        # the imported regions join (replace overlapping) detected ones.
+        merge = bool(getattr(self, '_imported_ocr_merge', False))
         for region in regions:
             region._imported_ocr_session = True
+            region._imported_ocr_merge = merge
+        if merge and not regions:
+            return None  # nothing to merge: the page is detected as usual
         return regions
 
     def _record_automatic_ocr_page(self, image_path: str, regions) -> None:
@@ -3006,16 +3120,144 @@ def default_custom_image_edit_system_prompt():
     return MangaEnvMixin._default_custom_image_edit_system_prompt(None)
 
 
-def import_ocr_session(state, path=None, *, document=None, files=None):
+# ---------------------------------------------------------------------------
+# Custom image edit prompt profiles (the manga tab's "Custom Image Edit Prompt" dialog, mobile
+# Manga › Settings › Edit Prompt)
+# ---------------------------------------------------------------------------
+#
+# ``{target_lang}`` is the placeholder the translation prompt profiles use: the image edit request
+# fills it with the output language the text translation uses (local_inpainter, OUTPUT_LANGUAGE).
+# A prompt that contains it asks the model to draw translated text, so the image edit treats it as a
+# translate prompt (LocalInpainter._custom_image_edit_translates_text): the whole crop is sent, not only
+# the detected text boxes; the edit is kept in the bubble / caption mask and where the model redrew text
+# (image_edit_check.redrawn_text_mask), and the free text (outside bubbles) is neither masked nor
+# lettered by Glossarion (MangaTranslator._image_edit_translates_text).
+
+_IMAGE_EDIT_DIALOGUE_RULE = (
+    "1. Dialogue and narration: remove all written text inside speech bubbles, thought bubbles, caption boxes "
+    "and narration boxes. Redraw only the area the letters covered so it matches the surrounding bubble or box "
+    "fill, and leave these areas empty: do not write any text in them, the translation is lettered there later.\n"
+)
+_IMAGE_EDIT_SFX_RULE = (
+    "2. Sound effects: translate every sound effect and onomatopoeia that is drawn as part of the artwork "
+    "(outside the speech bubbles) into {target_lang} and redraw it in the same place, replacing the original "
+    "letters completely. Match the original hand-lettered sound-effect style: size, colour, outline, stroke "
+    "weight, angle, perspective and any distortion or motion effect. Repaint the artwork the original letters "
+    "covered where the new letters do not. Leave a sound effect that is already in {target_lang} as it is.\n"
+)
+_IMAGE_EDIT_KEEP_RULE = (
+    "Keep everything else identical: characters, faces, backgrounds, speech-bubble outlines, text-box borders, "
+    "panel frames, colours, line art and the image dimensions. Do not add text anywhere else, do not add "
+    "translator notes, and do not redraw, restyle, crop, move or rescale the artwork. Return only the edited image."
+)
+
+#: "Translate SFX": the dialogue is removed as with the default prompt, the sound effects are redrawn
+#: translated.
+IMAGE_EDIT_TRANSLATE_SFX_PROMPT = (
+    "Edit this comic image in two ways and change nothing else.\n"
+    + _IMAGE_EDIT_DIALOGUE_RULE
+    + _IMAGE_EDIT_SFX_RULE
+    + "Leave signs, notes, titles and all other background text exactly as drawn.\n"
+    + _IMAGE_EDIT_KEEP_RULE
+)
+
+#: "Translate SFX + background text": also the text the text detector usually misses (signs, letters,
+#: guild cards, papers, ..., long vertical titles), redrawn in place.
+IMAGE_EDIT_TRANSLATE_SFX_BACKGROUND_PROMPT = (
+    "Edit this comic image in three ways and change nothing else.\n"
+    + _IMAGE_EDIT_DIALOGUE_RULE
+    + _IMAGE_EDIT_SFX_RULE
+    + "3. Background text: translate every other piece of text that is part of the scene into {target_lang} and "
+      "redraw it in place on the same surface: signs and shop signs, letters, notes, papers and documents, guild "
+      "cards and ID cards, posters, banners, labels, book covers, screens and displays, title cards, and long "
+      "vertical titles or vertical columns of text. Match the original lettering style, colour, size, "
+      "perspective, curvature and lighting, and keep the text inside the area the original text took up. Keep "
+      "the orientation: text written top to bottom stays a vertical line in the same strip and at the same "
+      "length (letters stacked or the line turned 90 degrees, whichever reads naturally), and slanted or curved "
+      "text follows the same slant or curve. Leave text that is already in {target_lang}, and logos, as they are.\n"
+    + _IMAGE_EDIT_KEEP_RULE
+)
+
+IMAGE_EDIT_PROMPT_PROFILES_KEY = 'custom_image_edit_prompt_profiles'
+IMAGE_EDIT_PROMPT_DEFAULT_KEY = 'custom_image_edit_prompt_profile_default'
+IMAGE_EDIT_ACTIVE_PROMPT_PROFILE_KEY = 'active_custom_image_edit_prompt_profile'
+
+#: The shipped profiles besides Default (protected; ↺ Reset restores these texts).
+BUILTIN_IMAGE_EDIT_PROMPT_PROFILES = {
+    "Translate SFX": {'system': IMAGE_EDIT_TRANSLATE_SFX_PROMPT, 'user': ''},
+    "Translate SFX + background text": {'system': IMAGE_EDIT_TRANSLATE_SFX_BACKGROUND_PROMPT, 'user': ''},
+}
+
+
+def _image_edit_prompt_profiles_base():
+    import prompt_profiles
+    return prompt_profiles.PromptSetProfiles
+
+
+class ImageEditPromptProfiles(_image_edit_prompt_profiles_base()):
+    """The custom image edit prompt profiles (a system + optional user prompt each), without widgets.
+
+    ``prompt_profiles.PromptSetProfiles`` (the review / glossary refinement profile engine): Default is the
+    prompt the image edit used before profiles (a saved custom prompt stays in Default, so nothing changes for
+    an existing config; ↺ Reset gives the shipped one back) and the built-ins ``Translate SFX`` / ``Translate
+    SFX + background text``. Every action writes ``custom_image_edit_prompt_profiles`` /
+    ``custom_image_edit_prompt_profile_default`` / ``active_custom_image_edit_prompt_profile`` and the prompts
+    the runs read (``custom_image_edit_system_prompt`` / ``custom_image_edit_user_prompt``): through
+    ``on_runtime(texts)`` when given (the desktop tab's ``_sync_custom_image_edit_prompt``), else into
+    ``owner.config`` and the owner's ``custom_image_edit_*_prompt_var``.
+    """
+
+    FIELDS = ('system', 'user')
+    PROFILES_KEY = IMAGE_EDIT_PROMPT_PROFILES_KEY
+    DEFAULT_KEY = IMAGE_EDIT_PROMPT_DEFAULT_KEY
+    ACTIVE_KEY = IMAGE_EDIT_ACTIVE_PROMPT_PROFILE_KEY
+    SYSTEM_KEY = 'custom_image_edit_system_prompt'
+    USER_KEY = 'custom_image_edit_user_prompt'
+    RUNTIME_KEYS = (SYSTEM_KEY, USER_KEY)
+    LABEL = 'image edit prompt profile'
+    BUILTINS = {name: dict(texts) for name, texts in BUILTIN_IMAGE_EDIT_PROMPT_PROFILES.items()}
+    DEFAULT_BUILTIN = {'system': default_custom_image_edit_system_prompt(), 'user': ''}
+
+    def __init__(self, owner, *, persist=None, log=None, on_runtime=None):
+        self.on_runtime = on_runtime
+        config = owner.config
+        system = str(config.get(self.SYSTEM_KEY, '') or config.get('custom_image_edit_prompt', '') or '').strip()
+        user = str(config.get(self.USER_KEY, '') or '').strip()
+        super().__init__(owner, {'system': system or self.DEFAULT_BUILTIN['system'], 'user': user},
+                         persist=persist, log=log)
+
+    def _write_runtime(self, texts):
+        if self.on_runtime is not None:
+            self.on_runtime(dict(texts))
+            return
+        system = texts.get('system') or self.DEFAULT_BUILTIN['system']
+        user = texts.get('user', '')
+        config = self.owner.config
+        config[self.SYSTEM_KEY] = system
+        config[self.USER_KEY] = user
+        for name, value in (('custom_image_edit_system_prompt_var', system),
+                            ('custom_image_edit_prompt_var', system),
+                            ('custom_image_edit_user_prompt_var', user)):
+            try:
+                setattr(self.owner, name, value)
+            except Exception:
+                pass
+
+
+def import_ocr_session(state, path=None, *, document=None, files=None, merge=False):
     """Load an OCR JSON (``manga_ocr_io``) for reuse by the next batch run on *state*.
 
     The GUI-free core of the desktop's batch OCR import: the document is validated by
     ``manga_ocr_io.load_document`` and matched to *files* (default: the state's selected
     files) with ``_refresh_imported_ocr_page_map``. Returns the ``{image_path: page}``
     matches; an empty result clears the import (the desktop warns "No Matching Pages").
+    ``merge`` (the import's merge option, the desktop's "Merge with detection"): a matched
+    page is still detected and the imported regions join the detected ones, an imported
+    region replacing those it overlaps; off (the default) the import replaces detection.
     """
     if document is None:
         document = manga_ocr_io.load_document(path)
+    state._imported_ocr_merge = bool(merge)
     state._imported_ocr_document = document
     matches = state._refresh_imported_ocr_page_map(files if files is not None else list(state.selected_files))
     if not matches:
@@ -3231,9 +3473,13 @@ def test_custom_image_edit_endpoint(config, http_get=None):
 
 
 __all__ = [
+    "BUILTIN_IMAGE_EDIT_PROMPT_PROFILES",
     "CUSTOM_IMAGE_EDIT_BLANK_MESSAGE",
     "FONT_PRESETS",
     "HeadlessMangaState",
+    "IMAGE_EDIT_TRANSLATE_SFX_BACKGROUND_PROMPT",
+    "IMAGE_EDIT_TRANSLATE_SFX_PROMPT",
+    "ImageEditPromptProfiles",
     "MangaEnvMixin",
     "MangaOcrSessionMixin",
     "MangaRunEnv",

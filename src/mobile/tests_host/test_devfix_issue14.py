@@ -37,7 +37,7 @@ and ReaderScreen. Only the model is the offline fake OpenAI server (``diagnostic
 4. ``test_desktop_other_settings_streaming_texts_identical``: the two desktop notes moved into settings_rules
    render exactly as before in Other Settings (offscreen Qt, the section built by the real builder, compared
    with the pre-move other_settings.py from git when the history is available); the desktop keeps its four
-   checkboxes, unchecked for a config without the keys (the desktop default stays off); the mobile-only
+   checkboxes, checked for a config without the keys (the desktop default is on since 2026-12-17); the mobile-only
    divergences are recorded in tests/parity/DISCREPANCIES.md.
 
 Real data is never touched: ``app_env`` points the data / output / Library / HOME / CONFIG_FILE paths at
@@ -238,6 +238,13 @@ async def _settings_section(app, driver, section_id: str):
     from glossarion_mobile.ui.settings.section_page import SectionPage
 
     await flows.open_settings(driver)
+    if section_id == "other.response":
+        home = app.shell.top_screen
+        translation = next(card for card in home.content.controls if card.title == "Translation")
+        tabs = translation.children[0]
+        bar = tabs.content.controls[0]
+        quality = next(i for i, tab in enumerate(bar.tabs) if tab.label == "Quality")
+        await home.ctx.page.session.dispatch_event(bar._i, "click", quality)
     await driver.tap(key=f"settings-section-{section_id}", timeout=30, scroll=True)
 
     def opened():
@@ -383,7 +390,19 @@ def test_fresh_phone_one_streaming_switch_on_by_default(phone):
             store.flush()
             disk = _disk(phone)
             assert "streaming" not in disk
-            assert disk == {**disk_before, **{key: False for key in WRITES}}, disk
+            # A fresh config's Relations Tracker defaults are held like loaded values and go to disk with the
+            # first real save (setting_writes.apply_relations_fresh_defaults); nothing else rides along.
+            seeded = {"glossary_relations_fresh_defaults": ["glossary_enable_relations_tracker",
+                                                           "glossary_minimal_include_relations"],
+                      "glossary_enable_relations_tracker": True, "glossary_minimal_include_relations": True,
+                      "custom_glossary_fields": ["description", "relations"],
+                      # 2026-12-13 owner: "for new users remove the surname active entry type"
+                      # (setting_writes.apply_fresh_entry_types, seeded the same way)
+                      "custom_entry_types": __import__("extract_glossary_from_epub").fresh_custom_entry_types(),
+                      # the glossary name check upgrade, recorded (seeded) on every config
+                      # (setting_writes.apply_glossary_name_check_migration)
+                      "glossary_name_check_migrations": ["mode_review_default"]}
+            assert disk =={**disk_before, **seeded, **{key: False for key in WRITES}}, disk
             env = await _env_preview(app)
             assert {name: env.get(name) for name in STREAM_ENV} == {name: "0" for name in STREAM_ENV}, env
 
@@ -395,7 +414,7 @@ def test_fresh_phone_one_streaming_switch_on_by_default(phone):
             assert writes.take() == [("set_many", {key: True for key in WRITES})]
             assert tile.switch.value is True and tile.value_text.value == "On"
             store.flush()
-            assert _disk(phone) == {**disk_before, **{key: True for key in WRITES}}
+            assert _disk(phone) == {**disk_before, **seeded, **{key: True for key in WRITES}}
         finally:
             await _stop_app(tf, app)
 
@@ -548,7 +567,7 @@ async def _book_job(app, path: Path, kind: str = "translate"):
 
 
 async def _reader_translate(app, tester, path: Path, index: int = 1):
-    """Reader on the raw EPUB › 🌐 Translate (the chrome's ``reader-translate`` button: the live "Translate this
+    """Reader on the raw EPUB › ⋮ › Settings › Translate this chapter (the Settings page's ``reader-more-translate`` row: the live "Translate this
     chapter"); wait for the job."""
     from glossarion_mobile.ui.reader.reader_view import ReaderScreen
 
@@ -560,9 +579,11 @@ async def _reader_translate(app, tester, path: Path, index: int = 1):
     if screen.index != index:
         await screen.render(index)
     await _until(lambda: screen.index == index, 10, "the chapter")
-    button = screen.chrome.translate_button
-    assert button.visible and button.on_click is not None and str(button.content) == "🌐 Translate", button.content
-    await tester._dispatch(button, "click")  # the finger tap (Flutter sends ``click``)
+    settings = screen.open_settings_page()  # ⋮ › Settings › Translate this chapter
+    item = next((i for i in settings.items if i.label == "Translate this chapter"), None)
+    assert item is not None and item.disabled_reason is None, [i.label for i in settings.items]
+    settings._on_action(item)  # the finger tap (the Settings page makes way for the live panel)
+    assert not screen.pages
     await _until(lambda: screen.live is not None, 15, "the live translation to start")
     live = screen.live
     status_at_start = live.panel.status.value
@@ -867,9 +888,10 @@ def test_desktop_other_settings_streaming_texts_identical(tmp_path):
     rows = _render_response_section(tmp_path, "head")
     texts = [row[1] for row in rows]
     assert DESKTOP_WARNING in texts and DESKTOP_NOTE in texts
-    # the desktop keeps its four streaming checkboxes, OFF for a config without the keys (desktop default)
+    # the desktop keeps its four streaming checkboxes, ON for a config without the keys (desktop default
+    # since 2026-12-17, settings_rules.STREAMING_DEFAULT)
     boxes = {row[1]: row[3] for row in rows if row[0] == "QCheckBox" and "stream" in row[1].lower()}
-    assert len(boxes) == 4 and not any(boxes.values()), boxes
+    assert len(boxes) == 4 and all(boxes.values()), boxes
     old = _pre_move_other_settings()
     if old is None:
         pytest.skip(f"git history without {PRE_MOVE_SHA}: the before/after render comparison is skipped")
@@ -881,7 +903,8 @@ def test_desktop_other_settings_streaming_texts_identical(tmp_path):
     # Only the rows the move touched are compared: the two texts (with their style) and the four streaming
     # checkboxes (label, default, order). Later owner-approved edits elsewhere in the section (AuthZA in the
     # reasoning help, "Gemini 3 and later", the Retry-After rows of 2026-10-17) are not part of this move.
-    assert _streaming_rows(before) == _streaming_rows(rows), \
+    # the default of the four checkboxes changed later (off -> on, 2026-12-17): compare without it
+    assert [row[:3] for row in _streaming_rows(before)] == [row[:3] for row in _streaming_rows(rows)], \
         "Other Settings › Response Handling renders the streaming group differently than before the move"
     assert len(_streaming_rows(rows)) == 6
 

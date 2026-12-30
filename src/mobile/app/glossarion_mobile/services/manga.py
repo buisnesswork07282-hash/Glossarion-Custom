@@ -129,6 +129,7 @@ __all__ = [
     "importable",
     "inpaint_choice_updates",
     "inpaint_method_rows",
+    "inpaint_migration_updates",
     "inpaint_status",
     "list_ocr_files",
     "local_model_rows",
@@ -380,19 +381,27 @@ OCR_PROVIDERS = (
     ("rapidocr", "⚡ RapidOCR (Fast & Local)"),
     ("manga-ocr", "🇯🇵 Manga OCR (Japanese)"),
     ("hayai-ocr", "🌏 Hayai OCR (CJK, Local)"),
+    ("qota-ocr", "Qota-OCR (Korean + CJK, about 27 MB)"),
+    ("ppocrv5-korean", "PP-OCRv5 Korean (about 13 MB)"),
+    ("paddleocr-vl", "PaddleOCR-VL 1.8 (most capable, about 1.8 GB, slow without a GPU)"),
     ("Qwen2-VL", "🇰🇷 Qwen2-VL (Korean)"),
     ("easyocr", "🌏 EasyOCR (Multi-lang)"),
     ("paddleocr", "🐼 PaddleOCR"),
     ("doctr", "📄 DocTR"),
 )
 
-#: Inpainting method radio buttons (+ the Skip Inpainter toggle shown as the first choice).
+#: Inpainting method radio buttons in desktop order (+ the Skip Inpainter toggle shown as the first
+#: choice). 'api' is the custom image edit endpoint (the desktop local model 'custom-image-edit').
 INPAINT_METHODS = (
     ("skip", "Skip"),
-    ("local", "Local / API Model"),
-    ("cloud", "Replicate API"),
-    ("hybrid", "Hybrid"),
+    ("cloud", "Replicate (Bad)"),
+    ("local", "Local (Light-weight)"),
+    ("api", "API (Recommended)"),
+    ("hybrid", "Hybrid (Trash)"),
 )
+#: The local model of the API method (``manga_local_inpaint_model``), not listed under Local.
+IMAGE_EDIT_MODEL = "custom-image-edit"
+IMAGE_EDIT_LABEL = "Custom image edit endpoint"
 #: Local model combo (desktop order).
 LOCAL_INPAINT_MODELS = (
     ("aot", "AOT (Torch JIT)"),
@@ -401,7 +410,6 @@ LOCAL_INPAINT_MODELS = (
     ("lama_onnx", "LaMa ONNX"),
     ("anime", "Anime (Torch JIT)"),
     ("anime_onnx", "Anime ONNX"),
-    ("custom-image-edit", "Custom image edit endpoint"),
     ("mat", "MAT (Torch JIT)"),
     ("ollama", "Ollama"),
     ("sd_local", "Stable Diffusion (local)"),
@@ -582,9 +590,35 @@ def ocr_provider_rows(config: Mapping[str, Any], *, mobile: Optional[bool] = Non
                     if effective_setting(cfg, P_BUBBLE_DETECTION, True)
                     else "Enable AI bubble detection: Hayai OCR reads bubble crops")
             rows.append(_model_backed_row(value, label, status, what))
+        elif value in ("qota-ocr", "ppocrv5-korean", "paddleocr-vl"):
+            # the kpage novel OCR models, reading each detected bubble crop (desktop ocr_manager)
+            if value == "paddleocr-vl":
+                # a llama-server on desktop, the app's own llama.cpp engine here (paddleocr_vl)
+                available = core_attr("paddleocr_vl", "available")
+                reason = available() if callable(available) else "Not in this build"
+                if reason and mobile:
+                    continue  # not in this build: not listed (U12 item 1)
+                if reason:
+                    rows.append(OptionRow(value, label, "unavailable", "Not on this machine", reason))
+                    continue
+            elif rapidocr_reason() or not ocr_model_ids(value):
+                continue  # not in this build: not listed (U12 item 1)
+            status = (_combined_model_status([model_status(i) for i in ocr_model_ids(value)])
+                      if model_status is not None else None)
+            what = (LOCAL_MODEL_OCR_WHAT[value] if effective_setting(cfg, P_BUBBLE_DETECTION, True)
+                    else "Enable AI bubble detection: this model reads bubble crops")
+            rows.append(_model_backed_row(value, label, status, what))
         else:
             rows.append(OptionRow(value, label, "ready", "Ready"))
     return rows
+
+
+#: The sub-line of the kpage OCR model rows (what the model reads; it downloads on first use).
+LOCAL_MODEL_OCR_WHAT = {
+    "qota-ocr": "Reads each detected bubble on this device · Korean mixed with Japanese, Chinese, English",
+    "ppocrv5-korean": "Reads each detected bubble on this device · Korean",
+    "paddleocr-vl": "Reads each detected bubble with PaddleOCR-VL on llama.cpp · slow without a GPU",
+}
 
 
 def ocr_model_ids(provider: str) -> list:
@@ -663,19 +697,39 @@ def local_model_rows(*, mobile: Optional[bool] = None) -> list:
     return rows
 
 
-def current_inpaint_choice(config: Mapping[str, Any]) -> tuple:
-    """(method, local model) as the inpainting group shows them: Skip wins (``manga_skip_inpainting``).
-    On a phone the local model is the one a run loads (``run_model_view``)."""
+def _stored_inpaint_choice(config: Mapping[str, Any]) -> tuple:
+    """(stored method, local model), Skip aside. The old 'local' + 'custom-image-edit' pair reads as
+    the API method (desktop ``manga_models.migrate_inpaint_method``), whose local model is always
+    'custom-image-edit'. On a phone the local model is the one a run loads (``run_model_view``)."""
     cfg = run_model_view(config) if _is_mobile() else (config or {})
-    if bool(effective_setting(cfg, K_SKIP_INPAINT, False)):
-        method = "skip"
-    else:
-        method = str(cfg.get(K_INPAINT_METHOD) or effective_setting(cfg, P_INPAINT_METHOD, "local") or "local")
     # the tab reads manga_local_inpaint_model (default 'anime_onnx'; the phone default on mobile)
     local = str(effective_setting(cfg, K_LOCAL_MODEL, "anime_onnx") or "anime_onnx")
     if local == "qwen_image_edit":  # desktop migration: qwen_image_edit became custom-image-edit
-        local = "custom-image-edit"
+        local = IMAGE_EDIT_MODEL
+    method = str(cfg.get(K_INPAINT_METHOD) or effective_setting(cfg, P_INPAINT_METHOD, "local") or "local")
+    if method == "api" or (method == "local" and local == IMAGE_EDIT_MODEL):
+        method, local = "api", IMAGE_EDIT_MODEL
     return method, local
+
+
+def current_inpaint_choice(config: Mapping[str, Any]) -> tuple:
+    """(method, local model) as the inpainting group shows them: Skip wins (``manga_skip_inpainting``)."""
+    method, local = _stored_inpaint_choice(config)
+    if bool(effective_setting(config or {}, K_SKIP_INPAINT, False)):
+        method = "skip"
+    return method, local
+
+
+def inpaint_migration_updates(config: Mapping[str, Any]) -> dict:
+    """The writes that move an old 'local' + 'custom-image-edit' config to the API method (both
+    copies of the method and the model; the Skip toggle is left alone); {} when nothing changes."""
+    cfg = config or {}
+    if _stored_inpaint_choice(cfg)[0] != "api":
+        return {}
+    wanted = {K_INPAINT_METHOD: "api", P_INPAINT_METHOD: "api", K_LOCAL_MODEL: IMAGE_EDIT_MODEL,
+              P_LOCAL_METHOD: IMAGE_EDIT_MODEL}
+    return {key: value for key, value in wanted.items()
+            if (cfg.get(key) if isinstance(key, str) else _lookup(cfg, key)) != value}
 
 
 def inpaint_choice_updates(method: str, local: Optional[str] = None) -> dict:
@@ -686,6 +740,8 @@ def inpaint_choice_updates(method: str, local: Optional[str] = None) -> dict:
         updates[K_SKIP_INPAINT] = True
         return updates
     updates[K_SKIP_INPAINT] = False
+    if method == "api":  # the API method is the custom-image-edit inpainter
+        local = IMAGE_EDIT_MODEL
     updates[K_INPAINT_METHOD] = method
     updates[P_INPAINT_METHOD] = method
     if local:
@@ -709,14 +765,14 @@ def inpaint_status(config: Mapping[str, Any], *, model_status: Optional[Callable
         ok = bool(str(cfg.get(K_REPLICATE_KEY) or "").strip())
         return OptionRow("cloud", "Replicate API", "ready" if ok else "needs_key", "Ready" if ok else "Needs key",
                          None, "Cloud API configured" if ok else "Cloud API not configured")
+    if method == "api":
+        endpoint = str(cfg.get(K_EDIT_ENDPOINT) or cfg.get("manga_custom-image-edit_model_path") or "").strip()
+        return OptionRow(local, IMAGE_EDIT_LABEL, "ready" if endpoint else "needs_key",
+                         "Ready" if endpoint else "Needs key", None, endpoint or "Endpoint URL needed")
     reason = value_reason(K_LOCAL_MODEL, local, mobile=mobile)
     label = dict(LOCAL_INPAINT_MODELS).get(local, local)
     if reason:
         return OptionRow(local, label, "unavailable", chip_text(reason), reason)
-    if local == "custom-image-edit":
-        endpoint = str(cfg.get(K_EDIT_ENDPOINT) or cfg.get("manga_custom-image-edit_model_path") or "").strip()
-        return OptionRow(local, label, "ready" if endpoint else "needs_key", "Ready" if endpoint else "Needs key",
-                         None, endpoint or "Endpoint URL needed")
     status = model_status(local) if model_status is not None else None
     if status is None:
         return OptionRow(local, label, "ready", "Ready")
@@ -1490,15 +1546,6 @@ class MangaFileList:
     def cbz_job_for(self, path: str) -> Optional[str]:
         return (getattr(self.host, "cbz_image_to_job", {}) or {}).get(path)
 
-    def _folder_cbz(self, page: str) -> str:
-        """The archive ``_create_cbz_from_isolated_folders`` writes for a run whose first page is
-        ``page``: ``<folder>/<folder name>_translated.cbz`` (in the output override instead when one
-        is set, which a mobile job never has: ``_output_view``)."""
-        override = str(self.host.main_gui.config.get("output_directory") or "") or os.environ.get(
-            "OUTPUT_DIRECTORY", "")
-        parent = override if override and os.path.isdir(override) else os.path.dirname(page)
-        return os.path.join(parent, f"{os.path.basename(parent)}_translated.cbz")
-
     def existing_cbz(self) -> list:
         """Archives already packed for the selection, as a mobile job sees the folders:
         ``<name>_translated.cbz`` next to each imported CBZ (``_finalize_cbz_jobs``) and the archive
@@ -1515,10 +1562,11 @@ class MangaFileList:
             run = list(self.run_files()[0])
             mapping = self.cbz_image_to_job
             plain = [p for p in run if p not in mapping]
-            for page in dict.fromkeys(run[:1] + plain[:1]):
-                packed = self._folder_cbz(page)
-                if os.path.isfile(packed) and packed not in found:
-                    found.append(packed)
+            for selection in (run, plain):
+                if selection:
+                    packed = self.host._manga_batch_cbz_path(selection)
+                    if os.path.isfile(packed) and packed not in found:
+                        found.append(packed)
         return found
 
     def create_cbz(self, files: Optional[Sequence[str]] = None) -> list:
@@ -1551,8 +1599,7 @@ class MangaFileList:
             if plain:
                 self.host._manga_processing_files = plain
                 try:
-                    self.host._create_cbz_from_isolated_folders()
-                    archives.append(self._folder_cbz(plain[0]))
+                    archives.append(self.host._create_cbz_from_isolated_folders())
                 except FileNotFoundError as exc:
                     error = exc
                 finally:
@@ -1957,7 +2004,7 @@ def editor_session(token: Optional[str]) -> Any:
         return _EDITOR_SESSIONS.get(str(token or ""))
 
 
-def display_copy(path: Optional[str], revision: int, cache_dir: str) -> str:
+def display_copy(path: Optional[str], revision: int, cache_dir: str, *, keep_paths: tuple = ()) -> str:
     """A versioned copy of a rendered page for display (``page_<id>_v3.png``): the editor rewrites
     the same output file on every render, and Flet's ``Image`` cache would keep showing the first
     one. Older copies of the same page are removed. Blocking (io pool)."""
@@ -1983,7 +2030,7 @@ def display_copy(path: Optional[str], revision: int, cache_dir: str) -> str:
     prefix = f"{stem}_{key}_v"
     for name in os.listdir(cache_dir):
         full = os.path.join(cache_dir, name)
-        if name.startswith(prefix) and full != target:
+        if name.startswith(prefix) and full != target and full not in keep_paths:
             try:
                 os.remove(full)
             except OSError:
@@ -2349,11 +2396,12 @@ def apply_translation_key(owner: Any, params: Mapping[str, Any]) -> Optional[str
 
 def batch_spec(files: MangaFileList, *, title: str = "", output_root: str = "", glossary_only: bool = False,
                editor_session: str = "", imported_ocr: str = "", model_kinds: Optional[Sequence[str]] = None,
-               translation: Optional[Mapping[str, Any]] = None) -> Any:
+               translation: Optional[Mapping[str, Any]] = None, imported_ocr_merge: bool = False) -> Any:
     """The MANGA job for the current Files selection (Start / Generate glossary): every file in
     visible order with the range, skips, folder roots and CBZ jobs (the runner applies them like
     the desktop Start; all process groups run). ``imported_ocr``: the last imported OCR JSON, which
-    the run reuses like the desktop's (``manga_env.import_ocr_session`` before Start).
+    the run reuses like the desktop's (``manga_env.import_ocr_session`` before Start);
+    ``imported_ocr_merge``: its merge option (the pages are still detected, the imported regions join).
     ``model_kinds``: the downloadable models the job fetches before it starts
     (``ensure_run_models``; default: every model the run loads, the detector only for a
     glossary pass). ``translation``: the tool's own model / key (:func:`translation_params`)."""
@@ -2371,6 +2419,7 @@ def batch_spec(files: MangaFileList, *, title: str = "", output_root: str = "", 
         params["model_kinds"] = list(model_kinds)
     params["editor_session"] = editor_session  # the runner updates that session's page state
     params["imported_ocr"] = str(imported_ocr or "")
+    params["imported_ocr_merge"] = bool(imported_ocr and imported_ocr_merge)
     if translation:  # the tool's own model / key (translation_params)
         params.update(dict(translation))
     groups = files.groups()

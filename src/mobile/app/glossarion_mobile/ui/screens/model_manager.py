@@ -41,12 +41,13 @@ from typing import Any, Callable, Optional
 
 import flet as ft
 
-from glossarion_mobile.services import model_catalog as mc
+from glossarion_mobile.services import model_catalog as mc, platform_caps
 from glossarion_mobile.services.model_catalog import CatalogSnapshot, ModelCatalogService
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.dialogs import ConfirmDialog, close_dialog
 from glossarion_mobile.ui.components.error_card import ErrorCard
+from glossarion_mobile.ui.components.flow_row import flow_row
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.components.skeleton import Skeleton
 from glossarion_mobile.ui.components.windowed_list import WindowedList
@@ -68,7 +69,8 @@ READY_TEXT = "Ready to poll online catalogs\n✓ marks models confirmed within 7
 RESET_TEXT = ("Replace the current list with the built-in default model catalog?\n\n"
               "Any custom models you added will be lost.")
 WHEEL_REASON = "Desktop mouse-wheel guard; touch screens have no wheel. The setting is kept."
-ENDPOINT_TYPES_FALLBACK = ("/chat/completions", "/images/generations", "/v1/messages", "/v1/ocr", "/{model_id}")
+ENDPOINT_TYPES_FALLBACK = ("/chat/completions", "/images/generations", "/images/edits", "/v1/messages", "/v1/ocr",
+                           "/{model_id}")
 #: UI_SPEC §4.11 / §7.3: a model row is about 1 KB on the wire, so the list mounts 100 rows at a time and at
 #: most 500 (the page selector moves between windows of 500).
 LIST_STEP = 100
@@ -144,7 +146,10 @@ class ModelManagerScreen(Screen):
         self.run_io = run_io
         self.tablet = tablet
         self.is_top = is_top  # shell: is this screen shown (top of the stack)? Hidden screens do not paint
-        self.tab = tab if tab in dict(TABS) else "models"
+        saved_tab = self.prefs.get("model_manager_tab", "models") if self.prefs is not None else "models"
+        self.tab = tab if tab in dict(TABS) else saved_tab if isinstance(saved_tab, str) and saved_tab in dict(TABS) else "models"
+        if self.prefs is not None:
+            self.prefs.set("model_manager_tab", self.tab)
         self.query = ""  # the search the list shows (the field's text applies SEARCH_DEBOUNCE later)
         self.filter = "all"  # all | custom | removed
         self.poll_status = READY_TEXT
@@ -250,7 +255,7 @@ class ModelManagerScreen(Screen):
                                                 key="mm-poll")
         self.poll_text = ft.Text(self.poll_status, theme_style=ft.TextThemeStyle.BODY_SMALL,
                                  color=ft.Colors.ON_SURFACE_VARIANT)
-        self.status_row = ft.Row([], scroll=ft.ScrollMode.AUTO, spacing=6)
+        self.status_row = flow_row([], spacing=6)  # wraps from the tablet class on
         self.hint = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT)
         self.auth_panel = ft.Column([], spacing=6, tight=True, visible=False, key="mm-auths")
         self.models_header = ft.Column([
@@ -617,7 +622,8 @@ class ModelManagerScreen(Screen):
         elif self.filter == "removed":
             self.hint.value = f"{len(models)} removed · swipe to restore"
         elif self.reorderable:
-            self.hint.value = f"{len(models)} models · drag ☰ or long-press to move · swipe to remove"
+            self.hint.value = (f"{len(models)} models · drag ☰ to move · use the bin to remove" if platform_caps.is_desktop()
+                               else f"{len(models)} models · drag ☰ or long-press to move · swipe to remove")
         else:
             self.hint.value = f"{len(models)} shown · clear the search and filters to reorder"
         return True
@@ -794,6 +800,8 @@ class ModelManagerScreen(Screen):
 
     def set_tab(self, tab: str) -> None:
         self.tab = tab if tab in dict(TABS) else "models"
+        if self.prefs is not None:
+            self.prefs.set("model_manager_tab", self.tab)
         self.tabs.selected = [self.tab]
         self._render_now(whole=True)
 
@@ -1267,8 +1275,8 @@ class ModelsKeysFeature:
             copy_text=getattr(app, "_copy_text", None),
             read_clipboard=getattr(getattr(app, "clipboard", None), "get", None),
             run_io=self.run_io, spawn=self.spawn, sign_in=self.sign_in, signed_in_keys=self.signed_in_keys,
-            test_key=self.test_key, tablet=self._tablet, next_slot=self.next_slot,
-            gemini_status=self.gemini_status, gcp_project_picker=self.gcp_project_picker,
+            test_key=self.test_key, add_key=self.add_key, tablet=self._tablet, next_slot=self.next_slot,
+            gcp_project_picker=self.gcp_project_picker,
             open_local_models=self.open_local_models, local_engine=self.local_engine,
         ))
         shell = getattr(app, "shell", None)
@@ -1279,9 +1287,12 @@ class ModelsKeysFeature:
         if isinstance(extras, dict):
             # Settings › Response handling › "Manage refusal patterns…" (section_page STATIC_LINKS action)
             extras.setdefault("actions", {})["refusal_patterns"] = self.open_refusal_patterns
+            # Settings › Response handling › "Auto Redaction management"
+            extras["actions"]["auto_redaction"] = self.open_auto_redaction
             # Settings › Custom API Endpoints (home, search hits, open_setting) opens the Endpoints page
             # (quick-paste chips, dependency ReasonChips, Local AI, Test connection), not a plain SectionPage
             extras.setdefault("section_screens", {})["other.endpoints"] = self.endpoints_section_screen
+            extras["section_screens"]["keys.pools"] = self.keys_section_screen
         if self.store is not None and not self._unsubs:
             observe = getattr(self.store, "observe_keys", None)
             if observe is not None:
@@ -1428,16 +1439,24 @@ class ModelsKeysFeature:
                                copy_text=getattr(self.app, "_copy_text", None),
                                read_clipboard=getattr(getattr(self.app, "clipboard", None), "get", None))
 
-    async def gemini_status(self, account_id: int) -> Any:
-        """ModelSheet › 📊: ``accounts.open_gemini_status`` with the chat feature's OAuthBridge."""
-        oauth = getattr(getattr(self.app, "chat_feature", None), "oauth", None)
-        if oauth is None:
-            return None
-        from glossarion_mobile.ui.screens.accounts import open_gemini_status
+    def keys_section_screen(self, match: RouteMatch) -> Any:
+        """Old pool settings links and search hits open the actual pool editor."""
+        from glossarion_mobile.ui.router import build_route, parse_route
 
-        notify = getattr(self.app, "notify", None)
-        return await open_gemini_status(oauth, account_id, io=self.run_io, page=getattr(self.app, "page", None),
-                                        say=notify)
+        key = match.fragment or ""
+        if key == "refusal_patterns":
+            from glossarion_mobile.ui.screens.refusal_patterns import RefusalModel, RefusalPatternsScreen
+
+            return RefusalPatternsScreen(match, model=RefusalModel(self.store), page=self.page,
+                                         files=getattr(self.app, "files", None),
+                                         notify=getattr(self.app, "notify", None), run_io=self.run_io, spawn=self.spawn)
+        pool = next((spec.slug for spec in self.keys.specs if key in (spec.config_key, spec.toggle_key)),
+                    "translation")
+        if key in ("use_main_key_fallback", "fallback_key_shuffle"):
+            pool = "fallback"
+        elif key in ("transcription_local_device", "video_transcribe_backend"):
+            pool = "transcription"
+        return self.make_screen(parse_route(build_route("settings.keys.pool", {"pool": pool})))
 
     def detach(self) -> None:
         for unsub in self._unsubs:
@@ -1557,15 +1576,16 @@ class ModelsKeysFeature:
             log.debug("next_slot failed for %s", route, exc_info=True)
             return 1
 
-    def sign_in(self, route: str, account: int = 0) -> Any:
+    def sign_in(self, route: str, account: int = 0, on_done: Optional[Callable[[dict], Any]] = None) -> Any:
         """A sign-in chip / row: the Accounts LoginSheet for that provider and slot (OAuthBridge);
-        the U3 ChatGPT sheet or the Accounts screen when the provider flow is not available."""
+        the U3 ChatGPT sheet or the Accounts screen when the provider flow is not available.
+        ``on_done(status)`` runs after a finished sign-in (a ModelSheet row then selects its model)."""
         oauth = self._oauth()
         if oauth is not None:
             try:
                 from glossarion_mobile.ui.screens.accounts import LoginSheet
 
-                sheet = LoginSheet(oauth, provider=route, account_id=int(account or 0),
+                sheet = LoginSheet(oauth, provider=route, account_id=int(account or 0), on_done=on_done,
                                    copy_text=getattr(self.app, "_copy_text", None))
                 sheet.show(self.page)
                 return sheet
@@ -1579,6 +1599,19 @@ class ModelsKeysFeature:
         if navigate is not None:
             navigate("settings.accounts")
         return None
+
+    def add_key(self, model: str, on_saved: Optional[Callable[[dict], Any]] = None) -> Any:
+        """A ModelSheet row's "Add key": the Multi-Key Manager's Add key editor (Translation Keys) over
+        the current screen, pre-filled with that row's model; ``on_saved(entry)`` after a save."""
+        from glossarion_mobile.ui.screens.keys import open_key_editor
+        from glossarion_mobile.ui.sheets.model_sheet import sheet_env
+
+        if self.ctx is None:
+            return None
+        return open_key_editor(self.keys, "main", ctx=self.ctx, io=self.run_io,
+                               prefill=self.keys.new_entry("main", model=str(model)), sheet_env=sheet_env(),
+                               read_clipboard=getattr(getattr(self.app, "clipboard", None), "get", None),
+                               copy_text=getattr(self.app, "_copy_text", None), on_saved=on_saved)
 
     async def test_key(self, api_key: str, model: str) -> dict:
         entry = {"api_key": api_key, "model": model}
@@ -1656,6 +1689,15 @@ class ModelsKeysFeature:
         screen = RefusalPatternsScreen(None, model=RefusalModel(self.store),
                                        page=self.page, files=getattr(self.app, "files", None),
                                        notify=getattr(self.app, "notify", None), run_io=self.run_io, spawn=self.spawn)
+        self._push_screen(screen)
+        return screen
+
+    def open_auto_redaction(self) -> Any:
+        from glossarion_mobile.ui.screens.auto_redaction import AutoRedactionModel, AutoRedactionScreen
+
+        screen = AutoRedactionScreen(None, model=AutoRedactionModel(self.store),
+                                     page=self.page, files=getattr(self.app, "files", None),
+                                     notify=getattr(self.app, "notify", None), run_io=self.run_io, spawn=self.spawn)
         self._push_screen(screen)
         return screen
 

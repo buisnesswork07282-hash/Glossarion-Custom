@@ -47,8 +47,21 @@ def workflow(name):
     return yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
 
 
+def job_steps(filename, job):
+    """A job's steps, with the steps of the repository's own composite actions (uses: ./.github/actions/...)
+    after the step that uses them (build-mobile.yml shares steps with build-flet-mini.yml that way)."""
+    steps = []
+    for step in workflow(filename)["jobs"][job]["steps"]:
+        steps.append(step)
+        uses = str(step.get("uses", ""))
+        if uses.startswith("./.github/actions/"):
+            action = yaml.safe_load((ROOT / uses[2:] / "action.yml").read_text(encoding="utf-8"))
+            steps.extend(action.get("runs", {}).get("steps", []))
+    return steps
+
+
 def step_definition(filename, job, name):
-    matches = [s for s in workflow(filename)["jobs"][job]["steps"] if s.get("name") == name]
+    matches = [s for s in job_steps(filename, job) if s.get("name") == name]
     require(len(matches) == 1 and "run" in matches[0], f"Expected one shell step: {filename}/{job}/{name}")
     return matches[0]
 
@@ -244,7 +257,7 @@ def source_check(r):
 
 def desktop_tests(r):
     if not r.plan:
-        platform_required("linux", (3, 10))
+        platform_required("linux", (3, 12))
         require_tests("tests")
         prepare_oracles(r)
         check_oracle_history(r.env)
@@ -252,7 +265,7 @@ def desktop_tests(r):
     r.env.update(QT_QPA_PLATFORM="offscreen", PYTHONPATH=str(ROOT / "src"),
                  PYTEST_ADDOPTS=f'--maxfail=1 --tb=short -o faulthandler_timeout=180 --junitxml={r.report / "desktop-tests.xml"}')
     for name in ("Install dependencies", "Force CPU-only PyTorch wheels", "Check Python syntax", "Run basic smoke test",
-                 "Mobile shared-module and backend patch tests (Python 3.10)",
+                 "Mobile shared-module and backend patch tests (Python 3.12)",
                  "Import hygiene of the shared GUI-free modules (PySide6 blocked)"):
         r.step("python-app.yml", "test", name)
 

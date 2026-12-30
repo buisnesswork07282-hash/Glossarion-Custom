@@ -108,7 +108,7 @@ OTHER_CHAPTERS = 6
 #: What a resumed run's card may look like while it lives (never an ended one, never Resume / Retry failed)
 LIVE_PHASES = ("running", "queued", "stopping", "force_stopping")
 RESUME_BUTTONS = ("resume", "retry")
-RESUME_TEXTS = ("Resume", "Retry failed")
+RESUME_TEXTS = ("Translate", "Continue Translation?")
 _HEADING = re.compile(r"제\s*(\d+)\s*장")
 
 
@@ -309,7 +309,7 @@ async def _stop_mid_book(ctx) -> dict:
     assert len(cards) == 1, [probe.card_state(c) for c in cards]
     ended = cards[0]
     state = probe.card_state(ended)
-    assert state["phase"] == "stopped" and state["state"] == f"Stopped · {job['completed']}/{CHAPTERS} chapters", state
+    assert state["phase"] == "stopped" and state["state"] == "Continue Translation?" and ended.status == f"Stopped · {job['completed']}/{CHAPTERS} chapters", state
     assert "resume" in ended.action_buttons and probe.on_screen(ended.action_buttons["resume"]), state
     assert ended is not view.live_job_card
     return {"card": ended, "completed": job["completed"], "committed": probe.committed_labels(),
@@ -403,10 +403,9 @@ def test_resume_turns_the_result_card_into_the_running_card(iso, offline):
         await _stop_sampling(ctx)
         assert resumed.state == "done" and resumed.error is None, (resumed.state, resumed.error)
         seen["checked"] = _assert_samples_live_since(probe, tap_i, resumed, probe.cid)
-        # one tap, one job: exactly one job was submitted for the Resume (the same run root)
+        # one tap, one job: the Resume submitted one job (the same run root), which carries the Stopped one on
         jobs = _chat_jobs(service, probe.cid)
-        assert jobs[:len(stopped["jobs"])] == stopped["jobs"] and len(jobs) == len(stopped["jobs"]) + 1, \
-            (stopped["jobs"], jobs)
+        assert len(jobs) == 1 and not set(jobs) & set(stopped["jobs"]), (stopped["jobs"], jobs)
         I12._check_result(probe, stopped["committed"], "done", f"Done · {CHAPTERS}/{CHAPTERS} chapters")
 
     with I12._server(0.08) as server:  # timing only: the holds decide when each step happens
@@ -485,7 +484,7 @@ def test_resume_queued_behind_another_chat_job(iso, offline):
         assert resumed.state == "done" and resumed.error is None, (resumed.state, resumed.error)
         seen["checked"] = _assert_samples_live_since(probe, tap_i, resumed, cid)
         jobs = _chat_jobs(service, cid)
-        assert len(jobs) == len(stopped["jobs"]) + 1, (stopped["jobs"], jobs)
+        assert len(jobs) == 1 and not set(jobs) & set(stopped["jobs"]), (stopped["jobs"], jobs)
         I12._check_result(probe, stopped["committed"], "done", f"Done · {CHAPTERS}/{CHAPTERS} chapters")
         other_run = app.chat_feature.runs.run_for(other_cid)
         assert await _until(lambda: not other_run.live, 60) and other_run.state == "done", other_run.state
@@ -519,7 +518,7 @@ def test_retry_failed_turns_the_result_card_into_the_running_card(iso, offline):
         assert len(cards) == 1, [probe.card_state(c) for c in cards]
         ended = cards[0]
         state = probe.card_state(ended)
-        assert state["phase"] == "done" and state["state"] == f"Finished with issues · {len(refuse)} failed", \
+        assert state["phase"] == "done" and state["state"] == "Continue Translation?" and ended.status == f"Finished with issues · {len(refuse)} failed", \
             (state, sorted(set(server.refused)))
         assert "retry" in ended.action_buttons and probe.on_screen(ended.action_buttons["retry"]), state
         committed = probe.committed_labels()
@@ -551,7 +550,8 @@ def test_retry_failed_turns_the_result_card_into_the_running_card(iso, offline):
         assert retried.state == "done" and retried.error is None, (retried.state, retried.error)
         seen["checked"] = _assert_samples_live_since(probe, tap_i, retried, probe.cid)
         jobs = _chat_jobs(service, probe.cid)
-        assert len(jobs) == len(before) + 1, (before, jobs)  # one tap, one job
+        # one tap, one job; it replaces the book's earlier entry under Finished (mobile batch 9.15.11)
+        assert len(jobs) == 1 and jobs[0] not in before, (before, jobs)
         I12._check_result(probe, committed, "done", f"Done · {total}/{total} chapters")
         seen["resent"] = _chapter_requests(server.records("translation", since=mark))
 
@@ -650,7 +650,7 @@ def test_resume_after_a_relaunch_turns_the_card_into_the_running_card(iso, offli
         assert len(cards) == 1, [probe.card_state(c) for c in cards]
         ended = cards[0]
         state = probe.card_state(ended)
-        assert state["phase"] == "stopped" and state["state"] == f"Stopped · {floor}/{CHAPTERS} chapters", state
+        assert state["phase"] == "stopped" and state["state"] == "Continue Translation?" and ended.status == f"Stopped · {floor}/{CHAPTERS} chapters", state
         assert "resume" in ended.action_buttons and probe.on_screen(ended.action_buttons["resume"]), state
         before = _chat_jobs(service, cid)
         assert before == first["jobs"], (before, first["jobs"])
@@ -678,7 +678,7 @@ def test_resume_after_a_relaunch_turns_the_card_into_the_running_card(iso, offli
         assert resumed.state == "done" and resumed.error is None, (resumed.state, resumed.error)
         seen["checked"] = _assert_samples_live_since(probe, tap_i, resumed, cid)
         jobs = _chat_jobs(service, cid)
-        assert jobs[:len(before)] == before and len(jobs) == len(before) + 1, (before, jobs)
+        assert len(jobs) == 1 and not set(jobs) & set(before), (before, jobs)
         I12._check_result(probe, first["committed"], "done", f"Done · {CHAPTERS}/{CHAPTERS} chapters")
 
     with I12._server(0.08) as server:

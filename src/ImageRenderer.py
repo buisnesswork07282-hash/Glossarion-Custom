@@ -1,4 +1,5 @@
 
+from auto_redaction import register_glossary_text  # used by manga_editor_core's functions, which run in this module
 from safe_image import open_image, open_page_image, cv2_imread
 import sys
 import os
@@ -1617,6 +1618,14 @@ def _add_context_menu_to_rectangle(self, rect_item, region_index: int):
                             return lambda: _handle_clean_this_rectangle(self, idx, rect)
                         clean_action.triggered.connect(make_clean_handler(actual_index, rect_item))
                     menu.addAction(clean_action)
+                    
+                    # Text format submenu (the preview's Format toolbar: per-box font, size, style, colour)
+                    try:
+                        format_toolbar = getattr(getattr(self, 'image_preview_widget', None), 'format_toolbar', None)
+                        if format_toolbar is not None:
+                            format_toolbar.add_context_menu(menu, actual_index)
+                    except Exception as format_err:
+                        print(f"[FORMAT] Text format menu unavailable: {format_err}")
                     
                     # Add "Delete Selected" option
                     delete_action = QAction("🗑️ Delete Selected", menu)

@@ -168,14 +168,20 @@ class ReviewProfileSource:
     def __init__(self, ctx: Any) -> None:
         self.ctx = ctx
 
-    def open(self) -> Any:
-        import copy
-        import types
-
+    def profiles_class(self) -> Any:
+        """The shared ``prompt_profiles.PromptSetProfiles`` subclass this source opens (other prompt profile
+        rows subclass the source and name theirs: Manga › Settings' image edit prompt profiles)."""
         rg = _review_generator()
         cls = getattr(rg, "ReviewPromptProfiles", None) if rg is not None else None
         if cls is None:
             raise RuntimeError("review_generator.ReviewPromptProfiles is not in this build")
+        return cls
+
+    def open(self) -> Any:
+        import copy
+        import types
+
+        cls = self.profiles_class()
         owner = types.SimpleNamespace(config=copy.deepcopy(self.ctx.config_snapshot()))
         holder: dict = {}
         profiles = cls(owner, persist=lambda: self.persist(holder["profiles"]))
@@ -183,12 +189,17 @@ class ReviewProfileSource:
         self.persist(profiles)  # a migrated custom prompt (or the seeded built-ins) is stored at once
         return profiles
 
+    def persisted_keys(self, profiles: Any) -> tuple:
+        """The config keys ``persist`` writes back: the profile set's own (a subclass adds the ones its class marks
+        in the config, e.g. a one-time prompt migration)."""
+        return tuple(profiles.config_keys)
+
     def persist(self, profiles: Any) -> bool:
         import copy
 
         mine = profiles.owner.config
         fresh = self.ctx.config_snapshot()
-        updates = {key: copy.deepcopy(mine[key]) for key in profiles.config_keys
+        updates = {key: copy.deepcopy(mine[key]) for key in self.persisted_keys(profiles)
                    if key in mine and mine[key] != fresh.get(key)}
         if not updates:
             return True
@@ -200,7 +211,7 @@ class ReviewProfileSource:
                 for key, value in updates.items():
                     self.ctx.set_cfg(key, value)
         except Exception:
-            log.exception("saving the review prompt profiles failed")
+            log.exception("saving the %s failed", getattr(self, "noun", "review prompt profiles"))
             return False
         return True
 
@@ -262,6 +273,7 @@ class ReviewPrompts:
 
     def edit_prompt(self, field_name: str) -> Any:
         """Edit prompt: the selected profile's review or final prompt in ``PromptEditorSheet``."""
+        from glossarion_mobile.services.prompt_placeholders import target_lang_links
         from glossarion_mobile.ui.screens.prompt_editor import PromptEditorSheet
 
         profiles = self.profiles
@@ -275,7 +287,8 @@ class ReviewPrompts:
         editor = PromptEditorSheet(
             settings, title=name, subtitle=f"{heading} · review prompt profile · shared with the desktop",
             value=str(profiles.texts.get(field_name, "") or ""), default=builtin.get(field_name),
-            placeholders=("{target_lang}",), on_save=lambda text, f=field_name: self.save_prompt(f, text))
+            placeholders=("{target_lang}",), on_save=lambda text, f=field_name: self.save_prompt(f, text),
+            links=target_lang_links(settings))  # review_generator fills {target_lang} with the output language
         self.editor = editor
         editor.show()
         return editor

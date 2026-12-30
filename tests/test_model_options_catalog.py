@@ -12,6 +12,12 @@ import pytest
 from unified_api_client import UnifiedClient, UnifiedClientError
 
 
+@pytest.fixture(autouse=True)
+def _tmp_ocagy_workspace(tmp_path, monkeypatch):
+    # The ocagy route keeps its state and lock files there: never the real one.
+    monkeypatch.setenv("OCAGY_WORKSPACE", str(tmp_path / "ocagy-workspace"))
+
+
 def test_zen_catalog_uses_cli_instead_of_http(monkeypatch):
     import ocagy_cli
     calls = []
@@ -71,6 +77,8 @@ def _isolated_cache(tmp_path, monkeypatch):
     cache_path = tmp_path / "model_catalog_cache.json"
     monkeypatch.setenv("GLOSSARION_MODEL_CATALOG_CACHE", str(cache_path))
     monkeypatch.setattr(model_options, "_MODEL_CATALOG_MEMORY_CACHE", None)
+    # a faked Gemini catalog must not start the real thinking-levels fetch from Google's docs
+    monkeypatch.setenv("GLOSSARION_DISABLE_THINKING_DOC_FETCH", "1")
     # Never let catalog tests discover or invoke the developer's real OcAgy
     # account. Individual OcAgy tests explicitly opt into a fake account.
     monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "empty-opencode-config"))
@@ -748,7 +756,32 @@ def test_signed_in_authgpt_numbered_account_polls_codex_manifest(tmp_path, monke
     ]
 
 
-def test_authgem_poll_uses_selected_account_quota_catalog(tmp_path, monkeypatch):
+def test_authgem_poll_reads_the_gemini_app_picker(tmp_path, monkeypatch):
+    _isolated_cache(tmp_path, monkeypatch)
+    fetch_calls = []
+
+    fake_authgem = types.SimpleNamespace(
+        has_web_session=lambda: True,
+        get_store=lambda account_id: pytest.fail("authgem/ polled with the OAuth store"),
+        fetch_web_models=lambda timeout: (
+            fetch_calls.append(timeout) or ["auto", "gemini-4-neon"]
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "authgem_auth", fake_authgem)
+
+    result = model_options.refresh_provider_model_catalogs(
+        active_model="authgem7/gemini-old",
+        only_provider="authgem:7",
+        timeout=0.1,
+    )
+
+    assert fetch_calls == [1]
+    assert result.provider_models["authgem:7"] == [
+        "authgem7/auto", "authgem7/gemini-4-neon",
+    ]
+
+
+def test_authgem_vertex_poll_uses_vertex_publisher_catalog(tmp_path, monkeypatch):
     _isolated_cache(tmp_path, monkeypatch)
     fetch_calls = []
 
@@ -761,22 +794,26 @@ def test_authgem_poll_uses_selected_account_quota_catalog(tmp_path, monkeypatch)
 
     fake_authgem = types.SimpleNamespace(
         get_store=lambda account_id: FakeStore(),
-        fetch_available_models=lambda token, timeout, account_id: (
+        fetch_available_models=lambda *args, **kwargs: pytest.fail("Code Assist catalog used"),
+        fetch_vertex_models=lambda token, timeout, account_id: (
             fetch_calls.append((token, timeout, account_id))
-            or ["gemini-account-live"]
+            or ["gemini-vertex-live"]
         ),
     )
     monkeypatch.setitem(sys.modules, "authgem_auth", fake_authgem)
 
+    assert model_options.due_provider_catalog_for_model(
+        "authgem-vertex3/gemini-old"
+    ) == "authgem-vertex:3"
     result = model_options.refresh_provider_model_catalogs(
-        active_model="authgem7/gemini-old",
-        only_provider="authgem:7",
+        active_model="authgem-vertex3/gemini-old",
+        only_provider="authgem-vertex:3",
         timeout=0.1,
     )
 
-    assert fetch_calls == [("google-oauth", 1, 7)]
-    assert result.provider_models["authgem:7"] == [
-        "authgem7/gemini-account-live",
+    assert fetch_calls == [("google-oauth", 1, 3)]
+    assert result.provider_models["authgem-vertex:3"] == [
+        "authgem-vertex3/gemini-vertex-live",
     ]
 
 
@@ -911,6 +948,7 @@ def test_authza_account_auto_poll_is_credentialed_and_ttl_scoped(tmp_path, monke
     assert model_options.due_provider_catalog_for_model("authza4/glm-5.3") is None
 
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="authza3/glm-5.3",
         only_provider="authza:3",
         timeout=0.1,
@@ -942,6 +980,7 @@ def test_authza_catalog_cache_isolated_by_access_mode(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "glm_proxy", fake_authza)
 
     login_result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="authza/glm-login",
         only_provider="authza",
         timeout=0.1,
@@ -955,6 +994,7 @@ def test_authza_catalog_cache_isolated_by_access_mode(tmp_path, monkeypatch):
     assert "authza" not in model_options.get_last_successful_provider_models()
 
     general_result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="authza/glm-general",
         only_provider="authza",
         timeout=0.1,
@@ -1004,7 +1044,8 @@ def test_only_vertex_style_routes_remain_static_by_design():
     assert "authnd/" not in static_routes
     assert "authza/" not in static_routes
     assert "authgem-key/" not in static_routes
-    assert "authgem-vertex*/" in static_routes
+    assert "authgem-vertex*/" not in static_routes
+    assert "vertex/" in static_routes
 
 
 def test_provider_poll_log_omits_authgem_key_from_nonpollable_routes():
@@ -1021,7 +1062,7 @@ def test_provider_poll_log_omits_authgem_key_from_nonpollable_routes():
         online_model_count=0,
     )
 
-    assert "Not pollable by design: 4 routes" in logs[0]
+    assert "Not pollable by design: 3 routes" in logs[0]
     assert "authgem-key" not in logs[0]
 
 
@@ -1272,7 +1313,27 @@ def test_veo_uses_long_running_operation_polling_and_saves_mp4(tmp_path, monkeyp
     assert output_path.read_bytes() == expected_video
     assert response.content == f"[GENERATED_VIDEO:{output_path}]"
     assert submitted[0]["model"] == "veo-3.1-generate-preview"
-    assert submitted[0]["prompt"] == "A cinematic waterfall"
+    # google-genai 2.14+: prompt/image go in GenerateVideosSource (the old kwargs are deprecated)
+    source = submitted[0].get("source")
+    prompt = source.prompt if source is not None else submitted[0]["prompt"]
+    assert prompt == "A cinematic waterfall"
+
+
+def test_veo_on_the_gemini_developer_api_fails_once_with_a_clear_error(tmp_path, monkeypatch):
+    """google-genai 3 disabled GenerateVideos outside Vertex AI: no request, a configuration error."""
+    client = _bare_gemini_video_client(tmp_path, monkeypatch)
+    import unified_api_client as uac
+
+    class FakeModels:
+        def generate_videos(self, **kwargs):  # pragma: no cover - must not be reached
+            raise AssertionError("generate_videos called on a Developer API client")
+
+    fake_sdk = SimpleNamespace(models=FakeModels(), _api_client=SimpleNamespace(vertexai=False))
+    with pytest.raises(uac.UnifiedClientError) as info:
+        client._send_gemini_veo_video(
+            fake_sdk, [{"role": "user", "content": "A waterfall"}], "response.txt", "veo-3.1-generate-preview")
+    assert info.value.error_type == "configuration"
+    assert "Vertex AI" in str(info.value)
 
 
 def test_gemini_video_provider_safety_error_is_prohibited_content(tmp_path, monkeypatch):
@@ -1308,6 +1369,7 @@ def test_http_catalog_failure_reports_status_and_safe_response_detail(tmp_path, 
 
     monkeypatch.setattr(model_options, "_http_get_json", fake_get)
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="grok-3-mini",
         active_api_key="xai-secret-that-must-not-appear",
         timeout=0.1,
@@ -1337,6 +1399,7 @@ def test_a_corrected_key_polls_at_once_after_a_rejected_one(tmp_path, monkeypatc
 
     monkeypatch.setattr(model_options, "_http_get_json", fake_get)
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="gemini-3.8-flash", active_api_key="sk-ant-wrong", only_provider="gemini", timeout=0.1)
     assert result.statuses["gemini"].startswith("static fallback (HTTP 400")
     cache_text = (tmp_path / "model_catalog_cache.json").read_text(encoding="utf-8")
@@ -1345,6 +1408,7 @@ def test_a_corrected_key_polls_at_once_after_a_rejected_one(tmp_path, monkeypatc
     assert model_options.due_provider_catalog_for_model("gemini-3.8-flash", "sk-ant-wrong") is None
     assert model_options.due_provider_catalog_for_model("gemini-3.8-flash", "good-gemini-key") == "gemini"
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="gemini-3.8-flash", active_api_key="good-gemini-key", only_provider="gemini", timeout=0.1)
     assert result.provider_models["gemini"] == ["gemini-4-argon"] and sent == ["sk-ant-wrong", "good-gemini-key"]
     # after a success the TTL holds for every key again
@@ -1392,6 +1456,7 @@ def test_scoped_auto_poll_contacts_only_selected_provider_once_per_day(tmp_path,
     ) == "xai"
 
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="grok-3-mini",
         active_api_key="xai-secret",
         only_provider="xai",
@@ -1415,6 +1480,23 @@ def test_scoped_auto_poll_contacts_only_selected_provider_once_per_day(tmp_path,
     ) == "xai"
 
 
+
+def test_a_manual_poll_does_not_use_up_the_auto_poll_wait(tmp_path, monkeypatch):
+    # owner 2026-12-15: "manual poll shouldn't consume the auto poll cache"
+    _isolated_cache(tmp_path, monkeypatch)
+    now = 1_800_000_000.0
+    monkeypatch.setattr(model_options.time, "time", lambda: now)
+    monkeypatch.setattr(model_options, "_http_get_json", lambda url, headers, timeout: {"data": [{"id": "grok-current"}]})
+    poll = dict(active_model="grok-3-mini", active_api_key="xai-secret", only_provider="xai", timeout=0.1)
+
+    manual = model_options.refresh_provider_model_catalogs(**poll)
+    assert manual.provider_models["xai"] == ["grok-current"]
+    assert model_options.due_provider_catalog_for_model("grok-3-mini", "xai-secret") == "xai"
+
+    model_options.refresh_provider_model_catalogs(automatic=True, **poll)
+    assert model_options.due_provider_catalog_for_model("grok-3-mini", "xai-secret") is None
+
+
 def test_proxy_start_poll_ignores_failed_attempt_but_reuses_fresh_success(tmp_path, monkeypatch):
     _isolated_cache(tmp_path, monkeypatch)
     now = 1_800_000_000.0
@@ -1428,6 +1510,7 @@ def test_proxy_start_poll_ignores_failed_attempt_but_reuses_fresh_success(tmp_pa
         ),
     )
     model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="antigravity/gemini-3-flash",
         only_provider="antigravity",
         timeout=0.1,
@@ -1446,6 +1529,7 @@ def test_proxy_start_poll_ignores_failed_attempt_but_reuses_fresh_success(tmp_pa
         },
     )
     model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="antigravity/gemini-3-flash",
         only_provider="antigravity",
         timeout=0.1,
@@ -1486,7 +1570,7 @@ def test_arena_startup_respects_persisted_successful_cache(tmp_path, monkeypatch
     monkeypatch.setattr(autharena_proxy, "list_accounts", lambda: [{"slot": 0}])
     monkeypatch.setattr(autharena_proxy, "check_proxy_health", lambda: {"running": True})
     monkeypatch.setattr(autharena_proxy, "list_models", lambda **kwargs: [{"id": "test-model"}])
-    model_options.refresh_provider_model_catalogs(active_model="autharena/test-model", only_provider="autharena")
+    model_options.refresh_provider_model_catalogs(automatic=True, active_model="autharena/test-model", only_provider="autharena")
     # Discard process memory to exercise the on-disk cache used after restart.
     monkeypatch.setattr(model_options, "_MODEL_CATALOG_MEMORY_CACHE", None)
     monkeypatch.setattr(translator_gui, "provider_model_catalog_refresh_due", model_options.provider_model_catalog_refresh_due)
@@ -2572,6 +2656,61 @@ def test_model_manager_failed_config_write_keeps_dialog_open_and_does_not_claim_
     assert logs == ["❌ Model list was not saved; config.json write failed"]
 
 
+def test_model_manager_save_keeps_the_window_open_and_later_edits_are_a_draft_again():
+    """Owner (2026-11-14): Save does not close Manage Models. The saved list is what closing goes back
+    to, and an edit made after the Save is dropped by Close like any unsaved draft."""
+    import translator_gui
+
+    class FakeList:
+        def __init__(self, values):
+            self.values = values
+
+        def count(self):
+            return len(self.values)
+
+        def item(self, index):
+            return SimpleNamespace(text=lambda: self.values[index])
+
+    old_models = ["provider/a", "provider/b", "provider/c"]
+    refreshes = []
+    accepted = []
+    gui = SimpleNamespace(
+        config={},
+        _model_all_values=list(old_models),
+        model_combo=SimpleNamespace(count=lambda: len(old_models), itemText=lambda index: old_models[index]),
+        _refresh_model_combo_catalog=lambda models, force=False: refreshes.append((list(models), force)),
+        _refresh_model_search_poll_state=lambda: None,
+        save_config=lambda show_message=False: None,
+        append_log=lambda _message: None,
+    )
+    dialog = SimpleNamespace(
+        accept=lambda: accepted.append(True),
+        _model_manager_original_models=list(old_models),
+        _model_manager_saved=False,
+        _model_manager_draft_active=True,
+    )
+    gui._model_manager_dialog = dialog
+
+    translator_gui.TranslatorGUI._save_model_order(gui, FakeList(["provider/a", "provider/b"]), dialog)
+    assert accepted == []  # the window stays open
+    assert dialog._model_manager_saved is True and dialog._model_manager_draft_active is True
+    assert dialog._model_manager_original_models == ["provider/a", "provider/b"]
+
+    # an edit after the Save is a draft again; Close restores what was saved, not the first list
+    translator_gui.TranslatorGUI._preview_model_manager_order(gui, FakeList(["provider/a"]), dialog)
+    assert dialog._model_manager_saved is False
+    del refreshes[:]
+    translator_gui.TranslatorGUI._finish_model_manager_dialog(gui, dialog)
+    assert refreshes == [(["provider/a", "provider/b"], True)]
+    assert gui._model_manager_dialog is None
+
+    # closing right after a Save restores nothing
+    dialog._model_manager_saved = True
+    del refreshes[:]
+    translator_gui.TranslatorGUI._finish_model_manager_dialog(gui, dialog)
+    assert refreshes == []
+
+
 def test_model_manager_draft_updates_search_immediately_and_cancel_restores_it():
     import translator_gui
 
@@ -2769,7 +2908,7 @@ def test_gui_auto_poll_respects_unified_client_optional_key_models(
     due_calls = []
     poll_calls = []
 
-    def fake_due_provider(active_model, active_api_key, custom_routes):
+    def fake_due_provider(active_model, active_api_key, custom_routes, **_kwargs):
         due_calls.append((active_model, active_api_key, custom_routes))
         return "selected-provider"
 
@@ -2948,6 +3087,106 @@ def test_automatic_poll_scope_is_always_resolved_from_current_model(monkeypatch)
     assert len(worker_calls) == 1
 
 
+def test_multi_key_model_field_polls_its_own_provider(monkeypatch):
+    """A Multi API Key Manager model field auto-polls the provider typed in it, with its add-key
+    form's key and its own border (not the main model field's); its right-click refresh polls that
+    provider first and queues the full sweep behind it."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    qt_gui = pytest.importorskip("PySide6.QtGui")
+    qt_test = pytest.importorskip("PySide6.QtTest")
+    qt_widgets = pytest.importorskip("PySide6.QtWidgets")
+    import multi_api_key_manager
+    import translator_gui
+
+    app = qt_widgets.QApplication.instance() or qt_widgets.QApplication([])
+    schedules = []
+    translator = SimpleNamespace(
+        config={"model_manager_hide_unpolled_models": False},
+        _polled_online_model_ids=set(),
+        _model_polled_icon=qt_gui.QIcon(),
+        _schedule_current_provider_catalog_refresh=(
+            lambda delay_ms=1200, source=None: schedules.append((delay_ms, source))
+        ),
+    )
+    combo = qt_widgets.QComboBox()
+    combo.setEditable(True)
+    combo._catalog_key_entry = qt_widgets.QLineEdit("form-key")
+    multi_api_key_manager.MultiAPIKeyDialog._attach_model_autofill(
+        SimpleNamespace(translator_gui=translator), combo, model_values=["authnan/model-a"],
+    )
+    qt_test.QTest.keyClicks(combo.lineEdit(), "authnan/")
+    app.processEvents()
+    assert len(schedules) == len("authnan/") and schedules[-1][0] == 1200
+    source = schedules[-1][1]
+    model, api_key, poll_border = source()
+    assert (model, api_key) == ("authnan/", "form-key")
+    combo.show()
+    app.processEvents()
+    poll_border(True)
+    assert combo._model_catalog_poll_border.isAnimating()
+    poll_border(False)
+
+    # the main window's debounced auto-poll then polls that field's provider
+    due_calls, poll_calls = [], []
+    monkeypatch.setattr(
+        translator_gui, "due_provider_catalog_for_model",
+        lambda active_model, active_api_key, _routes, **_kwargs: due_calls.append((active_model, active_api_key)) or "authnan",
+    )
+    gui = SimpleNamespace(
+        model_combo=SimpleNamespace(currentText=lambda: "or/main-model"),
+        api_key_entry=SimpleNamespace(text=lambda: "main-key"),
+        config={},
+        custom_prefix_routes=[],
+        _normalize_custom_prefix_routes=lambda _routes: [],
+        _current_provider_catalog_source=source,
+        _start_provider_model_catalog_refresh=lambda **kwargs: poll_calls.append(kwargs) or True,
+    )
+    translator_gui.TranslatorGUI._auto_poll_current_provider_catalog(gui)
+    assert due_calls == [("authnan/", "form-key")]
+    assert poll_calls == [{"only_provider": "authnan", "automatic": True, "active_model": "authnan/",
+                           "active_api_key": "form-key", "poll_border": poll_calls[0]["poll_border"]}]
+
+    # the worker gets the field's model; the field's border animates, not the main one
+    class FakeThread:
+        def is_alive(self):
+            return True
+
+    worker_calls, main_border, field_border = [], [], []
+    monkeypatch.setattr(
+        translator_gui, "start_provider_model_catalog_refresh",
+        lambda *_args, **kwargs: worker_calls.append(kwargs) or FakeThread(),
+    )
+    gui = SimpleNamespace(
+        config={},
+        model_combo=SimpleNamespace(currentText=lambda: "or/main-model"),
+        api_key_entry=SimpleNamespace(text=lambda: "main-key"),
+        custom_prefix_routes=[],
+        model_catalog_updated_signal=SimpleNamespace(connect=lambda _callback: None),
+        _provider_model_catalog_signal_connected=True,
+        _normalize_custom_prefix_routes=lambda _routes: [],
+        _set_model_poll_border_active=main_border.append,
+        append_log=lambda _message: None,
+    )
+    assert translator_gui.TranslatorGUI._start_provider_model_catalog_refresh(
+        gui, only_provider="authnan", automatic=True,
+        active_model="authnan/", active_api_key="", poll_border=field_border.append,
+    )
+    assert worker_calls[-1]["active_model"] == "authnan/" and worker_calls[-1]["only_provider"] == "authnan"
+    assert field_border == [True] and main_border == []
+
+    # right-click "Refresh Online Models": that provider now, the full sweep queued after it
+    gui._provider_model_catalog_thread = None
+    gui._start_provider_model_catalog_refresh = (
+        lambda **kwargs: translator_gui.TranslatorGUI._start_provider_model_catalog_refresh(gui, **kwargs)
+    )
+    assert translator_gui.TranslatorGUI._start_model_field_catalog_refresh(
+        gui, "authnan/model-a", "", field_border.append,
+    )
+    assert worker_calls[-1]["only_provider"] == "authnan"
+    assert worker_calls[-1]["active_model"] == "authnan/model-a"
+    assert gui._provider_model_catalog_full_refresh_pending is True
+
+
 def test_uninstalled_ollama_auto_poll_stops_before_log_or_worker(monkeypatch):
     import translator_gui
 
@@ -3094,10 +3333,13 @@ def test_manage_models_poll_explicitly_polls_selected_authnd_before_full_refresh
 
 
 @pytest.mark.parametrize(
-    "active_model",
-    ("or/openai/gpt-5", "authza/glm-5.3", "authza4/glm-5.2"),
+    ("active_model", "expected_provider"),
+    (("or/openai/gpt-5", "openrouter"), ("authza/glm-5.3", "authza"), ("authza4/glm-5.2", "authza:4"),
+     ("authchatgpt/", "authchatgpt")),
 )
-def test_manage_models_poll_uses_one_full_refresh_for_non_authnd_selection(active_model):
+def test_refresh_online_models_polls_the_typed_provider_first(active_model, expected_provider):
+    # owner 2026-12-15: "the refresh online models button always tries to poll everything at once,
+    # it doesn't check my current prefix typed in and poll it first"
     import translator_gui
 
     starts = []
@@ -3112,6 +3354,22 @@ def test_manage_models_poll_uses_one_full_refresh_for_non_authnd_selection(activ
         gui,
         show_feedback=True,
     )
+    assert gui._provider_model_catalog_full_refresh_pending is True
+    assert starts == [{"show_feedback": True, "only_provider": expected_provider}]
+
+
+def test_refresh_online_models_without_a_provider_is_one_full_sweep():
+    import translator_gui
+
+    starts = []
+    gui = SimpleNamespace(
+        config={},
+        model_combo=SimpleNamespace(currentText=lambda: ""),
+        _normalize_custom_prefix_routes=lambda _routes: [],
+        _start_provider_model_catalog_refresh=lambda **kwargs: starts.append(kwargs) or True,
+    )
+
+    assert translator_gui.TranslatorGUI._start_selected_provider_then_full_catalog_refresh(gui, show_feedback=True)
     assert not hasattr(gui, '_provider_model_catalog_full_refresh_pending')
     assert starts == [{"show_feedback": True}]
 
@@ -3512,6 +3770,7 @@ def test_local_openai_catalog_routes_poll_running_server(
     assert model_options.due_provider_catalog_for_model(model) == provider
 
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model=model, only_provider=provider, timeout=0.25,
     )
 
@@ -3605,3 +3864,185 @@ def test_authgpt_catalog_upgrade_invalidates_old_manifest_cache(monkeypatch):
         'providers': {'authgpt': {'fetched_at': now, 'models': ['authgpt/gpt-old']}},
     })
     assert model_options.provider_model_catalog_refresh_due('authgpt')
+
+
+ARGON_IDS = [
+    "antigravity/gemini-4-argon",
+    "antigravity/gemini-4-argon-low",
+    "antigravity/gemini-4-argon-medium",
+    "antigravity/gemini-4-argon-high",
+]
+
+
+def test_desktop_antigravity_auto_poll_stays_due_until_a_successful_poll(tmp_path, monkeypatch):
+    """Selecting antigravity/ on the desktop is due; a poll made while the proxy is offline
+    must not spend the 24-hour interval."""
+    _isolated_cache(tmp_path, monkeypatch)
+
+    def offline(url, headers, timeout):
+        raise OSError("proxy offline")
+
+    assert model_options.due_provider_catalog_for_model(
+        "antigravity/", starts_antigravity_proxy=True,
+    ) == "antigravity"
+
+    monkeypatch.setattr(model_options, "_http_get_json", offline)
+    model_options.refresh_provider_model_catalogs(
+        automatic=True,
+        active_model="antigravity/", only_provider="antigravity", timeout=0.1,
+    )
+    assert model_options.due_provider_catalog_for_model(
+        "antigravity/", starts_antigravity_proxy=True,
+    ) == "antigravity"
+
+    monkeypatch.setattr(
+        model_options,
+        "_http_get_json",
+        lambda url, headers, timeout: {"data": [{"id": "gemini-4-argon"}]},
+    )
+    model_options.refresh_provider_model_catalogs(
+        automatic=True,
+        active_model="antigravity/", only_provider="antigravity", timeout=0.1,
+    )
+    assert model_options.due_provider_catalog_for_model(
+        "antigravity/", starts_antigravity_proxy=True,
+    ) is None
+
+
+def test_antigravity_poll_lists_each_argon_tier_once_without_disabled(tmp_path, monkeypatch):
+    _isolated_cache(tmp_path, monkeypatch)
+    live = ["gemini-4-argon", "gemini-4-argon-low", "gemini-4-argon-medium",
+            "gemini-4-argon-high", "gemini-4-argon-disabled", "gemini-4-argon"]
+
+    def fake_get(url, headers, timeout):
+        assert url == "http://localhost:3000/v1/models"
+        return {"data": [{"id": model_id} for model_id in live]}
+
+    monkeypatch.setattr(model_options, "_http_get_json", fake_get)
+    result = model_options.refresh_provider_model_catalogs(
+        active_model="antigravity/", only_provider="antigravity", timeout=0.1,
+    )
+
+    assert result.provider_models["antigravity"] == ARGON_IDS
+    options = model_options.get_model_options()
+    for model in ARGON_IDS:
+        assert options.count(model) == 1
+    assert not any(model.endswith("-disabled") for model in options)
+
+
+def test_static_catalog_lists_the_argon_tiers():
+    options = model_options._get_static_model_options()
+    for model in ARGON_IDS:
+        assert options.count(model) == 1
+
+
+def test_gui_auto_poll_starts_the_antigravity_proxy_before_polling(monkeypatch):
+    import translator_gui
+
+    due_calls = []
+    started = []
+
+    def fake_due_provider(active_model, active_api_key, custom_routes, **kwargs):
+        due_calls.append(kwargs)
+        return "antigravity"
+
+    monkeypatch.setattr(translator_gui, "due_provider_catalog_for_model", fake_due_provider)
+    gui = SimpleNamespace(
+        model_combo=SimpleNamespace(currentText=lambda: "antigravity/"),
+        api_key_entry=SimpleNamespace(text=lambda: ""),
+        config={},
+        custom_prefix_routes=[],
+        _normalize_custom_prefix_routes=lambda _routes: [],
+        _start_provider_model_catalog_refresh=lambda **kwargs: pytest.fail(
+            "antigravity must not be polled before its proxy is checked"
+        ),
+        _start_antigravity_proxy_then_poll=lambda: started.append(True),
+    )
+
+    translator_gui.TranslatorGUI._auto_poll_current_provider_catalog(gui)
+
+    assert due_calls == [{"starts_antigravity_proxy": True}]
+    assert started == [True]
+
+
+def test_gui_antigravity_auto_start_polls_once_ready_and_backs_off_when_offline(monkeypatch):
+    import antigravity_proxy
+    import translator_gui
+
+    class ImmediateThread:
+        def __init__(self, target, daemon=None):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    statuses = iter([
+        {"running": False, "error": "bun missing"},
+        {"running": True, "auto_launched": True, "version": "0.7.17"},
+    ])
+    ensure_calls = []
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "ensure_proxy_running",
+        lambda **kwargs: ensure_calls.append(kwargs) or next(statuses),
+    )
+    monkeypatch.setattr(translator_gui.threading, "Thread", ImmediateThread)
+    logs = []
+    polls = []
+    gui = SimpleNamespace(append_log=logs.append, _antigravity_proxy_started=lambda: polls.append(True))
+    gui._finish_antigravity_proxy_auto_start = (
+        lambda: translator_gui.TranslatorGUI._finish_antigravity_proxy_auto_start(gui)
+    )
+    monkeypatch.setattr(
+        translator_gui.QMetaObject,
+        "invokeMethod",
+        lambda obj, name, *_args: getattr(obj, name)(),
+    )
+
+    translator_gui.TranslatorGUI._start_antigravity_proxy_then_poll(gui)
+    assert polls == []
+    assert any("bun missing" in line for line in logs)
+    # A failed start is not retried on every model-field edit...
+    translator_gui.TranslatorGUI._start_antigravity_proxy_then_poll(gui)
+    assert len(ensure_calls) == 1
+    # ...but is once the back-off has passed, and a healthy proxy polls once.
+    gui._antigravity_auto_start_failed_at -= 301
+    translator_gui.TranslatorGUI._start_antigravity_proxy_then_poll(gui)
+    assert polls == [True]
+    assert ensure_calls[-1]["notify_started"] is False
+
+
+def test_gui_manual_refresh_forces_the_proxy_update_check(monkeypatch):
+    import antigravity_proxy
+    import translator_gui
+
+    class ImmediateThread:
+        def __init__(self, target, daemon=None):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    ensure_calls = []
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "ensure_proxy_running",
+        lambda **kwargs: ensure_calls.append(kwargs) or {
+            "running": True, "auto_launched": False, "version": "0.7.17",
+        },
+    )
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "last_update_check",
+        lambda: {"tag": "main-d58dbcd9ff9a", "version": "0.7.17", "resolved": True},
+    )
+    monkeypatch.setattr(translator_gui.threading, "Thread", ImmediateThread)
+    monkeypatch.setattr(translator_gui.QMetaObject, "invokeMethod", lambda *_args: None)
+    gui = SimpleNamespace(append_log=lambda _message: None, _model_manager_dialog=None)
+
+    translator_gui.TranslatorGUI._start_provider_catalog_refresh_with_antigravity(gui)
+
+    assert ensure_calls[0]["force_update_check"] is True
+    assert ensure_calls[0]["notify_started"] is False
+    assert gui._manual_catalog_proxy_status["version"] == "0.7.17"
+    assert gui._manual_catalog_proxy_status["update_check"]["resolved"] is True

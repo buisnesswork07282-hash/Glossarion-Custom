@@ -4,11 +4,13 @@
 import os
 import re
 import os
-from glossary_matching import is_entry_type_token, section_name_for_type
+from glossary_matching import is_entry_type_token, recover_glossary_row_breaks, section_name_for_type
 from gender_tracking import (display_gender, is_name_only_header, looks_like_gender_value, name_only_row,
                              repair_gender_description)
 import sys
 import threading
+import contextlib
+import functools
 import tempfile
 import queue
 import time
@@ -84,10 +86,41 @@ try:
     from extract_glossary_from_epub import (
         DEFAULT_AUTO_GLOSSARY_PROMPT as DEFAULT_AUTO_GLOSARY_PROMPT3,
         _apply_subject_tracking_placeholder,
+        gender_instruction_text,
     )
 except ImportError:
     DEFAULT_AUTO_GLOSARY_PROMPT3 = ""
     _apply_subject_tracking_placeholder = None
+    gender_instruction_text = None
+try:
+    from extract_glossary_from_epub import _apply_relations_placeholder, warn_missing_relations_placeholder
+except ImportError:
+    _apply_relations_placeholder = None
+    warn_missing_relations_placeholder = None
+try:
+    from extract_glossary_from_epub import relations_instruction_active
+except ImportError:
+    relations_instruction_active = None
+try:
+    # the settings the prompt builders read (a placeholder preview sets them for its own call)
+    from extract_glossary_from_epub import _prompt_env, _prompt_settings
+except ImportError:
+    def _prompt_env(name, default=''):
+        return os.getenv(name, default)
+
+    def _prompt_settings():
+        return None
+import relations_tracking
+
+# Relations cells taken off Minimal responses during one save_glossary run
+# (chunks run on threads), recorded once the chapters are known. One list per
+# output folder, so two runs in the same process do not mix their cells.
+_minimal_relations_lock = threading.Lock()
+_minimal_relations_cells = {}
+
+
+def _minimal_relations_key(output_dir):
+    return os.path.normcase(os.path.abspath(str(output_dir or '')))
 
 
 # Class-level shared lock for API submission timing
@@ -681,8 +714,39 @@ def _atomic_write_file(filepath, content, encoding='utf-8'):
                 print(f"⚠️ Fallback write also failed: {e2}")
                 return False
 
-def save_glossary(output_dir, chapters, instructions, language="korean", log_callback=None):
-    """Targeted glossary generator with true CSV format output and parallel processing"""
+def _records_stopped_generation(save_fn):
+    """A generation a stop flag ended gets a diff history version: the auto-glossary when it started -> what
+    the run left behind (glossary_history.RunStop). The Minimal glossary pass (a dedup_history_target)
+    records its own stop. Never raises; tracking off: nothing is read."""
+    @functools.wraps(save_fn)
+    def wrapper(output_dir, *args, **kwargs):
+        run_stop = None
+        try:
+            if _dedup_history is None:
+                import glossary_history
+                run_stop = glossary_history.RunStop(_dedup_history_for(output_dir, "")[0], "stop_auto_glossary",
+                                                    "Translation auto-glossary (Minimal)")
+        except Exception:
+            run_stop = None
+        try:
+            return save_fn(output_dir, *args, **kwargs)
+        finally:
+            try:
+                if run_stop is not None and run_stop.tracking and is_stop_requested():
+                    run_stop.record()
+            except Exception:
+                pass
+    return wrapper
+
+
+@_records_stopped_generation
+def save_glossary(output_dir, chapters, instructions, language="korean", log_callback=None,
+                  relations_output=None):
+    """Targeted glossary generator with true CSV format output and parallel processing
+
+    ``relations_output``: the glossary file whose relations tracker records this run's
+    relations (default ``<output_dir>/glossary.csv``).
+    """
     save_glossary.last_run_complete = False
 
     # If the user stops translation while glossary runs in a subprocess, we must ensure the
@@ -888,9 +952,7 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
                     print(f"⚠️ Could not load existing glossary: {e}")
     
     # Get configuration from environment variables (FRESH READ)
-    min_frequency = int(os.getenv("GLOSSARY_MIN_FREQUENCY", "2"))
-    max_names = int(os.getenv("GLOSSARY_MAX_NAMES", "50"))
-    max_titles = int(os.getenv("GLOSSARY_MAX_TITLES", "30"))
+    min_frequency, max_names, max_titles = minimal_prompt_limits()
 
     # Batch sizing:
     # - GUI uses BATCH_SIZE for concurrency/batching.
@@ -924,7 +986,12 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
         custom_prompt = DEFAULT_AUTO_GLOSARY_PROMPT3.strip()
         os.environ["AUTO_GLOSSARY_PROMPT"] = custom_prompt
         print("📑 AUTO_GLOSSARY_PROMPT not set - initialized to default unified prompt")
-    
+    with _minimal_relations_lock:
+        _minimal_relations_cells.pop(_minimal_relations_key(output_dir), None)
+    if warn_missing_relations_placeholder is not None:
+        # Minimal asks for relations only with its own "Include Relations Column" toggle on too
+        warn_missing_relations_placeholder(custom_prompt, enabled=relations_tracking.minimal_tracking_enabled())
+
     def clean_html(html_text):
         """Remove HTML tags to get clean text"""
         soup = _html_soup(html_text)
@@ -938,7 +1005,7 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
     
     # Get chapter split threshold, toggle, and filter mode
     chapter_split_threshold = int(os.getenv("GLOSSARY_CHAPTER_SPLIT_THRESHOLD", "100000"))
-    chapter_split_enabled = os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "0") == "1"
+    chapter_split_enabled = os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "1") == "1"
     filter_mode = os.getenv("GLOSSARY_FILTER_MODE", "all")  # all, only_with_honorifics, only_without_honorifics
     
     # Check if parallel extraction is enabled for automatic glossary
@@ -1171,7 +1238,9 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
                 try:
                     with open(on_disk_path, 'r', encoding='utf-8') as f:
                         on_disk_content = f.read()
-                    all_csv_lines = _merge_csv_entries(all_csv_lines, on_disk_content, strip_honorifics, language)
+                    all_csv_lines = _merge_csv_entries(all_csv_lines, on_disk_content, strip_honorifics, language,
+                                                       record_path=_merge_record_path(output_dir),
+                                                       chapter=_single_chapter_number(chapters))
                     print("📑 Merged with existing on-disk glossary")
                 except Exception as e:
                     print(f"⚠️ Failed to merge with existing on-disk glossary: {e}")
@@ -1192,7 +1261,10 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
             # Apply fuzzy deduplication (deferred until after all chunks)
             try:
                 print(f"📑 Applying fuzzy deduplication (threshold: {fuzzy_threshold})...")
-                all_csv_lines = _deduplicate_glossary_with_fuzzy(all_csv_lines, fuzzy_threshold)
+                all_csv_lines = _deduplicate_glossary_with_fuzzy(
+                    all_csv_lines, fuzzy_threshold,
+                    history=_dedup_history_for(
+                        output_dir, f"final dedup after {len(chunks_to_process)} chunks (parallel requests)"))
             except Exception as e:
                 print(f"⚠️ Deduplication error: {e} — continuing without dedup")
             
@@ -1257,6 +1329,7 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
                 getattr(_process_chunks_batch_api, 'last_run_complete', False)
                 and not is_stop_requested()
             )
+            _record_minimal_relations(output_dir, chapters, relations_output)
             return _parse_csv_to_dict(csv_content)
         else:
             # Strict sequential processing (one API call at a time)
@@ -1313,7 +1386,8 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
                     
                     # Incremental update (per chunk file inside incremental_glossary folder)
                     try:
-                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode)
+                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode,
+                                                     total_chunks=len(chunks_to_process), mode="sequential")
                         print(f"📑 Incremental write: chunk {chunk_idx} (+{len(chunk_lines)} entries)")
                     except Exception as e2:
                         print(f"⚠️ Incremental write failed for chunk {chunk_idx}: {e2}")
@@ -1381,7 +1455,9 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
              print("📑 Merging memory entries into incremental base...")
              # Create a mini-CSV for memory entries
              mem_csv = [_build_header()] + all_glossary_entries
-             csv_lines = _merge_csv_entries(csv_lines, '\n'.join(mem_csv), strip_honorifics, language)
+             csv_lines = _merge_csv_entries(csv_lines, '\n'.join(mem_csv), strip_honorifics, language,
+                                           record_path=_merge_record_path(output_dir),
+                                           chapter=_single_chapter_number(chapters))
 
         # Merge with any provided existing glossary AND on-disk glossary to avoid overwriting
         on_disk_path = os.path.join(output_dir, "glossary.csv")
@@ -1401,10 +1477,14 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
                 print(f"⚠️ Failed to read on-disk glossary for merging: {e}")
         # Also merge the main on-disk glossary if it was present at start
         if existing_glossary_content:
-            csv_lines = _merge_csv_entries(csv_lines, existing_glossary_content, strip_honorifics, language)
+            csv_lines = _merge_csv_entries(csv_lines, existing_glossary_content, strip_honorifics, language,
+                                           record_path=_merge_record_path(output_dir),
+                                           chapter=_single_chapter_number(chapters))
         for src in merge_sources:
             before_merge_count = len(csv_lines)
-            csv_lines = _merge_csv_entries(csv_lines, src, strip_honorifics, language)
+            csv_lines = _merge_csv_entries(csv_lines, src, strip_honorifics, language,
+                                           record_path=_merge_record_path(output_dir),
+                                           chapter=_single_chapter_number(chapters))
             print(f"📑 DEBUG: Merged source. Count: {before_merge_count} -> {len(csv_lines)}")
         
         # Apply filter mode to final results
@@ -1416,7 +1496,10 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
         # Apply fuzzy deduplication (deferred until after all chunks)
         print(f"📑 Applying fuzzy deduplication (threshold: {fuzzy_threshold})...")
         original_count = len(csv_lines) - 1
-        csv_lines = _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold)
+        csv_lines = _deduplicate_glossary_with_fuzzy(
+            csv_lines, fuzzy_threshold,
+            history=_dedup_history_for(
+                output_dir, f"final dedup after {len(chunks_to_process)} chunks (sequential requests)"))
         deduped_count = len(csv_lines) - 1
         if original_count > deduped_count:
             print(f"📑 Removed {original_count - deduped_count} duplicate entries")
@@ -1561,8 +1644,9 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
         save_glossary.last_run_complete = bool(
             _minimal_scheduled_requests_complete and not is_stop_requested()
         )
+        _record_minimal_relations(output_dir, chapters, relations_output)
         return _parse_csv_to_dict(csv_content)
-    
+
     # Original single-text processing
     if custom_prompt:
         # Pass cached filtered text if available to avoid re-filtering
@@ -1574,10 +1658,13 @@ def save_glossary(output_dir, chapters, instructions, language="korean", log_cal
             os.environ["_TEXT_ALREADY_FILTERED"] = "1"
         
         try:
-            return _extract_with_custom_prompt(custom_prompt, text_to_process, language, 
-                                                   min_frequency, max_names, max_titles, 
-                                                   existing_glossary, output_dir, 
+            result = _extract_with_custom_prompt(custom_prompt, text_to_process, language,
+                                                   min_frequency, max_names, max_titles,
+                                                   existing_glossary, output_dir,
                                                    strip_honorifics, fuzzy_threshold, filter_mode, max_sentences, log_callback)
+            # Not gated on ``result``: it is {} for a saved token-efficient glossary too.
+            _record_minimal_relations(output_dir, chapters, relations_output)
+            return result
         finally:
             if already_filtered:
                 os.environ.pop("_TEXT_ALREADY_FILTERED", None)
@@ -2116,7 +2203,8 @@ def _process_chunks_batch_api(chunks_to_process, custom_prompt, language,
 
                     # Incremental writes (best-effort)
                     try:
-                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode)
+                        _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode,
+                                                     total_chunks=total_chunks, mode="parallel")
                         print(f"📑 Incremental write: chunk {chunk_idx} (+{len(chunk_lines)} entries)")
                     except Exception as e2:
                         print(f"⚠️ Incremental write failed: {e2}")
@@ -2191,8 +2279,13 @@ def _process_chunks_batch_api(chunks_to_process, custom_prompt, language,
     )
     return all_csv_lines
 
-def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode):
+def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honorifics, language, filter_mode,
+                                 total_chunks=None, mode=""):
     """Incrementally update glossary output.
+
+    With diff tracking on, each chunk is a version of the glossary's history (glossary_history): the entries
+    collected before it -> with its entries, named by the request's own chunk number (``chunk_idx`` of
+    ``total_chunks``, so chunks finishing out of order keep theirs) and ``mode`` ("parallel").
 
     Creates per-chunk CSV snapshots in an "incremental_glossary" subfolder:
     glossary.incremental1.csv, glossary.incremental2.csv, ...
@@ -2241,6 +2334,7 @@ def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honor
     # Append to aggregator (raw append, no merging/deduping to preserve full history)
     # Use lock to prevent concurrent appends - use proper file locking/flushing
     with _file_write_lock:
+        chunk_history = _chunk_history_before(output_dir, agg_path)  # None with tracking off
         try:
             # Force close/reopen to ensure flush
             # Read first to check header
@@ -2260,6 +2354,7 @@ def _incremental_update_glossary(output_dir, chunk_idx, chunk_lines, strip_honor
                     os.fsync(f.fileno())
         except Exception as e:
             print(f"⚠️ Failed to append to incremental aggregator: {e}")
+        _record_chunk_history(chunk_history, header, chunk_lines, chunk_idx, total_chunks, mode)
 
     # Update visible glossary.csv (merged and deduped)
     # DISABLED: Per user request, we only do this at the very end to save performance
@@ -2630,7 +2725,10 @@ def _refine_csv_lines_if_enabled(csv_lines, output_dir, *, extraction_complete=T
         if hasattr(client, 'reset_cleanup_state'):
             client.reset_cleanup_state()
 
-        mtoks = int(os.getenv("GLOSSARY_MAX_OUTPUT_TOKENS", os.getenv("MAX_OUTPUT_TOKENS", "4096")))
+        from extract_glossary_from_epub import _refinement_pool_output_limit
+
+        mtoks = _refinement_pool_output_limit(
+            {}, int(os.getenv("GLOSSARY_MAX_OUTPUT_TOKENS", os.getenv("MAX_OUTPUT_TOKENS", "4096"))))
         temp = float(os.getenv("GLOSSARY_TEMPERATURE", os.getenv("TEMPERATURE", "0.3")))
         compression_factor = float(os.getenv(
             "GLOSSARY_REFINEMENT_COMPRESSION_FACTOR",
@@ -2666,6 +2764,7 @@ def _refine_csv_lines_if_enabled(csv_lines, output_dir, *, extraction_complete=T
             send_fn=send_with_interrupt,
             progress_file=progress_file,
             output_path=os.path.join(output_dir, "glossary.csv"),
+            history_path=_dedup_history_for(output_dir, "")[0],
             log=print,
         )
         refined_lines = _refinement_entries_to_csv_lines(refined_entries, header_parts)
@@ -5116,6 +5215,329 @@ def _send_splitting_on_context_error(send_text, text, max_output_tokens, *, _dep
     return responses
 
 
+_MINIMAL_DEFAULT_COLUMNS = ('type', 'raw_name', 'translated_name', 'gender', 'description')
+
+
+def _minimal_custom_fields():
+    try:
+        fields = json.loads(_prompt_env('GLOSSARY_CUSTOM_FIELDS', '[]'))
+    except Exception:
+        return []
+    return [str(f) for f in fields] if isinstance(fields, list) else []
+
+
+def _glossary_raw_name_keys(glossary_text):
+    """Tracker keys of the raw names in a CSV or token-efficient glossary text."""
+    keys = set()
+    if not isinstance(glossary_text, str):
+        return keys
+    for line in glossary_text.splitlines():
+        line = line.strip()
+        if not line or _is_glossary_header(line) or line.startswith(('===', 'Glossary Columns:')):
+            continue
+        if line.startswith('* '):
+            raw = line[2:].split(' = ', 1)[0].strip()
+        else:
+            cells = line.split(_gsep(line))
+            raw = cells[1].strip().strip('"') if len(cells) > 1 else ''
+        if raw:
+            keys.add(relations_tracking.tracker_key(raw))
+    return keys
+
+
+def _minimal_relations_sink(prompt_text, custom_fields, uses_fields, existing_glossary=None):
+    """What _detach_relations_cells needs: the field, the prompt's columns and known names."""
+    if uses_fields:
+        columns = ['type', 'raw_name', 'translated_name', 'gender'] + list(custom_fields or [])
+    else:
+        match = re.search(r'Columns in this exact order:\s*([^\n]+)', prompt_text or '', flags=re.IGNORECASE)
+        columns = [c.strip() for c in match.group(1).split(',') if c.strip()] if match else []
+        if not columns:
+            columns = list(_MINIMAL_DEFAULT_COLUMNS)
+    return {
+        'field': relations_tracking.field_name(_prompt_settings()),
+        'columns': columns,
+        'known': _glossary_raw_name_keys(existing_glossary),
+        'cells': [],
+    }
+
+
+def minimal_prompt_limits():
+    """``(min_frequency, max_names, max_titles)``: the {min_frequency}, {max_names} and {max_titles} values."""
+    return (int(_prompt_env("GLOSSARY_MIN_FREQUENCY", "2")),
+            int(_prompt_env("GLOSSARY_MAX_NAMES", "50")),
+            int(_prompt_env("GLOSSARY_MAX_TITLES", "30")))
+
+
+#: What the Minimal prompt's {entries} expands to (a fixed list, not the entry types).
+_MINIMAL_ENTRY_TYPES = ('Character names', 'Terms', 'Location names', 'Ability/Skill names',
+                        'Item names', 'Organization names', 'Titles/Ranks')
+
+
+def build_minimal_system_prompt(custom_prompt, all_text, min_frequency, max_names, max_titles,
+                                existing_glossary=None):
+    """The Minimal request's system prompt with every placeholder replaced: ``(system_prompt, relations_sink)``.
+
+    ``relations_sink`` is what _detach_relations_cells needs (None when the prompt asks for no relations).
+    """
+    settings = _prompt_settings()
+    # Get target language from environment (used in the prompt for translation output)
+    target_language = _prompt_env('GLOSSARY_TARGET_LANGUAGE', 'English')
+    # Count context marker windows for {marker} placeholder
+    marker_matches = re.findall(r"===\s*CONTEXT\s+\d+\s+END\s*===", all_text or "")
+    marker_count = len(marker_matches)
+    system_prompt = custom_prompt.replace('{language}', target_language)
+    system_prompt = system_prompt.replace('{min_frequency}', str(min_frequency))
+    system_prompt = system_prompt.replace('{max_names}', str(max_names))
+    system_prompt = system_prompt.replace('{max_titles}', str(max_titles))
+    system_prompt = system_prompt.replace('{marker}', str(marker_count))
+    if _apply_subject_tracking_placeholder is not None:
+        _inc_gender_ctx = _prompt_env("GLOSSARY_INCLUDE_GENDER_CONTEXT", "0") == "1"
+        system_prompt = _apply_subject_tracking_placeholder(
+            system_prompt, include_gender_context=_inc_gender_ctx, mode='minimal'
+        )
+    # Same rule and text as Balanced/Full: the entry types with gender, empty when none.
+    if gender_instruction_text is not None:
+        system_prompt = system_prompt.replace('{gender_instruction}', gender_instruction_text(mode='minimal'))
+
+    # Relations Tracker: expand (or strip) {relations_instruction}. Unless the
+    # {fields} header already lists the relations field, the column is declared
+    # as one extra LAST column; its cells are taken off the rows before parsing.
+    # Minimal asks only with its own "Include Relations Column" toggle on as well.
+    relations_sink = None
+    _minimal_relations_on = relations_tracking.minimal_tracking_enabled(settings)
+    if _minimal_relations_on and relations_instruction_active is not None:
+        # the placeholder's own conditions (Placeholder Text dialog) too: no instruction, no relations column
+        _minimal_relations_on = relations_instruction_active(True, mode='minimal')
+    if _apply_relations_placeholder is not None:
+        _rel_uses_fields = '{fields}' in system_prompt or '{fields1}' in system_prompt
+        _rel_fields = _minimal_custom_fields()
+        _rel_declare = not (
+            _rel_uses_fields
+            and any(relations_tracking.is_relations_field(f, settings) for f in _rel_fields)
+        )
+        if _minimal_relations_on and relations_tracking.RELATIONS_PLACEHOLDER in system_prompt:
+            relations_sink = _minimal_relations_sink(
+                system_prompt, _rel_fields, _rel_uses_fields, existing_glossary
+            )
+        # The example rows of the instruction follow the columns the rows are read with.
+        system_prompt = _apply_relations_placeholder(
+            system_prompt, enabled=_minimal_relations_on, declare_column=_rel_declare,
+            columns=relations_sink['columns'] if relations_sink else None, mode='minimal',
+        )
+
+    # --- {fields1}, {fields}, {entries} placeholder replacement ---
+    _has_fields1 = '{fields1}' in system_prompt
+    _has_fields = '{fields}' in system_prompt
+    _has_entries = '{entries}' in system_prompt
+    if _has_fields1 or _has_fields or _has_entries:
+        # Build header parts
+        _custom_fields_json = _prompt_env('GLOSSARY_CUSTOM_FIELDS', '[]')
+        try:
+            _custom_fields = json.loads(_custom_fields_json)
+        except Exception:
+            _custom_fields = []
+        if (relations_tracking.tracking_enabled(settings) and not _minimal_relations_on
+                and isinstance(_custom_fields, list)):
+            # no relations column in Minimal's header unless its toggle asks for it
+            _custom_fields = [f for f in _custom_fields if not relations_tracking.is_relations_field(f, settings)]
+        _header_parts = ['type', 'raw_name', 'translated_name', 'gender']
+        if _custom_fields:
+            _header_parts.extend(_custom_fields)
+
+        if _has_fields1:
+            _sep_joined = '\\x1F'.join(_header_parts)
+            _f1_str = f"Columns (separated by Unit Separator character \\x1F):\n{_sep_joined}"
+            system_prompt = system_prompt.replace('{fields1}', _f1_str)
+
+        if _has_fields:
+            _f_str = f"Columns:\n{', '.join(_header_parts)}"
+            system_prompt = system_prompt.replace('{fields}', _f_str)
+
+        if _has_entries:
+            # Build entries phrase from entry types used in the prompt context
+            _entry_types = list(_MINIMAL_ENTRY_TYPES)
+            _entries_str = ', '.join(_entry_types[:-1]) + f', & {_entry_types[-1]}'
+            system_prompt = system_prompt.replace('{entries}', _entries_str)
+
+    # Expand (or strip) description-rule placeholders.
+    # The auto/minimal prompt uses the "Include Description Column"
+    # toggle (GLOSSARY_INCLUDE_DESCRIPTION env var) instead of the
+    # Custom Fields list used by the Balanced/Full prompt.
+    try:
+        from extract_glossary_from_epub import _apply_description_rule_placeholders
+        _inc_desc = _prompt_env("GLOSSARY_INCLUDE_DESCRIPTION", "0") == "1"
+        system_prompt = _apply_description_rule_placeholders(
+            system_prompt, description_active=_inc_desc, mode='minimal'
+        )
+    except Exception as _desc_err:
+        print(f"⚠️ Description placeholder expansion failed: {_desc_err}")
+    return system_prompt, relations_sink
+
+
+def _split_row_cells(line, sep):
+    """Split one response row on ``sep``, leaving separators inside "double quotes" alone.
+
+    Each cell keeps its own text (quotes included), so ``sep.join(cells)`` gives the row
+    back unchanged. A row with unbalanced quotes is split plainly.
+    """
+    if sep != ',' or '"' not in line or line.count('"') % 2:
+        return line.split(sep)
+    cells, start, quoted = [], 0, False
+    for i, ch in enumerate(line):
+        if ch == '"':
+            quoted = not quoted
+        elif ch == sep and not quoted:
+            cells.append(line[start:i])
+            start = i + 1
+    cells.append(line[start:])
+    return cells
+
+
+def _detach_relations_cells(lines, sep, sink):
+    """Take the relations cell off each response row; collect ``(raw, translated, cell)`` in the sink.
+
+    A header the model returned decides the column; otherwise the prompt's columns do
+    (relations is one extra LAST column unless they list it). The cell is taken when the
+    row has exactly one cell more than the other columns (and that cell is empty or reads
+    as ``name: relation``), or when the last cell reads as relations whose names are all
+    raw names in this response or the existing glossary. Anything else is left alone.
+    """
+    field_key = str(sink.get('field') or '').strip().casefold()
+    folded = [str(c).strip().casefold() for c in sink.get('columns') or []]
+    rel_idx = folded.index(field_key) if field_key in folded else None
+    expected = len(folded) - (1 if rel_idx is not None else 0)
+    if rel_idx is None:
+        rel_idx = expected
+
+    header_idx = None
+    header_cells = None
+    header_names_field = False
+    for i, ln in enumerate(lines):
+        low = ln.lower()
+        if 'type' in low and 'raw_name' in low:
+            header_idx = i
+            header_cells = [c.strip() for c in ln.split(sep)]
+            break
+    if header_cells is not None:
+        named = [c for c in header_cells if c]
+        named_folded = [c.casefold() for c in named]
+        if field_key in named_folded:
+            header_names_field = True
+            rel_idx = named_folded.index(field_key)
+            expected = len(named) - 1
+        else:
+            expected = len(named)
+            rel_idx = expected
+
+    known = set(sink.get('known') or ())
+    for i, ln in enumerate(lines):
+        if i == header_idx:
+            continue
+        cells = _split_row_cells(ln, sep)
+        if len(cells) > 1:
+            known.add(relations_tracking.tracker_key(cells[1].strip().strip('"')))
+
+    out = []
+    for i, ln in enumerate(lines):
+        if i == header_idx:
+            if header_names_field:
+                ln = sep.join(c for c in ln.split(sep) if c.strip().casefold() != field_key)
+            out.append(ln)
+            continue
+        cells = _split_row_cells(ln, sep)
+        take = None
+        if len(cells) >= 3:
+            if header_names_field:
+                if rel_idx == expected and len(cells) >= expected + 1:
+                    # Last column: overflow from an unquoted comma stays left of it. A last
+                    # cell that does not read as relations is description overflow: keep it.
+                    candidate = cells[-1]
+                    if not candidate.strip().strip('"') or relations_tracking.parse_relations_cell(candidate):
+                        take = len(cells) - 1
+                elif len(cells) > rel_idx:
+                    take = rel_idx
+            elif len(cells) == expected + 1 and rel_idx < len(cells):
+                candidate = cells[rel_idx]
+                if not candidate.strip().strip('"') or relations_tracking.parse_relations_cell(candidate):
+                    take = rel_idx
+            elif len(cells) > 3:
+                pairs = relations_tracking.parse_relations_cell(cells[-1])
+                if pairs and all(relations_tracking.tracker_key(t) in known for t, _label in pairs):
+                    take = len(cells) - 1
+        if take is not None:
+            cell = cells.pop(take).strip().strip('"').strip()
+            if cell:
+                sink['cells'].append((
+                    cells[1].strip().strip('"'),
+                    cells[2].strip().strip('"') if len(cells) > 2 else '',
+                    cell,
+                ))
+            ln = sep.join(cells)
+        out.append(ln)
+    return out
+
+
+def _chapter_plain_text(chapter):
+    body = chapter.get('body', '') if isinstance(chapter, dict) else chapter
+    body = str(body or '')
+    if '<' not in body:
+        return body
+    try:
+        return _html_soup(body).get_text()
+    except Exception:
+        return body
+
+
+def _record_minimal_relations(output_dir, chapters, relations_output=None):
+    """Record the relations cells collected during this run in ``<output_dir>/relations_tracker.json``
+    (or the tracker beside ``relations_output``).
+
+    Minimal requests carry no chapter, so each relation is filed under the first chapter
+    whose text contains both raw names (else the entry's raw name, else chapter 1). A
+    chapter dict's ``chapter_index`` replaces its list position.
+    """
+    with _minimal_relations_lock:
+        cells = _minimal_relations_cells.pop(_minimal_relations_key(output_dir), [])
+    if not cells or not relations_tracking.minimal_tracking_enabled():
+        return []
+    try:
+        from extract_glossary_from_epub import record_relations_for_chapters
+    except Exception as exc:
+        print(f"⚠️ Relations tracker unavailable: {exc}")
+        return []
+    units = []
+    positions = {}
+    filenames = {}
+    for index, chapter in enumerate(chapters or []):
+        if isinstance(chapter, dict) and chapter.get('chapter_index') is not None:
+            index = chapter['chapter_index']
+        units.append((index, _chapter_plain_text(chapter)))
+        if isinstance(chapter, dict):
+            number = chapter.get('actual_chapter_num', chapter.get('num'))
+            positions[index] = number if number not in (None, '') else index + 1
+            filenames[index] = os.path.basename(str(
+                chapter.get('original_basename') or chapter.get('filename') or ''
+            ))
+        else:
+            positions[index] = index + 1
+    names = [{'raw_name': raw, 'translated_name': translated} for raw, translated, _cell in cells]
+    try:
+        return record_relations_for_chapters(
+            cells,
+            units,
+            units[0][0] if units else 0,
+            relations_output or os.path.join(output_dir, "glossary.csv"),
+            source_path=os.getenv("EPUB_PATH", ""),
+            chapter_positions=positions,
+            chapter_filenames=filenames,
+            names=names,
+        )
+    except Exception as exc:
+        print(f"⚠️ Could not record relations: {exc}")
+        return []
+
+
 def _extract_with_custom_prompt(custom_prompt, all_text, language,
                               min_frequency, max_names, max_titles, 
                               existing_glossary, output_dir, 
@@ -5233,66 +5655,10 @@ def _extract_with_custom_prompt(custom_prompt, all_text, language,
                 return {}
 
             # Replace placeholders in prompt
-            # Get target language from environment (used in the prompt for translation output)
-            target_language = os.getenv('GLOSSARY_TARGET_LANGUAGE', 'English')
-            # Count context marker windows for {marker} placeholder
-            marker_matches = re.findall(r"===\s*CONTEXT\s+\d+\s+END\s*===", all_text or "")
-            marker_count = len(marker_matches)
-            system_prompt = custom_prompt.replace('{language}', target_language)
-            system_prompt = system_prompt.replace('{min_frequency}', str(min_frequency))
-            system_prompt = system_prompt.replace('{max_names}', str(max_names))
-            system_prompt = system_prompt.replace('{max_titles}', str(max_titles))
-            system_prompt = system_prompt.replace('{marker}', str(marker_count))
-            if _apply_subject_tracking_placeholder is not None:
-                _inc_gender_ctx = os.getenv("GLOSSARY_INCLUDE_GENDER_CONTEXT", "0") == "1"
-                system_prompt = _apply_subject_tracking_placeholder(
-                    system_prompt, include_gender_context=_inc_gender_ctx
-                )
+            system_prompt, relations_sink = build_minimal_system_prompt(
+                custom_prompt, all_text, min_frequency, max_names, max_titles, existing_glossary
+            )
 
-            # --- {fields1}, {fields}, {entries} placeholder replacement ---
-            _has_fields1 = '{fields1}' in system_prompt
-            _has_fields = '{fields}' in system_prompt
-            _has_entries = '{entries}' in system_prompt
-            if _has_fields1 or _has_fields or _has_entries:
-                # Build header parts
-                _custom_fields_json = os.getenv('GLOSSARY_CUSTOM_FIELDS', '[]')
-                try:
-                    _custom_fields = json.loads(_custom_fields_json)
-                except Exception:
-                    _custom_fields = []
-                _header_parts = ['type', 'raw_name', 'translated_name', 'gender']
-                if _custom_fields:
-                    _header_parts.extend(_custom_fields)
-
-                if _has_fields1:
-                    _sep_joined = '\\x1F'.join(_header_parts)
-                    _f1_str = f"Columns (separated by Unit Separator character \\x1F):\n{_sep_joined}"
-                    system_prompt = system_prompt.replace('{fields1}', _f1_str)
-
-                if _has_fields:
-                    _f_str = f"Columns:\n{', '.join(_header_parts)}"
-                    system_prompt = system_prompt.replace('{fields}', _f_str)
-
-                if _has_entries:
-                    # Build entries phrase from entry types used in the prompt context
-                    _entry_types = ['Character names', 'Terms', 'Location names', 'Ability/Skill names',
-                                    'Item names', 'Organization names', 'Titles/Ranks']
-                    _entries_str = ', '.join(_entry_types[:-1]) + f', & {_entry_types[-1]}'
-                    system_prompt = system_prompt.replace('{entries}', _entries_str)
-
-            # Expand (or strip) description-rule placeholders.
-            # The auto/minimal prompt uses the "Include Description Column"
-            # toggle (GLOSSARY_INCLUDE_DESCRIPTION env var) instead of the
-            # Custom Fields list used by the Balanced/Full prompt.
-            try:
-                from extract_glossary_from_epub import _apply_description_rule_placeholders
-                _inc_desc = os.getenv("GLOSSARY_INCLUDE_DESCRIPTION", "0") == "1"
-                system_prompt = _apply_description_rule_placeholders(
-                    system_prompt, description_active=_inc_desc
-                )
-            except Exception as _desc_err:
-                print(f"⚠️ Description placeholder expansion failed: {_desc_err}")
-            
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"{text_sample}"}
@@ -5429,14 +5795,19 @@ def _extract_with_custom_prompt(custom_prompt, all_text, language,
                 process_start = time.time()
                 csv_lines = None
                 for response_text in response_texts:
-                    part_lines = _process_ai_response(response_text, all_text, min_frequency, 
-                                                      strip_honorifics, fuzzy_threshold, 
-                                                      language, filter_mode)
+                    part_lines = _process_ai_response(response_text, all_text, min_frequency,
+                                                      strip_honorifics, fuzzy_threshold,
+                                                      language, filter_mode,
+                                                      relations_sink=relations_sink)
                     if csv_lines is None:
                         csv_lines = list(part_lines)
                     else:
                         csv_lines.extend(line for line in part_lines if not _is_glossary_header(line))
-                
+                if relations_sink is not None and relations_sink['cells']:
+                    with _minimal_relations_lock:
+                        _minimal_relations_cells.setdefault(
+                            _minimal_relations_key(output_dir), []).extend(relations_sink['cells'])
+
                 print(f"📑 AI extracted {len(csv_lines) - 1} valid terms (header excluded)")
 
                 process_time = time.time() - process_start
@@ -5453,7 +5824,8 @@ def _extract_with_custom_prompt(custom_prompt, all_text, language,
                 
                 # Merge with existing glossary if present
                 if existing_glossary:
-                    csv_lines = _merge_csv_entries(csv_lines, existing_glossary, strip_honorifics, language)
+                    csv_lines = _merge_csv_entries(csv_lines, existing_glossary, strip_honorifics, language,
+                                                   record_path=_merge_record_path(output_dir))
                 # Always inject the book title BEFORE any deduplication or filtering so it
                 # survives the first run (previously only happened after a second run/merge)
                 if os.getenv("GLOSSARY_INCLUDE_BOOK_TITLE", "0") == "1":
@@ -5467,8 +5839,10 @@ def _extract_with_custom_prompt(custom_prompt, all_text, language,
                     dedup_start = time.time()
                     original_count = len(csv_lines) - 1  # Exclude header
                     
-                    csv_lines = _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold)
-                    
+                    csv_lines = _deduplicate_glossary_with_fuzzy(
+                        csv_lines, fuzzy_threshold,
+                        history=_dedup_history_for(output_dir, "dedup (single request)"))
+
                     dedup_time = time.time() - dedup_start
                     final_count = len(csv_lines) - 1  # Exclude header
                     removed_count = original_count - final_count
@@ -5596,9 +5970,33 @@ def _type_name_only_lines(lines):
         typed.append(sep.join(['character'] + name_only) if name_only else line)
     return typed
 
-def _process_ai_response(response_text, all_text, min_frequency, 
-                       strip_honorifics, fuzzy_threshold, language, filter_mode):
-    """Process AI response and return CSV lines"""
+def _process_ai_response(response_text, all_text, min_frequency,
+                       strip_honorifics, fuzzy_threshold, language, filter_mode, *, _recover_rows=True,
+                       relations_sink=None):
+    """Process AI response and return CSV lines
+
+    ``relations_sink`` (Relations Tracker, see _minimal_relations_sink): the relations
+    cells are taken off the rows first and collected in ``relations_sink['cells']``.
+    """
+
+    original_response = response_text
+
+    def finish(csv_lines):
+        # All normal parsing paths finish here; never repair a healthy multi-row response.
+        count = max(0, len(csv_lines) - 1)  # every path returns a header
+        if _recover_rows and count <= 1:
+            known_types = _custom_entry_types_for_refinement()
+            repaired = recover_glossary_row_breaks(original_response, known_types)
+            if repaired is None and response_text != original_response:
+                repaired = recover_glossary_row_breaks(response_text, known_types)
+            if repaired is not None:
+                recovered = _process_ai_response(repaired, all_text, min_frequency, strip_honorifics,
+                                                 fuzzy_threshold, language, filter_mode, _recover_rows=False,
+                                                 relations_sink=relations_sink)
+                if len(recovered) - 1 > max(1, count):
+                    print(f"[Glossary] Recovered missing row breaks: {len(recovered) - 1} entries")
+                    return recovered
+        return csv_lines
 
     # Check if gender context and description are enabled (used throughout the function)
     include_gender_context = os.getenv("GLOSSARY_INCLUDE_GENDER_CONTEXT", "0") == "1"
@@ -5682,6 +6080,8 @@ def _process_ai_response(response_text, all_text, min_frequency,
     dynamic_header = None
     dynamic_rows = []
     ai_sep = _gsep('\n'.join(lines))  # Auto-detect if AI used \x1F or comma
+    if relations_sink is not None:
+        lines = _detach_relations_cells(lines, ai_sep, relations_sink)
     for ln in lines:
         low = ln.lower()
         if 'type' in low and 'raw_name' in low:
@@ -5713,7 +6113,7 @@ def _process_ai_response(response_text, all_text, min_frequency,
                 csv_lines.append(GLOSSARY_SEP.join(row[:len(dynamic_header)]))
             if csv_lines:
                 print(f"📑 Dynamic header detected from AI: {dynamic_header}")
-                return csv_lines
+                return finish(csv_lines)
 
     csv_lines = []
     header_found = False
@@ -5810,7 +6210,7 @@ def _process_ai_response(response_text, all_text, min_frequency,
                         csv_lines.append(_gjoin(['term', raw_name, translated_name]))
         
         # print(f"📑 Fast mode: Accepted {len(csv_lines) - 1} entries without validation")
-        return csv_lines
+        return finish(csv_lines)
     
     # For "only_with_honorifics" mode, ALWAYS skip frequency check
     if filter_mode == "only_with_honorifics":
@@ -5992,17 +6392,91 @@ def _process_ai_response(response_text, all_text, min_frequency,
     # Print final summary
     print(f"📑 Processing complete: {entries_accepted} terms accepted")
     
-    return csv_lines
+    return finish(csv_lines)
 
-def _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold):
+# The glossary diff history (glossary_history) of this generator's dedup passes: by default the
+# translation's auto-glossary (<output_dir>/glossary.csv); the Balanced/Full "Minimal glossary pass"
+# runs it in a subfolder and points its passes at the book's own glossary (dedup_history_target).
+_dedup_history = None
+
+
+@contextlib.contextmanager
+def dedup_history_target(glossary_path, operation, source):
+    """While a run is inside, its dedup passes are recorded for ``glossary_path`` as ``operation``,
+    their context starting with ``source`` ("Minimal glossary pass")."""
+    global _dedup_history
+    previous = _dedup_history
+    _dedup_history = (glossary_path, operation, source)
+    try:
+        yield
+    finally:
+        _dedup_history = previous
+
+
+def _csv_text_entries(text):
+    """Glossary CSV text (a header row first) as entry dicts."""
+    import csv as _csv
+    import io as _io
+    rows = list(_csv.reader(_io.StringIO(text or "")))
+    if not rows:
+        return []
+    header = [str(name).strip() for name in rows[0]]
+    return [dict(zip(header, row)) for row in rows[1:] if row and any(str(c).strip() for c in row)]
+
+
+def _chunk_history_before(output_dir, agg_path):
+    """``(glossary_path, operation, source, entries before this chunk)`` for a chunk's diff history version,
+    or None when tracking is off (then nothing is read). Never raises."""
+    try:
+        import glossary_history
+        path, operation, context = _dedup_history_for(output_dir, "")
+        if not glossary_history.dedup_tracking(path):
+            return None
+        before = []
+        if os.path.exists(agg_path):
+            with open(agg_path, encoding="utf-8") as f:
+                before = _csv_text_entries(f.read())
+        return path, operation, context.rsplit(" – ", 1)[0], before
+    except Exception:
+        return None
+
+
+def _record_chunk_history(chunk_history, header, chunk_lines, chunk_idx, total_chunks, mode):
+    """Record one chunk of a generation: the entries before it -> with its entries. Never raises."""
+    if not chunk_history:
+        return
+    try:
+        import glossary_history
+        path, operation, source, before = chunk_history
+        added = _csv_text_entries("\n".join([header] + list(chunk_lines or [])))
+        chunk = f"{chunk_idx}/{total_chunks}" if total_chunks else str(chunk_idx)
+        context = f"{source} – chunk {chunk} ({len(added)} entries" + (f", {mode})" if mode else ")")
+        glossary_history.record_dedup(path, before, before + added, operation=operation, context=context,
+                                      chunk=chunk)
+    except Exception:
+        pass
+
+
+def _dedup_history_for(output_dir, phase):
+    """``(glossary_path, operation, context)`` of a dedup pass of this generator in ``output_dir``."""
+    path, operation, source = _dedup_history or (
+        os.path.join(output_dir or ".", "glossary.csv"), "dedup_auto_glossary",
+        "Translation auto-glossary (Minimal)")
+    return path, operation, f"{source} – {phase}"
+
+
+def _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold, history=None):
     """Apply deduplication to glossary CSV lines using the shared 2-pass engine.
-    
+
     Converts CSV lines → dicts, delegates to skip_duplicate_entries() for
     config-driven fuzzy matching (Pass 1) and translated-name exact matching
     (Pass 2), then converts back to CSV lines.
-    
+
     This ensures consistent algorithm selection, partial_ratio weighting,
     Unicode normalization, and field-counting semantics across all pipelines.
+
+    ``history``: ``(glossary_path, operation, context)`` (_dedup_history_for) records the pass in
+    that glossary's diff history when tracking is on.
     """
     # Check stop flag at start
     if is_stop_requested():
@@ -6057,7 +6531,13 @@ def _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold):
     
     try:
         from extract_glossary_from_epub import skip_duplicate_entries
-        deduplicated = skip_duplicate_entries(entries)
+        if history:
+            history_path, history_operation, history_context = history
+            deduplicated = skip_duplicate_entries(
+                entries, history_operation=history_operation, history_context=history_context,
+                history_path=history_path)
+        else:
+            deduplicated = skip_duplicate_entries(entries)
     except ImportError:
         # Fallback: if extract_glossary_from_epub is not importable, return as-is
         print(f"⚠️ Could not import shared dedup engine — skipping deduplication")
@@ -6087,8 +6567,65 @@ def _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold):
     
     return result_lines
 
-def _merge_csv_entries(new_csv_lines, existing_glossary, strip_honorifics, language):
-    """Merge CSV entries with existing glossary with stop flag checks"""
+def _merge_record_path(output_dir):
+    """The glossary whose Description tracker keeps the descriptions a merge drops (None when it is off)."""
+    try:
+        import description_tracking
+        if not description_tracking.tracking_enabled():
+            return None
+    except Exception:
+        return None
+    return _dedup_history_for(output_dir, "")[0]
+
+
+def _single_chapter_number(chapters):
+    """The chapter number of a run over exactly one chapter (its ``actual_chapter_num``, else ``num``, else its
+    ``chapter_index`` + 1); None for several chapters or none (the Description tracker then records no chapter)."""
+    if not isinstance(chapters, (list, tuple)) or len(chapters) != 1 or not isinstance(chapters[0], dict):
+        return None
+    chapter = chapters[0]
+    number = chapter.get('actual_chapter_num', chapter.get('num'))
+    if number in (None, '') and chapter.get('chapter_index') is not None:
+        try:
+            number = int(chapter['chapter_index']) + 1
+        except (TypeError, ValueError):
+            number = None
+    return None if number in (None, '') else number
+
+
+def _record_merge_descriptions(record_path, new_csv_lines, dropped_lines, chapter=None):
+    """Keep the descriptions of the existing rows a merge replaced by new rows of the same raw name (with
+    ``chapter`` when the merge is one chapter's)."""
+    if not record_path or not dropped_lines:
+        return
+    columns = ['type', 'raw_name', 'translated_name', 'gender', 'description']
+    for line in new_csv_lines:
+        if _is_glossary_header(line):
+            header = [p.strip().lower() for p in line.split(_gsep(line))]
+            if 'description' in header and 'raw_name' in header:
+                columns = header
+            break
+
+    def as_entry(line):
+        parts = [p.strip() for p in line.split(_gsep(line))]
+        return {key: parts[i] for i, key in enumerate(columns) if i < len(parts)}
+
+    try:
+        import description_tracking
+        after = [as_entry(line) for line in new_csv_lines if line.strip() and not _is_glossary_header(line)]
+        kept = description_tracking.record_replaced(record_path, [as_entry(line) for line in dropped_lines], after,
+                                                    source='merge', chapter=chapter)
+        if kept:
+            print(f"📑 Description tracker: kept {kept} earlier description(s)")
+    except Exception as exc:
+        print(f"⚠️ Description tracker not updated: {exc}")
+
+
+def _merge_csv_entries(new_csv_lines, existing_glossary, strip_honorifics, language, record_path=None,
+                       chapter=None):
+    """Merge CSV entries with existing glossary with stop flag checks. ``record_path``: the glossary whose
+    Description tracker keeps the descriptions of the existing rows the new rows replace (None = none kept);
+    ``chapter``: the chapter merged, when it is one (:func:`_single_chapter_number`)."""
     
     # Check stop flag at start
     if is_stop_requested():
@@ -6174,6 +6711,7 @@ def _merge_csv_entries(new_csv_lines, existing_glossary, strip_honorifics, langu
     
     # Add non-duplicate existing entries
     added_count = 0
+    replaced_lines = []
     for idx, line in enumerate(existing_lines):
         # Check stop flag every 50 additions
         if idx > 0 and idx % 50 == 0:
@@ -6186,7 +6724,10 @@ def _merge_csv_entries(new_csv_lines, existing_glossary, strip_honorifics, langu
         if len(parts) >= 2 and parts[1] not in new_names:
             final_lines.append(line)
             added_count += 1
+        elif record_path:
+            replaced_lines.append(line)
     
+    _record_merge_descriptions(record_path, final_lines, replaced_lines, chapter)
     print(f"📑 Merged {added_count} entries from existing glossary")
     return final_lines
 
@@ -6566,7 +7107,8 @@ def _extract_with_patterns(all_text, language, min_frequency,
     
     # Merge with existing glossary
     if existing_glossary:
-        csv_lines = _merge_csv_entries(csv_lines, existing_glossary, strip_honorifics, language_hint)
+        csv_lines = _merge_csv_entries(csv_lines, existing_glossary, strip_honorifics, language_hint,
+                                       record_path=_merge_record_path(output_dir))
     
     # Check stop flag before deduplication
     if is_stop_requested():
@@ -6577,7 +7119,8 @@ def _extract_with_patterns(all_text, language, min_frequency,
         return _parse_csv_to_dict(csv_content)
     
     # Fuzzy matching deduplication
-    csv_lines = _deduplicate_glossary_with_fuzzy(csv_lines, fuzzy_threshold)
+    csv_lines = _deduplicate_glossary_with_fuzzy(
+        csv_lines, fuzzy_threshold, history=_dedup_history_for(output_dir, "dedup (pattern extraction)"))
     csv_lines = _refine_csv_lines_if_enabled(csv_lines, output_dir)
     
     # Create CSV content

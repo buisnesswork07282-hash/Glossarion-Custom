@@ -5,7 +5,7 @@ The desktop runs these routes in QtWebEngine helper processes. Mobile has neithe
 helper processes, so this bridge registers a ``browser_driver`` driver (``src/browser_driver.py``)
 whose pages are hidden ``flet_webview.WebView`` controls (``ui/components/hidden_webview.py``).
 The routes keep their own flow, the desktop helper's scripts and timing
-(``authnd_auth._mint_captcha_token_flow``, ``gemini_free._submit_ai_mode_prompt``); only the
+(``authnd_auth._mint_captcha_token_flow``, ``gemini_free._submit_ai_mode_request``); only the
 page operations come from here.
 
 Threads. Route code runs on worker threads (the job thread, the API worker pool) and calls a
@@ -25,8 +25,8 @@ Threads. Route code runs on worker threads (the job thread, the API worker pool)
   unmounts their WebViews; a page also ends its calls when the request's ``cancel_check`` says
   so. Calling a page from the loop thread is refused (it would deadlock).
 
-At most :data:`MAX_PAGES` pages are open at once (the routes' own token / sub-chunk
-concurrency settings usually keep it at one); further ``open_page`` calls wait for a slot.
+At most :data:`MAX_PAGES` pages are open at once (the routes' own token concurrency
+setting usually keeps it at one); further ``open_page`` calls wait for a slot.
 
 Background (hotfix 1, issue 3: authchatgpt/ stopped while the app was hidden). Flutter builds
 widgets only in frames and produces no frames while the app is hidden or paused
@@ -63,6 +63,7 @@ import asyncio
 import concurrent.futures
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -76,6 +77,7 @@ __all__ = [
     "CHUNK_CHARS",
     "CONSOLE_PREFIX",
     "HiddenPage",
+    "DESKTOP_LIMITATIONS",
     "LIMITATIONS",
     "MAX_PAGES",
     "NATIVE_LIMITATIONS",
@@ -87,10 +89,12 @@ __all__ = [
     "WebViewUnavailable",
     "availability",
     "configured_models",
+    "deepseek_availability",
     "current",
     "job_models",
     "jobs_running",
     "limitations",
+    "needs_chip",
     "page_script",
     "platform_supported",
     "suspends_hidden_pages",
@@ -149,8 +153,8 @@ _LIMITATIONS_HEAD = (
     "with that message.\n"
 )
 _LIMITATIONS_TAIL = (
-    f"• Every request opens its own hidden page; Token concurrency and the Gemini Free sub-chunk "
-    f"concurrency limit how many run at once (never more than {MAX_PAGES})."
+    f"• Every request opens its own hidden page; Token concurrency limits how many AuthND pages "
+    f"run at once (never more than {MAX_PAGES} pages in all)."
 )
 LIMITATIONS = (
     _LIMITATIONS_HEAD
@@ -168,6 +172,19 @@ NATIVE_LIMITATIONS = (
     "notification is showing), and new in-app pages open there too. iOS pauses the in-app browser "
     "in the background: keep Glossarion open while these requests run.\n"
     + _LIMITATIONS_TAIL
+)
+
+#: What the Experimental rows say on a desktop client (Windows / macOS / Linux): no phone wording.
+DESKTOP_LIMITATIONS = (
+    "Experimental, best effort.\n"
+    "• hCaptcha may ask for an interactive challenge, which a hidden browser cannot answer: the AuthND request "
+    "then fails after the token timeout (Settings › Response handling › NIM / AuthND token helpers). Retry later "
+    "or use another route.\n"
+    "• Google may show a consent or verification page instead of AI Mode; the request then fails with that "
+    "message.\n"
+    "• These routes run in a hidden browser page of this app (the built-in web view, or Google Chrome / Microsoft "
+    "Edge where the app has none). Every request opens its own page; Token concurrency limits how many AuthND "
+    f"pages run at once (never more than {MAX_PAGES} pages in all)."
 )
 
 _status_lock = threading.Lock()
@@ -189,6 +206,30 @@ def availability() -> Tuple[bool, str]:
         return False, _reason
 
 
+def deepseek_availability() -> Tuple[bool, str]:
+    """Whether DeepSeek (authds/) can sign in: the phones' in-app browser (:func:`availability`); a desktop signs in
+    on the PySide app's Chrome / Edge profile (``authds_auth.login``), which needs one of them installed."""
+    from glossarion_mobile.services import platform_caps
+
+    if platform_caps.deepseek_signin_route() != "desktop":
+        return availability()
+    try:
+        from glossarion_mobile.services import desktop_browser
+
+        reason = desktop_browser.unavailable_reason()
+    except Exception:
+        reason = ""
+    return (not reason), reason
+
+
+def needs_chip() -> str:
+    """The ReasonChip text of a browser route that cannot run here: "Needs the in-app browser" on a phone,
+    "Needs a browser" on a desktop."""
+    from glossarion_mobile.services import platform_caps
+
+    return "Needs a browser" if platform_caps.is_desktop() else "Needs the in-app browser"
+
+
 def _set_current(bridge: Optional["PageDriver"], reason: str = "") -> None:
     global _current, _reason
     with _status_lock:
@@ -199,8 +240,11 @@ def _set_current(bridge: Optional["PageDriver"], reason: str = "") -> None:
 def limitations() -> str:
     """What the Experimental rows say about the in-app browser: :data:`NATIVE_LIMITATIONS` while
     the native driver (hotfix 3) is installed, else :data:`LIMITATIONS`."""
+    from glossarion_mobile.services import platform_caps
     from glossarion_mobile.services.native_webview import NATIVE_NAME
 
+    if platform_caps.is_desktop():
+        return DESKTOP_LIMITATIONS
     bridge = current()
     if bridge is not None and getattr(bridge, "name", None) == NATIVE_NAME:
         return NATIVE_LIMITATIONS
@@ -208,7 +252,7 @@ def limitations() -> str:
 
 
 def platform_supported(page: Any) -> bool:
-    """flet-webview renders here (the Reader's check: Android, iOS or macOS, never web)."""
+    """A WebView renders here (the Reader's check: Android, iOS, macOS or the Windows build, never web)."""
     from glossarion_mobile.ui.reader.reader_view import webview_supported
 
     return webview_supported(page)
@@ -225,9 +269,15 @@ def suspends_hidden_pages() -> bool:
         return False
 
 
+#: authgem/ (and authgemN/, not authgem-vertex/ / authgem-key/): the Gemini app's requests run in a hidden
+#: gemini.google.com page (``authgem_auth``).
+_AUTHGEM_WEB_ROUTE = re.compile(r"^authgem\d{0,4}/")
+
+
 def uses_browser_route(model: Any) -> bool:
-    """``model`` runs on these hidden pages (authchatgpt/, authnd/, authds/, search/gemini)."""
-    return str(model or "").strip().lower().startswith(BROWSER_ROUTE_PREFIXES)
+    """``model`` runs on these hidden pages (authchatgpt/, authnd/, authds/, search/gemini, authgem/)."""
+    value = str(model or "").strip().lower()
+    return value.startswith(BROWSER_ROUTE_PREFIXES) or _AUTHGEM_WEB_ROUTE.match(value) is not None
 
 
 def job_models(snap: Any) -> list:
@@ -326,11 +376,17 @@ def page_script(request_id: str, expression: str, *, chunk_chars: int = CHUNK_CH
 
 def _flet_webview(slot: "_WebViewSlot", url: str) -> Any:
     """The real hidden WebView of ``slot`` (the bridge's default factory); its events go to the
-    slot, which hands them to the page using the WebView."""
-    import flet_webview as fwv
+    slot, which hands them to the page using the WebView. The class follows the client
+    (``reader_view.webview_class``: flet-webview's, or the Windows build's ``WindowsWebView``)."""
+    from glossarion_mobile.ui.reader.reader_view import webview_class
 
+    cls = webview_class(getattr(getattr(getattr(slot, "bridge", None), "host", None), "page", None))
+    if cls is None:
+        import flet_webview as fwv
+
+        cls = fwv.WebView
     width, height = slot.viewport
-    return fwv.WebView(
+    return cls(
         url=url,
         width=width,
         height=height,
@@ -1274,10 +1330,7 @@ class WebViewBridgeFeature:
             log.warning("flet-webview check failed: %s", exc)
             supported = False
         if not supported:
-            _set_current(None, UNSUPPORTED_REASON)
-            app.webview_bridge = None
-            log.info("WebView bridge not installed: flet-webview is unavailable on this platform")
-            return None
+            return cls._install_desktop_browser(app)
         from glossarion_mobile.ui.components.hidden_webview import HiddenWebViewHost
 
         bridge = WebViewBridge(app.dispatcher, HiddenWebViewHost(page))
@@ -1289,3 +1342,26 @@ class WebViewBridgeFeature:
         app.webview_bridge = bridge
         log.info("WebView bridge registered (authnd/, authds/, authchatgpt/, search/gemini)")
         return bridge
+
+    @staticmethod
+    def _install_desktop_browser(app: Any) -> Optional[PageDriver]:
+        """No WebView renders here. A desktop (Linux, a ``flet run`` window) runs these routes on its Chrome / Edge
+        (``services.desktop_browser``: the driver contract over ``cdp_browser``), so none of them is "not available";
+        a phone without a WebView reports it as before."""
+        from glossarion_mobile.services import platform_caps
+
+        if not platform_caps.is_desktop():
+            _set_current(None, UNSUPPORTED_REASON)
+            app.webview_bridge = None
+            log.info("WebView bridge not installed: flet-webview is unavailable on this platform")
+            return None
+        from glossarion_mobile.services import desktop_browser
+
+        driver = desktop_browser.install(app)
+        if driver is None:
+            _set_current(None, desktop_browser.unavailable_reason())
+            app.webview_bridge = None
+            return None
+        _set_current(driver)
+        app.webview_bridge = driver
+        return driver

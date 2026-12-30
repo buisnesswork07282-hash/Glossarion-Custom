@@ -61,7 +61,7 @@ def _job_config(store, spec) -> dict:
     """The config a job of ``spec`` starts with (the real ``JobService._config_snapshot``)."""
     from glossarion_mobile.services.jobs import JobService
 
-    owner = types.SimpleNamespace(config_store=store, _config_loader=None)
+    owner = types.SimpleNamespace(config_store=store, _config_loader=None, _note_job_running=store.set_job_running)
     try:
         return JobService._config_snapshot(owner, types.SimpleNamespace(spec=spec))
     finally:
@@ -103,10 +103,11 @@ async def _stop(chat):
 async def _resume(chat) -> dict:
     """Tap Resume on the card that shows the Run options; the config the resumed job starts with."""
     from glossarion_mobile.ui.chat.cards import JobCard
+    from glossarion_mobile.ui.components.tap_away import closes_on_tap_away
 
     view, jobs = chat.view, chat.jobs
     panel = _resume_panel(view)
-    card = next(c for c in TC._cards(view, JobCard) if panel.control in c.options_box.controls)
+    card = next(c for c in TC._cards(view, JobCard) if closes_on_tap_away(panel.control) in c.options_box.controls)
     before = len(jobs.submitted)
     card.action_buttons["resume"].on_click(None)
     await _settle(chat.calls)
@@ -114,9 +115,34 @@ async def _resume(chat) -> dict:
     return _job_config(chat.store, jobs.submitted[-1])
 
 
+def _record_panels(monkeypatch) -> list:
+    """Every RunOptionsPanel built from now on, with the thread and stack that built it: a leaked config
+    observer (failed once on the v9.15.25 tag build, never locally) then names where its panel came from."""
+    import threading
+    import traceback
+
+    from glossarion_mobile.ui.chat import plan_card
+
+    built: list = []
+    init = plan_card.RunOptionsPanel.__init__
+
+    def recording_init(self, *args: Any, **kwargs: Any) -> None:
+        built.append((self, threading.current_thread().name, "".join(traceback.format_stack(limit=14)[:-1])))
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(plan_card.RunOptionsPanel, "__init__", recording_init)
+    return built
+
+
+def _unreleased(built: list) -> str:
+    return "\n\n".join(f"panel {getattr(p, '_key', '?')!r} built on thread {thread}:\n{stack}"
+                       for p, thread, stack in built if getattr(p, "_unsub", None) is not None)
+
+
 @needs_flet
-def test_resume_runs_with_what_the_result_card_shows(desktop_store_cls, isolated_env):
+def test_resume_runs_with_what_the_result_card_shows(desktop_store_cls, isolated_env, monkeypatch):
     tmp_path = isolated_env
+    built = _record_panels(monkeypatch)
 
     async def scenario():
         chat = TC._chat_view(desktop_store_cls, tmp_path)
@@ -169,7 +195,7 @@ def test_resume_runs_with_what_the_result_card_shows(desktop_store_cls, isolated
             assert store.get("batch_size") == 6 and store.get("translation_temperature") == 0.9
             # every released panel stopped observing the config (only the view's own observers are left)
             assert not view.run_panels
-            assert store._observers.get("batch_size", []) == []
+            assert store._observers.get("batch_size", []) == [], _unreleased(built)
         finally:
             TC._close(chat)
 
@@ -178,8 +204,8 @@ def test_resume_runs_with_what_the_result_card_shows(desktop_store_cls, isolated
 
 @needs_flet
 def test_resume_of_a_book_in_the_library_takes_the_cards_run_options(desktop_store_cls, isolated_env):
-    """A workspace that moved into the Library resumes in the Library translate sheet: the card's "Only for
-    this run" values go with it (the sheet starts switched on with them); switched off, nothing to carry."""
+    """A workspace that moved into the Library resumes as the Library book's run: the card's "Only for
+    this run" values go with it; switched off, nothing to carry (the run reads the settings itself)."""
     tmp_path = isolated_env
     handed: list = []
 
@@ -202,7 +228,7 @@ def test_resume_of_a_book_in_the_library_takes_the_cards_run_options(desktop_sto
             params = {"run": {"temp_root": str(tmp_path / "root")}, "config_overrides": {"batch_size": 7}}
             panel = view._resume_panel(item, params)
             await view._resume_turn(item)
-            assert handed[-1] == (moved, {})  # switched off: the sheet reads the settings itself
+            assert handed[-1] == (moved, {})  # switched off: the run reads the settings itself
             panel = view._resume_panel(item, params)
             panel.switch.value = True
             panel._on_switch()

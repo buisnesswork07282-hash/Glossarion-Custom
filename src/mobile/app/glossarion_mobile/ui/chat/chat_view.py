@@ -55,7 +55,8 @@ from typing import Any, Callable, Mapping, Optional
 import flet as ft
 
 from glossarion_mobile.services.background import IOS_BACKGROUND_NOTICE
-from glossarion_mobile.services.jobs import JobAlreadyActive, already_active_text
+from glossarion_mobile.services.jobs import JobAlreadyActive, already_active_text, position_line
+from glossarion_mobile.services.media_types import MEDIA_EXTENSIONS
 from glossarion_mobile.state.app_state import AppState, ChatContext, JobStripModel
 from glossarion_mobile.ui.chat.cards import (
     LIBRARY_WAIT_REASON,
@@ -78,8 +79,8 @@ from glossarion_mobile.ui.chat.chat_ops import (
     transcript_markdown,
     turn_workspace,
     version_view,
+    card_outputs,
     export_outputs,
-    workspace_outputs,
 )
 from glossarion_mobile.ui.chat.chat_ops import moved_workspace as _moved_workspace
 from glossarion_mobile.ui.chat.composer import Composer, StatusCaption
@@ -122,9 +123,9 @@ from glossarion_mobile.ui.chat.output_modes import (
     is_vision_attachment,
     normalize_mode,
 )
-from glossarion_mobile.ui.chat.plan_card import ChooseChaptersSheet, RunOptionsPanel, destination_label, destination_sheet
+from glossarion_mobile.ui.chat.plan_card import ChooseChaptersSheet, RunOptionsPanel
 from glossarion_mobile.ui.chat.plan_model import NO_FILES_TEXT, batch_files, glossary_chip_label, plan_facts, range_preview
-from glossarion_mobile.ui.chat.run_request import attachment_record, run_config_of
+from glossarion_mobile.ui.chat.run_request import attachment_record, run_config_of, with_run_config, with_chat_overrides
 from glossarion_mobile.ui.chat.send_state import (
     BLOCK_ATTACHMENT_MISSING,
     BLOCK_GLOSSARY_PENDING,
@@ -152,11 +153,12 @@ from glossarion_mobile.ui.chat.transcript_model import (
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.dialogs import ConfirmDialog, close_dialog
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
+from glossarion_mobile.ui.components.tap_away import closes_on_tap_away
 from glossarion_mobile.ui.foreground import park_while_hidden
 from glossarion_mobile.ui.responsive import Layout, layout_for
 from glossarion_mobile.ui.sheets.plus_sheet import CAMERA_OFF_REASON, PlusSheet, camera_error_text
 from glossarion_mobile.ui.shell.job_strip import JobStrip
-from glossarion_mobile.ui.theme import build_text_theme
+from glossarion_mobile.ui.theme import build_text_theme, toggle
 
 __all__ = ["ChatView", "TOOL_ROUTES"]
 
@@ -190,10 +192,12 @@ HIGHLIGHT_SECONDS = 1.5
 CHAT_TEXT_SCALE_RANGE = (0.85, 1.5)
 # ModelSheet field -> chat override key (run_request.OVERRIDE_CONFIG_KEYS maps them to config keys)
 _SHEET_OVERRIDE_KEYS = {"model": "model", "profile": "profile", "language": "target_language"}
+#: The config keys behind the chat's model · profile · language (``chat_context_for`` / ``inherited_value``)
+CONTEXT_CONFIG_KEYS = ("model", "active_profile", "prompt_profiles", "output_language", "glossary_target_language")
 _ATTACH_EXTENSIONS = [
-    "txt", "epub", "pdf", "md", "markdown", "html", "htm", "xhtml", "xml", "json", "csv", "tsv", "srt", "ass",
-    "lrc", "vtt", "log", "sdlxliff", "zip", "cbz", "mp4", "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif",
-    "tiff", "svg", "ico", "heic", "heif", "avif", "jxl",
+    "txt", "epub", "pdf", "md", "markdown", "html", "htm", "xhtml", "xml", "json", "csv", "tsv", "srt", "ass", "ssa",
+    "lrc", "vtt", "sbv", "log", "sdlxliff", "zip", "cbz", "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif",
+    "tiff", "svg", "ico", "heic", "heif", "avif", "jxl", *(extension.lstrip(".") for extension in MEDIA_EXTENSIONS),
 ]
 _IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "heic", "heif", "avif", "jxl"]
 COPIED_SECONDS = 1.6
@@ -485,6 +489,9 @@ class ChatView:
         # Hotfix 1 #4: Resume / Retry failed tapped and its run not created yet, (cid, turn index) -> {"cancel": bool}:
         # the turn's card is the running card from the tap on (``_job_control``), a second tap does nothing
         self._resuming: dict = {}
+        self._handed_off: dict = {}  # (cid, turn index) -> the Library job a Result's Resume started
+        self._book_jobs: dict = {}  # (cid, turn index) -> the book's other job its Result card shows
+        self._book_seen: dict = {}  # job id -> (state, line) the Result cards last showed (``_on_job_snapshot``)
         self._stream_task: Any = None
         self._eta = EtaEstimator()
         self._applying_mode = False
@@ -513,6 +520,7 @@ class ChatView:
         self._next_cards: dict = {}
         self.library_picker: Any = None
         self._tool_states: dict = {}  # chat QA job id -> last state seen (its card re-renders on a change)
+        self._counted_ends: set = set()  # jobs whose end dropped the cached failed counts (``_drop_failed_counts``)
         self._library_starting: set = set()  # Plan "created" stamps whose Library start is under way
         # (path, task) of the Library lookup of the file just attached (``_match_library_book``): Send waits for it
         self._library_lookup: Optional[tuple] = None
@@ -631,7 +639,27 @@ class ChatView:
             self._env_unsubs.append(env.jobs.subscribe(lambda snap: env.on_ui(self._on_job_snapshot, snap)))
         if env.oauth is not None:
             self._env_unsubs.append(env.oauth.subscribe(lambda _s: env.on_ui(self._on_signin_changed)))
+        observe_keys = getattr(getattr(env, "store", None), "observe_keys", None)
+        if callable(observe_keys):
+            # mobile hotfix 1 #1: a model / profile / language chosen outside the chat (Settings › Profiles,
+            # Settings) - the header and the Plan / Result chips follow it, as the run does
+            self._env_unsubs.append(observe_keys((*CONTEXT_CONFIG_KEYS, "chapter_range", "use_spine_order",
+                                                   "auto_glossary_mode", "enable_auto_glossary", "manual_glossary_path",
+                                                   "append_glossary", "append_glossary_auto_load"),
+                                                 lambda key, value: env.on_ui(self._on_context_config, key)))
+            try:
+                from glossarion_mobile.ui.chat.plan_images import config_keys
+
+                # the Plan card's Interactive Images row follows the Tools screen / Settings (and the reverse is
+                # the config itself: the Tools screen re-reads it on show)
+                self._env_unsubs.append(observe_keys(config_keys(), lambda key, value: env.on_ui(
+                    self._on_plan_images_config)))
+            except Exception:
+                pass
         self.load_chat(self.state.current_chat.value)
+        seed_empty =getattr(env.chats, "seed_empty_chat", None)
+        if callable(seed_empty) and seed_empty(self.cid):
+            self.apply_settings_changed()  # launch on an empty chat: it starts on the model of the chat used last
 
     @property
     def bound(self) -> bool:
@@ -666,6 +694,22 @@ class ChatView:
         for unsub in self._unsubs:
             unsub()
         self._unsubs = []
+
+    def _on_context_config(self, key: Optional[str] = None) -> None:
+        """Refresh card chips and options when inherited translation defaults change."""
+        remember = getattr(getattr(self.env, "chats", None), "remember_global_model", None)
+        if key == "model" and callable(remember):
+            # any writer (Welcome, Model manager, Settings…): new chats start on it unless a chat is used later
+            remember(self.env.config_get("model", ""), refresh=False)
+        if self.bound and (key not in CONTEXT_CONFIG_KEYS
+                           or self.chat_context_for(self.cid) != self.state.chat_context.value):
+            self.apply_settings_changed()
+
+    def _on_plan_images_config(self) -> None:
+        """An Interactive Images value changed elsewhere: the row re-reads it (the card keeps one row)."""
+        controls = getattr(self, "_plan_images", None)
+        if controls is not None:
+            controls.refresh()
 
     def _on_context(self, context: Any) -> None:
         self.header.set_context(context)
@@ -741,10 +785,12 @@ class ChatView:
             log.debug("prompt profile listing failed", exc_info=True)
             return None
 
-    def new_chat_seed(self, last_used: dict) -> dict:
-        """What a new chat starts on (owner: the model and prompt profile used last, not the All-chats ones):
-        the remembered pick (``ChatStoreAdapter.last_used``) unless it is the All-chats value anyway, the
-        All-chats value changed after it (that later choice wins) or the profile no longer exists."""
+    def new_chat_seed(self, last_used: dict, new_cid: Any = None) -> dict:
+        """What new chat ``new_cid`` starts on (owner: the model and prompt profile used last, not the All-chats
+        ones), unless it is the All-chats value anyway: the model of the chat used last (``_last_chat_model``)
+        and the remembered profile pick (``ChatStoreAdapter.last_used``) while the All-chats profile has not
+        changed after it (that later choice wins) and the profile still exists. Without ``new_cid``
+        (``last_picked_model``: a Library run) the model a new chat would start on, the same rule."""
         from glossarion_mobile.ui.sheets.chat_settings import inherited_value
 
         env = self.env
@@ -756,6 +802,11 @@ class ChatView:
         for key, config_key in (("model", "model"), ("profile", "active_profile")):
             entry = (last_used or {}).get(key) or {}
             value = str(entry.get("value") or "")
+            if key == "model":
+                value = self._last_chat_model(last_used, str(new_cid or ""))
+                if value and value != inherited_value(env.config_get, key, listing, names):
+                    seed[key] = value
+                continue
             if not value or str(env.config_get(config_key, "") or "") != str(entry.get("global") or ""):
                 continue
             if key == "profile" and names and value not in names:
@@ -763,6 +814,37 @@ class ChatView:
             if value != inherited_value(env.config_get, key, listing, names):
                 seed[key] = value
         return seed
+
+    def _last_chat_model(self, last_used: dict, new_cid: str) -> str:
+        """The model a new chat starts on (owner: the model last used in a chat): the model of the chat open when
+        it was made, else (the empty chat or none open: launch, the Welcome) of the chat used last; "" for the
+        All-chats model: no chat yet, the chat runs on the All-chats model, or the All-chats model was chosen
+        after that chat was last used or its model picked (``GLOBAL_MODEL_KEY``; changed by a writer the view
+        did not see since the last record: recorded now, so a later chat use wins again)."""
+        from glossarion_mobile.state.chat_store_adapter import GLOBAL_MODEL_KEY
+
+        chats = self.env.chats
+        source = str(self.cid or "")
+        if not source or source == new_cid or not chats.has_content(source):
+            source = chats.recent_chat(exclude=new_cid)
+        if not source:
+            return ""
+        model = str((chats.overrides(source) or {}).get("model") or "")
+        if not model:
+            return ""
+        chosen = (last_used or {}).get(GLOBAL_MODEL_KEY) or {}
+        if chosen.get("value"):
+            current = str(self.env.config_get("model", "") or "")
+            if current and current != str(chosen["value"]):
+                chats.remember_global_model(current, refresh=False)
+                chosen = chats.last_used().get(GLOBAL_MODEL_KEY) or {}
+            try:
+                at = float(chosen.get("at") or 0.0)
+            except (TypeError, ValueError):
+                at = 0.0
+            if at > chats.last_use_time(source):
+                return ""
+        return model
 
     def load_chat(self, cid: Any) -> None:
         """Show chat ``cid``: draft, attachment, mode, header, transcript tail (``_load_chat_session``)."""
@@ -1096,6 +1178,9 @@ class ChatView:
 
             return self._card(slot_key, ("plan", self.cid, item.index, record, self._plan_signature(plan), context,
                                          glossary), build_plan)
+        dismissed = self.env.chats.meta(self.cid).get("dismissed_response_cards") or []
+        if not live and not resuming and (self._mid(item.index) or str(item.index)) in dismissed:
+            return None
         if getattr(item, "library", None) is not None and not live and not resuming:
             return self._library_job_control(item, messages, record)
         if live or resuming:
@@ -1143,12 +1228,29 @@ class ChatView:
         report = self.env.chats.message_text(self.cid, item.report, "content") if item.report is not None else None
 
         failed = 0
+        snapshot = None
         if ended is not None:
             snapshot = last.last_snapshot if (last is not None and not last.live and self._run_turn(last) == item.index) \
                 else (runs.persisted_job(self.cid, item.index) if runs is not None else None)
             failed = progress_counts(snapshot).get("failed", 0) if snapshot is not None else 0
 
-        # the Plan chips a Result that offers Resume / Retry failed shows (their labels rebuild the card)
+        # owner 2026-10-30 ("We need the chat and the jobs menu in sync"): the book's newer job, started or resumed
+        # outside this turn (the Library, the Jobs page, its Resume handed to the Library), is what the card shows:
+        # its live line and Stop while it runs, how it ended (and Resume) after
+        elsewhere = self._book_job_elsewhere(item, snapshot)
+        self._book_jobs.pop((self.cid, item.index), None)
+        if elsewhere is not None:
+            self._book_jobs[(self.cid, item.index)] = str(elsewhere.id)
+            if elsewhere.is_active:
+                phase = CardPhase.for_turn(str(getattr(elsewhere.state, "value", elsewhere.state) or ""))
+                status = position_line(elsewhere)
+            else:
+                name, status = ended_card(ended_kind(elsewhere), elsewhere)
+                phase = CardPhase(name)
+            failed = progress_counts(elsewhere).get("failed", 0)
+            ended_params = getattr(getattr(elsewhere, "spec", None), "params", None)
+
+        # Continuation cards share the ready card's settings; labels follow current chat overrides.
         chip_state = self._chip_state() if offers_resume(phase, status) else None
 
         def build() -> JobCard:
@@ -1168,17 +1270,25 @@ class ChatView:
         card = slot.card
         # owner #5: a Result that offers Resume / Retry failed keeps the Plan card's Run options (the values the
         # job ran with), so they can be changed before resuming; the same panel object across renders
-        panel = self._resume_panel(item, ended_params) if card.offers_resume else None
-        control = panel.control if panel is not None else None
+        panel = self._resume_panel(item, ended_params, job_id=str(elsewhere.id) if elsewhere else None) if card.offers_resume else None
+        control = closes_on_tap_away(panel.control) if panel is not None else None
         shown = card.options_box.controls
         if (shown[0] if shown else None) is not control:
-            card.set_run_options(control)
-        # above them, the Plan card's chips: what Resume / Retry failed runs with (model, profile, language,
-        # glossary, range), so they can be changed first
+            card.set_run_options(panel.control if panel is not None else None)
+        # Share the ready card's facts, settings and actions with resumable cards.
         chips_key = (chip_state, panel) if card.offers_resume else None
         if card.chip_state != chips_key:
             card.chip_state = chips_key
-            card.set_resume_chips(self._result_chips(item, record, panel) if chips_key is not None else [])
+            if panel is not None:
+                if not hasattr(panel, "resume_plan"):
+                    params = ended_params if isinstance(ended_params, Mapping) else {}
+                    run_data = params.get("run") or {}
+                    config = params.get("config_overrides") or {}
+                    panel.resume_plan = {"attachment": dict(record or {}), "user_index": item.index,
+                                         "output_mode": run_data.get("output_mode") or config.get("output_mode") or "text"}
+                self._plan_controls(panel.resume_plan, card, panel=panel, resume_item=item)
+            else:
+                card.set_resume_chips([])
         # UI_SPEC §2.12.4 Result: the turn's output files as chips (its own workspace, on the io pool)
         key = ("outputs", self.cid, self._mid(item.index) or item.index, tuple(item.requests), item.report,
                item.actions, phase.name)
@@ -1329,7 +1439,7 @@ class ChatView:
 
     def _live_segments(self, run: Any) -> list:
         out = []
-        for position, segment in enumerate(run.stream.segments()):
+        for position, segment in enumerate(run.stream.display_segments):
             key = segment.get("request_number") or segment.get("thread") or position
             out.append((str(key), segment))
         return out
@@ -1499,6 +1609,10 @@ class ChatView:
             return
         self.refresh_send()
         self._track_tool_job(snapshot)
+        stale_counts = self._drop_failed_counts(snapshot)
+        # a book's job a Result card shows (or may show) moved on: the card follows it
+        if self._book_job_changed(snapshot) or stale_counts:
+            self.render_transcript(follow=self.transcript.follow_tail)
         run = self.env.runs.live_run(self.cid) if self.env.runs is not None else None
         if run is not None and self.live_job_card is not None:
             self._update_live_job_card(run)
@@ -1507,6 +1621,44 @@ class ChatView:
         if run is not None and run.awaiting_glossary and card is not None and \
                 self._approval_key == ((run.question or {}).get("id") or "q"):
             self._sync_gate_refine(card, self._approval_key, run)  # JobSnapshot.refining went on / off
+
+    def _book_job_changed(self, snapshot: Any) -> bool:
+        """A translation job outside this chat's live run changed what a Result card shows: a job a card
+        shows now (its line or state), a Resume handed to the Library, or one not seen before (it may be a
+        book of this chat's). ``snapshot``: what ``JobsAdapter.subscribe`` delivers, None without a job."""
+        from glossarion_mobile.services.jobs import FAMILY_TRANSLATION, JOB_FAMILIES
+
+        if snapshot is None or JOB_FAMILIES.get(job_kind(snapshot)) != FAMILY_TRANSLATION:
+            return False
+        job_id = str(getattr(snapshot, "id", "") or "")
+        runs = self.env.runs
+        live = runs.live_run(self.cid) if runs is not None else None
+        if not job_id or (live is not None and str(getattr(live, "job_id", "") or "") == job_id):
+            return False
+        state = str(getattr(getattr(snapshot, "state", None), "value", "") or "")
+        seen = (state, position_line(snapshot))
+        if self._book_seen.get(job_id) == seen:
+            return False
+        known = job_id in self._book_seen
+        self._book_seen[job_id] = seen
+        handed = job_id in self._handed_off.values()
+        if handed and not getattr(snapshot, "is_active", True):
+            # the Library job a Result's Resume started ended: the card shows how its book stands again
+            self._handed_off = {k: v for k, v in self._handed_off.items() if v != job_id}
+        return handed or job_id in self._book_jobs.values() or not known
+
+    def _drop_failed_counts(self, snapshot: Any) -> bool:
+        """A job ended, wherever it started (the Library, the Reader, Tools): it may have moved a book's marks, and a
+        Result card's cached "N QA failed" has a key such a job does not change (owner 2026-11-01). True: a cached
+        count must be read again."""
+        job_id = str(getattr(snapshot, "id", "") or "")
+        if not job_id or state_name(snapshot) not in _TERMINAL_JOB_STATES or job_id in self._counted_ends:
+            return False
+        self._counted_ends.add(job_id)
+        keys = [key for key in self._extras if key[0] == "failed"]
+        for key in keys:
+            self._extras.pop(key, None)
+        return bool(keys)
 
     def _track_tool_job(self, snapshot: Any) -> bool:
         """A chat's QA scan changed state: its "QA scan" card shows the new state, and once it ends the
@@ -1534,8 +1686,9 @@ class ChatView:
         snapshot = run.last_snapshot
         counts = progress_counts(snapshot)
         phase_name, status = self._live_phase(run, snapshot)
-        card.set_phase(CardPhase(phase_name), status=status)
-        segments = run.stream.segments()
+        if card.phase.name != phase_name or card.status != status:
+            card.set_phase(CardPhase(phase_name), status=status)
+        segments = run.stream.display_segments
         current = str(segments[-1].get("label") or "") if segments else ""
         card.set_progress(counts.get("fraction"), progress_line(snapshot, eta=self._eta), current)
         # the turn's committed cards (the glossary gate's, an earlier run's before a Resume / Retry failed)
@@ -1550,13 +1703,19 @@ class ChatView:
         if saved and segments:
             live_numbers = {segment_request_number(s) for s in segments} - {0}
             base = int(getattr(run, "committed_from", 0) or 0)
-            own = {label_request_number(s.get("label")) for s in saved if int(s.get("index", -1)) >= base}
+            committed = [s["label"] for s in saved if int(s.get("index", -1)) >= base]
+            own = {label_request_number(label) for label in committed}
             if run.state == "finishing" and live_numbers & own:
                 rows = []
             else:
-                live_labels = {str(s.get("label") or "") for s in segments} - {""}
+                # At approval the committed rows gain a request-number suffix. The displayed
+                # stream can retain their earlier labels until its next tick, even after Yes.
+                committed_titles = {label.rsplit(" · Request ", 1)[0] for label in committed if label}
+                rows = [s for s in segments if str(s.get("label") or "").rsplit(" · Request ", 1)[0]
+                        not in committed_titles]
+                live_labels = {str(s.get("label") or "") for s in rows} - {""}
                 saved = [s for s in saved if str(s.get("label") or "") not in live_labels]
-        card.set_requests(saved + rows)
+        card.set_requests([*saved, *rows])
         active_issue = getattr(snapshot, "active_issue", None)
         try:
             from glossarion_mobile.services.jobs import issue_label
@@ -1612,7 +1771,10 @@ class ChatView:
             await park_while_hidden(self.page)  # no repaints in the background; one catch-up on return
             if not run.live or str(run.cid) != self.cid:
                 break  # finished meanwhile: _on_run_changed renders the committed cards
-            if run.stream.drain():
+            changed = await self.env.run_io(run.stream.drain)
+            if not run.live or str(run.cid) != self.cid:
+                break
+            if changed:
                 # U12 item 4: re-send only what changed. The whole transcript (every card of the window) went
                 # to the client on each tick (280-900 ms) for the whole run, which made every other screen lag.
                 old_tail = list(self.transcript.tail)
@@ -1821,11 +1983,12 @@ class ChatView:
         dialog.show(self.page)
         return dialog
 
-    def begin_send(self, once: Optional[dict] = None) -> None:
+    def begin_send(self, once: Optional[dict] = None, *, image_checked: bool = False) -> None:
         """``_on_enter_clicked`` -> ``_start_translation`` (asks the manual glossary first when required).
 
         ``once``: chat override keys (model / profile / target_language) for this send only, from
-        long-press Send -> "Translate once with another model…" (UI_SPEC §2.2 one-shot)."""
+        long-press Send -> "Translate once with another model…" (UI_SPEC §2.2 one-shot).
+        ``image_checked``: the image's on-device model already has its image support (``_image_model``)."""
         if self._send_waiting:
             return  # a second tap while the attachment's Library lookup finishes
         text = self.composer.send_text()
@@ -1841,11 +2004,50 @@ class ChatView:
         if not text and not record:
             self.notify("Enter text or attach a TXT, EPUB, PDF, CBZ, or image file to translate.")
             return
+        image_model = "" if image_checked else self._image_model(record, once)
+        if image_model:
+            self._send_waiting = True
+            self._spawn(self._send_after_image_support(image_model, once))
+            return
         settings = self.settings()
         if settings.glossary_override_mode == "manual":
             self.open_manual_glossary(lambda source: self._send(text, record, settings, source, once))
             return
         self._send(text, record, settings, None, once)
+
+    def _image_model(self, record: Optional[dict], once: Optional[dict] = None) -> str:
+        """The on-device model an image attachment goes to when it reads text only for now, else ''.
+        Owner 2026-10-29: a model's image support is downloaded when an image first needs it."""
+        if not record or not is_vision_attachment(record.get("path")):
+            return ""
+        model = str((once or {}).get("model") or getattr(self.state.chat_context.value, "model", "") or "")
+        if not model.lower().startswith("local/"):
+            return ""
+        from glossarion_mobile.services.local_llm.service import default_service
+
+        service = default_service()
+        stem = service.registry.resolve(model) if service is not None else None
+        return model if stem and not service.is_vision(stem) else ""
+
+    async def _send_after_image_support(self, model: str, once: Optional[dict]) -> None:
+        """Ask to download ``model``'s image support (``OnDeviceFlow.ensure_image_support``), then send;
+        declined (or a model without one): nothing is sent, the composer keeps the image."""
+        try:
+            from glossarion_mobile.services.local_llm.service import default_service
+            from glossarion_mobile.ui.screens.local_models_panel import OnDeviceFlow
+
+            flow = OnDeviceFlow(service=default_service(), page=self.page, notify=self.notify, spawn=self._spawn)
+            ready = await flow.ensure_image_support(model)
+        except Exception as exc:
+            log.exception("downloading image support failed")
+            self.notify(f"Image support was not downloaded: {exc}")
+            ready = False
+        finally:
+            self._send_waiting = False
+        if ready:
+            self.begin_send(once, image_checked=True)
+        else:
+            self.notify(f"Not sent: {model} reads images once its image support is downloaded")
 
     def _send(self, text: str, record: Optional[dict], settings: DirectTextSettings,
               manual: Optional[ManualGlossarySource], once: Optional[dict] = None) -> None:
@@ -2090,15 +2292,17 @@ class ChatView:
             self.run_panels[key] = panel
         return panel
 
-    def _resume_panel(self, item: Any, params: Any) -> Optional[RunOptionsPanel]:
+    def _resume_panel(self, item: Any, params: Any, job_id: Optional[str] = None) -> Optional[RunOptionsPanel]:
         """Owner #5: the Run options of an ended turn's card (stopped / failed / interrupted, or done with
         failed chapters), starting from what its job ran with (``run_request.run_config_of``); Resume /
-        Retry failed resubmits with them (``_resume_turn``). None when the job's params are unknown."""
-        if not isinstance(params, Mapping) or not isinstance(params.get("run"), Mapping) or self.env is None:
+        Retry failed resubmits with them. Library jobs and legacy records without a DirectTextRun
+        still get a panel, inheriting current defaults."""
+        if self.env is None:
             return None
+        params = params if isinstance(params, Mapping) else {}
         from glossarion_mobile.ui.chat.run_controller import turn_key
 
-        key = (self.cid, "resume", item.index, turn_key(params))
+        key = (self.cid, "resume", item.index, turn_key(params, job_id))
         panel = self.run_panels.get(key)
         if panel is None:
             panel = RunOptionsPanel(self.env, values=run_config_of(params.get("config_overrides")),
@@ -2117,7 +2321,14 @@ class ChatView:
             return None, None
         keys = [k for k in self.run_panels if k[:3] == (self.cid, "resume", item.index)]
         panels = [self._drop_panel(k, commit=True) for k in keys]
-        return (panels[-1].config_overrides(), keys[-1][3]) if panels else (None, None)
+        if not panels:
+            return None, None
+        config = panels[-1].config_overrides()
+        mode = getattr(panels[-1], "resume_output_mode", None)
+        if mode is not None:
+            from glossarion_mobile.state.setting_writes import output_mode_values
+            config.update(output_mode_values(mode))
+        return config, keys[-1][3]
 
     def _drop_panel(self, key: tuple, *, commit: bool = False) -> Optional[RunOptionsPanel]:
         """Release a Run options panel (it stops observing the config); ``commit``: its run starts now, so a
@@ -2127,13 +2338,16 @@ class ChatView:
             if commit:
                 panel.commit()
             panel.release()
+            for slot, (_button, owner) in list(getattr(self, "_chapter_buttons", {}).items()):
+                if owner is panel:
+                    self._chapter_buttons.pop(slot, None)
         return panel
 
     def _refresh_range_chips(self) -> None:
-        for chip, panel in list(getattr(self, "_range_chips", {}).values()):
+        for button, panel in list(getattr(self, "_chapter_buttons", {}).values()):
             try:
-                chip.label = ft.Text(panel.range_chip_label())
-                chip.update()
+                button.content = "Choose chapters" + (f" · {panel.range_chip_label()}" if panel.get("chapter_range") else "")
+                button.update()
             except Exception:
                 pass
 
@@ -2165,44 +2379,53 @@ class ChatView:
                                  on_click=lambda e: self.open_chat_settings(), key=f"{key}-policy"))
         return chips
 
-    def _range_chip(self, panel: RunOptionsPanel, slot: Any, key: str, on_click: Callable[[Any], Any]) -> ft.Chip:
-        """The "All chapters" chip of ``panel`` (Choose chapters); ``_refresh_range_chips`` follows its range."""
-        chip = ft.Chip(label=ft.Text(panel.range_chip_label()), leading=ft.Icon(ft.Icons.FORMAT_LIST_NUMBERED, size=16),
-                       on_click=on_click, key=key)
-        if not isinstance(getattr(self, "_range_chips", None), dict):
-            self._range_chips = {}
-        self._range_chips[slot] = (chip, panel)
-        return chip
+    def _plan_images_row(self, path: str = "") -> Any:
+        """The Plan card's Interactive Images row (``plan_images.PlanImagesControls``: ON / OFF button · Image keys ·
+        styles chip); one instance per chat view, re-read from the config at each card build. ``path``: the card's
+        file (turning the switch on asks first when that EPUB already has pictures)."""
+        from glossarion_mobile.ui.chat.plan_images import EnvToolsContext, PlanImagesControls
 
-    def _result_chips(self, item: Any, record: Optional[dict], panel: Optional[RunOptionsPanel]) -> list:
-        """A Result's Plan chips (no output mode / Save to: they cannot change on Resume); the range chip writes
-        the card's resume Run options."""
-        attachment = dict(record or {})
-        chips = self._setting_chips(str(attachment.get("path") or ""), "result")
-        if panel is not None:
-            chips.append(self._range_chip(panel, ("resume", item.index), "result-range",
-                                          lambda e, p=panel: self.open_choose_chapters({"attachment": attachment},
-                                                                                       panel=p)))
-        return chips
+        controls = getattr(self, "_plan_images", None)
+        if controls is None:
+            factory = getattr(self.env, "tools_context", None) if self.env is not None else None
+            try:
+                ctx = factory() if callable(factory) else None
+            except Exception:
+                ctx = None
+            if ctx is not None and not (callable(getattr(ctx, "config_snapshot", None))
+                                        and callable(getattr(ctx, "set_cfg", None))):
+                ctx = None  # not a full ToolsContext (a stand-in): the chat env adapter serves the row
+            controls = self._plan_images = PlanImagesControls(
+                ctx if ctx is not None else EnvToolsContext(self.env),
+                navigate=lambda route, params=None: self.navigate(route, params))
+        else:
+            controls.refresh(push=False)
+        controls.source_path = str(path or "")
+        return controls.controls
 
-    def _plan_controls(self, plan: dict, card: Any = None) -> list:
+    def _plan_controls(self, plan: dict, card: Any = None, *, panel: Optional[RunOptionsPanel] = None,
+                       resume_item: Any = None) -> list:
         from glossarion_mobile.ui.chat.output_modes import output_mode as _output_mode
 
         record = plan.get("attachment") if isinstance(plan.get("attachment"), dict) else {}
         path = str(record.get("path") or "")
-        panel = self._run_panel(plan)
+        panel = panel if panel is not None else self._run_panel(plan)
         mode = str(plan.get("output_mode") or "text")
-        destination = str(plan.get("destination") or "chat")
-        range_chip = self._range_chip(panel, "plan", "plan-range", lambda e: self.open_choose_chapters(plan))
-        chips = self._setting_chips(path, "plan")
-        chips += [
-            ft.Chip(label=ft.Text(f"{_output_mode(mode).emoji} {_output_mode(mode).label}"),
-                    on_click=lambda e: self.open_plan_mode(plan), key="plan-output"),
-            range_chip,
-            ft.Chip(label=ft.Text(destination_label(destination)),
-                    leading=ft.Icon(ft.Icons.LOCAL_LIBRARY if destination == "library" else ft.Icons.CHAT, size=16),
-                    on_click=lambda e: self.open_destination(plan), key="plan-destination"),
-        ]
+        prefix = "result" if resume_item is not None else "plan"
+        chips = self._setting_chips(path, prefix)
+        mode_chip = ft.Chip(label=ft.Text(f"{_output_mode(mode).emoji} {_output_mode(mode).label}"),
+                            key=f"{prefix}-output")
+        def open_mode(e):
+            if resume_item is None:
+                return self.open_plan_mode(plan)
+            def switched(value):
+                plan["output_mode"] = value
+                panel.resume_output_mode = value
+                mode_chip.label = ft.Text(f"{_output_mode(value).emoji} {_output_mode(value).label}")
+                self._push(mode_chip)
+            return self.open_mode_options(str(plan.get("output_mode") or "text"), on_switch=switched)
+        mode_chip.on_click = open_mode
+        chips.append(mode_chip)
         facts = ft.Text("estimating…", theme_style=ft.TextThemeStyle.LABEL_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                         key="plan-facts")
         conversion = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.TERTIARY, visible=False,
@@ -2217,7 +2440,11 @@ class ChatView:
             self._io_extra(("facts", self.cid, path), lambda p=path: plan_facts(p), apply_facts, card)
         loaded = self.env.config_get("manual_glossary_path", "") if self.env is not None else ""
         buttons: list = [ft.TextButton(content="Choose chapters", icon=ft.Icons.FORMAT_LIST_NUMBERED,
-                                       on_click=lambda e: self.open_choose_chapters(plan), key="plan-choose")]
+                                       on_click=lambda e: self.open_choose_chapters(plan, panel=panel), key=f"{prefix}-choose")]
+        if not hasattr(self, "_chapter_buttons"):
+            self._chapter_buttons = {}
+        self._chapter_buttons[(self.cid, prefix, plan.get("user_index"))] = (buttons[0], panel)
+        self._refresh_range_chips()
         if loaded and self.glossary_table_opener is not None:
             buttons.append(ft.TextButton(content="Review glossary", icon=ft.Icons.EDIT_NOTE, key="plan-review",
                                          on_click=lambda e, g=str(loaded): self.glossary_table_opener(g)))
@@ -2235,12 +2462,28 @@ class ChatView:
                 service = self._library_service()
                 self._io_extra(("libplan", self.cid, bid), lambda b=bid, s=service: library_line(s, b), apply_line,
                                card)
+        if resume_item is not None:
+            if not bid:
+                buttons.append(ft.TextButton(content="Open book", icon=ft.Icons.LOCAL_LIBRARY,
+                                             key="result-open-book",
+                                             on_click=lambda e: self._spawn(self.open_in_library(resume_item))))
+            progress = ft.TextButton(content="Progress", icon=ft.Icons.TIMELINE, key="result-progress",
+                                     on_click=lambda e: self._open_progress(resume_item))
+            buttons.append(progress)
+            card.action_buttons["progress"] = progress
+            card.plan_box.controls = [library_line_text, facts, conversion]
+            card.plan_box.visible = True
+            card.set_resume_chips(chips)
+            card.setup_actions.controls = buttons
+            card.setup_actions.visible = True
+            return []
         controls: list = [
             library_line_text,
             facts,
             conversion,
             ft.Row(chips, wrap=True, spacing=6, run_spacing=6),
-            panel.control,
+            self._plan_images_row(path),
+            closes_on_tap_away(panel.control),
             ft.Row(buttons, wrap=True, spacing=4),
         ]
         if self.env is not None and self.env.is_ios:
@@ -2263,10 +2506,11 @@ class ChatView:
         opener = self.plan_glossary_opener
         if opener is None:
             return self.open_chat_settings()
+        # owner 2026-11-16: from a chat card it opens short on the Glossary mode tile, like the ＋ sheet
         return opener(effective=self._plan_glossary_label(), inputs=[p for p in inputs if p],
                       on_changed=self.apply_settings_changed,
                       glossary_override_mode=self.settings().glossary_override_mode,
-                      chat_overrides=self.env.chats.overrides(self.cid) if self.bound else None)
+                      chat_overrides=self.env.chats.overrides(self.cid) if self.bound else None, preview=True)
 
     def open_choose_chapters(self, plan: dict, *, batch: bool = False,
                              panel: Optional[RunOptionsPanel] = None) -> Optional[ChooseChaptersSheet]:
@@ -2297,25 +2541,6 @@ class ChatView:
                                                   spine_available=not str(path).lower().endswith(".pdf"))
         self.chapters_sheet.show(self.page)
         return self.chapters_sheet
-
-    def open_destination(self, plan: dict) -> Any:
-        """Save to: This chat / Library (the normal pipeline)."""
-        cid = self.cid
-        created = plan.get("created")
-        library_reason = None
-        jobs = getattr(self.env, "jobs", None) if self.env is not None else None
-        if jobs is None or not getattr(jobs, "has_kind", lambda _k: True)("translate"):
-            library_reason = "The job service is not running"
-
-        def choose(destination: str) -> None:
-            self._update_plan(cid, created, destination=destination)
-            self.render_transcript()
-
-        sheet = destination_sheet(plan.get("destination"), choose, tablet=bool(self.layout.persistent_sidebar),
-                                  library_reason=library_reason)
-        if self.page is not None:
-            sheet.show(self.page)
-        return sheet
 
     def start_plan(self) -> None:
         plan = self._pending_plan()
@@ -2467,16 +2692,19 @@ class ChatView:
         return job_id
 
     def _library_job_control(self, item: Any, messages: list, record: Optional[dict]) -> Any:
-        """A turn sent to the Library (Plan "Save to: Library"): where the run went, with Jobs / Library."""
+        """A turn sent to the Library (Plan "Save to: Library"): where the run went, with Job / Progress / Library."""
         message = messages[item.library] if 0 <= item.library < len(messages) else None
         storage = self._tool_storage(message)
         job_id = str(storage.get("library_job") or "")
         bid = str(storage.get("bid") or "")
         record = self._follow_library_rename(item.library, message, storage, job_id, record)
+        source = str((record or {}).get("path") or storage.get("source") or "")
 
         def build() -> JobCard:
             return self._tool_job_card(record, "Sent to the Library · translating as a book", [
                 ("Job", "WORK_HISTORY", "libjob-job", lambda: self._on_library_action("job", job_id), True),
+                ("Progress", "TIMELINE", "libjob-progress",
+                 lambda: self._spawn(self._open_library_progress(job_id, source, bid)), False),
                 ("Library", "LOCAL_LIBRARY", "libjob-library",
                  lambda: self._on_library_action("library", job_id, bid), False),
             ])
@@ -2547,6 +2775,18 @@ class ChatView:
         if isinstance(record, dict) and str(record.get("path") or "") == source:
             record = dict(record, path=new, name=os.path.basename(new))
         return record
+
+    async def _open_library_progress(self, job_id: str, source: str, bid: str) -> Optional[str]:
+        """Sent to the Library card › Progress: the book's Chapters in the Progress manager, whether or not the
+        run has written a progress file yet."""
+        opener = getattr(self.env, "open_progress", None) if self.env is not None else None
+        if opener is None:
+            self.notify("The Progress manager is not available in this session")
+            return None
+        snap = self.env.jobs.snapshot_of(job_id) if (job_id and self.env.jobs is not None) else None
+        dirs = getattr(snap, "output_dirs", None) or {}
+        folder = next(iter(dirs.values()), None) or getattr(snap, "output_dir", None) or ""
+        return await self._await(opener(str(folder), source, chapters=True, bid=bid))
 
     def _on_library_action(self, action: str, job_id: str = "", bid: str = "") -> None:
         if action == "job" and job_id:
@@ -2649,7 +2889,7 @@ class ChatView:
             ], icon="FACT_CHECK", meta=summary)
             # the run's multipass (a refinement pass after it): off by default, Partial.b preselected
             card.buttons.controls.extend([
-                ft.Switch(label="Multipass", value=multipass, key="qajob-multipass",
+                toggle(label="Multipass", value=multipass, key="qajob-multipass",
                           on_change=lambda e: self._set_qa_option("qa_multipass", bool(e.control.value))),
                 ft.Dropdown(value=mode, dense=True, width=150, key="qajob-multipass-mode", disabled=not multipass,
                             options=[ft.DropdownOption(key=k, text=t) for k, t in QA_MULTIPASS_MODES],
@@ -2680,17 +2920,25 @@ class ChatView:
             self.render_transcript()
 
     async def _qa_run_translation(self, folder: str, source: str) -> Optional[str]:
-        """QA card › Run translation (desktop Run Translation): the scanned book again, with the card's
-        multipass choice for this run only."""
+        """QA card › Run translation (desktop Run Translation): the scanned book again, with the chat's model /
+        profile / language as at Send and the card's multipass choice for this run only."""
         runner = getattr(self.env, "run_translation", None) if self.env is not None else None
         if runner is None:
             self.notify("Translation runs are not available in this session")
             return None
         meta = self.env.chats.meta(self.cid) if self.bound else {}
-        overrides: dict = {"multipass_mode": bool(meta.get("qa_multipass", False))}
+        from glossarion_mobile.ui.chat.run_request import config_overrides as chat_config_overrides
+
+        overrides: dict = {}
+        if self.bound:
+            try:
+                overrides.update(chat_config_overrides(self.run_overrides(self.cid)))
+            except Exception:
+                log.debug("chat overrides unavailable", exc_info=True)
+        overrides["multipass_mode"] = bool(meta.get("qa_multipass", False))
         if overrides["multipass_mode"]:
             overrides["multipass_refinement_mode"] = str(meta.get("qa_multipass_mode") or QA_MULTIPASS_DEFAULT_MODE)
-        return await self._await(runner(folder, source, overrides))
+        return await self._await(runner(folder, source, overrides, chat_cid=self.cid if self.bound else None))
 
     async def open_qa_report(self, folder: str, job_id: str = "") -> Optional[str]:
         """QA card › Report: the scan's ``validation_results.html`` in the QA report viewer."""
@@ -2737,11 +2985,22 @@ class ChatView:
 
     async def _open_progress_async(self, item: Any = None) -> Optional[str]:
         opener = getattr(self.env, "open_progress", None) if self.env is not None else None
-        folder, source = await self.env.run_io(self._reader_target, item) if self.env is not None else ("", "")
-        if not folder or opener is None:
-            self.notify("No output folder for this chat yet")
+        if opener is None:
+            self.notify("The Progress manager is not available in this session")
             return None
-        return await self._await(opener(folder, source))
+        folder, source = await self.env.run_io(self._reader_target, item, False)
+        run = self.env.runs.run_for(self.cid) if self.env.runs is not None else None
+        index = getattr(item, "index", None)
+        # A planned workspace can locate glossary progress before translation output exists.
+        if run is not None and (index is None or self._run_turn(run) == index):
+            folder = folder or str(getattr(run, "output_dir", "") or "")
+        if folder:
+            return await self._await(opener(folder, source))
+        if source:
+            # Same source-chapter view as Jobs, even before the first output is written.
+            return await self._await(opener("", source, chapters=True))
+        self.notify("No source or output folder for this chat yet")
+        return None
 
     def cancel_plan(self) -> None:
         """Cancel removes the plan and the unsent user_file turn (§2.12.1)."""
@@ -2763,6 +3022,9 @@ class ChatView:
         self.refresh_send()
 
     def _on_job_action(self, action: str, item: Any = None) -> None:
+        book_job = self._book_jobs.get((self.cid, getattr(item, "index", None))) if item is not None else None
+        if book_job and self._book_job_action(action, book_job, item):
+            return
         if action == "start":
             self.start_plan()
         elif action == "start_async":
@@ -2771,6 +3033,16 @@ class ChatView:
             self._open_progress(item)
         elif action == "cancel_plan":
             self.cancel_plan()
+        elif action == "dismiss_resume" and item is not None:
+            key = self._mid(item.index) or str(item.index)
+            dismissed = list(self.env.chats.meta(self.cid).get("dismissed_response_cards") or [])
+            if key not in dismissed:
+                dismissed.append(key)
+            self.env.chats.set_meta(self.cid, "dismissed_response_cards", dismissed)
+            for panel_key in list(self.run_panels):
+                if panel_key[:3] == (self.cid, "resume", item.index):
+                    self._drop_panel(panel_key)
+            self.render_transcript(follow=False)
         elif action in ("stop", "cancel_queued", "force_stop"):
             if self._cancel_pending_resume():
                 return  # Resume was tapped and its run is not submitted yet: it stops as soon as it is
@@ -2783,6 +3055,8 @@ class ChatView:
                 self.navigate("jobs")
         elif action == "export":
             self._spawn(self._export_outputs(item))
+        elif action == "migrate_job":
+            self._spawn(self._migrate_job_to_pc(item))
         elif action == "compile":
             self._compile_menu(item)
         elif action == "library":
@@ -2791,8 +3065,6 @@ class ChatView:
             self._spawn(self.start_chat_qa(item))
         elif action in ("read", "open_reader"):
             self._spawn(self._open_reader(item))
-        elif action == "open_output":
-            self._spawn(self._open_job_output(item))
         elif action in ("resume", "retry"):
             if item is None:
                 self._resume_last()
@@ -2898,8 +3170,8 @@ class ChatView:
 
     async def _resume_turn(self, item: Any, *, config: Optional[tuple] = None, pending: Optional[tuple] = None,
                            turn: Optional[dict] = None) -> Any:
-        """Resume / Retry failed of a Result card: a workspace that moved into the Library continues in
-        the Library's translate sheet (``ChatEnv.library_translate``: its own progress file); the chat's
+        """Resume / Retry failed of a Result card: a workspace that moved into the Library continues as the
+        Library book's run, started at once (``ChatEnv.library_translate``: its own progress file); the chat's
         run root otherwise (``ChatRuns.resubmit``). ``config``: the card's ``_take_resume_config`` (taken at the
         tap), ``pending``: the ``_resuming`` key ``begin_resume`` set, released here whatever happens."""
         cid = pending[0] if pending is not None else self.cid
@@ -2910,9 +3182,16 @@ class ChatView:
             if folder and not in_attachments and hand_off is not None:
                 if self._resume_cancelled(pending):
                     return None
-                # the card's "Only for this run" values go with it (the sheet starts switched on with them)
-                extra = {"run_config": run_config} if run_config else {}
-                return await self._await(hand_off(folder, self._turn_source(item), **extra))
+                # the run starts at once (no sheet, 9.15.7 batch issue 4) with what the card shows: its "Only
+                # for this run" values and the chat's model / profile / language now (as ``_resubmit``)
+                extra: dict = {"run_config": run_config} if run_config else {}
+                chat = self.run_overrides(cid) if self.env is not None and self.env.chats is not None else {}
+                if chat:
+                    extra.update(chat_overrides=chat, chat_cid=cid)
+                job_id = await self._await(hand_off(folder, self._turn_source(item), **extra))
+                if job_id and item is not None:
+                    self._handed_off[(cid, getattr(item, "index", None))] = str(job_id)
+                return job_id
             if pending is None:
                 self._resume_last(run_config, run_key)
                 return None
@@ -2942,6 +3221,82 @@ class ChatView:
         fn = getattr(self.env.runs, "turn_index", None) if self.env is not None else None
         return fn(self.cid, run) if callable(fn) else getattr(run, "user_index", None)
 
+    def _book_job_elsewhere(self, item: Any, own: Any = None) -> Any:
+        """The job that stands for this Result's book outside the turn's own job (``own``, the snapshot the
+        card ended with): the Library job its Resume started, else the book's newest job (``latest_job_for``)
+        when it is active or started after ``own`` (the Library / Jobs page carried the book on). None when the
+        turn's own job is the book's latest, or it is this chat's live run."""
+        jobs = self.env.jobs if self.env is not None else None
+        if jobs is None:
+            return None
+        handed = self._handed_off.get((self.cid, getattr(item, "index", None)))
+        if handed:
+            snap = jobs.snapshot_of(handed)
+            if snap is not None and getattr(snap, "is_active", False):
+                return snap
+        source = self._turn_source(item)
+        if not source:
+            return None
+        from glossarion_mobile.services.jobs import FAMILY_TRANSLATION
+
+        try:
+            found = jobs.latest_job_for(source, FAMILY_TRANSLATION)
+        except Exception:
+            log.debug("looking up the book's job failed", exc_info=True)
+            return None
+        if found is None or (own is not None and getattr(own, "id", None) == found.id):
+            return None
+        runs = self.env.runs
+        live = runs.live_run(self.cid) if runs is not None else None
+        if live is not None and str(getattr(live, "job_id", "") or "") == str(found.id):
+            return None  # this chat's own run: its live card shows it
+        if getattr(found, "is_active", False):
+            return found
+        if own is not None and (getattr(found, "created", 0) or 0) <= (getattr(own, "created", 0) or 0):
+            return None
+        if own is None and getattr(found, "spec", None) is not None:
+            origin = getattr(found.spec, "origin", None) or {}
+            if isinstance(origin, dict) and origin.get("type") == "chat" and str(origin.get("cid")) == str(self.cid):
+                return None  # an ended job of this chat (another turn's): that turn's card shows it
+        return found
+
+    def _book_job_action(self, action: str, job_id: str, item: Any = None) -> bool:
+        """Stop / Force stop / Log / Resume on a Result card that shows its book's other job act on that job;
+        False for the actions the card handles as its own (Read, Compile, Progress, ...)."""
+        jobs = self.env.jobs if self.env is not None else None
+        if jobs is None:
+            return False
+        if action in ("stop", "force_stop", "cancel_queued"):
+            try:
+                jobs.request_stop(force=action == "force_stop", job_id=job_id)
+            except Exception:
+                log.exception("stopping the book's job failed")
+            return True
+        if action == "log":
+            self.navigate("jobs.detail", {"jid": job_id})
+            return True
+        if action in ("resume", "retry"):
+            try:
+                params = None
+                if item is not None:
+                    snapshot = jobs.snapshot_of(job_id)
+                    original = getattr(getattr(snapshot, "spec", None), "params", None)
+                    config, _key = self._take_resume_config(item)
+                    if isinstance(original, Mapping) and config is not None:
+                        params = dict(original)
+                        params["config_overrides"] = with_run_config(params.get("config_overrides"), config)
+                        if callable(getattr(self, "run_overrides", None)):
+                            params["config_overrides"] = with_chat_overrides(params["config_overrides"], self.run_overrides(self.cid))
+                resumed = jobs.resume(job_id, params=params) if params is not None else jobs.resume(job_id)
+            except Exception:
+                log.exception("resuming the book's job failed")
+                resumed = None
+            if not resumed:
+                self.notify("This job can't be resumed")
+            self.render_transcript(follow=self.transcript.follow_tail)
+            return True
+        return False
+
     def _turn_source(self, item: Any = None) -> str:
         """The attachment path of the job card's turn (default: the turn of the chat's run)."""
         runs = self.env.runs if self.bound else None
@@ -2955,7 +3310,7 @@ class ChatView:
                 return str(message[2] or "")
         return ""
 
-    def _reader_target(self, item: Any = None) -> tuple:
+    def _reader_target(self, item: Any = None, latest_fallback: bool = True) -> tuple:
         """Blocking: (workspace folder, attachment path) of the job card's turn (default: the chat's run).
 
         The turn's own workspace comes first (``_job_workspace``: its ``Attachments/<stem>`` folder, or the
@@ -2969,7 +3324,7 @@ class ChatView:
             index = getattr(item, "index", None)
             if run is not None and (index is None or self._run_turn(run) == index):
                 folder = next((str(c) for c in (run.output_dir, run.output_folder) if c and os.path.isdir(str(c))), "")
-        return folder or self._last_output_folder(), source
+        return folder or (self._last_output_folder() if latest_fallback else ""), source
 
     def _last_output_folder(self) -> str:
         run = self.env.runs.run_for(self.cid) if self.env.runs is not None else None
@@ -3008,20 +3363,18 @@ class ChatView:
         await self._export_document(documents[0])
 
     def _outputs_for(self, item: Any) -> list:
-        """Blocking: ``[(path, kind)]`` of a job card's turn workspace (``workspace_outputs``)."""
+        """Blocking: ``[(path, kind)]`` of a job card's turn workspace (``chat_ops.card_outputs``: no SDLXLIFF
+        unless the turn's attachment is one)."""
         folder = self._job_workspace(item)
-        return workspace_outputs(folder) if folder else []
+        return card_outputs(folder, self._turn_source(item) if self.bound else "") if folder else []
 
-    async def _open_job_output(self, item: Any = None) -> None:
-        """Job card › Open output: the turn's ``Attachments/<stem>`` workspace in Files (else the chat's
-        newest output folder)."""
-        folder = await self.env.run_io(self._job_workspace, item) if item is not None else ""
-        if not folder:
-            folder = self._last_output_folder()
-        if folder and self.env.open_output is not None:
-            self.env.open_output(folder)
-        else:
-            self.notify("No output folder for this chat yet")
+    async def _migrate_job_to_pc(self, item: Any) -> None:
+        migrate = getattr(self.env, "migrate_job", None)
+        if migrate is None:
+            self.notify("Job migration is unavailable in this session")
+            return
+        folder = await self.env.run_io(self._job_workspace, item)
+        await migrate(folder, self._turn_source(item))
 
     def _open_output_file(self, path: str, kind: str, item: Any = None) -> Optional[ActionSheet]:
         """An output chip: Open (the Reader for the turn's EPUB, the text editor for text, subtitle,
@@ -3402,15 +3755,30 @@ class ChatView:
                 mapped[os.path.normcase(os.path.abspath(str(epub)))] = str(glossary)
         jobs = getattr(self.env, "jobs", None)
         start_reason = None if jobs is not None else "The job service is not running"
+        instances, assignment = self._batch_instances(batch)
         signature = (self.cid, batch.get("created"), tuple(batch.get("files") or ()), bool(batch.get("include_subfolders")),
-                     self._glossary_chip_text(), tuple(sorted(mapped.items())), start_reason)
+                     self._glossary_chip_text(), tuple(sorted(mapped.items())), start_reason,
+                     tuple(instances), tuple(sorted(assignment.items())))
         if self.batch_card is not None and getattr(self.batch_card, "_signature", None) == signature:
             return self.batch_card
+        pickers = None
+        if assignment:
+            from glossarion_mobile.ui.components.instance_pickers import InstancePickers
+
+            cid, created = self.cid, batch.get("created")
+
+            def picked(chosen: dict) -> None:  # kept in the batch so a rebuilt card shows the pick
+                self._update_batch(cid, created, instance_map=chosen)
+
+            pickers = InstancePickers(instances, assignment, list(batch.get("files") or ()),
+                                      picker_key="batch-instance", text_key="batch-instance-jobs",
+                                      push=self._push, on_change=picked)
         card = BatchPlanCard(files=list(batch.get("files") or ()), folder=str(batch.get("folder") or ""),
                              include_subfolders=bool(batch.get("include_subfolders")),
                              glossary_label=self._glossary_chip_text(), mapped=mapped, run_options=panel,
                              on_action=lambda action, *args, b=batch: self._on_batch_action(b, action, *args),
-                             start_reason=start_reason, key=f"batch-plan-{int(float(batch.get('created') or 0) * 1000)}")
+                             start_reason=start_reason, instances=pickers,
+                             key=f"batch-plan-{int(float(batch.get('created') or 0) * 1000)}")
         card._signature = signature
         self.batch_card = card
         return card
@@ -3449,8 +3817,37 @@ class ChatView:
             return self._spawn(self._start_batch(batch))
         return None
 
+    def _batch_instances(self, batch: dict) -> tuple:
+        """``(instances, {file: instance})`` when the batch is a multi-instance run (``LibraryService
+        .instance_assignment``: the Translation keys on 2+ instances, 2+ files; prefilled from the saved
+        ``instance_file_map``, else round-robin), with this card's own picks (``instance_map``) on top;
+        ``([], {})`` for a single-instance run (the one job of before)."""
+        files = [str(p) for p in (batch.get("files") or ()) if p]
+        service = self._library_service() if len(files) > 1 else None
+        finder = getattr(service, "instance_assignment", None)
+        try:
+            multi = finder(files) if callable(finder) else None
+        except Exception:
+            log.debug("the instance assignment failed", exc_info=True)
+            multi = None
+        if not multi:
+            return [], {}
+        instances, assignment = list(multi[0]), dict(multi[1])
+        picked = batch.get("instance_map")
+        if isinstance(picked, dict):
+            for path, number in picked.items():
+                if path in assignment and number in instances:
+                    assignment[path] = number
+        return instances, assignment
+
+    @staticmethod
+    def _batch_title(files: list) -> str:
+        return os.path.basename(files[0]) + (f" +{len(files) - 1}" if len(files) > 1 else "") if files else "Batch"
+
     async def _start_batch(self, batch: dict) -> Any:
-        """One Start: one ``translate`` job over every file (JobSpec inputs; the desktop multi-file run)."""
+        """One Start: one ``translate`` job over every file (JobSpec inputs; the desktop multi-file run), or for a
+        multi-instance run one job per instance with only its files (the desktop's Run with the assignment dialog),
+        the choice remembered in ``instance_file_map``."""
         from glossarion_mobile.ui.chat.transcript_model import LIBRARY_LABEL
 
         cid = self.cid
@@ -3461,15 +3858,38 @@ class ChatView:
             panel.commit()
         run_config = panel.config_overrides() if panel is not None else (
             dict(batch.get("run_config") or {}) if batch.get("only_this_run", False) else {})
-        title = os.path.basename(files[0]) + (f" +{len(files) - 1}" if len(files) > 1 else "") if files else "Batch"
+        title = self._batch_title(files)
         chat_title = str((self.env.chats.session(cid) or {}).get("title") or "Chat")
         params: dict = {"config_overrides": dict(run_config)} if run_config else {}
+        origin = {"type": "chat", "cid": cid, "label": f"Chat · {chat_title}"}
+        card = self.batch_card
+        pickers = getattr(card, "instances", None) if card is not None else None
+        if pickers is not None and pickers.assignment:
+            assignment = dict(pickers.assignment)
+            plan = pickers.groups()
+        else:
+            _instances, assignment = self._batch_instances(batch)
+            plan = {}
+            if assignment:
+                import instance_plan
+
+                plan = instance_plan.plan(files, assignment)
         try:
-            job_id = await self.env.jobs.submit("translate", title, tuple(files), params,
-                                                {"type": "chat", "cid": cid, "label": f"Chat · {chat_title}"})
+            if plan:
+                service = self._library_service()
+                saver = getattr(service, "save_instance_assignment", None)
+                if callable(saver):
+                    saver(assignment)
+                groups = [(number, self._batch_title(group), tuple(group)) for number, group in plan.items()]
+                job_ids = await self.env.jobs.submit_instances("translate", groups, params, origin)
+                job_id = next((j for j in job_ids if j), None)
+            else:
+                job_id = await self.env.jobs.submit("translate", title, tuple(files), params, origin)
         except Exception as exc:
             self.notify(f"Could not start: {exc}")
             return None
+        if plan and job_id is None:
+            return None  # nothing queued (the preflight said why)
         self.env.chats.set_meta(cid, "pending_batch", None)
         self._drop_panel((cid, "batch", created))  # committed above
         self.batch_card = None
@@ -3477,9 +3897,17 @@ class ChatView:
             f"\n- … +{len(files) - 50} more" if len(files) > 50 else "")
         self.env.chats.record_user_turn(cid, ("user", f"📚 Batch translation ({len(files)} files):\n{names}"),
                                         f"Batch · {len(files)} files")
-        append_tool_message(self.env.chats, cid, f"📚 **Batch started:** {len(files)} file(s) translate as books in "
-                                                 "the output folder (Library shelf). Follow it in Jobs.", "",
-                            LIBRARY_LABEL, {"library_job": str(job_id)})
+        if plan:  # the file -> instance mapping, as the desktop run lists its instances
+            from glossarion_mobile.ui.components.instance_pickers import jobs_line
+
+            mapping = "\n".join(f"- **Instance {number}:** " + ", ".join(os.path.basename(p) for p in group)
+                                for number, group in plan.items())
+            text = (f"📚 **Batch started:** {jobs_line(plan)}\n{mapping}\n\nThe files translate as books in the "
+                    "output folder (Library shelf). Follow them in Jobs.")
+        else:
+            text = (f"📚 **Batch started:** {len(files)} file(s) translate as books in the output folder (Library "
+                    "shelf). Follow it in Jobs.")
+        append_tool_message(self.env.chats, cid, text, "", LIBRARY_LABEL, {"library_job": str(job_id)})
         self.show_newest()
         # no "… started · Jobs" snackbar (owner 2026-10-20): the progress strip shows the running job
         return job_id
@@ -3570,6 +3998,9 @@ class ChatView:
         if not self.bound:
             return
         self.state.chat_context.set(self.chat_context_for(self.cid))
+        for panel in self.run_panels.values():
+            panel.config_changed()
+        self._refresh_range_chips()
         self.apply_chat_text_scale()
         self.composer.set_pills(self.option_pills())
         self.render_transcript()
@@ -3695,8 +4126,15 @@ class ChatView:
         self._push(self.composer)
 
     def _on_strip_stop(self) -> None:
-        if self.env is not None and self.env.jobs is not None and self.env.jobs.snapshot() is not None:
-            self.env.jobs.request_stop(force=False)
+        jobs = self.env.jobs if self.env is not None else None
+        # the job the strip shows (another instance's job of a multi-instance run while instance 1 is idle)
+        job_id = getattr(self.job_strip.model, "job_id", None)
+        # ``env.jobs`` is the chat's JobsAdapter: one job is looked up with ``snapshot_of`` and
+        # stopped by keyword (its ``snapshot()`` takes no id, its first positional is ``force``)
+        if jobs is not None and job_id and jobs.snapshot_of(job_id) is not None:
+            jobs.request_stop(force=False, job_id=job_id)
+        elif jobs is not None and jobs.snapshot() is not None:
+            jobs.request_stop(force=False)
         else:
             self.notify("No job is running")
 
@@ -4401,8 +4839,8 @@ class ChatView:
         """The ModelSheet (UI_SPEC §2.2): catalog search, favourites, provider groups, route row.
 
         A model picked here is the open chat's own (owner U13), except with ``global_scope``: the global
-        model, i.e. the model of every new chat (the drawer's model chip, the Welcome, Chat settings ›
-        All chats); ``follow_open_chat`` (the drawer) also moves an open chat that has its own model to
+        model, which new chats start on until a chat is used again (``new_chat_seed``; the drawer's model chip,
+        the Welcome, Chat settings › All chats); ``follow_open_chat`` (the drawer) also moves an open chat that has its own model to
         it. ``on_picked(field, value)`` runs after a pick was applied (the Welcome's "Using …" line)."""
         context = self.state.chat_context.value
         if self.env is None:
@@ -4533,7 +4971,19 @@ class ChatView:
             if (field_name == "model" and follow_open_chat and self.bound
                     and (self.env.chats.overrides(self.cid) or {}).get("model")):
                 self.env.chats.set_override(self.cid, override_key, value)  # the drawer: the open chat too
+            elif field_name == "model":
+                self.global_model_chosen()  # no follow: an empty open chat drops its seeded model instead
         self.apply_settings_changed()
+
+    def global_model_chosen(self) -> None:
+        """The All-chats model was just chosen (Chat settings › All chats, the drawer, the Welcome): an empty
+        open chat drops its own model (the launch / new chat seed) and starts on it, like a chat made now."""
+        chats = getattr(self.env, "chats", None)
+        has_content = getattr(chats, "has_content", None)
+        if not self.bound or not callable(has_content) or has_content(self.cid):
+            return
+        if chats.own_overrides(self.cid).get("model") is not None:
+            chats.set_override(self.cid, "model", None)
 
     def _sheet_nav(self, route_name: str) -> None:
         if self.model_sheet is not None:
@@ -5003,9 +5453,11 @@ class ChatView:
         moved = _moved_workspace(messages, indices, self._migration_roots())
         if moved:
             return moved, _in_attachments(moved)
-        stem = os.path.splitext(os.path.basename(self._turn_source(item)))[0].lower()
+        from glossarion_mobile.services.workspace_sync import named_after
+
+        stem = os.path.splitext(os.path.basename(self._turn_source(item)))[0]
         for folder in self.env.chats.attachment_folders(self.cid) if self.bound else []:
-            if os.path.basename(os.path.normpath(folder)).lower() == stem:
+            if named_after(os.path.basename(os.path.normpath(folder)), stem):
                 return folder, True
         return "", True
 
@@ -5068,12 +5520,9 @@ class ChatView:
 
         folder, source = max(candidates.values(), key=written)
         if not source:
-            stem = os.path.basename(os.path.normpath(folder)).lower()
-            for message in reversed(messages):
-                if message and str(message[0]) == "user_file" and len(message) > 2:
-                    if os.path.splitext(os.path.basename(str(message[2] or "")))[0].lower() == stem:
-                        source = str(message[2] or "")
-                        break
+            from glossarion_mobile.ui.chat.attachments import attachment_source
+
+            source = attachment_source(messages, folder)
         return folder, source
 
     async def open_retranslate(self, chapters: Optional[tuple] = None) -> Optional[str]:

@@ -5,6 +5,8 @@ Comprehensive glossary management for automatic and manual glossary extraction
 
 import os
 import settings_rules  # glossary-mode lock rules shared with the mobile app (U4)
+# The user's input selection (a multi-instance run narrows selected_files to instance 1's files)
+from instance_runs import user_selection
 import sys
 import json
 import threading
@@ -46,6 +48,7 @@ from gender_tracking import (
     tracker_path_for_glossary,
 )
 import glossary_document  # editor parse/save/edit logic shared with the mobile app (U6)
+import relations_tracking  # relations tracker rules shared with the extractor, translator and mobile app
 # Moved verbatim to glossary_document (U6); imported under their old names.
 from glossary_document import (
     collect_glossary_filter_values as _collect_glossary_filter_values,
@@ -59,15 +62,19 @@ from glossary_document import (
 _EDITOR_GENDER_STATUS_ROLE = int(Qt.UserRole) + 20
 
 
-def _wrapped_tooltip_html(text, width=430):
-    """Wrap plain tooltip text while preserving line breaks and literal tags."""
-    if not text:
-        return ""
-    safe_text = _html.escape(str(text)).replace("\n", "<br>")
-    return (
-        "<qt><p style='white-space: normal; margin: 0; "
-        f"width: {int(width)}px;'>{safe_text}</p></qt>"
-    )
+# wrap plain tooltip text while preserving line breaks and literal tags (shared: qt_widget_helpers)
+from qt_widget_helpers import wrapped_tooltip_html as _wrapped_tooltip_html  # noqa: E402
+
+
+#: {relations_instruction} row of the Balanced/Full and Minimal placeholder tooltip tables.
+_RELATIONS_PLACEHOLDER_TOOLTIP_ROW = (
+    "<tr><td style='white-space:nowrap; vertical-align:top; border-bottom:1px solid #444;'><b>{relations_instruction}</b></td>"
+    "<td style='word-wrap:break-word; border-bottom:1px solid #444;'><i>'The relations column: for {gender_types} entries only, "
+    "list this character's relationships to other named characters shown in this text, as raw_name: relation...'</i>"
+    "<br/>Asks the AI for each character's relationships (Father, Rival, Best Friend...); the Relations Tracker "
+    "stores them per chapter instead of in the glossary file."
+    "<br/>Active when Enable Relations Tracker is ON; stripped otherwise</td></tr>"
+)
 
 
 def _apply_editor_gender_presentation(item, status, gender_column=None):
@@ -75,7 +82,15 @@ def _apply_editor_gender_presentation(item, status, gender_column=None):
     item.setData(0, _EDITOR_GENDER_STATUS_ROLE, status)
     if isinstance(status, dict) and gender_column is not None:
         item.setText(gender_column, status.get("label", item.text(gender_column)))
-        if status.get("conflict"):
+        if status.get("excluded"):
+            item.setToolTip(
+                gender_column,
+                _wrapped_tooltip_html(
+                    "Gender column excluded: no gender is assigned to this name. "
+                    "Double-click to review or change."
+                ),
+            )
+        elif status.get("conflict"):
             stats = status.get("stats", {})
             item.setToolTip(
                 gender_column,
@@ -452,6 +467,8 @@ class GlossaryManagerMixin:
                 editor.blockSignals(False)
             except Exception:
                 pass
+        # Signals are blocked above, so a profile switch re-checks the relations line here.
+        self._refresh_relations_warning_row()
 
     def _sync_glossary_prompt_profile_current_prompt(self, profile_key):
         widgets = getattr(self, '_glossary_prompt_profile_widgets', {}).get(profile_key, {})
@@ -650,6 +667,745 @@ class GlossaryManagerMixin:
         if hasattr(self, 'append_log'):
             self.append_log(f"🗑️ Deleted glossary prompt profile: '{name}'")
 
+    def _style_glossary_profile_combo(self, combo):
+        """The look of the Balanced/Full and Minimal profile dropdowns (also the placeholder text editor's)."""
+        combo.setStyleSheet("""
+            QComboBox {
+                padding-right: 28px;
+            }
+            QComboBox::drop-down {
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 26px;
+                border-left: 1px solid #4a5568;
+            }
+        """)
+        self._disable_combobox_mousewheel(combo)
+        self._add_combobox_arrow(combo)
+
+    # ── Placeholder Text editor (right-click an "Available placeholders" line) ──────────────────
+    PLACEHOLDER_TEXT_MENU_ACTION = "Edit placeholder text…"
+
+    def _attach_placeholder_text_menu(self, line_edit):
+        """Right-click: the line's own Copy / Select All plus "Edit placeholder text…"."""
+        line_edit.setContextMenuPolicy(Qt.CustomContextMenu)
+        line_edit.customContextMenuRequested.connect(
+            lambda pos, widget=line_edit: self._show_placeholder_line_menu(widget, pos))
+
+    def _placeholder_line_menu(self, line_edit):
+        menu = line_edit.createStandardContextMenu()
+        # The line's own blue text colour reaches its menu and is the colour of the highlight: a hovered item
+        # was a plain blue bar. White text, grey when disabled.
+        menu.setStyleSheet("QMenu { color: white; } QMenu::item { color: white; } "
+                           "QMenu::item:disabled { color: #808080; }")
+        menu.addSeparator()
+        action = menu.addAction(self.PLACEHOLDER_TEXT_MENU_ACTION)
+        action.triggered.connect(lambda _checked=False: self._open_placeholder_text_dialog(line_edit.window()))
+        return menu
+
+    def _show_placeholder_line_menu(self, line_edit, pos):
+        menu = self._placeholder_line_menu(line_edit)
+        try:
+            menu.exec(line_edit.mapToGlobal(pos))
+        finally:
+            menu.deleteLater()
+
+    def _stored_placeholder_texts(self):
+        from extract_glossary_from_epub import PLACEHOLDER_TEXTS_CONFIG_KEY
+        stored = self.config.get(PLACEHOLDER_TEXTS_CONFIG_KEY)
+        return {str(k): v for k, v in stored.items() if isinstance(v, str)} if isinstance(stored, dict) else {}
+
+    def _stored_placeholder_conditions(self):
+        """{name: [condition, ...]} the user set in the Placeholder Text dialog (stored with the texts)."""
+        from extract_glossary_from_epub import PLACEHOLDER_TEXTS_CONFIG_KEY, stored_placeholder_conditions
+        stored = self.config.get(PLACEHOLDER_TEXTS_CONFIG_KEY)
+        return stored_placeholder_conditions(stored if isinstance(stored, dict) else {})
+
+    def _stored_placeholder_config(self):
+        """What GLOSSARY_PLACEHOLDER_TEXTS carries: the texts and, under PLACEHOLDER_CONDITIONS_KEY, the conditions."""
+        from extract_glossary_from_epub import PLACEHOLDER_CONDITIONS_KEY
+        data = self._stored_placeholder_texts()
+        conditions = self._stored_placeholder_conditions()
+        if conditions:
+            data[PLACEHOLDER_CONDITIONS_KEY] = conditions
+        return data
+
+    def _store_placeholder_texts(self, texts, conditions=None):
+        """Config + env at once (the next extraction uses them), then save like the other live toggles.
+        ``conditions``: {name: [condition, ...]} to store with them (None keeps the stored ones)."""
+        from extract_glossary_from_epub import (PLACEHOLDER_CONDITIONS_KEY, PLACEHOLDER_TEXTS_CONFIG_KEY,
+                                                PLACEHOLDER_TEXTS_ENV)
+        if conditions is None:
+            conditions = self._stored_placeholder_conditions()
+        data = dict(texts)
+        if conditions:
+            data[PLACEHOLDER_CONDITIONS_KEY] = {name: list(items) for name, items in conditions.items()}
+        self.config[PLACEHOLDER_TEXTS_CONFIG_KEY] = data
+        os.environ[PLACEHOLDER_TEXTS_ENV] = json.dumps(data, ensure_ascii=False)
+        try:
+            self.save_config(show_message=False)
+        except Exception:
+            pass
+
+    def _open_placeholder_text_dialog(self, parent=None):
+        """Non-modal "Placeholder Text" dialog: pick an editable placeholder, edit its text, Save / Reset."""
+        existing = getattr(self, '_placeholder_text_dialog', None)
+        if existing is not None:
+            try:
+                existing.reload_placeholder_texts()
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return existing
+            except RuntimeError:
+                self._placeholder_text_dialog = None
+        from extract_glossary_from_epub import editable_placeholders
+        from review_dialog import confirm_prompt_profile_action
+        items = editable_placeholders()
+        defaults = {item['name']: item['default'] for item in items}
+        default_conditions = {item['name']: item['default_conditions'] for item in items}
+        locked_conditions = {item['name']: item['locked'] for item in items}
+        names = [item['name'] for item in items]
+
+        dialog = QDialog(parent)
+        dialog.setObjectName("placeholder_text_dialog")
+        dialog.setWindowTitle("Placeholder Text")
+        dialog.setModal(False)
+        try:
+            icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Halgakos.ico')
+            if os.path.exists(icon_path):
+                dialog.setWindowIcon(QIcon(icon_path))
+        except Exception:
+            pass
+        dialog.setStyleSheet("""
+            QDialog { background-color: #1e1e1e; color: white; }
+            QLabel { color: white; background-color: transparent; border: none; }
+            QTextEdit { background-color: #252526; color: white; border: 1px solid #4a5568;
+                        border-radius: 3px; padding: 4px; }
+            QTextEdit:focus { border-color: #5a9fd4; }
+            QComboBox { background-color: #2d2d2d; color: white; border: 1px solid #4a5568;
+                        border-radius: 3px; padding: 4px; }
+            QComboBox QAbstractItemView { background-color: #2d2d2d; color: white;
+                                          selection-background-color: #5a9fd4; }
+            QPushButton:disabled { background-color: #3a3a3a; color: #777777; border-color: #444444; }
+        """)
+        try:
+            screen = QApplication.primaryScreen().geometry()
+            dialog.resize(max(640, int(screen.width() * 0.45)), max(420, int(screen.height() * 0.5)))
+        except Exception:
+            dialog.resize(720, 480)
+        layout = QVBoxLayout(dialog)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Placeholder:"))
+        combo = QComboBox()
+        combo.setObjectName("placeholder_text_combo")
+        combo.setMinimumWidth(260)
+        combo.setMaximumWidth(420)
+        self._style_glossary_profile_combo(combo)
+        for name in names:
+            combo.addItem("{" + name + "}", name)
+        self._apply_halgakos_combo_icons(combo)
+        row.addWidget(combo)
+        row.addStretch()
+        layout.addLayout(row)
+
+        note = QLabel()
+        note.setObjectName("placeholder_text_note")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
+        layout.addWidget(note)
+
+        # Conditions (owner 2026-12-13: "conditional placeholder prompt configuration here"): the placeholder is
+        # active while all of them hold; the line under them says whether it is active right now.
+        small_button_style = ("QPushButton { background-color: #2d2d2d; color: white; border: 1px solid #4a5568;"
+                              " border-radius: 3px; padding: 3px 10px; }"
+                              " QPushButton:hover { border-color: #5a9fd4; }")
+        conditions_title = QLabel("Active when all of these hold (no condition: always active):")
+        conditions_title.setObjectName("placeholder_conditions_title")
+        layout.addWidget(conditions_title)
+        condition_rows = QVBoxLayout()
+        condition_rows.setSpacing(4)
+        layout.addLayout(condition_rows)
+        add_row = QHBoxLayout()
+        add_condition_button = QPushButton("➕ Add condition")
+        add_condition_button.setObjectName("placeholder_condition_add_button")
+        add_condition_button.setStyleSheet(small_button_style)
+        add_row.addWidget(add_condition_button)
+        add_row.addStretch()
+        layout.addLayout(add_row)
+        live_status = QLabel()
+        live_status.setObjectName("placeholder_condition_live")
+        live_status.setWordWrap(True)
+        layout.addWidget(live_status)
+
+        editor = QTextEdit()
+        editor.setObjectName("placeholder_text_editor")
+        editor.setAcceptRichText(False)
+        editor.setLineWrapMode(QTextEdit.WidgetWidth)
+        layout.addWidget(editor, 1)
+
+        status = QLabel()
+        status.setObjectName("placeholder_text_status")
+        status.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
+        layout.addWidget(status)
+
+        buttons_row = QHBoxLayout()
+        buttons = {}
+        from qt_widget_helpers import dialog_button  # keeps its width: the shorter "Reset!" must not move the row
+        for key, text, kind in (
+                ('save', "💾 Save", 'save'),
+                ('reset', "Reset to Default", 'reset'),
+                ('reset_all', "Reset All to Defaults", 'reset'),
+                ('close', "Close", 'close')):
+            buttons[key] = dialog_button(text, kind)
+            buttons[key].setObjectName(f"placeholder_text_{key}_button")
+        buttons_row.addWidget(buttons['save'])
+        buttons_row.addWidget(buttons['reset'])
+        buttons_row.addWidget(buttons['reset_all'])
+        buttons_row.addStretch()
+        buttons_row.addWidget(buttons['close'])
+        layout.addLayout(buttons_row)
+
+        # Unsaved edits per placeholder, kept while the dialog is open (switching does not lose them).
+        state = {'name': None, 'drafts': {}, 'condition_drafts': {}, 'closing': False}
+
+        def effective(name):
+            stored = self._stored_placeholder_texts()
+            return stored[name] if name in stored else defaults[name]
+
+        def saved_conditions(name):
+            from extract_glossary_from_epub import placeholder_conditions
+            return placeholder_conditions(name, self._stored_placeholder_conditions())
+
+        def conditions_of(name):
+            """The conditions as the dialog shows them (unsaved ones included)."""
+            return list(state['condition_drafts'].get(name, saved_conditions(name)))
+
+        def all_conditions():
+            return {item_name: conditions_of(item_name) for item_name in names}
+
+        def current_note(name):
+            from extract_glossary_from_epub import placeholder_note
+            return placeholder_note(name, conditions_of(name))
+
+        def condition_options(conditions, entry_types):
+            """(label, condition) for the pickers: the flags, each entry type (and any type a condition names)."""
+            from extract_glossary_from_epub import (CONDITION_LABELS, ENTRY_TYPE_CONDITION,
+                                                    describe_placeholder_condition)
+            from glossary_refinement import _refinement_type_key
+            options = list(CONDITION_LABELS)
+            type_names, keys = [], set()
+            named = [c.lstrip('!')[len(ENTRY_TYPE_CONDITION):] for c in conditions
+                     if c.lstrip('!').startswith(ENTRY_TYPE_CONDITION)]
+            for type_name in list(entry_types or {}) + named:
+                key = _refinement_type_key(type_name)
+                if key not in keys:
+                    keys.add(key)
+                    type_names.append(type_name)
+            for type_name in type_names:
+                options += [ENTRY_TYPE_CONDITION + type_name, '!' + ENTRY_TYPE_CONDITION + type_name]
+            # a stored condition naming a type by another spelling ("surname") keeps its own entry
+            options += [c for c in conditions if c not in options]
+            return [(describe_placeholder_condition(c, label=True), c) for c in options]
+
+        def set_conditions(name, conditions):
+            if conditions == saved_conditions(name):
+                state['condition_drafts'].pop(name, None)
+            else:
+                state['condition_drafts'][name] = list(conditions)
+            state.get('set_note', note.setText)(current_note(name))
+            refresh_status()
+            refresh_live()
+
+        def change_condition(index, value):
+            conditions = conditions_of(state['name'])
+            if 0 <= index < len(conditions) and value:
+                conditions[index] = value
+                set_conditions(state['name'], conditions)
+
+        def remove_condition(index):
+            conditions = conditions_of(state['name'])
+            if 0 <= index < len(conditions):
+                conditions.pop(index)
+                set_conditions(state['name'], conditions)
+                rebuild_conditions()
+
+        def add_condition():
+            conditions = conditions_of(state['name'])
+            entry_types = self._live_glossary_prompt_settings()['GLOSSARY_CUSTOM_ENTRY_TYPES']
+            def opposite(value):
+                return value[1:] if value.startswith('!') else '!' + value
+            unused = [value for _label, value in condition_options(conditions, entry_types)
+                      if value not in conditions and opposite(value) not in conditions]
+            if unused:
+                set_conditions(state['name'], conditions + [unused[0]])
+                rebuild_conditions()
+
+        def rebuild_conditions():
+            while condition_rows.count():
+                widget = condition_rows.takeAt(0).widget()
+                if widget is not None:
+                    widget.hide()
+                    widget.deleteLater()
+            name = state['name']
+            conditions = conditions_of(name)
+            options = condition_options(conditions, self._live_glossary_prompt_settings()['GLOSSARY_CUSTOM_ENTRY_TYPES'])
+            for index, condition in enumerate(conditions):
+                row = QWidget()
+                row.setObjectName("placeholder_condition_row")
+                row_layout = QHBoxLayout(row)
+                row_layout.setContentsMargins(0, 0, 0, 0)
+                picker = QComboBox()
+                picker.setObjectName("placeholder_condition_combo")
+                picker.setMinimumWidth(320)
+                self._style_glossary_profile_combo(picker)
+                for label, value in options:
+                    picker.addItem(label, value)
+                picker.setCurrentIndex(max(picker.findData(condition), 0))
+                row_layout.addWidget(picker)
+                if condition in locked_conditions[name]:
+                    picker.setEnabled(False)
+                    picker.setToolTip("Always required: the relations column is only read while the Relations "
+                                      "Tracker is on.")
+                else:
+                    picker.currentIndexChanged.connect(
+                        lambda _index, i=index, box=picker: change_condition(i, box.currentData()))
+                    remove = QPushButton("✕")
+                    remove.setObjectName("placeholder_condition_remove_button")
+                    remove.setToolTip("Remove this condition")
+                    remove.setStyleSheet(small_button_style)
+                    remove.clicked.connect(lambda _checked=False, i=index: remove_condition(i))
+                    row_layout.addWidget(remove)
+                row_layout.addStretch()
+                condition_rows.addWidget(row)
+
+        def refresh_live():
+            """Whether each placeholder is active right now (Glossary Manager's live settings, unsaved conditions
+            included): the selected one in words under its conditions, the inactive ones greyed in the list."""
+            from extract_glossary_from_epub import (REFINEMENT_ONLY_PLACEHOLDERS, describe_placeholder_condition,
+                                                    placeholder_condition_status)
+            try:
+                settings = self._live_glossary_prompt_settings()
+            except Exception:
+                return
+            parts = []
+            for index in range(combo.count()):
+                item_name = combo.itemData(index)
+                modes = ((("Glossary Refinement", 'balanced'),) if item_name in REFINEMENT_ONLY_PLACEHOLDERS
+                         else (("Balanced/Full", 'balanced'), ("Minimal", 'minimal')))
+                results = [(label, placeholder_condition_status(item_name, mode=mode, settings=settings,
+                                                                conditions=conditions_of(item_name)))
+                           for label, mode in modes]
+                active_somewhere = any(active for _label, (active, _unmet) in results)
+                combo.setItemData(index, QColor('#ffffff' if active_somewhere else '#808080'), Qt.ForegroundRole)
+                if item_name == state['name']:
+                    for label, (active, unmet) in results:
+                        if active:
+                            parts.append(f"{label}: active")
+                        else:
+                            missing = ", ".join(describe_placeholder_condition(c, label=True) for c in unmet)
+                            parts.append(f"{label}: inactive (not met: {missing})")
+                    live_status.setStyleSheet("color: %s; font-size: 9pt;"
+                                              % ('#6fcf97' if active_somewhere else '#f2a65a'))
+            live_status.setText("Right now: " + " · ".join(parts))
+
+        def remember():
+            name = state['name']
+            if name is None:
+                return
+            text = editor.toPlainText()
+            if text != effective(name):
+                state['drafts'][name] = text
+            else:
+                state['drafts'].pop(name, None)
+
+        def refresh_status():
+            name = state['name']
+            if name is None:
+                return
+            stored = name in self._stored_placeholder_texts()
+            text = editor.toPlainText()
+            label = "Edited" if stored else "Default text"
+            if saved_conditions(name) != default_conditions[name]:
+                label += ", edited conditions"
+            if text != effective(name) or name in state['condition_drafts']:
+                label += " (unsaved changes)"
+            status.setText(label)
+
+        def load(name):
+            state['name'] = name
+            editor.blockSignals(True)
+            try:
+                editor.setPlainText(state['drafts'].get(name, effective(name)))
+            finally:
+                editor.blockSignals(False)
+            state.get('set_note', note.setText)(current_note(name))
+            rebuild_conditions()
+            refresh_status()
+            refresh_live()
+
+        def on_select(index):
+            if index < 0:
+                return
+            remember()
+            load(combo.itemData(index))
+
+        def save():
+            name = state['name']
+            text = editor.toPlainText()
+            texts = self._stored_placeholder_texts()
+            if text == defaults[name]:
+                texts.pop(name, None)
+            else:
+                texts[name] = text
+            conditions = self._stored_placeholder_conditions()
+            if conditions_of(name) == default_conditions[name]:
+                conditions.pop(name, None)
+            else:
+                conditions[name] = conditions_of(name)
+            self._store_placeholder_texts(texts, conditions)
+            state['drafts'].pop(name, None)
+            state['condition_drafts'].pop(name, None)
+            refresh_status()
+            refresh_live()
+            from qt_widget_helpers import flash_saved
+            flash_saved(buttons['save'])  # green "Saved!" and the Windows sound, like the Multi API Key Manager
+
+        def reset():
+            """Always asks first, and always confirms on the button (it was silent, and looked enabled
+            while it was disabled)."""
+            name = state['name']
+            if not confirm_prompt_profile_action(
+                    dialog, "Placeholder Text",
+                    f"Reset {{{name}}} to the built-in default text and conditions?\n\n"
+                    "Your saved text and conditions and any unsaved changes for this placeholder will be removed."):
+                return
+            texts = self._stored_placeholder_texts()
+            conditions = self._stored_placeholder_conditions()
+            if name in texts or name in conditions:
+                texts.pop(name, None)
+                conditions.pop(name, None)
+                self._store_placeholder_texts(texts, conditions)
+            state['drafts'].pop(name, None)
+            state['condition_drafts'].pop(name, None)
+            load(name)
+            from qt_widget_helpers import flash_saved
+            flash_saved(buttons['reset'], text="✅ Reset!")
+
+        def reset_all():
+            if not confirm_prompt_profile_action(
+                    dialog, "Placeholder Text",
+                    f"Reset all {len(names)} placeholder texts and conditions to their built-in defaults?\n\n"
+                    "Every saved text and condition and every unsaved change in this window will be removed."):
+                return
+            if self._stored_placeholder_texts() or self._stored_placeholder_conditions():
+                self._store_placeholder_texts({}, {})
+            state['drafts'].clear()
+            state['condition_drafts'].clear()
+            load(state['name'])
+            from qt_widget_helpers import flash_saved
+            flash_saved(buttons['reset_all'], text="✅ All Reset!")
+
+        def may_close():
+            remember()
+            if (state['drafts'] or state['condition_drafts']) and not confirm_prompt_profile_action(
+                    dialog, "Placeholder Text", "Discard the unsaved placeholder text changes?"):
+                return False
+            state['drafts'].clear()
+            state['condition_drafts'].clear()
+            return True
+
+        def close_dialog():
+            if may_close():
+                state['closing'] = True
+                try:
+                    QDialog.reject(dialog)
+                finally:
+                    state['closing'] = False
+
+        def close_event(event):
+            if state['closing'] or may_close():
+                event.accept()
+            else:
+                event.ignore()
+
+        def reload_placeholder_texts():
+            load(combo.itemData(max(combo.currentIndex(), 0)))
+
+        combo.currentIndexChanged.connect(on_select)
+        editor.textChanged.connect(refresh_status)
+        buttons['save'].clicked.connect(lambda _checked=False: save())
+        buttons['reset'].clicked.connect(lambda _checked=False: reset())
+        buttons['reset_all'].clicked.connect(lambda _checked=False: reset_all())
+        buttons['close'].clicked.connect(lambda _checked=False: close_dialog())
+        add_condition_button.clicked.connect(lambda _checked=False: add_condition())
+        # Glossary Manager settings change while the dialog is open: keep "Right now" and the grey items current.
+        live_timer = QTimer(dialog)
+        live_timer.timeout.connect(lambda: refresh_live() if dialog.isVisible() else None)
+        live_timer.start(1500)
+        dialog.reject = close_dialog  # Esc
+        dialog.closeEvent = close_event  # the title bar's X
+        dialog.placeholder_condition_rows = condition_rows
+        dialog.placeholder_add_condition_button = add_condition_button
+        dialog.placeholder_live_status = live_status
+        dialog.placeholder_conditions_now = lambda: conditions_of(state['name'])
+        dialog.placeholder_refresh_live = refresh_live
+        state['all_conditions'] = all_conditions
+        dialog.reload_placeholder_texts = reload_placeholder_texts
+        dialog.placeholder_combo = combo
+        dialog.placeholder_editor = editor
+        dialog.placeholder_note = note
+        dialog.placeholder_status = status
+        dialog.placeholder_buttons = buttons
+        load(names[0])
+        self._link_placeholder_text_dialog(dialog, combo, note, editor, state)
+        self._placeholder_text_dialog = dialog
+        dialog.show()
+        return dialog
+
+    # ── AI prompt placeholders shown like links; the tooltip says what each says at hover time ──────────
+    #: Tokens replaced inside an editable placeholder text (relations_tracking / gender_instruction_text).
+    _PLACEHOLDER_TEXT_TOKENS = {
+        'gender_instruction': ('gender_types',),
+        'relations_instruction': ('field', 'language', 'gender_types', 'column_rule', 'example_row_1',
+                                  'example_row_2'),
+    }
+    # The values themselves come from the GUI-free cores, shared with mobile: extract_glossary_from_epub
+    # (placeholder_value, SINGLE_PASS_HEADER_PLACEHOLDERS) and glossary_refinement
+    # (REFINEMENT_PROMPT_PLACEHOLDERS, refinement_placeholder_value); this dialog gives them its live widgets.
+
+    def _live_glossary_prompt_settings(self):
+        """The glossary prompt settings as this dialog shows them now (unsaved toggles included), by ENV
+        name, for extract_glossary_from_epub.placeholder_preview."""
+        import copy
+
+        def checked(attr, config_key):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                try:
+                    return bool(widget.isChecked())
+                except RuntimeError:
+                    pass
+            return bool(self.config.get(config_key, False))
+
+        def text_of(attrs, config_key, default):
+            for attr in attrs:
+                widget = getattr(self, attr, None)
+                try:
+                    value = widget.currentText() if isinstance(widget, QComboBox) else widget.text()
+                except (AttributeError, RuntimeError):
+                    continue
+                if str(value).strip():
+                    return str(value).strip()
+            return str(self.config.get(config_key) or default)
+
+        entry_types = copy.deepcopy(getattr(self, 'custom_entry_types', None)
+                                    or self.config.get('custom_entry_types') or {})
+        for type_name, checkbox in (getattr(self, 'type_enabled_checkboxes', None) or {}).items():
+            if isinstance(entry_types.get(type_name), dict):
+                try:
+                    entry_types[type_name]['enabled'] = bool(checkbox.isChecked())
+                except RuntimeError:
+                    pass
+        return {
+            'GLOSSARY_CUSTOM_ENTRY_TYPES': entry_types,
+            'GLOSSARY_CUSTOM_FIELDS': self._relations_current_fields(),
+            'GLOSSARY_TARGET_LANGUAGE': text_of(('glossary_target_language_combo', 'manual_target_language_combo'),
+                                                'glossary_target_language',
+                                                self.config.get('output_language') or 'English'),
+            'GLOSSARY_INCLUDE_DESCRIPTION': checked('include_description_checkbox', 'include_description'),
+            'GLOSSARY_INCLUDE_GENDER_CONTEXT': checked('include_gender_context_checkbox', 'include_gender_context'),
+            'GLOSSARY_ENABLE_RELATIONS_TRACKER': self._relations_tracker_enabled(),
+            'GLOSSARY_MINIMAL_INCLUDE_RELATIONS': self._minimal_relations_enabled(),
+            'GLOSSARY_RELATIONS_FIELD': self._relations_field_name(),
+            'GLOSSARY_PLACEHOLDER_TEXTS': self._stored_placeholder_config(),
+            'GLOSSARY_MIN_FREQUENCY': text_of(('glossary_min_frequency_entry',), 'glossary_min_frequency', '2'),
+            'GLOSSARY_MAX_NAMES': text_of(('glossary_max_names_entry',), 'glossary_max_names', '50'),
+            'GLOSSARY_MAX_TITLES': text_of(('glossary_max_titles_entry',), 'glossary_max_titles', '30'),
+        }
+
+    def _glossary_prompt_editor_text(self, mode):
+        """The Balanced/Full or Minimal prompt as its editor shows it now (None before the editor exists)."""
+        editor = getattr(self, 'auto_prompt_text' if mode == 'minimal' else 'manual_prompt_text', None)
+        try:
+            return self._sep_from_display(editor.toPlainText()) if editor is not None else None
+        except RuntimeError:
+            return None
+
+    def _glossary_placeholder_value(self, name, mode, settings=None, prompt=None):
+        """What ``{name}`` says in the ``mode`` prompt now (live widgets, the editor's own text), for its tooltip.
+        ``prompt``: the prompt text when it is not the mode's own editor (the Parallel EPUB / manga glossary
+        prompts, which go through the same Balanced/Full build)."""
+        from extract_glossary_from_epub import placeholder_value
+        return placeholder_value(name, mode=mode,
+                                 prompt=prompt if prompt is not None else self._glossary_prompt_editor_text(mode),
+                                 settings=settings or self._live_glossary_prompt_settings())
+
+    def _link_glossary_prompt_placeholders(self, widget, mode, prompt=None):
+        """Balanced/Full ('balanced') or Minimal ('minimal') prompt editor or "Available placeholders" line.
+        ``prompt``: a callable giving the prompt text, for an editor outside this dialog."""
+        from extract_glossary_from_epub import known_placeholder_names
+        from qt_widget_helpers import link_placeholders
+        names = frozenset(known_placeholder_names(mode, tokens=False))
+        return link_placeholders(widget, names, lambda name: self._glossary_placeholder_value(
+            name, mode, prompt=prompt() if prompt is not None else None))
+
+    def _checked_glossary_refinement_types(self):
+        """The entry types checked in the refinement "Selected Entry Types" list."""
+        checked = []
+        for i in range(self.glossary_refinement_type_list.count()):
+            item = self.glossary_refinement_type_list.item(i)
+            widget = self.glossary_refinement_type_list.itemWidget(item) if item else None
+            if isinstance(widget, QCheckBox):
+                if widget.isChecked():
+                    checked.append(widget.property('entry_type') or widget.text())
+            elif item and item.checkState() == Qt.Checked:
+                checked.append(item.data(Qt.UserRole) or item.text())
+        return checked
+
+    def _glossary_refinement_placeholder_value(self, name):
+        """What a glossary refinement prompt placeholder says now: glossary_refinement._render_prompt_placeholders
+        with the live Custom Fields, entry types, type selection and request mode (unsaved ones included);
+        glossary_refinement.refinement_placeholder_value, shared with mobile."""
+        import glossary_refinement
+        if name in ('entry_type', 'chunk_index', 'total_chunks'):
+            return glossary_refinement.refinement_placeholder_value(name)
+        settings = self._live_glossary_prompt_settings()
+        if name in ('fields', 'columns', 'fields1'):
+            return glossary_refinement.refinement_placeholder_value(
+                name, custom_fields=settings['GLOSSARY_CUSTOM_FIELDS'])
+
+        def widget_value(attr, read, fallback):
+            widget = getattr(self, attr, None)
+            try:
+                return read(widget) if widget is not None else fallback()
+            except RuntimeError:
+                return fallback()
+
+        sends_all = widget_value('glossary_refinement_chunking_combo', lambda combo: combo.currentIndex() == 1,
+                                 lambda: self._glossary_refinement_chunking_combo_index(self.config) == 1)
+        type_mode = widget_value('glossary_refinement_type_mode_combo',
+                                 lambda combo: 'selected' if combo.currentIndex() == 1 else 'all',
+                                 lambda: str(self.config.get('glossary_refinement_type_mode', 'all')))
+        selected = widget_value('glossary_refinement_type_list', lambda _list: self._checked_glossary_refinement_types(),
+                                lambda: list(self.config.get('glossary_refinement_selected_types', []) or []))
+        return glossary_refinement.refinement_placeholder_value(
+            name, entry_types=settings['GLOSSARY_CUSTOM_ENTRY_TYPES'], chunking_mode='all' if sends_all else 'separate',
+            type_mode=type_mode, selected=selected, placeholder_texts=settings['GLOSSARY_PLACEHOLDER_TEXTS'],
+            settings=settings)
+
+    def _single_pass_header_placeholder_value(self, name):
+        """What a Single Pass Header placeholder says now (build_single_pass_translation_system_prompt;
+        extract_glossary_from_epub.single_pass_header_placeholder_value, shared with mobile)."""
+        from extract_glossary_from_epub import single_pass_header_placeholder_value
+        if name == 'glossary_prompt':
+            return single_pass_header_placeholder_value(
+                name, glossary_prompt=self._glossary_prompt_editor_text('balanced'),
+                settings=self._live_glossary_prompt_settings())
+        editor = getattr(self, 'prompt_text', None)
+        text = editor.toPlainText() if editor is not None else str(getattr(self, 'system_prompt', '') or '')
+        language = getattr(self, '_prompt_placeholder_value', lambda _name: '')('target_lang')
+        return single_pass_header_placeholder_value(name, translation_prompt=text, target_lang=language)
+
+    def _link_glossary_refinement_placeholders(self, widget):
+        from glossary_refinement import REFINEMENT_PROMPT_PLACEHOLDERS
+        from qt_widget_helpers import link_placeholders
+        return link_placeholders(widget, frozenset(REFINEMENT_PROMPT_PLACEHOLDERS),
+                                 self._glossary_refinement_placeholder_value)
+
+    def _link_single_pass_header_placeholders(self, widget):
+        """The Single Pass Header Prompt editor or its hint label."""
+        from extract_glossary_from_epub import SINGLE_PASS_HEADER_PLACEHOLDERS
+        from qt_widget_helpers import link_placeholders, link_placeholders_in_label
+        link = link_placeholders_in_label if isinstance(widget, QLabel) else link_placeholders
+        return link(widget, frozenset(SINGLE_PASS_HEADER_PLACEHOLDERS), self._single_pass_header_placeholder_value)
+
+    def _link_placeholder_text_dialog(self, dialog, combo, note, editor, state):
+        """Placeholder Text editor: the tokens of the selected text (box and note) and the selected
+        placeholder itself (the combo's tooltip) show what they say now, with the text in the box."""
+        from qt_widget_helpers import link_placeholders, link_placeholders_in_label, placeholder_tooltip_for
+
+        def token_names():
+            return frozenset(self._PLACEHOLDER_TEXT_TOKENS.get(state['name'], ()))
+
+        def live(mode_settings=None):
+            settings = self._live_glossary_prompt_settings()
+            texts = dict(settings['GLOSSARY_PLACEHOLDER_TEXTS'])
+            texts[state['name']] = editor.toPlainText()  # unsaved edits included
+            if 'all_conditions' in state:  # and the conditions as the dialog shows them
+                from extract_glossary_from_epub import PLACEHOLDER_CONDITIONS_KEY
+                texts[PLACEHOLDER_CONDITIONS_KEY] = state['all_conditions']()
+            settings['GLOSSARY_PLACEHOLDER_TEXTS'] = texts
+            settings.update(mode_settings or {})
+            return settings
+
+        def per_mode(value_of):
+            sections = [("Balanced/Full", value_of('balanced')), ("Minimal", value_of('minimal'))]
+            return sections[0][1] if sections[0][1] == sections[1][1] else sections
+
+        def token_value(token):
+            parent = state['name']
+            # the token's value inside this text (as when its placeholder is active), then whether it is sent
+            forced = ({'GLOSSARY_ENABLE_RELATIONS_TRACKER': True, 'GLOSSARY_MINIMAL_INCLUDE_RELATIONS': True}
+                      if parent == 'relations_instruction' else {'GLOSSARY_ENABLE_RELATIONS_TRACKER': False})
+
+            def value_of(mode):
+                value = self._glossary_placeholder_value(token, mode, live(forced))
+                if value['active'] and not self._glossary_placeholder_value(parent, mode, live())['active']:
+                    value['extra'] = f"Not sent right now: {{{parent}}} is inactive."
+                elif not value['active'] and parent == 'gender_instruction':
+                    value['inactive'] = "Inactive right now: no enabled entry type has gender."
+                return value
+            return per_mode(value_of)
+
+        def selected_value(name):
+            from glossary_refinement import REFINEMENT_PROMPT_PLACEHOLDERS, refinement_placeholder_value
+            if name in REFINEMENT_PROMPT_PLACEHOLDERS:  # a Refinement prompt placeholder (not in Balanced/Minimal)
+                settings = live()
+                return refinement_placeholder_value(name, entry_types=settings['GLOSSARY_CUSTOM_ENTRY_TYPES'],
+                                                    placeholder_texts=settings['GLOSSARY_PLACEHOLDER_TEXTS'],
+                                                    settings=settings)
+            return per_mode(lambda mode: self._glossary_placeholder_value(name, mode, live()))
+
+        link_placeholders(editor, token_names, token_value)
+        dialog.placeholder_note_links = link_placeholders_in_label(note, token_names, token_value)
+        placeholder_tooltip_for(combo, lambda: state['name'], selected_value)
+        dialog.placeholder_token_value = token_value
+        dialog.placeholder_selected_value = selected_value
+        # load() sets each placeholder's note through this from now on
+        state['set_note'] = lambda text: link_placeholders_in_label(note, token_names, token_value, text=text)
+
+    # ── Minimal "Include Relations Column" (Minimal asks for relations only with it and the tracker on) ──
+    def _minimal_relations_enabled(self):
+        checkbox = getattr(self, 'minimal_include_relations_checkbox', None)
+        if checkbox is not None:
+            try:
+                return bool(checkbox.isChecked())
+            except RuntimeError:
+                pass
+        return bool(self.config.get(relations_tracking.CONFIG_MINIMAL, False))
+
+    def _on_glossary_manager_minimal_relations_toggle(self, state=None):
+        """Sync at once (config, owner var, env, save); turned on with the tracker on: check the Minimal prompt."""
+        enabled = self._minimal_relations_enabled()
+        self.config[relations_tracking.CONFIG_MINIMAL] = enabled
+        self.glossary_minimal_include_relations_var = enabled
+        os.environ[relations_tracking.ENV_MINIMAL] = '1' if enabled else '0'
+        try:
+            self.save_config(show_message=False)
+        except Exception:
+            pass
+        if enabled and self._relations_tracker_enabled():
+            parent = None
+            try:
+                parent = self.minimal_include_relations_checkbox.window()
+            except Exception:
+                pass
+            self._check_relations_prompts(parent)
+        else:
+            self._refresh_relations_warning_row()
+
     def _create_glossary_prompt_profile_controls(self, profile_key, editor):
         """Create New/Save/Delete controls for one glossary prompt editor."""
         self._ensure_glossary_prompt_profiles()
@@ -674,19 +1430,7 @@ class GlossaryManagerMixin:
             combo.lineEdit().setPlaceholderText("Profile name")
         except Exception:
             pass
-        combo.setStyleSheet("""
-            QComboBox {
-                padding-right: 28px;
-            }
-            QComboBox::drop-down {
-                subcontrol-origin: padding;
-                subcontrol-position: top right;
-                width: 26px;
-                border-left: 1px solid #4a5568;
-            }
-        """)
-        self._disable_combobox_mousewheel(combo)
-        self._add_combobox_arrow(combo)
+        self._style_glossary_profile_combo(combo)
         layout.addWidget(combo)
 
         new_btn = QPushButton("+ New Profile")
@@ -1231,6 +1975,410 @@ class GlossaryManagerMixin:
         except Exception:
             pass
 
+    # ── Relations Tracker ────────────────────────────────────────────────
+    # "Earlier relations shown" dropdown: stored values / labels.
+    _RELATIONS_HISTORY_MODES = relations_tracking.HISTORY_MODES  # ('previous', 'full', 'current')
+    _RELATIONS_HISTORY_LABELS = ("Previous one only", "Full history", "Current only")
+    _RELATIONS_PROMPT_NAMES = {'balanced_full': 'Balanced/Full', 'minimal': 'Minimal'}
+    _RELATIONS_FIELD_ROLE = int(Qt.UserRole) + 31  # list item data: the relations field's name
+
+    def _relations_tracker_enabled(self):
+        checkbox = getattr(self, 'enable_relations_tracker_checkbox', None)
+        if checkbox is not None:
+            try:
+                return bool(checkbox.isChecked())
+            except RuntimeError:
+                pass
+        return bool(self.config.get(relations_tracking.CONFIG_ENABLE, False))
+
+    def _relations_field_name(self):
+        name = str(self.config.get(relations_tracking.CONFIG_FIELD) or '').strip()
+        if name.casefold() in relations_tracking.RESERVED_FIELD_NAMES:
+            name = ''
+        return name or relations_tracking.DEFAULT_FIELD_NAME
+
+    def _relations_history_mode(self):
+        combo = getattr(self, 'relations_history_mode_combo', None)
+        if combo is not None:
+            try:
+                index = int(combo.currentIndex())
+                if 0 <= index < len(self._RELATIONS_HISTORY_MODES):
+                    return self._RELATIONS_HISTORY_MODES[index]
+            except RuntimeError:
+                pass
+        return relations_tracking.history_mode(self.config)
+
+    def _apply_relations_tracker_settings(self, enabled=None):
+        """Write the toggle, the history mode and the field name to config, owner vars and environment."""
+        enabled = self._relations_tracker_enabled() if enabled is None else bool(enabled)
+        mode = self._relations_history_mode()
+        try:
+            self.config[relations_tracking.CONFIG_ENABLE] = enabled
+            self.glossary_enable_relations_tracker_var = enabled
+            self.config[relations_tracking.CONFIG_HISTORY_MODE] = mode
+            self.glossary_relations_history_mode_var = mode
+            os.environ[relations_tracking.ENV_ENABLE] = '1' if enabled else '0'
+            os.environ[relations_tracking.ENV_HISTORY_MODE] = mode
+            os.environ[relations_tracking.ENV_FIELD] = self._relations_field_name()
+        except Exception:
+            pass
+
+    def _is_relations_custom_field(self, field):
+        """True for the locked relations item (only while the tracker is on)."""
+        if not self._relations_tracker_enabled():
+            return False
+        return str(field or '').strip().casefold() == self._relations_field_name().casefold()
+
+    def _set_custom_fields_status(self, text=''):
+        label = getattr(self, 'custom_fields_status_label', None)
+        if label is None:
+            return
+        try:
+            label.setText(text)
+            label.setVisible(bool(text))
+        except RuntimeError:
+            pass
+
+    def _relations_field_colors(self, widget=None):
+        """Amber (background, foreground) readable on the dark dialog and on a light palette."""
+        dark = True
+        try:
+            from PySide6.QtGui import QPalette
+            base = (widget.palette() if widget is not None else QApplication.palette()).color(QPalette.Base)
+            # The dialog style sheet paints lists dark; only a plainly light palette switches.
+            dark = base.lightness() < 160 or bool(getattr(self, '_glossary_dialog', None))
+        except Exception:
+            pass
+        if dark:
+            return QColor("#7a5200"), QColor("#ffe7a3")
+        return QColor("#ffe08a"), QColor("#5c3d00")
+
+    def _make_custom_field_item(self, field):
+        item = QListWidgetItem(str(field))
+        if self._is_relations_custom_field(field):
+            listbox = getattr(self, 'custom_fields_listbox', None)
+            background, foreground = self._relations_field_colors(listbox)
+            item.setBackground(QBrush(background))
+            item.setForeground(QBrush(foreground))
+            font = item.font()
+            font.setBold(True)
+            item.setFont(font)
+            item.setFlags(item.flags() | Qt.ItemIsEditable)
+            item.setData(self._RELATIONS_FIELD_ROLE, str(field))
+            item.setToolTip(_wrapped_tooltip_html(
+                "Relations Tracker column. The AI fills it during extraction; it is never saved "
+                "in the glossary file. Double-click to rename. Turn off Enable Relations Tracker to remove it."
+            ))
+        return item
+
+    def _reload_custom_fields_listbox(self):
+        listbox = getattr(self, 'custom_fields_listbox', None)
+        if listbox is None:
+            return
+        try:
+            blocked = listbox.blockSignals(True)
+            try:
+                listbox.clear()
+                for field in getattr(self, 'custom_glossary_fields', None) or []:
+                    listbox.addItem(self._make_custom_field_item(field))
+            finally:
+                listbox.blockSignals(blocked)
+        except RuntimeError:
+            pass
+
+    def _relations_current_fields(self):
+        """Custom Fields as they stand (also before that tab exists)."""
+        if hasattr(self, 'custom_glossary_fields'):
+            return list(self.custom_glossary_fields or [])
+        return list(self.config.get('custom_glossary_fields', []) or [])
+
+    def _sync_relations_custom_field(self, enabled, previous_name=None):
+        """Add or remove the relations field in Custom Fields right away (also before that tab exists)."""
+        fields = self._relations_current_fields()
+        updated = relations_tracking.apply_relations_field(
+            fields, enabled, self._relations_field_name(), previous_name=previous_name)
+        changed = updated != fields
+        self.custom_glossary_fields = updated
+        self.config['custom_glossary_fields'] = list(updated)
+        self._reload_custom_fields_listbox()
+        self._set_custom_fields_status('')
+        return changed
+
+    def _on_custom_field_item_changed(self, item):
+        """Double-click rename of the relations field: update config, env and the list."""
+        if item is None:
+            return
+        previous = item.data(self._RELATIONS_FIELD_ROLE)
+        if not previous:
+            return
+        new_name = item.text().strip()
+        listbox = self.custom_fields_listbox
+        others = [listbox.item(i).text() for i in range(listbox.count())
+                  if listbox.item(i) is not item]
+        problem = relations_tracking.field_name_problem(new_name, others)
+        if problem:
+            blocked = listbox.blockSignals(True)
+            try:
+                item.setText(str(previous))
+            finally:
+                listbox.blockSignals(blocked)
+            self._set_custom_fields_status(problem)
+            return
+        if new_name == previous:
+            return
+        self.config[relations_tracking.CONFIG_FIELD] = new_name
+        os.environ[relations_tracking.ENV_FIELD] = new_name
+        self.custom_glossary_fields = [listbox.item(i).text() for i in range(listbox.count())]
+        self._sync_relations_custom_field(True, previous_name=str(previous))
+        self._set_custom_fields_status(f"Relations field renamed to '{new_name}'.")
+        try:
+            self.save_config(show_message=False)
+        except Exception:
+            pass
+
+    def _refresh_relations_tracker_row(self):
+        """Sub-controls are usable only while the tracker is on; then re-check the prompts."""
+        enabled = self._relations_tracker_enabled()
+        for widget in getattr(self, '_relations_option_widgets', ()):
+            try:
+                widget.setEnabled(enabled)
+            except RuntimeError:
+                pass
+        self._refresh_relations_warning_row()
+
+    def _saved_glossary_prompt_text(self, profile_key):
+        """The prompt the editor would load for this bucket (active profile, else Default)."""
+        profiles = self._glossary_prompt_profiles_for(profile_key)
+        active = self._active_glossary_prompt_profile_for(profile_key)
+        if active and not self._is_default_glossary_prompt_profile(active) and active in profiles:
+            return str(profiles.get(active) or '')
+        meta = self._glossary_prompt_profile_meta(profile_key)
+        text = (self._default_glossary_prompt_profile_text(profile_key)
+                or self.config.get(meta['config_key']) or getattr(self, meta['attr'], '') or '')
+        if not str(text).strip():
+            text = self._default_glossary_prompt_for(profile_key)
+        return str(text or '')
+
+    def _default_glossary_prompt_for(self, profile_key):
+        if profile_key == 'minimal':
+            default = getattr(self, 'default_auto_glossary_prompt', None)
+            name = 'DEFAULT_AUTO_GLOSSARY_PROMPT'
+        else:
+            default = getattr(self, 'default_manual_glossary_prompt', None)
+            name = 'DEFAULT_GLOSSARY_PROMPT'
+        if default is None:
+            try:
+                import extract_glossary_from_epub
+                default = getattr(extract_glossary_from_epub, name, '')
+            except Exception:
+                default = ''
+        return default or ''
+
+    def _relations_prompt_texts(self):
+        """Both glossary prompts: the live editor text when the editor exists, else the saved text."""
+        editors = {
+            'balanced_full': getattr(self, 'manual_prompt_text', None),
+            'minimal': getattr(self, 'auto_prompt_text', None),
+        }
+        texts = {}
+        for key, editor in editors.items():
+            text = None
+            if editor is not None:
+                try:
+                    editor.toPlainText()
+                    text = self._glossary_prompt_text(editor)
+                except RuntimeError:
+                    text = None
+            if text is None:
+                text = self._saved_glossary_prompt_text(key)
+            texts[key] = text
+        return relations_tracking.prompts_to_check(texts, {relations_tracking.CONFIG_MINIMAL: self._minimal_relations_enabled()})
+
+    def _relations_prompt_uses_on_device_profile(self, profile_key):
+        return glossary_document.is_builtin_glossary_prompt_profile(
+            self._active_glossary_prompt_profile_for(profile_key))
+
+    def _reset_glossary_prompt_to_default(self, profile_key):
+        """The Reset to Default body (no question): Balanced/Full or Minimal prompt."""
+        if profile_key == 'minimal':
+            editor = getattr(self, 'auto_prompt_text', None)
+            default = self._default_glossary_prompt_for('minimal')
+        else:
+            editor = getattr(self, 'manual_prompt_text', None)
+            default = None
+            if editor is not None and not hasattr(self, 'default_manual_glossary_prompt'):
+                default = self._sep_from_display(editor.toPlainText())
+            if default is None:
+                default = self._default_glossary_prompt_for('balanced_full')
+        if editor is not None:
+            try:
+                editor.setPlainText(self._sep_for_display(default))
+                return True
+            except RuntimeError:
+                pass
+        # No editor yet: store it where the editor would load it from.
+        profiles = self._glossary_prompt_profiles_for(profile_key)
+        active = self._active_glossary_prompt_profile_for(profile_key)
+        if active and not self._is_default_glossary_prompt_profile(active) and active in profiles:
+            profiles[active] = default
+        else:
+            self._set_default_glossary_prompt_profile_text(profile_key, default)
+        glossary_document.store_glossary_prompt_current(self, profile_key, default)
+        return True
+
+    def _check_relations_prompts(self, parent=None):
+        """Offer, in one question, to reset the prompts that lack {relations_instruction}; return the
+        ones still missing."""
+        missing = relations_tracking.prompts_missing_placeholder(self._relations_prompt_texts())
+        # the built-in On-device profile stays as it is: warn only
+        resettable = [key for key in missing if not self._relations_prompt_uses_on_device_profile(key)]
+        if resettable:
+            try:
+                from review_dialog import confirm_prompt_profile_action
+            except Exception:
+                confirm_prompt_profile_action = None
+            names = [self._RELATIONS_PROMPT_NAMES.get(key, key) for key in resettable]
+            if confirm_prompt_profile_action is not None and confirm_prompt_profile_action(
+                parent or getattr(self, 'dialog', None),
+                "Relations Tracker",
+                relations_tracking.reset_question(names),
+            ):
+                for key in resettable:
+                    self._reset_glossary_prompt_to_default(key)
+        return self._refresh_relations_warning_row()
+
+    def _refresh_relations_warning_row(self, *_args):
+        """Show the ⚠️ copy row while the tracker is on and a prompt lacks the placeholder."""
+        row = getattr(self, 'relations_warning_widget', None)
+        if row is None:
+            return []
+        try:
+            if not self._relations_tracker_enabled():
+                row.setVisible(False)
+                return []
+            missing = relations_tracking.prompts_missing_placeholder(self._relations_prompt_texts())
+            if missing:
+                names = [self._RELATIONS_PROMPT_NAMES.get(key, key) for key in missing]
+                which = (f"The {names[0]} prompt is" if len(names) == 1
+                         else f"The {' and '.join(names)} prompts are")
+                them = "it" if len(names) == 1 else "them"
+                self.relations_warning_label.setText(f"{which} missing the relations line. Add this line to {them}:")
+            row.setVisible(bool(missing))
+            return missing
+        except RuntimeError:
+            return []
+
+    def _copy_relations_placeholder_line(self):
+        try:
+            QApplication.clipboard().setText(relations_tracking.RELATIONS_PLACEHOLDER_LINE)
+        except Exception:
+            pass
+
+    def _on_glossary_manager_relations_tracker_toggle(self, state=None):
+        """Sync the Relations Tracker toggle at once: config, env, Custom Fields, prompt check."""
+        try:
+            enabled = bool(self.enable_relations_tracker_checkbox.isChecked())
+        except Exception:
+            enabled = bool(state)
+        if enabled and not bool(self.config.get(relations_tracking.CONFIG_ENABLE, False)):
+            # Turned on: a custom field that already has the name is the user's own column.
+            free_name = relations_tracking.enable_field_name(
+                self._relations_current_fields(), self._relations_field_name())
+            if free_name != self._relations_field_name():
+                self.config[relations_tracking.CONFIG_FIELD] = free_name
+        self._apply_relations_tracker_settings(enabled=enabled)
+        self._sync_relations_custom_field(enabled)
+        try:
+            self.save_config(show_message=False)
+        except Exception:
+            pass
+        self._refresh_relations_tracker_row()
+        if enabled:
+            parent = None
+            try:
+                parent = self.enable_relations_tracker_checkbox.window()
+            except Exception:
+                pass
+            self._check_relations_prompts(parent)
+
+    def _on_glossary_manager_relations_history_mode_change(self, index=None):
+        self._apply_relations_tracker_settings()
+
+    def _relations_extraction_glossary_paths(self):
+        """The glossary files the current input file's extraction writes (CSV, then JSON)."""
+        try:
+            getter = getattr(self, '_glossary_editor_input_sources', None)
+            sources = list(getter() if callable(getter) else user_selection(self) or [])
+            if not sources or not sources[0]:
+                return []
+            from glossary_paths import get_book_glossary_path
+            base = os.path.splitext(os.path.basename(str(sources[0])))[0]
+            json_path = get_book_glossary_path(glossary_document.unified_glossary_shared_dir(self.config),
+                                               base, f"{base}_glossary.json", create=False)
+            return [os.path.splitext(json_path)[0] + '.csv', json_path]
+        except Exception:
+            return []
+
+    def _relations_glossary_path(self):
+        """The book being worked on: the mapped glossary, else the one the current input file's
+        extraction writes, else the Glossary Editor's file, else the configured one. Within the
+        book's own files, then within the fallbacks, the first with a relations or gender tracker
+        beside it wins; else the first existing file."""
+        book = [getattr(self, 'manual_glossary_path', None), getattr(self, 'auto_loaded_glossary_path', None)]
+        book += self._relations_extraction_glossary_paths()
+        fallback = []
+        entry = getattr(self, 'editor_file_entry', None)
+        if entry is not None:
+            try:
+                fallback.append(entry.text())
+            except Exception:
+                pass
+        try:
+            fallback.append(self.config.get('manual_glossary_path'))
+        except Exception:
+            pass
+        for group in (book, fallback):
+            candidates = [str(path) for path in group if path]
+            for path in candidates:
+                if any(os.path.isfile(tracker) for tracker in (relations_tracking.tracker_path_for_glossary(path),
+                                                               relations_tracking.gender_tracker_path_for_glossary(path))):
+                    return path
+            for path in candidates:
+                if os.path.isfile(path):
+                    return path
+        return ''
+
+    def _pick_glossary_file(self, parent=None, title="Select glossary file"):
+        """The editor's glossary file picker (starts in the output folder when one is set)."""
+        start_dir = ""
+        try:
+            override_dir = os.environ.get("OUTPUT_DIRECTORY") or self.config.get("output_directory", "")
+            if override_dir:
+                start_dir = os.path.abspath(override_dir)
+        except Exception:
+            start_dir = ""
+
+        path, _ = QFileDialog.getOpenFileName(
+            parent,
+            title,
+            start_dir,
+            "Glossary files (*.json *.csv);;JSON files (*.json);;CSV files (*.csv)"
+        )
+        return path
+
+    def _open_relations_diagram(self, parent=None, glossary_path=None):
+        """Open the Relations Diagram for the current glossary (ask for one when none is known)."""
+        path = glossary_path if glossary_path and os.path.isfile(str(glossary_path)) else self._relations_glossary_path()
+        if not path:
+            path = self._pick_glossary_file(parent or getattr(self, 'dialog', None))
+            if not path:
+                return None
+        from relations_diagram_dialog import RelationsDiagramDialog
+        dialog = RelationsDiagramDialog(parent or getattr(self, 'dialog', None), glossary_path=path, load_async=True)
+        self._relations_diagram_dialog = dialog
+        dialog.show()
+        return dialog
+
     def _unified_glossary_folder_key(self):
         """The Unified Glossary subfolder the current settings resolve to."""
         return glossary_document.unified_glossary_folder_key(getattr(self, 'config', None))
@@ -1336,8 +2484,48 @@ class GlossaryManagerMixin:
         except Exception:
             pass
 
+    def _build_glossary_settings_tab(self, tab_name, setup_method, parent):
+        """Build one Glossary Settings tab. A tab whose setup raises keeps what it built, gets the
+        error at its end and is logged, so the other tabs are still built and shown."""
+        try:
+            setup_method(parent)
+            return True
+        except Exception:
+            import traceback
+            details = traceback.format_exc()
+            message = f"❌ Glossary Settings: the {tab_name} tab failed to build:\n{details}"
+            print(message)
+            try:
+                if hasattr(self, 'append_log'):
+                    self.append_log(message)
+            except Exception:
+                pass
+            try:
+                layout = parent.layout()
+                if layout is None:
+                    layout = QVBoxLayout(parent)
+                label = QLabel(message)
+                label.setWordWrap(True)
+                label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                label.setStyleSheet("color: #ff6b6b;")
+                layout.addWidget(label)
+            except Exception:
+                pass
+            return False
+
     def glossary_manager(self, *args, show=True):
         """Open comprehensive glossary management dialog"""
+        # A window whose build stopped part-way (an error after the first tabs) is thrown
+        # away and built again, instead of coming back with only the tabs it got to.
+        _old_dialog = getattr(self, '_glossary_dialog', None)
+        if _old_dialog is not None:
+            try:
+                if not getattr(_old_dialog, '_glossary_build_complete', False):
+                    self._glossary_dialog = None
+                    _old_dialog.hide()
+                    _old_dialog.deleteLater()
+            except RuntimeError:
+                self._glossary_dialog = None
         # Reuse existing dialog if it hasn't been destroyed
         if hasattr(self, '_glossary_dialog') and self._glossary_dialog is not None:
             try:
@@ -1357,6 +2545,8 @@ class GlossaryManagerMixin:
                     ('generate_unified_glossary_checkbox', 'generate_unified_glossary', False),
                     ('save_glossary_in_output_checkbox', 'save_glossary_in_output', False),
                     ('glossary_skip_title_header_only_checkbox', 'glossary_skip_title_header_only', True),
+                    ('enable_relations_tracker_checkbox', 'glossary_enable_relations_tracker', False),
+                    ('minimal_include_relations_checkbox', 'glossary_minimal_include_relations', False),
                 ]
                 for attr, cfg_key, default in _sync_pairs:
                     if hasattr(self, attr):
@@ -1364,6 +2554,12 @@ class GlossaryManagerMixin:
                         cb.blockSignals(True)
                         cb.setChecked(bool(self.config.get(cfg_key, default)))
                         cb.blockSignals(False)
+                if hasattr(self, 'relations_history_mode_combo'):
+                    self.relations_history_mode_combo.blockSignals(True)
+                    self.relations_history_mode_combo.setCurrentIndex(self._RELATIONS_HISTORY_MODES.index(
+                        relations_tracking.history_mode(self.config)))
+                    self.relations_history_mode_combo.blockSignals(False)
+                    self._refresh_relations_tracker_row()
                 if hasattr(self, 'strict_matching_mode_combo'):
                     self.strict_matching_mode_combo.blockSignals(True)
                     self.strict_matching_mode_combo.setCurrentIndex(
@@ -1594,19 +2790,7 @@ class GlossaryManagerMixin:
                 selection-background-color: #5a9fd4;
             }
             
-            /* SpinBox styling */
-            QSpinBox, QDoubleSpinBox {
-                background-color: transparent;
-                color: white;
-                border: 1px solid #4a5568;
-                border-radius: 3px;
-                padding: 4px;
-            }
-            QSpinBox:disabled, QDoubleSpinBox:disabled {
-                background-color: #1a1a1a;
-                color: #666666;
-                border: 1px solid #3a3a3a;
-            }
+            /* No spin box rule: spin boxes stay native (a box-model rule breaks their buttons) */
             
             /* Slider styling */
             QSlider::groove:horizontal {
@@ -1794,7 +2978,7 @@ class GlossaryManagerMixin:
             if is_editor:
                 tab_widget = QWidget()
                 notebook.addTab(tab_widget, tab_name)
-                setup_method(tab_widget)
+                self._build_glossary_settings_tab(tab_name, setup_method, tab_widget)
                 tab_pages[setup_method] = tab_widget
             else:
                 tab_scroll = QScrollArea()
@@ -1803,7 +2987,7 @@ class GlossaryManagerMixin:
                 tab_inner = QWidget()
                 tab_scroll.setWidget(tab_inner)
                 notebook.addTab(tab_scroll, tab_name)
-                setup_method(tab_inner)
+                self._build_glossary_settings_tab(tab_name, setup_method, tab_inner)
                 tab_pages[setup_method] = tab_scroll
 
         # General Settings holds the mode selector, so it is shown first. It is still built
@@ -1877,6 +3061,7 @@ class GlossaryManagerMixin:
                     ('enable_gender_nuance_checkbox', 'enable_gender_nuance_var'),
                     ('include_gender_context_checkbox', 'include_gender_context_var'),
                     ('include_description_checkbox', 'include_description_var'),
+                    ('minimal_include_relations_checkbox', 'glossary_minimal_include_relations_var'),
                     ('strip_honorifics_checkbox', 'strip_honorifics_var'),
                     ('disable_honorifics_checkbox', 'disable_honorifics_var'),
                     ('use_legacy_csv_checkbox', 'use_legacy_csv_var'),
@@ -1884,6 +3069,7 @@ class GlossaryManagerMixin:
                     ('glossary_json_output_checkbox', 'glossary_output_legacy_json_var'),
                     ('include_all_characters_checkbox', 'glossary_include_all_characters_var'),
                     ('skip_identical_entries_checkbox', 'glossary_skip_identical_entries_var'),
+                    ('enable_relations_tracker_checkbox', 'glossary_enable_relations_tracker_var'),
                     ('skip_gender_tracking_checkbox', 'glossary_skip_gender_tracking_var'),
                     ('disable_glossary_history_checkbox', 'disable_glossary_history_var'),
                     ('glossary_skip_title_header_only_checkbox', 'glossary_skip_title_header_only_var'),
@@ -1947,6 +3133,9 @@ class GlossaryManagerMixin:
                             self.config['include_gender_context'] = bool(checked)
                         elif checkbox_name == 'include_description_checkbox':
                             self.config['include_description'] = bool(checked)
+                        elif checkbox_name == 'minimal_include_relations_checkbox':
+                            self.config['glossary_minimal_include_relations'] = bool(checked)
+                            os.environ['GLOSSARY_MINIMAL_INCLUDE_RELATIONS'] = '1' if checked else '0'
                         elif checkbox_name == 'strip_honorifics_checkbox':
                             self.config['strip_honorifics'] = bool(checked)
                         elif checkbox_name == 'disable_honorifics_checkbox':
@@ -1961,6 +3150,9 @@ class GlossaryManagerMixin:
                             self.config['glossary_include_all_characters'] = bool(checked)
                         elif checkbox_name == 'skip_identical_entries_checkbox':
                             self.config['glossary_skip_identical_entries'] = bool(checked)
+                        elif checkbox_name == 'enable_relations_tracker_checkbox':
+                            # Toggle, history mode and field name: config + the three env vars
+                            self._apply_relations_tracker_settings(enabled=bool(checked))
                         elif checkbox_name == 'skip_gender_tracking_checkbox':
                             self.config['glossary_skip_gender_tracking'] = bool(checked)
                             os.environ['GLOSSARY_SKIP_GENDER_TRACKING'] = '1' if checked else '0'
@@ -2022,15 +3214,7 @@ class GlossaryManagerMixin:
                     self.config['glossary_refinement_type_mode'] = type_mode
                     self.glossary_refinement_type_mode_var = type_mode
                 if hasattr(self, 'glossary_refinement_type_list'):
-                    selected_refinement_types = []
-                    for i in range(self.glossary_refinement_type_list.count()):
-                        item = self.glossary_refinement_type_list.item(i)
-                        widget = self.glossary_refinement_type_list.itemWidget(item) if item else None
-                        if isinstance(widget, QCheckBox):
-                            if widget.isChecked():
-                                selected_refinement_types.append(widget.property('entry_type') or widget.text())
-                        elif item and item.checkState() == Qt.Checked:
-                            selected_refinement_types.append(item.data(Qt.UserRole) or item.text())
+                    selected_refinement_types = self._checked_glossary_refinement_types()
                     self.config['glossary_refinement_selected_types'] = selected_refinement_types
                     self.glossary_refinement_selected_types_var = selected_refinement_types
                 if hasattr(self, 'glossary_refinement_chunking_combo'):
@@ -2049,6 +3233,17 @@ class GlossaryManagerMixin:
                     reopen_on_source_change = self.glossary_refinement_reopen_on_source_change_checkbox.isChecked()
                     self.config['glossary_refinement_reopen_on_source_change'] = bool(reopen_on_source_change)
                     self.glossary_refinement_reopen_on_source_change_var = bool(reopen_on_source_change)
+                if hasattr(self, 'glossary_description_tracker_checkbox'):
+                    description_tracker = self.glossary_description_tracker_checkbox.isChecked()
+                    self.config['glossary_description_tracker'] = bool(description_tracker)
+                    self.glossary_description_tracker_var = bool(description_tracker)
+                    self.config['glossary_description_tracker_mode'] = str(
+                        getattr(self, 'glossary_description_tracker_mode_var', 'characters') or 'characters')
+                    self.config['glossary_description_tracker_custom_types'] = list(
+                        getattr(self, 'glossary_description_tracker_custom_types_var', []) or [])
+                if hasattr(self, 'glossary_description_tracker_max_spinbox'):
+                    self.config['glossary_description_tracker_max'] = int(
+                        self.glossary_description_tracker_max_spinbox.value())
 
                 # Gender tracker false-positive controls
                 if hasattr(self, 'gender_noise_threshold_slider'):
@@ -2228,7 +3423,9 @@ class GlossaryManagerMixin:
         cancel_button.clicked.connect(dialog.hide)
         cancel_button.setStyleSheet("background-color: #6c757d; color: white; padding: 8px;")
         control_layout.addWidget(cancel_button)
-        
+        # Only a window built to the end is reused; see the reuse check at the top.
+        dialog._glossary_build_complete = True
+
         if not show:
             self._prewarm_glossary_settings_tabs(dialog, notebook)
             dialog.hide()
@@ -2502,6 +3699,11 @@ class GlossaryManagerMixin:
             "(English, Spanish, etc.) and the source is auto-detected as CJK."
         ))
         filter_combo_layout.addWidget(self.cjk_script_filter_checkbox)
+        # Remove Duplicates reads these two from the environment: they apply as soon as they are ticked
+        for _box, _env in ((self.skip_identical_entries_checkbox, 'GLOSSARY_SKIP_IDENTICAL_ENTRIES'),
+                           (self.cjk_script_filter_checkbox, 'GLOSSARY_CJK_SCRIPT_FILTER')):
+            os.environ[_env] = '1' if _box.isChecked() else '0'
+            _box.toggled.connect(lambda checked, env=_env: os.environ.__setitem__(env, '1' if checked else '0'))
         filter_combo_layout.addStretch()
 
         type_control_layout.addStretch()
@@ -2514,7 +3716,6 @@ class GlossaryManagerMixin:
         custom_frame_layout = QVBoxLayout(custom_frame)
         manual_layout.addWidget(custom_frame)
         
-        QLabel("Additional fields to extract (will be added as extra columns):").setParent(custom_frame)
         custom_frame_layout.addWidget(QLabel("Additional fields to extract (will be added as extra columns):"))
         
         self.custom_fields_listbox = QListWidget()
@@ -2545,9 +3746,10 @@ class GlossaryManagerMixin:
             self.config['custom_glossary_fields'] = self.custom_glossary_fields
             self.save_config(show_message=False)
         
-        for field in self.custom_glossary_fields:
-            self.custom_fields_listbox.addItem(field)
-        
+        # The relations item (Enable Relations Tracker) is amber, locked and renamable by double-click.
+        self._reload_custom_fields_listbox()
+        self.custom_fields_listbox.itemChanged.connect(self._on_custom_field_item_changed)
+
         custom_controls_widget = QWidget()
         custom_controls_layout = QHBoxLayout(custom_controls_widget)
         custom_controls_layout.setContentsMargins(0, 5, 0, 0)
@@ -2559,10 +3761,16 @@ class GlossaryManagerMixin:
         
         def add_custom_field():
             field = self.custom_field_entry.text().strip()
+            if field and self._is_relations_custom_field(field):
+                # Already in the list while the tracker is on: never add it twice.
+                self.custom_field_entry.clear()
+                self._set_custom_fields_status(f"'{field}' is the Relations Tracker field and is already in the list.")
+                return
             if field and field not in self.custom_glossary_fields:
                 self.custom_glossary_fields.append(field)
-                self.custom_fields_listbox.addItem(field)
+                self.custom_fields_listbox.addItem(self._make_custom_field_item(field))
                 self.custom_field_entry.clear()
+                self._set_custom_fields_status('')
 
                 flag = glossary_document.description_removed_flag('add', field)
                 if flag is not None:
@@ -2574,6 +3782,17 @@ class GlossaryManagerMixin:
             if current_row >= 0:
                 item = self.custom_fields_listbox.item(current_row)
                 field = item.text()
+                if item.data(self._RELATIONS_FIELD_ROLE) and self._is_relations_custom_field(field):
+                    message = "The relations field stays while Enable Relations Tracker is on (General Settings)."
+                    self._set_custom_fields_status(message)
+                    try:
+                        from PySide6.QtWidgets import QToolTip
+                        QToolTip.showText(remove_field_btn.mapToGlobal(QPoint(0, remove_field_btn.height())),
+                                          message, remove_field_btn)
+                    except Exception:
+                        pass
+                    return
+                self._set_custom_fields_status('')
                 self.custom_glossary_fields.remove(field)
                 self.custom_fields_listbox.takeItem(current_row)
 
@@ -2594,6 +3813,14 @@ class GlossaryManagerMixin:
         remove_field_btn.setFixedWidth(button_width)
         remove_field_btn.clicked.connect(remove_custom_field)
         custom_controls_layout.addWidget(remove_field_btn)
+        self.custom_fields_remove_btn = remove_field_btn
+        self.custom_fields_add_btn = add_field_btn
+
+        self.custom_fields_status_label = QLabel("")
+        self.custom_fields_status_label.setStyleSheet("color: #ff9800; font-style: italic;")
+        self.custom_fields_status_label.setWordWrap(True)
+        self.custom_fields_status_label.setVisible(False)
+        custom_frame_layout.addWidget(self.custom_fields_status_label)
         
         # Duplicate Detection Settings
         duplicate_frame = QGroupBox("Duplicate Detection")
@@ -3056,12 +4283,14 @@ class GlossaryManagerMixin:
             "{description_mandatory}, {description_detailed}, {description_in_language}, "
             "{description_excluded_note}, {description_example}, {example}, "
             "{description_name_split_example}, {name_split_example}, {gender_instruction}, "
-            "{subject_tracking_instruction},  Separator: \\x1F"
+            "{subject_tracking_instruction}, {relations_instruction},  Separator: \\x1F"
         )
         placeholders_line.setReadOnly(True)
         placeholders_line.setFrame(False)
         placeholders_line.setStyleSheet("color: #5a9fd4; font-size: 9pt;")
         placeholders_line.setCursorPosition(0)
+        self._attach_placeholder_text_menu(placeholders_line)
+        self._link_glossary_prompt_placeholders(placeholders_line, 'balanced')
         placeholders_line.setToolTip(
             "<qt><table width='600' style='font-size:9pt; border-collapse:collapse;' cellpadding='4'>"
             "<tr><td style='white-space:nowrap; vertical-align:top; border-bottom:1px solid #444;'><b>{fields}</b></td>"
@@ -3102,7 +4331,7 @@ class GlossaryManagerMixin:
             "&nbsp;&nbsp;character,상현,Sang-hyun,male,&quot;A knight of the royal guard&quot;<br/>"
             "&nbsp;&nbsp;character,김,Kim,,&quot;Surname of Sang-hyun&quot;<br/>"
             "&nbsp;&nbsp;Do NOT create a single combined full-name entry (e.g. character,김상현,Kim Sang-hyun,male,…) — always split into given name + surname.'</i>"
-            "<br/>Active when 'description' in Custom Fields; stripped otherwise</td></tr>"
+            "<br/>Active when 'description' in Custom Fields and an enabled Surnames entry type exists; stripped otherwise</td></tr>"
             "<tr><td style='white-space:nowrap; vertical-align:top; border-bottom:1px solid #444;'><b>{name_split_example}</b></td>"
             "<td style='word-wrap:break-word; border-bottom:1px solid #444;'><i>'For character entries, the raw_name must contain ONLY the given name (first name), never a full name. "
             "If the text mentions a character by full name (e.g. &quot;김상현&quot;), split it: create one entry with raw_name &quot;상현&quot; "
@@ -3110,7 +4339,7 @@ class GlossaryManagerMixin:
             "&nbsp;&nbsp;character,상현,Sang-hyun,male<br/>"
             "&nbsp;&nbsp;character,김,Kim,<br/>"
             "&nbsp;&nbsp;Do NOT create a single combined full-name entry (e.g. character,김상현,Kim Sang-hyun,male) — always split into given name + surname.'</i>"
-            "<br/>Active when 'description' NOT in Custom Fields; stripped otherwise</td></tr>"
+            "<br/>Active when 'description' NOT in Custom Fields and an enabled Surnames entry type exists; stripped otherwise</td></tr>"
             "<tr><td style='white-space:nowrap; vertical-align:top; border-bottom:1px solid #444;'><b>{gender_instruction}</b></td>"
             "<td style='word-wrap:break-word; border-bottom:1px solid #444;'><i>'The gender column applies only to [types] entries — "
             "determine gender from context clues, leave empty if insufficient. "
@@ -3119,6 +4348,7 @@ class GlossaryManagerMixin:
             "<tr><td style='white-space:nowrap; vertical-align:top; border-bottom:1px solid #444;'><b>{subject_tracking_instruction}</b></td>"
             "<td style='word-wrap:break-word; border-bottom:1px solid #444;'><i>'Strictly follow a Subject Tracking & Pronoun Resolution process when extracting character data...'</i>"
             "<br/>Active when Include Gender Context is ON; stripped otherwise</td></tr>"
+            + _RELATIONS_PLACEHOLDER_TOOLTIP_ROW +
             "</table></qt>"
         )
         prompt_frame_layout.addWidget(placeholders_line)
@@ -3133,6 +4363,7 @@ class GlossaryManagerMixin:
             self._create_glossary_prompt_profile_controls('balanced_full', self.manual_prompt_text)
         )
         prompt_frame_layout.addWidget(self.manual_prompt_text)
+        self._link_glossary_prompt_placeholders(self.manual_prompt_text, 'balanced')
 
         # If the user clears the prompt and leaves the field, restore the default.
         # (Avoids persisting an empty template and doesn't interfere with copy/paste while typing.)
@@ -3178,7 +4409,7 @@ class GlossaryManagerMixin:
             reply = QMessageBox.question(parent, "Reset Prompt", "Reset manual glossary prompt to default?",
                                          QMessageBox.Yes | QMessageBox.No)
             if reply == QMessageBox.Yes:
-                self.manual_prompt_text.setPlainText(self._sep_for_display(getattr(self, 'default_manual_glossary_prompt', self._sep_from_display(self.manual_prompt_text.toPlainText()))))
+                self._reset_glossary_prompt_to_default('balanced_full')
         
         reset_btn = QPushButton("Reset to Default")
         reset_btn.clicked.connect(reset_manual_prompt)
@@ -3378,7 +4609,7 @@ class GlossaryManagerMixin:
         # Dynamic request splitting toggle (below Glossary Request Merging)
         if not hasattr(self, 'glossary_enable_chapter_split_checkbox'):
             self.glossary_enable_chapter_split_checkbox = self._create_styled_checkbox("Dynamic request splitting")
-        self.glossary_enable_chapter_split_checkbox.setChecked(self.config.get('glossary_enable_chapter_split', False))
+        self.glossary_enable_chapter_split_checkbox.setChecked(self.config.get('glossary_enable_chapter_split', True))
         self.glossary_enable_chapter_split_checkbox.setToolTip(_wrapped_tooltip_html(
             "Automatically split large chapters using token/output limits\nso each glossary request stays under size caps."
         ))
@@ -3984,7 +5215,31 @@ Do not stop after the glossary."""
         label5 = QLabel("(Adds a description/context field for each glossary entry)")
         description_layout.addWidget(label5)
         description_layout.addStretch()
-        
+
+        # Include relations column toggle (below description): Minimal's own relations switch
+        self.minimal_relations_widget = QWidget()
+        minimal_relations_layout = QHBoxLayout(self.minimal_relations_widget)
+        minimal_relations_layout.setContentsMargins(0, 0, 0, 15)
+        auto_layout.addWidget(self.minimal_relations_widget)
+        if not hasattr(self, 'minimal_include_relations_checkbox'):
+            self.minimal_include_relations_checkbox = self._create_styled_checkbox("Include Relations Column")
+            self.minimal_include_relations_checkbox.setChecked(
+                bool(self.config.get('glossary_minimal_include_relations', False)))
+        if not getattr(self.minimal_include_relations_checkbox, '_glossary_manager_sync_connected', False):
+            self.minimal_include_relations_checkbox.stateChanged.connect(
+                self._on_glossary_manager_minimal_relations_toggle)
+            self.minimal_include_relations_checkbox._glossary_manager_sync_connected = True
+        self.minimal_include_relations_checkbox.setToolTip(_wrapped_tooltip_html(
+            "Minimal asks for the relations column only with this on and Enable Relations Tracker "
+            "(General Settings) on.\n"
+            "Relations from Minimal are dated by the first chapter that contains both names.\n"
+            "Default OFF."
+        ))
+        minimal_relations_layout.addWidget(self.minimal_include_relations_checkbox)
+        minimal_relations_hint = QLabel("(Asks for each character's relationships; needs Enable Relations Tracker)")
+        minimal_relations_layout.addWidget(minimal_relations_hint)
+        minimal_relations_layout.addStretch()
+
         # Function to update description checkbox state based on gender context
         def update_description_state():
             gender_enabled = self.include_gender_context_checkbox.isChecked()
@@ -4399,7 +5654,7 @@ Do not stop after the glossary."""
                 self.glossary_max_sentences_entry.setText("200")
                 self.glossary_target_language_combo.setCurrentText("English")
                 if hasattr(self, 'glossary_enable_chapter_split_checkbox'):
-                    self.glossary_enable_chapter_split_checkbox.setChecked(False)
+                    self.glossary_enable_chapter_split_checkbox.setChecked(True)
                 
                 # Reset filter mode to 'all'
                 if 'all' in self.glossary_filter_mode_buttons:
@@ -4499,10 +5754,12 @@ Do not stop after the glossary."""
         desc_label = QLabel("This prompt guides the AI to extract character names, terms, and titles from the text:")
         glossary_prompt_frame_layout.addWidget(desc_label)
         
-        placeholder_line = QLineEdit("Available placeholders: {fields}, {fields1}, {language}, {entries}, {min_frequency}, {max_names}, {max_titles}, {marker}, {description_example}, {example}, {description_name_split_example}, {name_split_example}, {gender_instruction}, {subject_tracking_instruction},  Separator: \\x1F")
+        placeholder_line = QLineEdit("Available placeholders: {fields}, {fields1}, {language}, {entries}, {min_frequency}, {max_names}, {max_titles}, {marker}, {description_example}, {example}, {description_name_split_example}, {name_split_example}, {gender_instruction}, {subject_tracking_instruction}, {relations_instruction},  Separator: \\x1F")
         placeholder_line.setReadOnly(True)
         placeholder_line.setFrame(False)
         placeholder_line.setCursorPosition(0)
+        self._attach_placeholder_text_menu(placeholder_line)
+        self._link_glossary_prompt_placeholders(placeholder_line, 'minimal')
         placeholder_line.setStyleSheet("color: #5a9fd4; font-size: 9pt;")
         placeholder_line.setToolTip(
             "<qt><table width='600' style='font-size:9pt; border-collapse:collapse;' cellpadding='4'>"
@@ -4540,7 +5797,7 @@ Do not stop after the glossary."""
             "&nbsp;&nbsp;character,상현,Sang-hyun,male,&quot;A knight of the royal guard&quot;<br/>"
             "&nbsp;&nbsp;character,김,Kim,,&quot;Surname of Sang-hyun&quot;<br/>"
             "&nbsp;&nbsp;Do NOT create a single combined full-name entry (e.g. character,김상현,Kim Sang-hyun,male,…) — always split into given name + surname.'</i>"
-            "<br/>Active when Include Description Column is ON; stripped otherwise</td></tr>"
+            "<br/>Active when Include Description Column is ON and an enabled Surnames entry type exists; stripped otherwise</td></tr>"
             "<tr><td style='white-space:nowrap; vertical-align:top; border-bottom:1px solid #444;'><b>{name_split_example}</b></td>"
             "<td style='word-wrap:break-word; border-bottom:1px solid #444;'><i>'For character entries, the raw_name must contain ONLY the given name (first name), never a full name. "
             "If the text mentions a character by full name (e.g. &quot;김상현&quot;), split it: create one entry with raw_name &quot;상현&quot; "
@@ -4548,7 +5805,7 @@ Do not stop after the glossary."""
             "&nbsp;&nbsp;character,상현,Sang-hyun,male<br/>"
             "&nbsp;&nbsp;character,김,Kim,<br/>"
             "&nbsp;&nbsp;Do NOT create a single combined full-name entry (e.g. character,김상현,Kim Sang-hyun,male) — always split into given name + surname.'</i>"
-            "<br/>Active when Include Description Column is OFF; stripped otherwise</td></tr>"
+            "<br/>Active when Include Description Column is OFF and an enabled Surnames entry type exists; stripped otherwise</td></tr>"
             "<tr><td style='white-space:nowrap; vertical-align:top; border-bottom:1px solid #444;'><b>{gender_instruction}</b></td>"
             "<td style='word-wrap:break-word; border-bottom:1px solid #444;'><i>'The gender column applies only to [types] entries — "
             "determine gender from context clues, leave empty if insufficient. "
@@ -4557,6 +5814,7 @@ Do not stop after the glossary."""
             "<tr><td style='white-space:nowrap; vertical-align:top; border-bottom:1px solid #444;'><b>{subject_tracking_instruction}</b></td>"
             "<td style='word-wrap:break-word; border-bottom:1px solid #444;'><i>'Strictly follow a Subject Tracking & Pronoun Resolution process when extracting character data...'</i>"
             "<br/>Active when Include Gender Context is ON; stripped otherwise</td></tr>"
+            + _RELATIONS_PLACEHOLDER_TOOLTIP_ROW +
             "</table></qt>"
         )
         glossary_prompt_frame_layout.addWidget(placeholder_line)
@@ -4568,6 +5826,7 @@ Do not stop after the glossary."""
             self._create_glossary_prompt_profile_controls('minimal', self.auto_prompt_text)
         )
         glossary_prompt_frame_layout.addWidget(self.auto_prompt_text)
+        self._link_glossary_prompt_placeholders(self.auto_prompt_text, 'minimal')
         
         # Default unified prompt — imported from canonical source of truth
         try:
@@ -4575,7 +5834,9 @@ Do not stop after the glossary."""
             default_unified_prompt = DEFAULT_AUTO_GLOSSARY_PROMPT
         except ImportError:
             default_unified_prompt = ""
-        
+        # Kept for Reset to Default (also used by the Relations Tracker prompt check)
+        self.default_auto_glossary_prompt = default_unified_prompt
+
         # Load from config or use default
         # Note: Ignoring old '...prompt2' key to force update to new prompt
         # Also treat empty strings as missing to ensure users get the new default
@@ -4594,7 +5855,7 @@ Do not stop after the glossary."""
             reply = QMessageBox.question(parent, "Reset Prompt", "Reset glossary prompt to default?",
                                          QMessageBox.Yes | QMessageBox.No)
             if reply == QMessageBox.Yes:
-                self.auto_prompt_text.setPlainText(self._sep_for_display(default_unified_prompt))
+                self._reset_glossary_prompt_to_default('minimal')
         
         reset_glossary_btn = QPushButton("Reset to Default")
         reset_glossary_btn.clicked.connect(reset_glossary_prompt)
@@ -5410,7 +6671,7 @@ Do not stop after the glossary."""
         self.glossary_anti_duplicate_notebook.addTab(core_frame, "Core Parameters")
         
         # Top-P (Nucleus Sampling)
-        def _create_slider_row(parent_layout, label_text, var_holder, var_name, min_val, max_val, decimals=2, is_int=False, off_at_zero=False):
+        def _create_slider_row(parent_layout, label_text, var_holder, var_name, min_val, max_val, decimals=2, is_int=False, off_at_zero=False, off_value=None):
             """Helper to create a slider row with label and value display
             var_holder: object that holds the variable (typically self)
             var_name: string name of the attribute to set
@@ -5464,7 +6725,7 @@ Do not stop after the glossary."""
                     else:
                         actual_value = min_val + (value / slider.maximum()) * (max_val - min_val)
                         setattr(var_holder, var_name, actual_value)
-                        if off_at_zero and actual_value <= 0:
+                        if (off_at_zero and actual_value <= 0) or (off_value is not None and actual_value <= off_value):
                             value_lbl.setText("OFF")
                         elif decimals == 1:
                             value_lbl.setText(f"{actual_value:.1f}" if actual_value > 0 else "OFF")
@@ -5481,7 +6742,7 @@ Do not stop after the glossary."""
             return slider, value_lbl
         
         self.glossary_top_p_var = self.config.get('glossary_top_p', 1.0)
-        top_p_slider, self.glossary_top_p_value_label = _create_slider_row(core_v, "Top-P (Nucleus Sampling):", self, 'glossary_top_p_var', 0.1, 1.0, decimals=2)
+        top_p_slider, self.glossary_top_p_value_label = _create_slider_row(core_v, "Top-P (Nucleus Sampling):", self, 'glossary_top_p_var', 0.0, 1.0, decimals=2, off_at_zero=True)
         
         # Min-P (Relative Probability Cutoff)
         self.glossary_min_p_var = self.config.get('glossary_min_p', 0.0)
@@ -5520,11 +6781,11 @@ Do not stop after the glossary."""
         
         # Frequency Penalty
         self.glossary_frequency_penalty_var = self.config.get('glossary_frequency_penalty', 0.0)
-        freq_slider, self.glossary_freq_penalty_value_label = _create_slider_row(core_v, "Frequency Penalty:", self, 'glossary_frequency_penalty_var', 0.0, 2.0, decimals=2)
+        freq_slider, self.glossary_freq_penalty_value_label = _create_slider_row(core_v, "Frequency Penalty:", self, 'glossary_frequency_penalty_var', 0.0, 2.0, decimals=2, off_at_zero=True)
         
         # Presence Penalty
         self.glossary_presence_penalty_var = self.config.get('glossary_presence_penalty', 0.0)
-        pres_slider, self.glossary_pres_penalty_value_label = _create_slider_row(core_v, "Presence Penalty:", self, 'glossary_presence_penalty_var', 0.0, 2.0, decimals=2)
+        pres_slider, self.glossary_pres_penalty_value_label = _create_slider_row(core_v, "Presence Penalty:", self, 'glossary_presence_penalty_var', 0.0, 2.0, decimals=2, off_at_zero=True)
         
         core_v.addStretch()
         
@@ -5536,7 +6797,7 @@ Do not stop after the glossary."""
         
         # Repetition Penalty
         self.glossary_repetition_penalty_var = self.config.get('glossary_repetition_penalty', 1.0)
-        rep_slider, self.glossary_rep_penalty_value_label = _create_slider_row(advanced_v, "Repetition Penalty:", self, 'glossary_repetition_penalty_var', 1.0, 2.0, decimals=2)
+        rep_slider, self.glossary_rep_penalty_value_label = _create_slider_row(advanced_v, "Repetition Penalty:", self, 'glossary_repetition_penalty_var', 1.0, 2.0, decimals=2, off_value=1.0)
         
         # Candidate Count (Gemini)
         self.glossary_candidate_count_var = self.config.get('glossary_candidate_count', 1)
@@ -6446,6 +7707,125 @@ Do not stop after the glossary."""
         output_save_layout.addWidget(output_save_hint)
         output_save_layout.addStretch()
 
+        # Relations tracker toggle (directly above the gender tracker rows)
+        relations_tracker_widget = QWidget()
+        relations_tracker_layout = QHBoxLayout(relations_tracker_widget)
+        relations_tracker_layout.setContentsMargins(0, 0, 0, 15)
+        layout.addWidget(relations_tracker_widget)
+
+        if not hasattr(self, 'enable_relations_tracker_checkbox'):
+            self.enable_relations_tracker_checkbox = self._create_styled_checkbox("Enable Relations Tracker")
+            self.enable_relations_tracker_checkbox.setChecked(
+                bool(self.config.get('glossary_enable_relations_tracker', False)))
+        if not getattr(self.enable_relations_tracker_checkbox, '_glossary_manager_sync_connected', False):
+            self.enable_relations_tracker_checkbox.stateChanged.connect(
+                self._on_glossary_manager_relations_tracker_toggle)
+            self.enable_relations_tracker_checkbox._glossary_manager_sync_connected = True
+        self.enable_relations_tracker_checkbox.setToolTip(_wrapped_tooltip_html(
+            "Balanced/Full extraction asks the AI who is what to whom (Father, Rival, Best Friend...) and records it "
+            "per chapter in a *_relations_tracker.json file beside the glossary. The column is never saved in the "
+            "glossary itself.\n"
+            "When translating, each character's glossary line gets the relations known up to that chapter.\n"
+            "Needs the {relations_instruction} line in the glossary prompt. Default OFF."
+        ))
+        relations_tracker_layout.addWidget(self.enable_relations_tracker_checkbox)
+
+        relations_tracker_hint = QLabel("(Tracks character relationships by chapter and adds them to translation prompts)")
+        relations_tracker_layout.addWidget(relations_tracker_hint)
+        relations_tracker_layout.addStretch()
+
+        relations_options_widget = QWidget()
+        relations_options_layout = QHBoxLayout(relations_options_widget)
+        relations_options_layout.setContentsMargins(20, 0, 0, 15)
+        layout.addWidget(relations_options_widget)
+
+        relations_history_label = QLabel("Earlier relations shown:")
+        relations_options_layout.addWidget(relations_history_label)
+
+        if not hasattr(self, 'relations_history_mode_combo'):
+            self.relations_history_mode_combo = QComboBox()
+            self.relations_history_mode_combo.addItems(list(self._RELATIONS_HISTORY_LABELS))
+            self.relations_history_mode_combo.setCurrentIndex(
+                self._RELATIONS_HISTORY_MODES.index(relations_tracking.history_mode(self.config)))
+            self._disable_combobox_mousewheel(self.relations_history_mode_combo)
+            self.relations_history_mode_combo.currentIndexChanged.connect(
+                self._on_glossary_manager_relations_history_mode_change)
+        try:
+            from review_dialog import _halgakos_arrow_style
+            self.relations_history_mode_combo.setStyleSheet(_halgakos_arrow_style(16) + """
+                QComboBox { padding-right: 24px; }
+                QComboBox::drop-down {
+                    subcontrol-origin: padding;
+                    subcontrol-position: top right;
+                    width: 22px;
+                    border-left: 1px solid #4a5568;
+                }
+            """)
+        except Exception:
+            pass
+        self.relations_history_mode_combo.setMinimumWidth(170)
+        self.relations_history_mode_combo.setToolTip(_wrapped_tooltip_html(
+            "What the translation prompt shows when a relation changed:\n"
+            "Previous one only (default): Ha-rin: Enemy [formerly Best Friend]\n"
+            "Full history: Ha-rin: Enemy [formerly Rival, Best Friend]\n"
+            "Current only: Ha-rin: Enemy"
+        ))
+        relations_options_layout.addWidget(self.relations_history_mode_combo)
+
+        relations_diagram_btn = QPushButton("View Diagram")
+        relations_diagram_btn.setStyleSheet(
+            "background-color: #3a5f8a; color: white; padding: 4px 10px; border-radius: 3px;"
+        )
+        relations_diagram_btn.setToolTip(_wrapped_tooltip_html(
+            "Show the relationship diagram for the book being worked on, with a chapter slider. "
+            "That is the mapped glossary, or the one the current input file's extraction writes. "
+            "The window title names the glossary file."
+        ))
+        relations_diagram_btn.clicked.connect(
+            lambda: self._open_relations_diagram(relations_diagram_btn.window()))
+        relations_options_layout.addWidget(relations_diagram_btn)
+        self.relations_diagram_btn = relations_diagram_btn
+
+        relations_options_hint = QLabel("(Brackets show the earlier relation when it changed)")
+        relations_options_layout.addWidget(relations_options_hint)
+        relations_options_layout.addStretch()
+        self._relations_option_widgets = (relations_history_label, self.relations_history_mode_combo,
+                                          relations_diagram_btn, relations_options_hint)
+
+        # Shown while the tracker is on and a glossary prompt lacks {relations_instruction}
+        self.relations_warning_widget = QWidget()
+        relations_warning_layout = QHBoxLayout(self.relations_warning_widget)
+        relations_warning_layout.setContentsMargins(20, 0, 0, 15)
+        layout.addWidget(self.relations_warning_widget)
+        relations_warning_icon = QLabel("⚠️")
+        relations_warning_layout.addWidget(relations_warning_icon)
+        self.relations_warning_label = QLabel("")
+        self.relations_warning_label.setStyleSheet("color: #ff9800; font-style: italic;")
+        relations_warning_layout.addWidget(self.relations_warning_label)
+        self.relations_placeholder_line = QLineEdit(relations_tracking.RELATIONS_PLACEHOLDER_LINE)
+        self.relations_placeholder_line.setReadOnly(True)
+        self.relations_placeholder_line.setFixedWidth(220)
+        self.relations_placeholder_line.setToolTip(_wrapped_tooltip_html(
+            "Paste this line into the glossary prompt (for example under the subject tracking line)."
+        ))
+        relations_warning_layout.addWidget(self.relations_placeholder_line)
+        relations_copy_btn = QPushButton("Copy")
+        relations_copy_btn.setFixedWidth(70)
+        relations_copy_btn.setStyleSheet(
+            "background-color: #3a5f8a; color: white; padding: 4px 10px; border-radius: 3px;"
+        )
+        relations_copy_btn.clicked.connect(self._copy_relations_placeholder_line)
+        relations_warning_layout.addWidget(relations_copy_btn)
+        self.relations_copy_btn = relations_copy_btn
+        relations_warning_layout.addStretch()
+        self.relations_warning_widget.setVisible(False)
+
+        for _editor in (getattr(self, 'manual_prompt_text', None), getattr(self, 'auto_prompt_text', None)):
+            if _editor is not None and not getattr(_editor, '_relations_warning_connected', False):
+                _editor.textChanged.connect(self._refresh_relations_warning_row)
+                _editor._relations_warning_connected = True
+        self._refresh_relations_tracker_row()
+
         # Optional tracker file toggle
         skip_gender_tracking_widget = QWidget()
         skip_gender_tracking_layout = QHBoxLayout(skip_gender_tracking_widget)
@@ -6574,6 +7954,7 @@ Do not stop after the glossary."""
         self.single_pass_header_prompt_text = QTextEdit()
         self.single_pass_header_prompt_text.setFixedHeight(130)
         self.single_pass_header_prompt_text.setLineWrapMode(QTextEdit.WidgetWidth)
+        self._link_single_pass_header_placeholders(self.single_pass_header_prompt_text)
         single_pass_header_layout.addWidget(self.single_pass_header_prompt_text)
 
         default_single_pass_header = self._default_single_pass_header_prompt()
@@ -6623,6 +8004,7 @@ Do not stop after the glossary."""
         single_pass_header_controls_layout.addWidget(reset_single_pass_header_btn)
         single_pass_header_hint = QLabel("Use {glossary_prompt} and {translation_prompt} placeholders.")
         single_pass_header_hint.setStyleSheet("color: gray; font-size: 9pt;")
+        self._link_single_pass_header_placeholders(single_pass_header_hint)
         single_pass_header_controls_layout.addWidget(single_pass_header_hint)
         single_pass_header_controls_layout.addStretch()
 
@@ -6699,6 +8081,61 @@ Do not stop after the glossary."""
             "completed. You can still refine them manually from the Glossary Progress Manager."
         ))
         layout.addWidget(self.glossary_refinement_reopen_on_source_change_checkbox)
+
+        # Description tracker: keeps the descriptions dedup / merges / refinement replaced (it also feeds
+        # Interactive Images, so it stays usable while refinement itself is off)
+        tracker_row = QWidget()
+        tracker_layout = QHBoxLayout(tracker_row)
+        tracker_layout.setContentsMargins(0, 0, 0, 0)
+        tracker_layout.setSpacing(10)
+        self.glossary_description_tracker_checkbox = self._create_styled_checkbox("Description tracker")
+        self.glossary_description_tracker_checkbox.setObjectName('glossary_description_tracker_checkbox')
+        self.glossary_description_tracker_checkbox.setChecked(
+            bool(self.config.get('glossary_description_tracker', False))
+        )
+        self.glossary_description_tracker_checkbox.setToolTip(_wrapped_tooltip_html(
+            "Keeps the descriptions that deduplication, merges and refinement replaced in "
+            "<book>_description_tracker.json. Refinement gets them as an extra previous_descriptions column, "
+            "and Interactive Images Generate profile gets them in its context. Uses more tokens."
+        ))
+        tracker_layout.addWidget(self.glossary_description_tracker_checkbox)
+        from other_settings import glossary_entry_types_row
+        self.glossary_description_tracker_types_row = glossary_entry_types_row(
+            self, lambda: getattr(self, '_glossary_dialog', None) or parent, 'glossary_description_tracker_mode',
+            'glossary_description_tracker_custom_types', state=self,
+            types=lambda: list(getattr(self, 'custom_entry_types', None) or {}),
+            style_combo=self._apply_halgakos_combo_icons, margin=0, title="Custom Description Tracker Types",
+            prompt="Keep earlier descriptions for these entry types:")
+        self.glossary_description_tracker_types_row.setObjectName('glossary_description_tracker_types_row')
+        tracker_layout.addWidget(self.glossary_description_tracker_types_row, 1)
+        self.glossary_description_tracker_types_row.setEnabled(self.glossary_description_tracker_checkbox.isChecked())
+        self.glossary_description_tracker_checkbox.toggled.connect(self.glossary_description_tracker_types_row.setEnabled)
+        layout.addWidget(tracker_row)
+
+        # Max previous descriptions: how many of the kept descriptions refinement and Generate profile get (the
+        # newest; -1 = all, 0 = none). The plain spin box (relations_diagram_dialog._plain_spinbox), greyed with
+        # the entry types while the tracker is off.
+        from relations_diagram_dialog import _plain_spinbox
+        tracker_max_row = QWidget()
+        tracker_max_row.setObjectName('glossary_description_tracker_max_row')
+        tracker_max_layout = QHBoxLayout(tracker_max_row)
+        tracker_max_layout.setContentsMargins(0, 0, 0, 0)
+        tracker_max_layout.setSpacing(10)
+        tracker_max_tooltip = _wrapped_tooltip_html(
+            "How many earlier descriptions of an entry refinement and Interactive Images Generate profile get, "
+            "newest first kept. -1 = all. Default 3.")
+        tracker_max_label = QLabel("Max previous descriptions:")
+        tracker_max_label.setToolTip(tracker_max_tooltip)
+        tracker_max_layout.addWidget(tracker_max_label)
+        self.glossary_description_tracker_max_spinbox = _plain_spinbox(-1, 99, 3, width=80)
+        self.glossary_description_tracker_max_spinbox.setObjectName('glossary_description_tracker_max_spinbox')
+        self.glossary_description_tracker_max_spinbox.setValue(self.config.get('glossary_description_tracker_max', 3))
+        self.glossary_description_tracker_max_spinbox.setToolTip(tracker_max_tooltip)
+        tracker_max_layout.addWidget(self.glossary_description_tracker_max_spinbox)
+        tracker_max_layout.addStretch()
+        tracker_max_row.setEnabled(self.glossary_description_tracker_checkbox.isChecked())
+        self.glossary_description_tracker_checkbox.toggled.connect(tracker_max_row.setEnabled)
+        layout.addWidget(tracker_max_row)
 
         options_box = QGroupBox("Refinement Scope")
         options_layout = QVBoxLayout(options_box)
@@ -6844,7 +8281,7 @@ Do not stop after the glossary."""
         prompt_layout = QVBoxLayout(prompt_box)
         layout.addWidget(prompt_box)
 
-        placeholder_line = QLineEdit("Available placeholders: {fields}, {columns}, {fields1}, {entries}, {chunk_index}, {total_chunks}")
+        placeholder_line = QLineEdit("Available placeholders: {fields}, {columns}, {fields1}, {entries}, {chunk_index}, {total_chunks}, {surname_tracking_instruction}, {relations_linking_instruction}")
         placeholder_line.setReadOnly(True)
         placeholder_line.setFrame(False)
         placeholder_line.setCursorPosition(0)
@@ -6857,8 +8294,15 @@ Do not stop after the glossary."""
             "<tr><td><b>{entries}</b></td><td>comma-separated active refinement entry types.</td></tr>"
             "<tr><td><b>{chunk_index}</b></td><td>current refinement chunk number.</td></tr>"
             "<tr><td><b>{total_chunks}</b></td><td>total chunks for this entry type.</td></tr>"
+            "<tr><td><b>{surname_tracking_instruction}</b></td><td>the Character &amp; Surname Tracking rule, while its "
+            "conditions hold (built in: an enabled Surnames entry type exists); its line is removed otherwise.</td></tr>"
+            "<tr><td><b>{relations_linking_instruction}</b></td><td>the rule that links entries of the same character "
+            "in the relations column, while the Relations Tracker is on; its line is removed otherwise.</td></tr>"
             "</table></qt>"
         )
+        # right-click: Copy / Select All in readable white and "Edit placeholder text…", as on the other prompts
+        self._attach_placeholder_text_menu(placeholder_line)
+        self._link_glossary_refinement_placeholders(placeholder_line)
         prompt_layout.addWidget(placeholder_line)
 
         prompt_layout.addWidget(QLabel("System Prompt:"))
@@ -6869,6 +8313,7 @@ Do not stop after the glossary."""
         if not system_prompt or not str(system_prompt).strip():
             system_prompt = default_system
         self.glossary_refinement_system_prompt_text.setPlainText(self._sep_for_display(system_prompt))
+        self._link_glossary_refinement_placeholders(self.glossary_refinement_system_prompt_text)
         prompt_layout.addWidget(self.glossary_refinement_system_prompt_text)
 
         prompt_layout.addWidget(QLabel("User Prompt (optional):"))
@@ -6877,6 +8322,7 @@ Do not stop after the glossary."""
         default_user = self._default_glossary_refinement_user_prompt()
         self.glossary_refinement_user_prompt_text.setPlainText(self._sep_for_display(self.config.get('glossary_refinement_user_prompt', default_user)))
         self.glossary_refinement_user_prompt_text.setPlaceholderText("Leave empty to send only the glossary content.")
+        self._link_glossary_refinement_placeholders(self.glossary_refinement_user_prompt_text)
         prompt_layout.addWidget(self.glossary_refinement_user_prompt_text)
 
         prompt_layout.insertWidget(1, self._create_refinement_prompt_profile_controls(
@@ -7092,7 +8538,7 @@ Do not stop after the glossary."""
         self.glossary_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.glossary_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.glossary_tree.header().setSectionsClickable(True)
-        self.glossary_tree.header().viewport().setCursor(Qt.PointingHandCursor)
+        from qt_widget_helpers import HeaderResizeCursor; self._glossary_header_cursor = HeaderResizeCursor(self.glossary_tree.header())
         content_frame_layout.addWidget(self.glossary_tree)
 
         configured_tree_font_size = self.config.get('glossary_editor_tree_font_size', None)
@@ -7179,7 +8625,8 @@ Do not stop after the glossary."""
 
         def _gender_status(entry):
             return glossary_document.entry_gender_status(
-                entry, getattr(self, 'current_gender_tracker_data', None), _gender_settings
+                entry, getattr(self, 'current_gender_tracker_data', None), _gender_settings,
+                self.config.get('custom_entry_types'),
             )
 
         def _apply_tracker_highlight(item):
@@ -7800,7 +9247,7 @@ Do not stop after the glossary."""
                            _ar_timer.stop()
                    except Exception:
                        _ar_timer = None
-                   save_current_glossary()
+                   self._editor_memory_write_ok = save_current_glossary()  # Restore Backup reads it
                    try:
                        self._editor_last_mtime = os.path.getmtime(path)
                    except Exception:
@@ -7893,20 +9340,7 @@ Do not stop after the glossary."""
                self.append_log(f"❌ Failed to load glossary: {e}")
        
         def browse_glossary():
-           start_dir = ""
-           try:
-               override_dir = os.environ.get("OUTPUT_DIRECTORY") or self.config.get("output_directory", "")
-               if override_dir:
-                   start_dir = os.path.abspath(override_dir)
-           except Exception:
-               start_dir = ""
-
-           path, _ = QFileDialog.getOpenFileName(
-               parent,
-               "Select glossary file",
-               start_dir,
-               "Glossary files (*.json *.csv);;JSON files (*.json);;CSV files (*.csv)"
-           )
+           path = self._pick_glossary_file(parent)
            if path:
                self._glossary_editor_manual_source = True
                self.editor_file_entry.setText(path)
@@ -8033,10 +9467,29 @@ Do not stop after the glossary."""
             )
 
         def backup_settings_dialog():
-            """Show dialog for configuring automatic backup settings"""
-            # Create dialog
-            backup_dialog = QDialog(parent)
-            backup_dialog.setWindowTitle("Automatic Backup Settings")
+            """Show dialog for configuring the editor's backups (automatic and manual)"""
+            from relations_diagram_dialog import _inherited_sheet, _plain_spinbox, _stay_above
+            # Create dialog. No Qt parent, like the Relations edit dialogs: the Glossary Manager's stylesheet
+            # reaches every child window, where its QSpinBox rule replaces a spinbox's own buttons and its
+            # QWidget rule leaves the window without a background (black). The window takes the sheets of
+            # the windows above without the spinbox rules, on the Glossary Manager's own background, is
+            # modal and stays above the Glossary Manager.
+            owner_window = parent.window()
+            backup_dialog = QDialog(None)
+            backup_dialog.setWindowTitle("Backup Settings")
+            backup_dialog.setWindowModality(Qt.ApplicationModal)
+            backup_dialog.setWindowIcon(owner_window.windowIcon())
+            backup_dialog.setFont(parent.font())
+            backup_dialog.setStyleSheet(
+                _inherited_sheet(parent) + "QDialog { background-color: #1e1e1e; color: white; }"
+            )
+            _base_show_event = backup_dialog.showEvent
+            
+            def _show_above_owner(event):
+                _stay_above(backup_dialog, owner_window)
+                _base_show_event(event)
+            
+            backup_dialog.showEvent = _show_above_owner
             # Use screen ratios for sizing
             screen = QApplication.primaryScreen().geometry()
             width = int(screen.width() * 0.26)  # 26% of screen width
@@ -8048,7 +9501,7 @@ Do not stop after the glossary."""
             main_layout.setContentsMargins(20, 20, 20, 20)
             
             # Title
-            title_label = QLabel("Automatic Backup Settings")
+            title_label = QLabel("Backup Settings")
             title_label.setStyleSheet("font-size: 22pt; font-weight: bold;")
             main_layout.addWidget(title_label)
             main_layout.addSpacing(20)
@@ -8065,24 +9518,43 @@ Do not stop after the glossary."""
             settings_layout.setContentsMargins(20, 10, 0, 0)
             main_layout.addWidget(settings_widget)
             
-            # Max backups setting
+            auto_hint = QLabel("Made by the editor before Save, Delete, Clean, Remove Duplicates, Trim, Filter, "
+                               "Convert and Restore.")
+            auto_hint.setStyleSheet("color: gray; font-size: 9pt;")
+            auto_hint.setWordWrap(True)
+            settings_layout.addWidget(auto_hint)
+            
+            # Max backups settings: the automatic and the manual backups each have their own limit
             max_backups_widget = QWidget()
-            max_backups_layout = QHBoxLayout(max_backups_widget)
+            max_backups_layout = QGridLayout(max_backups_widget)
             max_backups_layout.setContentsMargins(0, 5, 0, 5)
+            max_backups_layout.setHorizontalSpacing(8)
+            max_backups_layout.setVerticalSpacing(8)
             settings_layout.addWidget(max_backups_widget)
             
-            max_backups_layout.addWidget(QLabel("Maximum backups to keep:"))
-            max_backups_spinbox = QSpinBox()
-            max_backups_spinbox.setRange(0, 999)
+            import glossary_files
+            # The plain spinbox, like Other Settings' GUI Font Scale (relations_diagram_dialog._plain_spinbox)
+            max_backups_layout.addWidget(QLabel("Automatic backups to keep:"), 0, 0)
+            max_backups_spinbox = _plain_spinbox(0, 999, 50, width=80)
             max_backups_spinbox.setValue(self.config.get('glossary_max_backups', 50))
-            max_backups_spinbox.setFixedWidth(80)
-            self._disable_spinbox_mousewheel(max_backups_spinbox)  # Disable mouse wheel
-            max_backups_layout.addWidget(max_backups_spinbox)
+            max_backups_layout.addWidget(max_backups_spinbox, 0, 1)
             
             unlimited_label = QLabel("(0 = unlimited)")
             unlimited_label.setStyleSheet("color: gray; font-size: 9pt;")
-            max_backups_layout.addWidget(unlimited_label)
-            max_backups_layout.addStretch()
+            max_backups_layout.addWidget(unlimited_label, 0, 2)
+            
+            max_backups_layout.addWidget(QLabel("Manual backups to keep:"), 1, 0)
+            max_manual_backups_spinbox = _plain_spinbox(0, 999, 50, width=80)
+            max_manual_backups_spinbox.setValue(self.config.get('glossary_max_manual_backups', 50))
+            if 'glossary_max_manual_backups' not in self.config:
+                # A config from before the manual limit existed: the one number it had applies to both kinds
+                max_manual_backups_spinbox.setValue(glossary_files.glossary_backup_limit(self.config, "manual"))
+            max_backups_layout.addWidget(max_manual_backups_spinbox, 1, 1)
+            
+            manual_label = QLabel("(0 = unlimited; made by Backup Now)")
+            manual_label.setStyleSheet("color: gray; font-size: 9pt;")
+            max_backups_layout.addWidget(manual_label, 1, 2)
+            max_backups_layout.setColumnStretch(3, 1)
             
             # Backup naming pattern info
             settings_layout.addSpacing(15)
@@ -8114,21 +9586,28 @@ Do not stop after the glossary."""
             location_label.setStyleSheet("font-weight: bold;")
             main_layout.addWidget(location_label)
             
+            count_label = None
+            
+            def refresh_backup_count():
+                """How many backups of each kind this glossary has now."""
+                if count_label is None:
+                    return
+                counts = glossary_document.editor_backup_counts(self.editor_file_entry.text())
+                count_label.setText(
+                    f"This glossary: {counts['auto']} automatic, {counts['manual']} manual backup(s)")
+            
             if self.editor_file_entry.text():
-                glossary_dir = os.path.dirname(self.editor_file_entry.text())
                 backup_path = "Backups"
-                full_path = os.path.join(glossary_dir, "Backups")
                 
                 path_label = QLabel(f"{backup_path}/")
                 path_label.setStyleSheet("color: #7bb3e0; font-size: 9pt; margin-left: 10px;")
                 main_layout.addWidget(path_label)
                 
-                # Check if backup folder exists and show count
-                if os.path.exists(full_path):
-                    backup_count = glossary_document.count_editor_backups(full_path)
-                    count_label = QLabel(f"Currently contains {backup_count} backup(s)")
-                    count_label.setStyleSheet("color: gray; font-size: 8pt; margin-left: 10px;")
-                    main_layout.addWidget(count_label)
+                # Show how many backups of each kind there are
+                count_label = QLabel()
+                count_label.setStyleSheet("color: gray; font-size: 8pt; margin-left: 10px;")
+                main_layout.addWidget(count_label)
+                refresh_backup_count()
             else:
                 backup_label = QLabel("Backups")
                 backup_label.setStyleSheet("color: gray; font-size: 9pt; margin-left: 10px;")
@@ -8154,18 +9633,21 @@ Do not stop after the glossary."""
                 # Save backup settings
                 self.config['glossary_auto_backup'] = backup_checkbox.isChecked()
                 self.config['glossary_max_backups'] = max_backups_spinbox.value()
+                self.config['glossary_max_manual_backups'] = max_manual_backups_spinbox.value()
                 
                 # Save to config file (use proper macOS-aware config path)
                 from translator_gui import CONFIG_FILE as _cfg_path
-                with open(_cfg_path, 'w', encoding='utf-8') as f:
-                    json.dump(self.config, f, ensure_ascii=False, indent=2)
+                from config_store import save_config_file  # backup, encrypted keys, atomic write
+                save_config_file(self.config, _cfg_path)
                 
                 msg = glossary_document.backup_settings_message(
                     backup_checkbox.isChecked(), max_backups_spinbox.value()
                 )
+                self.append_log(f"💾 {msg}")
                     
-                QMessageBox.information(backup_dialog, "Success", msg)
-                backup_dialog.accept()
+                # Confirmed on the button with the Windows sound; the window stays open, Close closes it
+                from qt_widget_helpers import flash_saved
+                flash_saved(save_btn)
             
             def create_manual_backup():
                 """Create a manual backup right now"""
@@ -8174,9 +9656,10 @@ Do not stop after the glossary."""
                     return
                     
                 if self.create_glossary_backup("manual"):
+                    refresh_backup_count()
                     QMessageBox.information(backup_dialog, "Success", "Manual backup created successfully!")
             
-            save_btn = QPushButton("Save Settings")
+            save_btn = QPushButton("💾 Save")
             save_btn.setFixedWidth(120)
             save_btn.clicked.connect(save_settings)
             save_btn.setStyleSheet("background-color: #28a745; color: white; padding: 8px;")
@@ -8188,7 +9671,7 @@ Do not stop after the glossary."""
             backup_now_btn.setStyleSheet("background-color: #17a2b8; color: white; padding: 8px;")
             button_layout.addWidget(backup_now_btn)
             
-            cancel_btn = QPushButton("Cancel")
+            cancel_btn = QPushButton("Close")
             cancel_btn.setFixedWidth(120)
             cancel_btn.clicked.connect(backup_dialog.reject)
             cancel_btn.setStyleSheet("background-color: #6c757d; color: white; padding: 8px;")
@@ -8202,7 +9685,128 @@ Do not stop after the glossary."""
                 exec_dialog_with_fade(backup_dialog, duration=250)
             except Exception:
                 backup_dialog.exec()
+            backup_dialog.deleteLater()  # no Qt parent to delete it
     
+        def restore_backup_dialog():
+            """Pick one of this glossary's backups (manual or automatic) and restore it into the editor."""
+            path = self.editor_file_entry.text()
+            if not path or self.current_glossary_data is None:
+                QMessageBox.critical(parent, "Error", "No glossary loaded")
+                return
+            from qt_widget_helpers import BackupBrowserDialog, format_backup_size
+            backup_dir = glossary_document.editor_backup_dir(path)
+            kind_colors = {'manual': "#7bb3e0", 'auto': "#9ae6b4", 'other': "#a0aec0"}
+
+            def backup_rows():
+                """This glossary's backups, newest first, as the browser's rows."""
+                rows = []
+                for backup in glossary_document.editor_backup_rows(path):
+                    when = (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(backup['time']))
+                            if backup['time'] else "Unknown")
+                    backup['when'] = when
+                    rows.append({
+                        'cells': [when, glossary_document.BACKUP_KIND_LABELS[backup['kind']],
+                                  glossary_document.backup_operation_label(backup['operation']),
+                                  backup['name'], format_backup_size(backup['size'])],
+                        'key': backup,
+                        'colors': {1: kind_colors[backup['kind']]},
+                    })
+                return rows
+
+            rows = backup_rows()
+            if not rows:
+                QMessageBox.information(parent, "No Backups",
+                    f"This glossary has no backups yet.\n\n"
+                    f"Expected location:\n{backup_dir}\n\n"
+                    "Backups are created automatically after a glossary extraction and before a modification "
+                    "(save, delete, filter, etc), and by Backup Settings > Backup Now.")
+                return
+
+            def restore_selected(backup):
+                try:
+                    data = glossary_document.load_restorable_backup(backup['path'], self.current_glossary_format)
+                except glossary_document.GlossaryEditorError as e:
+                    browser.message(QMessageBox.Critical, "Restore Failed", str(e))
+                    return
+                entry_count = glossary_document.document_entry_count(data, self.current_glossary_format)
+                if self.config.get('glossary_auto_backup', True):
+                    safety = "A backup of the current entries will be created first, and Undo brings them back."
+                else:
+                    safety = ("Automatic backups are off, so no backup of the current entries is made. "
+                              "Undo brings them back.")
+                if not browser.confirm(
+                        "Confirm Restore",
+                        f"This will replace the entries of {os.path.basename(path)} with the "
+                        f"{glossary_document.BACKUP_KIND_LABELS[backup['kind']].lower()} backup from:\n\n"
+                        f"{backup['when']}\n{backup['name']}\n({entry_count} entries)\n\n"
+                        f"{safety}\n\n"
+                        f"Are you sure you want to continue?"):
+                    return
+                # A backup of the current state first (an automatic one, like before every modification)
+                if not self.create_glossary_backup("before_restore"):
+                    return
+                # Then like Undo: a snapshot for Undo, the data written to the file and the tree rebuilt from it
+                self._push_undo_snapshot()
+                self.current_glossary_data = data
+                self._editor_memory_write_ok = False
+                load_glossary_for_editing(skip_file_read=True)
+                if not self._editor_memory_write_ok:
+                    # The file could not be written (its error was shown): the editor shows the file again
+                    if self._undo_stack:
+                        self._undo_stack.pop()
+                    self._undo_btn.setEnabled(len(self._undo_stack) > 0)
+                    return
+                self.append_log(f"↩️ Restored glossary backup: {backup['name']}")
+                browser.message(QMessageBox.Information, "Restore Complete",
+                                f"Restored {backup['name']}\n\nUndo brings the previous entries back.")
+                browser.accept()
+
+            def delete_selected(backup):
+                """Delete the selected backup; True when it is gone (its row is then removed)."""
+                if not browser.confirm("Confirm Delete",
+                                       f"Delete backup from {backup['when']}?\n\n{backup['name']}\n\n"
+                                       f"This action cannot be undone."):
+                    return False
+                try:
+                    os.remove(backup['path'])
+                except Exception as e:
+                    browser.message(QMessageBox.Critical, "Delete Failed", f"Failed to delete backup: {e}")
+                    return False
+                return True
+
+            def create_new_backup():
+                """Backup Now, then the list again."""
+                if not self.current_glossary_data:
+                    browser.message(QMessageBox.Critical, "Error", "No glossary loaded")
+                    return
+                if self.create_glossary_backup("manual"):
+                    browser.set_rows(backup_rows())
+
+            browser = BackupBrowserDialog(
+                parent,
+                window_title="Restore Glossary Backup",
+                heading="Restore Glossary Backup",
+                description=f"Select a manual or automatic backup of {os.path.basename(path)} to restore.",
+                location=backup_dir,
+                columns=[('Date & Time', 170), ('Kind', 95), ('Operation', 220), ('Backup File', 330), ('Size', 70)],
+                rows=rows,
+                on_restore=restore_selected,
+                on_create=create_new_backup,
+                on_open_folder=lambda: _open_backups_folder(),
+                on_delete=delete_selected,
+                icon=parent.window().windowIcon(),
+                sortable=True,
+            )
+            # The Glossary Manager's QWidget rule would leave a child window without a background (black)
+            browser.setStyleSheet("QDialog { background-color: #1e1e1e; color: white; }")
+            browser.resize(max(browser.width(), 980), browser.height())
+            try:
+                from dialog_animations import exec_dialog_with_fade
+                exec_dialog_with_fade(browser, duration=250)
+            except Exception:
+                browser.exec()
+            browser.deleteLater()
+
         def smart_trim_dialog():
             if not self.current_glossary_data:
                 QMessageBox.critical(parent, "Error", "No glossary loaded")
@@ -8925,9 +10529,9 @@ Do not stop after the glossary."""
                    and hasattr(self, '_apply_hide_unused_entries_filter')
                ):
                    self._apply_hide_unused_entries_filter()
-               _ok_msg = QMessageBox(QMessageBox.Information, "Success", "Glossary saved successfully", QMessageBox.Ok, self.dialog)
-               _ok_msg.layout().setAlignment(Qt.AlignCenter)
-               _ok_msg.exec()
+               # the saved flash and sound of the app's other Save buttons (no popup)
+               from qt_widget_helpers import flash_saved
+               flash_saved(self._editor_save_btn)
                self.append_log(f"✅ Saved glossary to: {self.editor_file_entry.text()}")
                # Update auto-reload baseline so the timer doesn't re-trigger
                try:
@@ -9085,16 +10689,21 @@ Do not stop after the glossary."""
         toolbar_layout.addWidget(html_toggle_widget)
 
         for text, handler, color in [
-            ("Save", save_edited_glossary, "#15803d"),
+            ("💾 Save", save_edited_glossary, "#15803d"),
             ("Save As...", save_as_glossary, "#0f766e"),
-            ("Delete Selected", delete_selected_entries, "#991b1b"),
+            ("🗑 Delete", delete_selected_entries, "#991b1b"),
             ("✏️ Edit in Notepad", lambda: _open_glossary_in_editor(), "#1e40af"),
+            ("🔗 Relations", lambda: self._open_relations_diagram(
+                parent.window(), glossary_path=self.editor_file_entry.text()), "#7c3aed"),
         ]:
             btn = QPushButton(text)
-            btn.setFixedWidth(135)
             btn.clicked.connect(handler)
-            btn.setStyleSheet(f"background-color: {color}; color: white; padding: 6px; font-weight: bold;")
+            # as wide as the text: fixed widths pushed "Hide unused entries" off the row
+            btn.setStyleSheet(f"background-color: {color}; color: white; padding: 6px 10px; font-weight: bold;")
+            btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             toolbar_layout.addWidget(btn)
+            if handler is save_edited_glossary:
+                self._editor_save_btn = btn
 
         # ── Undo / Redo / Open Backups ──
         def _push_undo_snapshot():
@@ -9214,6 +10823,10 @@ Do not stop after the glossary."""
         )
         backups_btn.setToolTip(_wrapped_tooltip_html("Open the Backups folder in your file explorer"))
         toolbar_layout.addWidget(backups_btn)
+        # Diff tracker: the "Track changes" toggle and the "🕓 Diff History" window (glossary_history_dialog)
+        import glossary_history_dialog
+        glossary_history_dialog.add_editor_controls(self, parent, toolbar_layout, load_glossary_for_editing,
+                                                    _wrapped_tooltip_html)
 
         toolbar_layout.addStretch()
         content_frame_layout.insertWidget(0, toolbar_widget)
@@ -9356,7 +10969,8 @@ Do not stop after the glossary."""
             choice_layout = QHBoxLayout(choice_group)
             buttons = QButtonGroup(choice_group)
             radios = {}
-            for decision, label in (("auto", "Auto"), ("male", "Male"), ("female", "Female")):
+            for decision, label in (("auto", "Auto"), ("male", "Male"), ("female", "Female"),
+                                    ("exclude", "Exclude Gender Column")):
                 radio = QRadioButton(label)
                 radio.setChecked(current_decision == decision)
                 buttons.addButton(radio)
@@ -9393,8 +11007,37 @@ Do not stop after the glossary."""
                 resolution_dialog.exec()
             return True
 
+        def _refresh_gender_rows(edited_item):
+            """After a Gender cell edit: every row of a tracked name shows the recorded decision
+            (glossary_document.apply_gender_edit) and is marked updated until Save."""
+            tracker_entry = _gender_tracker_entry(_editor_entry_for_item(edited_item))
+            if not tracker_entry:
+                return
+            for i in range(self.glossary_tree.topLevelItemCount()):
+                tree_item = self.glossary_tree.topLevelItem(i)
+                entry = _editor_entry_for_item(tree_item)
+                if entry is None or _gender_tracker_entry(entry) is not tracker_entry:
+                    continue
+                _decorate_gender_item(tree_item, entry, self.glossary_column_fields)
+                mark_row_updated(tree_item, True)
+
+        def _refresh_type_row(edited_item):
+            """After a Type cell edit: a row moved to a type without a gender shows its own gender, if any,
+            not the tracker's, and one moved back shows the tracker's again."""
+            entry = _editor_entry_for_item(edited_item)
+            if (_gender_status(entry) is None) == (edited_item.data(0, gender_status_role) is None):
+                return
+            if 'gender' in self.glossary_column_fields:
+                gender_column = self.glossary_column_fields.index('gender') + 1
+                edited_item.setText(gender_column, str(entry.get('gender') or ''))
+                edited_item.setToolTip(gender_column, '')
+            _decorate_gender_item(edited_item, entry, self.glossary_column_fields)
+            mark_row_updated(edited_item, True)
+
         self._open_gender_resolution_for_item = _open_gender_resolution
         self._can_resolve_gender_item = _can_resolve_gender
+        self._refresh_editor_gender_rows = _refresh_gender_rows
+        self._refresh_editor_type_row = _refresh_type_row
 
         def show_tree_context_menu(pos):
             menu = QMenu(self.glossary_tree)
@@ -9872,7 +11515,7 @@ Do not stop after the glossary."""
             # _open_glossary_mapping_dialog).
             try:
                 _selected_epubs = [
-                    p for p in (getattr(self, 'selected_files', []) or [])
+                    p for p in user_selection(self)
                     if str(p).lower().endswith('.epub')
                 ]
             except Exception:
@@ -10008,7 +11651,7 @@ Do not stop after the glossary."""
                     #   2. EPUB_PATH env var
                     #   3. config['last_epub_path']
                     epub_path = glossary_document.manual_only_epub_path(
-                        getattr(self, 'selected_files', []),
+                        user_selection(self),
                         self.config if hasattr(self, 'config') else None,
                     )
                     if not epub_path:
@@ -10044,6 +11687,25 @@ Do not stop after the glossary."""
         )
         file_layout.addWidget(load_btn)
 
+        def open_glossary_folder():
+            """Show the browsed glossary file in the file manager, inside the folder it is in."""
+            path = self.editor_file_entry.text().strip()
+            if not path or not os.path.exists(path):
+                QMessageBox.warning(parent, "No File", "No glossary file is loaded.")
+                return
+            from epub_library import _open_folder_in_explorer
+            _open_folder_in_explorer(os.path.abspath(path))
+
+        open_folder_btn = QPushButton("\U0001F4C2 Open Folder")
+        open_folder_btn.setFixedWidth(110)
+        open_folder_btn.setToolTip(_wrapped_tooltip_html(
+            "Open the folder this glossary is in, with the file selected"
+        ))
+        open_folder_btn.clicked.connect(open_glossary_folder)
+        open_folder_btn.setStyleSheet(load_btn.styleSheet())
+        file_layout.addWidget(open_folder_btn)
+        self.editor_open_folder_btn = open_folder_btn
+
         # Advanced editing toggle and button grid placed above the tree
         advanced_toggle_widget = QWidget()
         advanced_toggle_layout = QHBoxLayout(advanced_toggle_widget)
@@ -10071,6 +11733,7 @@ Do not stop after the glossary."""
         add_adv_btn(0, 1, "Clean Empty Fields", clean_empty_fields, "#b45309")
         add_adv_btn(0, 2, "Remove Duplicates", remove_duplicates, "#b45309")
         add_adv_btn(0, 3, "Backup Settings", backup_settings_dialog, "#15803d")
+        add_adv_btn(0, 4, "Restore Backup", restore_backup_dialog, "#0f766e")
 
         add_adv_btn(1, 0, "Trim Entries", smart_trim_dialog, "#1e40af")
         add_adv_btn(1, 1, "Filter Entries", filter_entries_dialog, "#1e40af")
@@ -10348,6 +12011,13 @@ Do not stop after the glossary."""
            )
            if ref_changed:
                item.setData(0, Qt.UserRole, new_ref)
+           # a tracked name's gender edit is now its tracker decision on every row of that name
+           refresh_gender_rows = getattr(self, '_refresh_editor_gender_rows', None)
+           if col_key == 'gender' and callable(refresh_gender_rows):
+               refresh_gender_rows(item)
+           refresh_type_row = getattr(self, '_refresh_editor_type_row', None)
+           if col_key == 'type' and callable(refresh_type_row):
+               refresh_type_row(item)
            # Local highlight update to mark changed translated fields
            if col_key in ['translated_name', 'translated']:
                try:

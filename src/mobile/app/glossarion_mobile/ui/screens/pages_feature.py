@@ -325,6 +325,7 @@ class AccountsProfilesFeature:
             opener = getattr(app, "opener", None)
             return CloudSyncScreen(match, ctx, cloud=lambda: getattr(app, "cloud_sync", None),
                                    shares=lambda: getattr(app, "share_links", None), platform=self._platform(),
+                                   drive=lambda: getattr(app, "drive_sync", None),
                                    open_url=getattr(opener, "launch", None) if opener is not None else None,
                                    share_text=getattr(files, "share_text", None) if files is not None else None,
                                    show_in_files=getattr(files, "show_in_files", None) if files is not None else None)
@@ -384,6 +385,8 @@ class AccountsProfilesFeature:
         background = getattr(getattr(app, "jobs", None), "background", None)
         if background is not None:
             screen.on_request_notifications = lambda: self.request_notifications(background)
+            if callable(getattr(background, "open_notification_settings", None)):
+                screen.on_open_settings["notifications"] = background.open_notification_settings
             if getattr(background, "is_android", False):
                 screen.on_request_battery = lambda: self.request_battery(background)
             screen.on_permission_status = lambda: self.permission_status(background)
@@ -394,7 +397,10 @@ class AccountsProfilesFeature:
         """Welcome step 4: which permissions are already granted (notifications; Android: battery exemption)."""
         out: dict = {}
         try:
-            out["notifications"] = (await background.notification_status()).get("state") == "on"
+            status = await background.notification_status()
+            out["notifications"] = status.get("state") == "on"
+            if status.get("error"):
+                out["notifications_error"] = str(status["error"])  # shown under the button (Windows)
         except Exception:
             pass
         if getattr(background, "is_android", False):

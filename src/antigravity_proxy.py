@@ -24,6 +24,7 @@ requiring users of the compiled app to install Git or manually update a checkout
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
@@ -113,7 +114,7 @@ PROXY_UPDATE_CHECK_INTERVAL_SECONDS = 300
 PROXY_ARCHIVE_DOWNLOAD_TIMEOUT_SECONDS = 90
 BUN_NPM_PACKAGE = os.environ.get("ANTIGRAVITY_BUN_PACKAGE", "bun@latest")
 BUN_INSTALL_TIMEOUT_SECONDS = 300
-RUNTIME_PATCH_VERSION = "2026-09-13-serialized-account-storage-v2"
+RUNTIME_PATCH_VERSION = "2026-12-13-login-expired-v1"
 
 ANTIGRAVITY_SITE_URL = "https://antigravity.google/changelog"
 # Oldest app version Google still lists Gemini 4 Argon for (2026-10-21). The proxy floors
@@ -142,6 +143,8 @@ _proxy_launch_lock = threading.Lock()
 _proxy_update_check_lock = threading.Lock()
 _proxy_last_update_check_at = 0.0
 _proxy_update_retry_blocked = False
+# The release the last update check resolved (reported by an explicit refresh).
+_proxy_last_release_check: Dict[str, Any] = {}
 _proxy_started_callback: Optional[Callable[[], None]] = None
 _proxy_started_callback_lock = threading.Lock()
 
@@ -268,6 +271,32 @@ def _latest_fork_release() -> Dict[str, Any]:
     }
 
 
+def _github_main_revision_from_api() -> str:
+    resp = requests.get(PROXY_GITHUB_API_MAIN, headers=_github_headers(), timeout=15)
+    resp.raise_for_status()
+    payload = resp.json()
+    return str(payload.get("sha") or "").strip() if isinstance(payload, dict) else ""
+
+
+def _github_main_revision_from_git() -> str:
+    """Read main's commit from GitHub's git ref advertisement (what ``git ls-remote`` reads).
+
+    The REST API can answer 429 ("temporarily being throttled"); without this the
+    update check fell through to the GitLab fork, whose main is an older snapshot.
+    """
+    resp = requests.get(
+        f"{PROXY_REPO_URL}.git/info/refs",
+        params={"service": "git-upload-pack"},
+        headers={"User-Agent": _github_headers()["User-Agent"]},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    match = re.search(rb"([0-9a-f]{40}) refs/heads/main[\x00\n]", resp.content)
+    if not match:
+        raise ValueError("GitHub did not advertise refs/heads/main")
+    return match.group(1).decode("ascii")
+
+
 def _latest_proxy_release() -> Dict[str, Any]:
     """Return the current Shirochi-stack fork revision via GitHub HTTPS APIs."""
     override = os.environ.get("ANTIGRAVITY_PROXY_TAG", "").strip()
@@ -283,13 +312,16 @@ def _latest_proxy_release() -> Dict[str, Any]:
             "version": _version_to_str(_parse_semver(tag)),
             "archive_url": PROXY_GITHUB_TAG_ARCHIVE_URL.format(tag=tag),
             "resolved": True,
+            # A user pin may deliberately go back to an older proxy.
+            "pinned": True,
         }
 
-    try:
-        resp = requests.get(PROXY_GITHUB_API_MAIN, headers=_github_headers(), timeout=15)
-        resp.raise_for_status()
-        payload = resp.json()
-        revision = str(payload.get("sha") or "").strip() if isinstance(payload, dict) else ""
+    for resolve_revision in (_github_main_revision_from_api, _github_main_revision_from_git):
+        try:
+            revision = resolve_revision()
+        except Exception as exc:
+            logger.debug("Could not resolve the latest Antigravity proxy fork revision: %s", exc)
+            continue
         if re.fullmatch(r"[0-9a-fA-F]{40}", revision):
             version = PROXY_DEFAULT_VERSION
             try:
@@ -308,8 +340,6 @@ def _latest_proxy_release() -> Dict[str, Any]:
                 "archive_url": PROXY_GITHUB_REVISION_ARCHIVE_URL.format(revision=revision),
                 "resolved": True,
             }
-    except Exception as exc:
-        logger.debug("Could not resolve the latest Antigravity proxy fork revision: %s", exc)
 
     try:
         return _latest_fork_release()
@@ -1274,6 +1304,192 @@ def _patch_runtime_verbose_access_denied(runtime_dir: str) -> bool:
     )
 
 
+_NO_PROXY_TIMEOUT_MARKER = "Glossarion: no proxy-side request timeout"
+_PROXY_TIMEOUT_TIMER_RE = re.compile(
+    r"(?P<indent>[ \t]*)const timeoutKey = Object\.keys\(config\.models\.timeouts[^\n]*\n"
+    r"[ \t]*const timeoutMs = [^\n]*\n"
+    r"[ \t]*const controller = new AbortController\(\);\n"
+    r"[ \t]*const timeoutId = setTimeout\(\(\) => controller\.abort\(\), timeoutMs\);\n"
+)
+_PROXY_TIMEOUT_CATCH_RE = re.compile(
+    r"(?P<indent>[ \t]*)if \(e\.name === 'AbortError'\) \{\n"
+    r"[ \t]*console\.error\(`\[Timeout\] Request timed out for \$\{account\.email\} after \$\{timeoutMs\}ms`\);\n"
+)
+
+
+def _patch_runtime_no_request_timeout(runtime_dir: str) -> bool:
+    """Remove the proxy's own upstream timer (config models.timeouts).
+
+    Glossarion's timeout settings decide when a slow request ends: Glossarion
+    closes its connection to the proxy, which now aborts the upstream request
+    instead of the proxy cutting it off after models.timeouts (30 s default).
+    """
+    server_path = os.path.join(runtime_dir, "src", "server.ts")
+    if not os.path.exists(server_path):
+        return False
+
+    with open(server_path, "r", encoding="utf-8") as f:
+        server = f.read()
+
+    def _timer_replacement(match: "re.Match[str]") -> str:
+        indent = match.group("indent")
+        return (
+            f"{indent}// {_NO_PROXY_TIMEOUT_MARKER} (models.timeouts is ignored). Glossarion's\n"
+            f"{indent}// own timeout settings end a slow request by closing the connection, which aborts it here.\n"
+            f"{indent}const controller = new AbortController();\n"
+            f"{indent}req.signal?.addEventListener(\"abort\", () => controller.abort(), {{ once: true }});\n"
+            f"{indent}if (req.signal?.aborted) controller.abort();\n"
+            f"{indent}const timeoutId: ReturnType<typeof setTimeout> | undefined = undefined;\n"
+        )
+
+    def _catch_replacement(match: "re.Match[str]") -> str:
+        indent = match.group("indent")
+        return (
+            f"{indent}if (req.signal?.aborted) {{\n"
+            f"{indent}    console.log(`[Cancel] Client closed the request for ${{account.email}}; not retrying.`);\n"
+            f"{indent}    return new Response(null, {{ status: 499 }});\n"
+            f"{indent}}}\n"
+            f"{indent}if (e.name === 'AbortError') {{\n"
+            f"{indent}    console.error(`[Abort] Upstream request aborted for ${{account.email}}`);\n"
+        )
+
+    if _NO_PROXY_TIMEOUT_MARKER not in server:
+        server = _PROXY_TIMEOUT_TIMER_RE.sub(_timer_replacement, server, count=1)
+    if "[Cancel] Client closed the request" not in server:
+        server = _PROXY_TIMEOUT_CATCH_RE.sub(_catch_replacement, server, count=1)
+
+    with open(server_path, "w", encoding="utf-8") as f:
+        f.write(server)
+
+    return (
+        _NO_PROXY_TIMEOUT_MARKER in server
+        and "[Cancel] Client closed the request" in server
+        and "controller.abort(), timeoutMs" not in server
+        and "config.models.timeouts" not in server
+        and "${timeoutMs}" not in server
+    )
+
+
+_REFRESH_EXPIRED_MARKER = "Glossarion: Google refused the refresh token"
+_LOGIN_EXPIRED_RESPONSE_MARKER = 'type: "auth_expired"'
+
+
+def _replace_once(content: str, needle: str, replacement: str) -> str:
+    return content.replace(needle, replacement, 1) if needle in content else content
+
+
+def _patch_runtime_login_expired(runtime_dir: str) -> bool:
+    """Make the proxy report a Google sign-in that expired or was revoked.
+
+    The proxy refreshes each account's access token itself, but swallowed a
+    failed refresh and then answered 429 "Quota Exhausted", which Glossarion
+    retried as a rate limit. Patched, a refresh Google rejects (invalid_grant:
+    the refresh token expired or was revoked) is kept on the account as
+    ``authError`` (cleared by the next good refresh or a new sign-in), an access
+    token Google rejects with 401 is refreshed once before giving up, and a
+    request that no signed-in account can serve answers 401 ``auth_expired``.
+
+    Best effort: Glossarion also reads these failures from the proxy's error
+    text, so a runtime whose code moved on stays usable.
+    """
+    manager_path = os.path.join(runtime_dir, "src", "auth", "manager.ts")
+    server_path = os.path.join(runtime_dir, "src", "server.ts")
+    if not os.path.exists(manager_path) or not os.path.exists(server_path):
+        return False
+
+    with open(manager_path, "r", encoding="utf-8") as f:
+        manager = f.read()
+    original_manager = manager
+    if _REFRESH_EXPIRED_MARKER not in manager:
+        manager = _replace_once(
+            manager,
+            '      await saveAccounts(accounts);\n'
+            '    } catch (e) {\n'
+            '      account.healthScore = Math.max(0, account.healthScore - 20);\n',
+            '      delete (account as any).authError;\n'
+            '      await saveAccounts(accounts);\n'
+            '    } catch (e) {\n'
+            f'      // {_REFRESH_EXPIRED_MARKER} (expired or revoked), so only a new sign-in helps.\n'
+            '      const authMessage = String((e as any)?.message || e || "");\n'
+            '      if (/invalid_grant|expired or revoked/i.test(authMessage)) {\n'
+            '        console.log(`[Auth] Google sign-in expired or was revoked for ${account.email}: sign in again.`);\n'
+            '        (account as any).authError = { reason: "invalid_grant", message: authMessage.slice(0, 500), detectedAt: Date.now() };\n'
+            '      }\n'
+            '      account.healthScore = Math.max(0, account.healthScore - 20);\n',
+        )
+    if "delete (existing as any).authError" not in manager:
+        manager = _replace_once(
+            manager,
+            "  if (existing) Object.assign(existing, account);\n",
+            "  if (existing) { delete (existing as any).authError; Object.assign(existing, account); }\n",
+        )
+    if manager != original_manager:
+        with open(manager_path, "w", encoding="utf-8") as f:
+            f.write(manager)
+
+    with open(server_path, "r", encoding="utf-8") as f:
+        server = f.read()
+    original_server = server
+    if "const authRetriedEmails" not in server:
+        server = _replace_once(
+            server,
+            "       const triedEmails: string[] = [];\n",
+            "       const triedEmails: string[] = [];\n"
+            "       const authRetriedEmails: string[] = [];\n",
+        )
+    if "authRetriedEmails.push" not in server:
+        server = _replace_once(
+            server,
+            "               aggressive = false;\n",
+            "               aggressive = false;\n"
+            "\n"
+            "               if (status === 401 && !authRetriedEmails.includes(account.email)) {\n"
+            "                  // Glossarion: Google rejected the access token before its expiry; refresh it once.\n"
+            "                  console.log(`[Auth] Google rejected the access token of ${account.email}, refreshing it...`);\n"
+            "                  authRetriedEmails.push(account.email);\n"
+            "                  account.accessToken = undefined;\n"
+            "                  account.expiresAt = 0;\n"
+            "                  attempts--;\n"
+            "                  continue;\n"
+            "               }\n",
+        )
+    if _LOGIN_EXPIRED_RESPONSE_MARKER not in server:
+        server = _replace_once(
+            server,
+            '      const resetTime = getEarliestReset(useCliPool ? "cli" : "sandbox");\n',
+            "      // Glossarion: no signed-in account could serve this request because Google ended its sign-in.\n"
+            "      const routedAccounts = getAccounts().filter(a => !forcedAccountEmail || a.email.toLowerCase() === forcedAccountEmail);\n"
+            "      const expiredAccounts = routedAccounts.filter(a => (a as any).authError);\n"
+            "      if (expiredAccounts.length > 0 && expiredAccounts.length === routedAccounts.length) {\n"
+            "          const expiredEmails = expiredAccounts.map(a => a.email);\n"
+            "          return new Response(JSON.stringify({\n"
+            "            error: {\n"
+            "                message: `Google sign-in expired or was revoked for ${expiredEmails.join(\", \")}. Sign in again.`,\n"
+            '                type: "auth_expired",\n'
+            '                code: "auth_expired",\n'
+            "                accounts: expiredEmails,\n"
+            '                google_message: (expiredAccounts[0] as any).authError?.message || "",\n'
+            "                attempts: attemptLogs\n"
+            "            }\n"
+            "          }), {\n"
+            "            status: 401,\n"
+            '            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", "X-Antigravity-Attempts": attempts.toString() }\n'
+            "          });\n"
+            "      }\n"
+            '      const resetTime = getEarliestReset(useCliPool ? "cli" : "sandbox");\n',
+        )
+    if server != original_server:
+        with open(server_path, "w", encoding="utf-8") as f:
+            f.write(server)
+
+    return (
+        _REFRESH_EXPIRED_MARKER in manager
+        and "delete (existing as any).authError" in manager
+        and "authRetriedEmails.push" in server
+        and _LOGIN_EXPIRED_RESPONSE_MARKER in server
+    )
+
+
 def _runtime_has_entrypoint(runtime_dir: str) -> bool:
     return os.path.exists(os.path.join(runtime_dir, "src", "server.ts")) and os.path.exists(
         os.path.join(runtime_dir, "package.json")
@@ -1473,12 +1689,40 @@ def _download_proxy_runtime(
             raise RuntimeError("Downloaded proxy archive could not enable automatic account rotation")
         if not _patch_runtime_verbose_access_denied(archive_root):
             raise RuntimeError("Downloaded proxy archive could not be patched for verbose access-denied errors")
+        if not _patch_runtime_no_request_timeout(archive_root):
+            raise RuntimeError("Downloaded proxy archive could not be patched to drop its own request timeout")
+        if not _patch_runtime_login_expired(archive_root):
+            _log("Antigravity: could not patch the proxy to report expired Google sign-ins; reading its errors instead.")
         _write_runtime_metadata(archive_root, release, client_version)
 
         _copy_runtime_tree(archive_root, runtime_dir)
 
 
+# Until 2026-08-16 the fork kept upstream's package version 1.7.1, then renumbered
+# to 0.7.2. Runtimes cached from that period carry a label that is not comparable.
+_LEGACY_UPSTREAM_PROXY_VERSION = (1, 7, 1)
+
+
+def _runtime_version(runtime_dir: str) -> tuple:
+    """Return a cached runtime's proxy version, or (0, 0, 0) when unknown."""
+    version = (0, 0, 0)
+    try:
+        version = _parse_semver(str(_read_runtime_metadata(runtime_dir).get("version") or ""))
+    except Exception:
+        try:
+            with open(os.path.join(runtime_dir, "package.json"), "r", encoding="utf-8") as f:
+                version = _parse_semver(str(json.load(f).get("version") or ""))
+        except Exception:
+            pass
+    return (0, 0, 0) if version == _LEGACY_UPSTREAM_PROXY_VERSION else version
+
+
 def _latest_existing_runtime(runtime_root: str) -> Optional[str]:
+    """Return the newest usable cached runtime: fork runtimes first, then version, then mtime.
+
+    Ranking by mtime alone let a runtime downloaded from an older source (the
+    GitLab fork snapshot) shadow a newer one that was already cached.
+    """
     if not os.path.isdir(runtime_root):
         return None
 
@@ -1486,11 +1730,16 @@ def _latest_existing_runtime(runtime_root: str) -> Optional[str]:
     for name in os.listdir(runtime_root):
         path = os.path.join(runtime_root, name)
         if _runtime_has_entrypoint(path):
-            candidates.append((os.path.getmtime(path), path))
+            candidates.append((
+                _runtime_has_fork_features(path),
+                _runtime_version(path),
+                os.path.getmtime(path),
+                path,
+            ))
 
     if not candidates:
         return None
-    return max(candidates, key=lambda item: item[0])[1]
+    return max(candidates, key=lambda item: item[:3])[3]
 
 
 def _cached_runtime_needs_patch(data_dir: str) -> bool:
@@ -1507,15 +1756,31 @@ def _cached_runtime_needs_patch(data_dir: str) -> bool:
     )
 
 
+def _release_is_older(release: Dict[str, Any], version: Any) -> bool:
+    """Whether *release* would replace *version* with an older proxy (never done unless pinned)."""
+    if release.get("pinned"):
+        return False
+    current = _parse_semver(str(version or ""))
+    if current == _LEGACY_UPSTREAM_PROXY_VERSION:
+        return False
+    return _parse_semver(str(release.get("version") or "")) < current
+
+
 def _cached_runtime_needs_update(
     data_dir: str,
     running_version: Optional[str] = None,
+    force_update_check: bool = False,
 ) -> bool:
-    """Check periodically whether a healthy cached runtime trails the fork's main branch."""
-    global _proxy_last_update_check_at
+    """Check periodically whether a healthy cached runtime trails the fork's main branch.
+
+    ``force_update_check`` (an explicit model refresh) skips the check interval
+    and the failed-download block of this run, but still only reports an update
+    when the resolved revision is newer than what runs.
+    """
+    global _proxy_last_update_check_at, _proxy_last_release_check
 
     with _proxy_update_check_lock:
-        if _proxy_update_retry_blocked:
+        if _proxy_update_retry_blocked and not force_update_check:
             return False
 
     if _cached_runtime_needs_patch(data_dir):
@@ -1524,20 +1789,28 @@ def _cached_runtime_needs_update(
     now = time.monotonic()
     with _proxy_update_check_lock:
         if (
-            _proxy_last_update_check_at
+            not force_update_check
+            and _proxy_last_update_check_at
             and now - _proxy_last_update_check_at < PROXY_UPDATE_CHECK_INTERVAL_SECONDS
         ):
             return False
         _proxy_last_update_check_at = now
 
     release = _latest_proxy_release()
+    with _proxy_update_check_lock:
+        _proxy_last_release_check = dict(release)
     # A network failure returns the embedded fallback. Never downgrade a healthy
     # runtime merely because GitHub could not be reached for an update check.
     if not release.get("resolved"):
         return False
 
-    if running_version and str(running_version).strip() != str(release.get("version") or ""):
-        return True
+    if running_version:
+        # The GitLab fallback can resolve to an older snapshot than the running
+        # proxy: that is not an update.
+        if _release_is_older(release, running_version):
+            return False
+        if str(running_version).strip() != str(release.get("version") or ""):
+            return True
 
     runtime_dir = _latest_existing_runtime(_get_proxy_runtime_root(data_dir))
     if not runtime_dir:
@@ -1546,11 +1819,19 @@ def _cached_runtime_needs_update(
         metadata = _read_runtime_metadata(runtime_dir)
     except Exception:
         return True
+    if _release_is_older(release, metadata.get("version")):
+        return False
 
     return (
         metadata.get("tag") != release.get("tag")
         or metadata.get("version") != release.get("version")
     )
+
+
+def last_update_check() -> Dict[str, Any]:
+    """The release the last proxy update check resolved: tag, version, resolved, pinned."""
+    with _proxy_update_check_lock:
+        return dict(_proxy_last_release_check)
 
 
 def allow_proxy_update_retry_for_new_run() -> None:
@@ -1598,6 +1879,10 @@ def _patch_cached_runtime(
             return False
         if not _patch_runtime_verbose_access_denied(runtime_dir):
             return False
+        if not _patch_runtime_no_request_timeout(runtime_dir):
+            return False
+        if not _patch_runtime_login_expired(runtime_dir):
+            logger.debug("Antigravity: proxy runtime not patched to report expired Google sign-ins")
         cached_metadata.update({
             "client_version": client_version,
             "patch_version": RUNTIME_PATCH_VERSION,
@@ -1613,6 +1898,18 @@ def _patch_cached_runtime(
         return False
 
 
+def _report_runtime_version(data_dir: str, runtime_dir: str) -> None:
+    """Make /api/status report a cached runtime's own version.
+
+    The proxy runs with the data directory as its working directory and reports
+    the version in its package.json, which _ensure_proxy_runtime first sets to
+    the resolved release; a kept cached runtime must not be reported as that.
+    """
+    version = _runtime_version(runtime_dir)
+    if version != (0, 0, 0):
+        _write_proxy_runtime_package_json(data_dir, _version_to_str(version))
+
+
 def _ensure_proxy_runtime(data_dir: str, log_fn=None, force_update: bool = False) -> str:
     release = _latest_proxy_release()
     client_version = _latest_antigravity_client_version()
@@ -1623,6 +1920,33 @@ def _ensure_proxy_runtime(data_dir: str, log_fn=None, force_update: bool = False
         f"{_safe_runtime_segment(release['tag'])}-ag-{_safe_runtime_segment(client_version)}"
     )
     runtime_dir = os.path.join(runtime_root, runtime_name)
+
+    # When GitHub cannot be resolved, the GitLab fork (or the embedded default)
+    # may name an older proxy than one already cached. Keep the newer runtime
+    # instead of downgrading to a catalog without the newest models.
+    newest = _latest_existing_runtime(runtime_root)
+    if (
+        newest
+        and os.path.normcase(newest) != os.path.normcase(runtime_dir)
+        and _runtime_has_fork_features(newest)
+        and _release_is_older(release, _version_to_str(_runtime_version(newest)))
+    ):
+        (log_fn or _log_noop)(
+            f"⚠️ Antigravity: the resolved proxy {release['tag']} (v{release['version']}) is older "
+            f"than the cached v{_version_to_str(_runtime_version(newest))}; keeping the cached "
+            "runtime."
+        )
+        try:
+            metadata = _read_runtime_metadata(newest)
+        except Exception:
+            metadata = {}
+        if (
+            metadata.get("patch_version") != RUNTIME_PATCH_VERSION
+            or metadata.get("client_version") != client_version
+        ):
+            _patch_cached_runtime(newest, release, client_version, log_fn=log_fn)
+        _report_runtime_version(data_dir, newest)
+        return newest
 
     if not force_update and _runtime_metadata_matches(runtime_dir, release["tag"], client_version):
         return runtime_dir
@@ -1641,10 +1965,12 @@ def _ensure_proxy_runtime(data_dir: str, log_fn=None, force_update: bool = False
                     "runtime. The download will retry on the next Run Translation "
                     f"or Extract Glossary start. Download error: {str(exc)[:500]}"
                 )
+                _report_runtime_version(data_dir, existing)
                 return existing
             (log_fn or _log_noop)(
                 f"Antigravity: using cached proxy runtime because update failed: {exc}"
             )
+            _report_runtime_version(data_dir, existing)
             return existing
         raise
 
@@ -1897,17 +2223,56 @@ def is_cancel_generation_cancelled(cancel_generation: Optional[int]) -> bool:
         )
 
 
-def _raise_if_cancelled(cancel_generation: Optional[int] = None) -> None:
+def _stop_requested(
+    cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """Stop of this generation, or the caller's own ``should_stop`` (e.g. a graceful stop)."""
     if is_cancel_generation_cancelled(cancel_generation):
+        return True
+    if should_stop is None:
+        return False
+    try:
+        return bool(should_stop())
+    except Exception:
+        return False
+
+
+def _pre_send_stop_check(
+    cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> Callable[[], bool]:
+    return lambda: _stop_requested(cancel_generation, should_stop)
+
+
+def _raise_if_cancelled(
+    cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> None:
+    if _stop_requested(cancel_generation, should_stop):
         raise RuntimeError("Antigravity: stream cancelled by user")
 
 
-def _wait_for_cancel(timeout: float, cancel_generation: Optional[int] = None) -> bool:
+def _wait_for_cancel(
+    timeout: float,
+    cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> bool:
     """Wait up to *timeout*, returning immediately when cancellation is set."""
-    if is_cancel_generation_cancelled(cancel_generation):
+    if _stop_requested(cancel_generation, should_stop):
         return True
-    _cancel_event.wait(max(0.0, float(timeout)))
-    return is_cancel_generation_cancelled(cancel_generation)
+    if should_stop is None:
+        _cancel_event.wait(max(0.0, float(timeout)))
+        return is_cancel_generation_cancelled(cancel_generation)
+    # ``should_stop`` has no event to wait on: poll it in short slices.
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _stop_requested(cancel_generation, should_stop)
+        _cancel_event.wait(min(0.1, remaining))
+        if _stop_requested(cancel_generation, should_stop):
+            return True
 
 
 def _register_active_response(response: Any) -> None:
@@ -2430,6 +2795,116 @@ def _should_wait_for_auth_status_error(status_code: int, error_text: str = "") -
     return _error_text_suggests_account_setup(error_text)
 
 
+class AntigravityLoginExpiredError(RuntimeError):
+    """Google ended the sign-in of the account(s) a request needs: only a new sign-in helps."""
+
+    login_expired = True
+
+    def __init__(self, message: str, emails: Iterable[str] = ()):
+        super().__init__(message)
+        self.emails = [str(email) for email in emails if email]
+
+
+# Google's token endpoint answers a refresh token that expired or was revoked
+# with invalid_grant ("Token has been expired or revoked."); the patched proxy
+# reports it as auth_expired.
+_LOGIN_EXPIRED_TEXT_MARKERS = (
+    "auth_expired",
+    "invalid_grant",
+    "expired or revoked",
+    "expired or was revoked",
+)
+
+
+def login_expired_message(emails: Iterable[str] = ()) -> str:
+    """The one message an expired Antigravity sign-in is reported with."""
+    emails = [str(email) for email in emails if email]
+    who = ", ".join(emails) if emails else "your Google account"
+    return (
+        f"Antigravity: the Google sign-in for {who} has expired or was revoked, so Google refuses its requests. "
+        "Sign in again: click ⚠ Antigravity beside the model field (or Manage Models → Signed-In Sessions → "
+        "Antigravity → Sign in again) and log in with the same Google account."
+    )
+
+
+def _account_login_expired(account: Any) -> bool:
+    return isinstance(account, dict) and isinstance(account.get("authError"), dict)
+
+
+def _expired_account_emails(account_id: Optional[int] = None) -> List[str]:
+    """Accounts the proxy marked as signed out by Google (no network I/O).
+
+    A numbered slot counts alone; rotation (slot 0 or none) only when every
+    account is expired, since any other account can still serve the request.
+    """
+    try:
+        accounts = _load_stored_accounts()
+    except Exception:
+        return []
+    if account_id:
+        index = int(account_id) - 1
+        if 0 <= index < len(accounts) and _account_login_expired(accounts[index]):
+            return [str(accounts[index].get("email") or f"account slot #{account_id}")]
+        return []
+    expired = [account for account in accounts if _account_login_expired(account)]
+    if expired and len(expired) == len(accounts):
+        return [str(account.get("email") or "unknown") for account in expired]
+    return []
+
+
+def _proxy_error_object(error_text: str) -> Dict[str, Any]:
+    try:
+        data = json.loads(str(error_text or ""))
+    except Exception:
+        return {}
+    error = data.get("error") if isinstance(data, dict) else None
+    return error if isinstance(error, dict) else {}
+
+
+def _attempt_is_unauthenticated(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    text = " ".join(str(item.get(key) or "") for key in ("reason", "message")).lower()
+    return str(item.get("status") or "").strip() == "401" or "unauthenticated" in text
+
+
+def _login_expired_error(
+    status_code: int,
+    error_text: str,
+    account_id: Optional[int] = None,
+) -> Optional[AntigravityLoginExpiredError]:
+    """Return the error to raise when a failed proxy response means the sign-in ended.
+
+    Expired when the proxy says so (auth_expired / invalid_grant), when Google
+    answered 401 for every attempt (the patched proxy has already refreshed the
+    token once by then), or when the routed account carries the proxy's expired
+    flag. Quota and other errors return None and keep their own handling.
+    """
+    text = str(error_text or "")
+    lowered = text.lower()
+    error = _proxy_error_object(text)
+    attempts = error.get("attempts") if isinstance(error.get("attempts"), list) else []
+    says_expired = any(marker in lowered for marker in _LOGIN_EXPIRED_TEXT_MARKERS) or (
+        bool(attempts) and all(_attempt_is_unauthenticated(item) for item in attempts)
+    )
+    stored = _expired_account_emails(account_id) if says_expired or status_code in (401, 429) else []
+    if not says_expired and not stored:
+        return None
+    emails = stored or [str(email) for email in (error.get("accounts") or []) if email]
+    if not emails:
+        emails = sorted({
+            str(item.get("email")) for item in attempts
+            if isinstance(item, dict) and item.get("email") and item.get("email") != "unknown"
+        })
+    if not emails and account_id:
+        try:
+            email = _account_email_for_id(account_id)
+        except Exception:
+            email = None
+        emails = [email] if email else []
+    return AntigravityLoginExpiredError(login_expired_message(emails), emails)
+
+
 class _HttpxStreamResponseAdapter:
     """Keep an httpx.stream() context alive while exposing a response-like API."""
 
@@ -2464,8 +2939,12 @@ def _wait_for_auth(
     prefer_httpx_stream: bool = False,
     min_account_count: int = 1,
     cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ):
-    """Open OAuth and poll until an account is linked or timeout is reached."""
+    """Open OAuth and poll until an account is linked or timeout is reached.
+
+    ``should_stop`` (any Stop, graceful too) ends the wait: nothing is resent yet.
+    """
     _open_auth_browser_once(proxy_url, log_fn)
     _log = log_fn or _log_noop
 
@@ -2476,16 +2955,16 @@ def _wait_for_auth(
 
     elapsed = 0
     while elapsed < max_wait:
-        _raise_if_cancelled(cancel_generation)
-        if _wait_for_cancel(poll_interval, cancel_generation):
-            _raise_if_cancelled(cancel_generation)
+        _raise_if_cancelled(cancel_generation, should_stop)
+        if _wait_for_cancel(poll_interval, cancel_generation, should_stop):
+            _raise_if_cancelled(cancel_generation, should_stop)
         elapsed += poll_interval
 
         if _proxy_account_count() >= max(1, int(min_account_count or 1)):
             _log("Antigravity: account detected, retrying request...")
             retry_resp = None
             try:
-                _raise_if_cancelled(cancel_generation)
+                _raise_if_cancelled(cancel_generation, should_stop)
                 if stream and prefer_httpx_stream and httpx is not None:
                     retry_resp = _HttpxStreamResponseAdapter(
                         _stream_chat_with_httpx(
@@ -2527,8 +3006,12 @@ def _ensure_account_slot_available(
     max_wait: float = 180,
     poll_interval: float = 2,
     cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> None:
-    """Open OAuth and wait until the requested antigravityN/ account slot exists."""
+    """Open OAuth and wait until the requested antigravityN/ account slot exists.
+
+    Nothing has been sent yet, so ``should_stop`` (any Stop, graceful too) ends the wait.
+    """
     if not account_id:
         return
     account_id = int(account_id)
@@ -2544,9 +3027,9 @@ def _ensure_account_slot_available(
 
     elapsed = 0.0
     while elapsed < max_wait:
-        _raise_if_cancelled(cancel_generation)
-        if _wait_for_cancel(poll_interval, cancel_generation):
-            _raise_if_cancelled(cancel_generation)
+        _raise_if_cancelled(cancel_generation, should_stop)
+        if _wait_for_cancel(poll_interval, cancel_generation, should_stop):
+            _raise_if_cancelled(cancel_generation, should_stop)
         elapsed += poll_interval
         if _proxy_account_count() >= account_id:
             _log(f"✅ Antigravity: account slot #{account_id} detected.")
@@ -2797,14 +3280,89 @@ def _proxy_launch_error(install_error: Optional[str] = None) -> str:
     )
 
 
-def ensure_proxy_running(log_fn=None, notify_started: bool = True) -> Dict[str, Any]:
+def _running_status(auto_launched: bool, health: Dict[str, Any]) -> Dict[str, Any]:
+    """ensure_proxy_running's result for a healthy proxy, with its version when known."""
+    status: Dict[str, Any] = {"running": True, "auto_launched": auto_launched}
+    version = (health.get("details") or {}).get("version")
+    if version:
+        status["version"] = str(version)
+    return status
+
+
+PROXY_START_STOPPED_ERROR = "Antigravity proxy start stopped by user."
+
+
+@contextlib.contextmanager
+def _proxy_launch_lock_unless_stopped(should_stop: Optional[Callable[[], bool]]):
+    """Hold ``_proxy_launch_lock``; with ``should_stop``, stop waiting for it on a Stop."""
+    if should_stop is None:
+        with _proxy_launch_lock:
+            yield
+        return
+    while not _proxy_launch_lock.acquire(timeout=0.2):
+        if _stop_requested(None, should_stop):
+            raise mobile_runtime.StopRequested()
+    try:
+        yield
+    finally:
+        _proxy_launch_lock.release()
+
+
+def ensure_proxy_running(
+    log_fn=None,
+    notify_started: bool = True,
+    force_update_check: bool = False,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Any]:
     """Ensure the Antigravity proxy is running, auto-launching if needed.
 
     ``notify_started`` is disabled by callers that already own the follow-up
     action, such as a manual full catalog refresh, to avoid scheduling a second
     Antigravity-only poll for the same launch.
+
+    ``force_update_check`` (an explicit model refresh) checks GitHub main now,
+    skipping the update-check interval and an earlier failed download of this
+    run; the proxy is still only replaced when that revision is newer.
+    The result carries the running proxy ``version`` when it is known.
+
+    ``should_stop`` (a request's Stop check): the caller stops waiting as soon as
+    it is true and gets ``{"running": False, "cancelled": True, ...}``, whether
+    the wait is for the launch lock another thread holds, a health check, an
+    update check or the launch itself. A launch already under way (a proxy this
+    call killed for an update) still finishes in the background; one that has
+    not started is skipped.
     """
+    if should_stop is None:
+        return _ensure_proxy_running(log_fn, notify_started, force_update_check, None)
+    should_stop = mobile_runtime.remember_stop(should_stop)
+    try:
+        return mobile_runtime.call_unless_stopped(
+            lambda: _ensure_proxy_running(log_fn, notify_started, force_update_check, should_stop),
+            should_stop,
+            name="AntigravityProxyStart",
+        )
+    except mobile_runtime.StopRequested:
+        return {
+            "running": False,
+            "auto_launched": False,
+            "cancelled": True,
+            "error": PROXY_START_STOPPED_ERROR,
+        }
+
+
+def _ensure_proxy_running(
+    log_fn,
+    notify_started: bool,
+    force_update_check: bool,
+    should_stop: Optional[Callable[[], bool]],
+) -> Dict[str, Any]:
+    """ensure_proxy_running's work; ``should_stop`` is checked before each step that
+    would kill, download or launch, and while waiting for the proxy to answer."""
     global _proxy_process
+
+    def check_stop() -> None:
+        if _stop_requested(None, should_stop):
+            raise mobile_runtime.StopRequested()
 
     _log = log_fn or _log_noop
     if not mobile_runtime.subprocesses_available():
@@ -2817,19 +3375,25 @@ def ensure_proxy_running(log_fn=None, notify_started: bool = True) -> Dict[str, 
     data_dir = _ensure_proxy_config()
     force_update = False
 
-    with _proxy_launch_lock:
+    with _proxy_launch_lock_unless_stopped(should_stop):
+        check_stop()
         health = check_proxy_health()
         if health.get("healthy"):
             running_version = (health.get("details") or {}).get("version")
-            if _cached_runtime_needs_update(data_dir, running_version):
+            if _cached_runtime_needs_update(
+                data_dir, running_version, force_update_check=force_update_check,
+            ):
+                check_stop()  # the running proxy keeps serving; update it on the next request
                 _log("🔄 Antigravity proxy update detected; restarting with the latest fork runtime...")
                 _kill_proxy_by_port(_get_proxy_port())
                 force_update = True
                 time.sleep(2)
             else:
-                return {"running": True, "auto_launched": False}
+                return _running_status(False, health)
 
         if "no longer supported" in str(health.get("error", "")).lower():
+            if not force_update:
+                check_stop()
             _log("Antigravity proxy reports an unsupported version; updating the local proxy runtime...")
             _kill_proxy_by_port(_get_proxy_port())
             force_update = True
@@ -2840,11 +3404,12 @@ def ensure_proxy_running(log_fn=None, notify_started: bool = True) -> Dict[str, 
                 _log("Antigravity proxy process is running, waiting for it to become healthy...")
                 for _ in range(15):
                     time.sleep(2)
+                    check_stop()
                     health = check_proxy_health()
                     if health.get("healthy"):
                         if notify_started:
                             _notify_proxy_started()
-                        return {"running": True, "auto_launched": True}
+                        return _running_status(True, health)
                 return {
                     "running": False,
                     "auto_launched": True,
@@ -2852,6 +3417,8 @@ def ensure_proxy_running(log_fn=None, notify_started: bool = True) -> Dict[str, 
                 }
             _proxy_process = None
 
+        if not force_update:
+            check_stop()  # nothing was killed: skip the download and launch
         try:
             runtime_dir = _ensure_proxy_runtime(data_dir, log_fn=_log, force_update=force_update)
         except Exception as exc:
@@ -2861,6 +3428,8 @@ def ensure_proxy_running(log_fn=None, notify_started: bool = True) -> Dict[str, 
                 "error": f"Failed to update Antigravity proxy runtime: {exc}",
             }
 
+        if not force_update:
+            check_stop()
         cmd = _find_proxy_launch_command(runtime_dir)
         if not cmd:
             install = _install_bun_automatically(log_fn=_log)
@@ -2925,6 +3494,7 @@ def ensure_proxy_running(log_fn=None, notify_started: bool = True) -> Dict[str, 
 
         for _ in range(30):
             time.sleep(1)
+            check_stop()  # the launched proxy keeps starting; the next request waits for it
             if _proxy_process.poll() is not None:
                 _proxy_process = None
                 return {
@@ -2940,7 +3510,7 @@ def ensure_proxy_running(log_fn=None, notify_started: bool = True) -> Dict[str, 
                 _log("✅ Antigravity proxy is now running.")
                 if notify_started:
                     _notify_proxy_started()
-                return {"running": True, "auto_launched": True}
+                return _running_status(True, health)
 
         return {
             "running": False,
@@ -3049,7 +3619,19 @@ def _safe_account_summary(account: Dict[str, Any]) -> Dict[str, Any]:
         "quota": quota_rows,
         "model_scores": dict(sorted(model_scores.items(), key=lambda item: str(item[0]))),
         "unsupported_models": unsupported,
+        "auth_expired": _account_login_expired(account),
     }
+
+
+def expired_accounts_notice(summary: Any) -> str:
+    """The sign-in-again message for a summary with expired accounts, else ''."""
+    accounts = summary.get("accounts") if isinstance(summary, dict) else None
+    emails = [
+        str(account.get("email") or "unknown")
+        for account in (accounts if isinstance(accounts, list) else [])
+        if isinstance(account, dict) and account.get("auth_expired")
+    ]
+    return login_expired_message(emails) if emails else ""
 
 
 def _accounts_file_path() -> str:
@@ -3145,13 +3727,38 @@ def reset_account_rankings(log_fn=None) -> Dict[str, Any]:
     return get_account_summary()
 
 
+def logout(log_fn=None) -> int:
+    """Remove every Google account from the local proxy (its ``DELETE /api/accounts/<email>`` route, the one its
+    dashboard's remove button uses, so the running proxy forgets them too). Returns how many were removed."""
+    emails = [str(a.get("email") or "") for a in _load_stored_accounts()]
+    emails = [email for email in dict.fromkeys(emails) if email]
+    if not emails:
+        return 0
+    status = ensure_proxy_running(log_fn=log_fn)
+    if not status.get("running"):
+        raise RuntimeError(status.get("error") or "Antigravity proxy is not running.")
+    from urllib.parse import quote
+
+    for email in emails:
+        resp = requests.delete(f"{get_proxy_url()}/api/accounts/{quote(email, safe='@')}", timeout=15)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Antigravity logout failed: HTTP {resp.status_code} - {(resp.text or '')[:500]}")
+    (log_fn or _log_noop)(f"🔓 Antigravity: removed {len(emails)} account(s) from the local proxy.")
+    return len(emails)
+
+
 # ---------------------------------------------------------------------------
 # Send request helpers
 # ---------------------------------------------------------------------------
 
-def _ensure_proxy_for_request(log_fn=None) -> None:
-    """Run the fork update check before every new API request."""
-    status = ensure_proxy_running(log_fn=log_fn)
+def _ensure_proxy_for_request(log_fn=None, should_stop: Optional[Callable[[], bool]] = None) -> None:
+    """Run the fork update check before every new API request.
+
+    Nothing is sent yet: ``should_stop`` (any Stop) ends the wait as a cancel.
+    """
+    status = ensure_proxy_running(log_fn=log_fn, should_stop=should_stop)
+    if status.get("cancelled"):
+        raise RuntimeError("Antigravity: proxy start cancelled by user")
     if not status.get("running"):
         raise RuntimeError(status.get("error") or "Antigravity proxy is not running.")
 
@@ -3192,13 +3799,110 @@ def _stream_chat_with_httpx(
     }
     connect_timeout = min(30.0, float(timeout)) if timeout else 30.0
     timeout_config = httpx.Timeout(timeout, connect=connect_timeout)
-    return httpx.stream(
-        "POST",
-        url,
-        json=payload,
-        headers=stream_headers,
-        timeout=timeout_config,
-    )
+    return _CancellableHttpxStream(url, payload, stream_headers, timeout_config, cancel_generation)
+
+
+class _PendingHttpxRequest:
+    """Let Stop close an httpx request that is still waiting for response headers.
+
+    The proxy has no timer of its own, so a slow model may not answer for minutes;
+    closing the socket ends the wait here and makes the proxy abort the upstream call.
+    """
+
+    def __init__(self, client: Any):
+        self._client = client
+
+    def _transports(self) -> list:
+        # The default transport plus any proxy mounts (HTTP_PROXY, the Windows
+        # registry or macOS system proxy): a request may be pending in either.
+        transports = []
+        try:
+            transports.append(self._client._transport)
+        except Exception:
+            pass
+        try:
+            transports.extend(self._client._mounts.values())
+        except Exception:
+            pass
+        return [t for t in transports if t is not None]
+
+    @staticmethod
+    def _connection_socket(connection: Any):
+        # Direct: HTTPConnection._connection._network_stream. Proxied connections
+        # nest one more _connection level (Forward/Tunnel/Socks -> HTTPConnection).
+        current = connection
+        for _ in range(4):
+            stream = getattr(current, "_network_stream", None)
+            if stream is not None:
+                try:
+                    return stream.get_extra_info("socket")
+                except Exception:
+                    return None
+            current = getattr(current, "_connection", None)
+            if current is None:
+                return None
+        return None
+
+    def close(self) -> None:
+        import socket as _socket
+        connections = []
+        for transport in self._transports():
+            try:
+                connections.extend(list(transport._pool.connections))
+            except Exception:
+                pass
+        for connection in connections:
+            sock = self._connection_socket(connection)
+            if sock is not None:
+                try:
+                    sock.shutdown(_socket.SHUT_RDWR)
+                except Exception:
+                    pass
+        try:
+            self._client.close()
+        except Exception:
+            pass
+
+
+class _CancellableHttpxStream:
+    """httpx.stream() equivalent whose request stays closable by cancel_stream()."""
+
+    def __init__(self, url, payload, headers, timeout_config, cancel_generation=None):
+        self._args = (url, payload, headers, timeout_config)
+        self._cancel_generation = cancel_generation
+        self._client = None
+        self._pending = None
+        self._stream = None
+
+    def __enter__(self):
+        url, payload, headers, timeout_config = self._args
+        self._client = httpx.Client(timeout=timeout_config)
+        self._pending = _PendingHttpxRequest(self._client)
+        _register_active_response(self._pending)
+        try:
+            # Stop may have arrived before the request became closable.
+            _raise_if_cancelled(self._cancel_generation)
+            self._stream = self._client.stream("POST", url, json=payload, headers=headers)
+            return self._stream.__enter__()
+        except BaseException:
+            self._cleanup()
+            raise
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if self._stream is not None:
+                return self._stream.__exit__(exc_type, exc, tb)
+            return False
+        finally:
+            self._cleanup()
+
+    def _cleanup(self) -> None:
+        _unregister_active_response(self._pending)
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
 
 
 def _raise_connection_refused() -> None:
@@ -3362,8 +4066,12 @@ def send_message(
     timeout: float = 300,
     log_fn=None,
     account_id: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Send a non-streaming message to Shirochi-stack/antigravity-proxy."""
+    """Send a non-streaming message to Shirochi-stack/antigravity-proxy.
+
+    ``should_stop`` ends the waits before the send (proxy start, account slot).
+    """
     _raise_if_cancelled()
     proxy_url = get_proxy_url()
     url = f"{proxy_url}{CHAT_COMPLETIONS_ENDPOINT}"
@@ -3374,9 +4082,10 @@ def send_message(
     payload = _payload_for_openai_chat(messages, model, temperature, max_tokens, stream=False)
 
     _log = log_fn or _log_noop
-    _ensure_proxy_for_request(_log)
+    pre_send_stopped = _pre_send_stop_check(capture_cancel_generation(), should_stop)
+    _ensure_proxy_for_request(_log, should_stop=pre_send_stopped)
     _ensure_proxy_log_forwarder(_log)
-    _ensure_account_slot_available(account_id, proxy_url, _log)
+    _ensure_account_slot_available(account_id, proxy_url, _log, should_stop=should_stop)
     headers = _build_headers(account_id)
     _log(f"🚀 Antigravity: sending to {proxy_url} (model={payload['model']})")
     if account_id:
@@ -3395,6 +4104,10 @@ def send_message(
         )
 
     _raise_if_cancelled()
+    if resp.status_code != 200:
+        expired = _login_expired_error(resp.status_code, getattr(resp, "text", "") or "", account_id)
+        if expired is not None:
+            raise expired
     if _should_wait_for_auth(resp):
         error_text = _extract_error_message(resp)
         auth_resp = _wait_for_auth(
@@ -3640,8 +4353,14 @@ def send_message_stream(
     log_stream: bool = True,
     account_id: Optional[int] = None,
     cancel_generation: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Send a streaming message to Shirochi-stack/antigravity-proxy."""
+    """Send a streaming message to Shirochi-stack/antigravity-proxy.
+
+    ``should_stop``: the caller's Stop check for the waits before anything is sent
+    (proxy start, account slot, account linking); a graceful stop ends them too.
+    Once the stream is open only this request's cancel generation ends it.
+    """
     request_cancel_generation = (
         capture_cancel_generation()
         if cancel_generation is None
@@ -3657,13 +4376,16 @@ def send_message_stream(
     payload = _payload_for_openai_chat(messages, model, temperature, max_tokens, stream=True)
 
     _log = log_fn or _log_noop
-    _ensure_proxy_for_request(_log)
+    _ensure_proxy_for_request(
+        _log, should_stop=_pre_send_stop_check(request_cancel_generation, should_stop),
+    )
     _ensure_proxy_log_forwarder(_log)
     _ensure_account_slot_available(
         account_id,
         proxy_url,
         _log,
         cancel_generation=request_cancel_generation,
+        should_stop=should_stop,
     )
     headers = _build_headers(account_id)
     _log(f"🌊 Antigravity: streaming from {proxy_url} (model={payload['model']})")
@@ -3687,6 +4409,9 @@ def send_message_stream(
                 except Exception:
                     error_text = ""
 
+                expired = _login_expired_error(resp.status_code, error_text, account_id)
+                if expired is not None:
+                    raise expired
                 if _should_wait_for_auth_status_error(resp.status_code, error_text):
                     auth_resp = _wait_for_auth(
                         url,
@@ -3699,6 +4424,7 @@ def send_message_stream(
                         prefer_httpx_stream=True,
                         min_account_count=_min_accounts_for_auth_retry(error_text, account_id),
                         cancel_generation=request_cancel_generation,
+                        should_stop=should_stop,
                     )
                     if auth_resp is not None:
                         return _consume_openai_stream(
@@ -3748,6 +4474,7 @@ def send_message_stream(
                         prefer_httpx_stream=True,
                         min_account_count=_min_accounts_for_auth_retry(error_text, account_id),
                         cancel_generation=request_cancel_generation,
+                        should_stop=should_stop,
                     )
                     if auth_resp is not None:
                         return _consume_openai_stream(
@@ -3767,6 +4494,12 @@ def send_message_stream(
     except ImportError:
         _log("Antigravity: httpx is not installed, falling back to requests streaming.")
     except Exception as exc:
+        # Stop closes a request still waiting for headers; report that as a cancel.
+        if (
+            not isinstance(exc, RuntimeError)
+            and is_cancel_generation_cancelled(request_cancel_generation)
+        ):
+            raise RuntimeError("Antigravity: stream cancelled by user") from exc
         if httpx is not None and isinstance(exc, httpx.ConnectError):
             _raise_connection_refused()
         if httpx is not None and isinstance(exc, httpx.TimeoutException):
@@ -3795,6 +4528,17 @@ def send_message_stream(
         except Exception:
             pass
         raise
+    if resp.status_code != 200:
+        try:
+            expired = _login_expired_error(resp.status_code, resp.text[:20000], account_id)
+        except Exception:
+            expired = None
+        if expired is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            raise expired
     if _should_wait_for_auth(resp):
         error_text = _extract_error_message(resp)
         try:
@@ -3811,6 +4555,7 @@ def send_message_stream(
             request_timeout=timeout,
             min_account_count=_min_accounts_for_auth_retry(error_text, account_id),
             cancel_generation=request_cancel_generation,
+            should_stop=should_stop,
         )
         if auth_resp is not None:
             resp = auth_resp
@@ -3862,6 +4607,7 @@ def send_message_stream(
                 request_timeout=timeout,
                 min_account_count=_min_accounts_for_auth_retry(error_text, account_id),
                 cancel_generation=request_cancel_generation,
+                should_stop=should_stop,
             )
             if auth_resp is not None:
                 return _consume_openai_stream(

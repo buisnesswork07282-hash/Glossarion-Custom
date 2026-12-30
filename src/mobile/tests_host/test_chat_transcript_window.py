@@ -447,6 +447,7 @@ def test_owner_issue12_book_card_stays_live_through_the_glossary_gate(desktop_st
                 for line in lines:
                     jobs.line(line, thread)
             run.stream.drain(final=True)  # the stream loop's ticks, all at once
+            glossary_stream = run.stream.display_segments
             view._update_live_job_card(run)
             live = view.live_job_card
             assert live is not None and live.requests_tile.title == f"Requests ({cards})"
@@ -464,6 +465,16 @@ def test_owner_issue12_book_card_stays_live_through_the_glossary_gate(desktop_st
             assert card is view.live_job_card is live, "the running card stays the live card at the gate"
             assert card.phase.name == "running" and card.state_text.value == "Waiting for your glossary decision"
             assert card.title_text.value == "novel.epub" and card.requests_tile.title == f"Requests ({cards})"
+            # A stale stream tick can still carry the pre-commit labels without the request number.
+            current_stream = run.stream.display_segments
+            run.stream.display_segments = tuple(
+                {**segment, "label": segment["label"].split(" · Request ")[0]} for segment in glossary_stream
+            )
+            try:
+                view._update_live_job_card(run)
+                assert card.requests_tile.title == f"Requests ({cards})"
+            finally:
+                run.stream.display_segments = current_stream
             # U12 item 3: the running card shows a summary line until the user opens the list
             assert len(card.requests_column.controls) == min(cards, limit) and not card.requests_tile.expanded
             assert card.requests_tile.subtitle  # the summary line ("N/M done · …")
@@ -476,6 +487,9 @@ def test_owner_issue12_book_card_stays_live_through_the_glossary_gate(desktop_st
             # ✓ Yes, the translation streams its requests and reports progress
             view._answer_glossary(True)
             jobs.publish("RUNNING", last_line="📑 Glossary extraction complete, proceeding to translation...")
+            run.stream.display_segments = glossary_stream
+            view._update_live_job_card(run)
+            assert card.requests_tile.title == f"Requests ({cards})"
             for k in range(1, 4):
                 thread, lines = _chapter_lines(k)
                 for line in lines:
@@ -499,7 +513,7 @@ def test_owner_issue12_book_card_stays_live_through_the_glossary_gate(desktop_st
             assert not run.live and view.live_job_card is None
             ended = _cards(view, JobCard)
             assert len(ended) == 1 and ended[0].title_text.value == "novel.epub"
-            assert ended[0].phase.name == "stopped" and ended[0].state_text.value.startswith("Stopped")
+            assert ended[0].phase.name == "stopped" and ended[0].state_text.value == "Continue Translation?" and ended[0].status.startswith("Stopped")
             assert "resume" in ended[0].action_buttons
             assert view._turn_source(view.items[-1]) == str(book)  # Reader / Library / QA know the turn's file
 
@@ -519,7 +533,7 @@ def test_owner_issue12_book_card_stays_live_through_the_glossary_gate(desktop_st
             view.load_chat("5")
             await _quiet(calls)
             card = _cards(view, JobCard)[0]
-            assert card.state_text.value == "Interrupted · 3/12 chapters" and "resume" in card.action_buttons
+            assert card.state_text.value == "Continue Translation?" and card.status == "Interrupted · 3/12 chapters" and "resume" in card.action_buttons
             assert run.user_index in asked and -1 not in asked
         finally:
             for task in calls.tasks:
@@ -659,7 +673,7 @@ def test_owner_issue13_scroll_for_earlier_messages_loads_earlier_cards(desktop_s
             slot = view.transcript.slot_for(key)
             assert slot is not None and slot.card.requests_tile.expanded
             labels = [row.content.controls[0].controls[0].value for row in slot.card.requests_column.controls]
-            assert any(label.startswith("Chapter 2 (chunk") for label in labels)
+            assert any(label.startswith("Chapter 2 ") for label in labels)
             assert scrolls and scrolls[-1].get("scroll_key").value == "job-24"
             # a text card the window had dropped
             await view.jump_to(3)

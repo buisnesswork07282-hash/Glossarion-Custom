@@ -111,10 +111,12 @@ def assert_phone_sheet(sheet, *targets) -> None:
 
 
 def _column_of(root, target):
-    """The Column that holds ``target`` (its nearest Column ancestor)."""
+    """The Column that scrolls ``target`` (its nearest scrolling Column ancestor: a measured sheet body,
+    ``sheet.fitted_box``, holds its rows in a plain Column inside the scrolling one), else its nearest Column."""
     path = _path(root, target)
     assert path, f"{type(target).__name__} is not in the sheet"
-    return next(c for c in reversed(path[:-1]) if type(c).__name__ == "Column")
+    columns = [c for c in reversed(path[:-1]) if type(c).__name__ == "Column"]
+    return next((c for c in columns if c.scroll is not None), columns[0])
 
 
 def _tile(sheet, title):
@@ -791,7 +793,8 @@ def test_every_sheet_gets_close_menu(monkeypatch):
     sheet = ft.BottomSheet(content=first, show_drag_handle=True, open=True)
     sheet.before_update()
     sheet.before_update()  # idempotent
-    stack = sheet.content
+    assert isinstance(sheet.content, ft.SafeArea) and sheet.content.avoid_intrusions_bottom
+    stack = sheet.content.content
     assert isinstance(stack, ft.Stack) and not sheet.show_drag_handle
     body, strip = stack.controls
     assert body.content is first and body.padding.top == s.CLOSE_STRIP  # the content starts under the strip
@@ -804,10 +807,10 @@ def test_every_sheet_gets_close_menu(monkeypatch):
     second = ft.Text("other")
     sheet.content = second
     sheet.before_update()
-    assert sheet.content.controls[0].content is second
+    assert s.sheet_body(sheet) is second
     # a sheet without a drag handle: the button only
     plain = s.with_close_button(ft.BottomSheet(content=ft.Text("x")))
-    assert len(plain.content.controls[1].content.controls) == 1
+    assert len(plain.content.content.controls[1].content.controls) == 1
     # Close Menu closes it like page.pop_dialog
     button.on_click(None)
     assert sheet.open is False

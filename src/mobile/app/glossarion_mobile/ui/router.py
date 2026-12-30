@@ -77,6 +77,7 @@ KEY_POOLS = (
     "truncation_retry",
     "inpainter",
     "tts",
+    "transcription",
 )
 
 # Value patterns. Everything is anchored; nothing allows '/', '\\', '.', '%' or spaces
@@ -96,7 +97,7 @@ _PATTERNS: dict[str, str] = {
     "root": r"output|library|inbox|chats|payloads|logs|[0-9a-fA-F]{12}",
     "pool": "|".join(KEY_POOLS),
     "shelf": r"progress|completed",
-    "book_tab": r"overview|chapters|glossary|output",
+    "book_tab": r"overview|chapters|glossary|output|images|update",
     "reader_mode": r"translated|original|bilingual",
     "glossary_tab": r"editor|general|balanced|minimal|refinement",
 }
@@ -145,7 +146,10 @@ _TOOLS = (
     # slug, title, milestone, query
     ("progress", "Progress manager", "U5"),
     ("progress/glossary", "Glossary progress", "U5"),
+    ("progress/images", "Interactive Images progress", "U10"),
     ("qa", "QA scanner", "U6"),
+    ("glossary-names", "Check Glossary Names", "U6"),
+    ("glossary-history", "Glossary diff history", "U10"),
     ("convert", "Compile EPUB / PDF", "U6"),
     ("headers", "Headers & metadata", "U6"),
     ("async", "Async batch", "U7"),
@@ -153,6 +157,7 @@ _TOOLS = (
     ("sdlxliff", "SDLXLIFF reviewer", "U7"),
     ("manga", "Manga translator", "U8"),
     ("rpgmaker", "RPG Maker", "U7"),
+    ("interactive-images", "Interactive Images", "U10"),
 )
 
 ROUTES: tuple[RouteSpec, ...] = (
@@ -230,7 +235,7 @@ ROUTES: tuple[RouteSpec, ...] = (
     _settings_page("logs", "Logs & diagnostics", "U1"),
     # Diagnostic: the env the next translation run would get (HeadlessOwner + run_env), redacted.
     RouteSpec("settings.env_preview", "/settings/logs/env", "Env preview", VIEW, "U2", parent="settings.logs"),
-    _settings_page("updates", "Updates", "U9"),
+    _settings_page("updates", "App updates", "U9"),
     _settings_page("about", "About", "U2"),
     _settings_page("danger", "Danger zone", "U2"),
     # Flows and handled routes

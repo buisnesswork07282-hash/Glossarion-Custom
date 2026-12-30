@@ -7,14 +7,17 @@ Overlay (re-render) and the per-image editor state of the desktop manga tab
 Layout
 ------
 * **Moved verbatim from ImageRenderer.py** (module functions that take the manga tab as
-  ``self``): ``EDITOR_FUNCTIONS``. Nine carry listed edits (``EDITED_FUNCTIONS``):
+  ``self``): ``EDITOR_FUNCTIONS``. Some carry listed edits (``EDITED_FUNCTIONS``):
   Qt-only lines became hooks (``_style_recognized_rectangle``,
   ``_confirm_clean_excluded_rectangle``, ``_schedule_rendered_output_refresh``), the editor
   OCR's ``from google.cloud import vision`` falls back to ``google_vision_rest`` when the SDK
   is missing (``_import_google_vision``), and the six page reads go through
   ``safe_image.cv2_imread`` and the render's page open through ``safe_image.open_page_image``
   (the owner-approved OpenCV decoder gate, 2026-10-08; ImageRenderer imports both, so the
-  re-bound bodies resolve them there).
+  re-bound bodies resolve them there), and Translate's fallback inpainter load runs the custom
+  image edit in-process (owner-approved, 2026-11-06); Translate renders after its concurrent
+  inpainting has finished and its inpainter goes back to the pool on every exit (owner request,
+  2026-11-06: a first run rendered on the original page while LaMa ONNX downloaded).
   The desktop does not import these as plain names: ``bind_editor_namespace(globals())`` in
   ImageRenderer re-binds the same code objects to ImageRenderer's namespace, so on the desktop
   they still call ImageRenderer's Qt helpers (box drawing, pulses, overlays, button states) and
@@ -55,6 +58,7 @@ from queue import Queue, Empty
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import mobile_runtime
+from auto_redaction import register_glossary_text
 from settings_rules import delay_env  # the API call delay field's min and range max
 import manga_ocr_io
 # ImageStateManager's debug print (manga_integration's helper; manga_files_core holds it since U8)
@@ -67,7 +71,9 @@ try:
 except ImportError:
     UnifiedClient = None
 
-_REGION_METADATA_KEYS = ('bubble_type', 'region_type', 'bubble_bounds')
+# user_drawn: a box the user drew in the editor (manga_image_preview); it is cleaned / image-edited
+# even when OCR reads no text in it (a sound effect or sign the detector missed).
+_REGION_METADATA_KEYS = ('bubble_type', 'region_type', 'bubble_bounds', 'user_drawn')
 
 
 def _import_google_vision():
@@ -78,6 +84,245 @@ def _import_google_vision():
     except ImportError:
         from google_vision_rest import vision
     return vision
+
+
+def _region_box_indexes(self, image_path, regions, state=None):
+    """The box (region index) each region about to be rendered belongs to; None for a region that
+    matches no box (no translation, or a text no box carries).
+
+    Every render path builds its regions from the boxes' translations in box order, so a region
+    belongs to the first box not taken yet whose translation it carries (the open page's live
+    ``_translation_data``, then the page's persisted ``translated_texts``)."""
+    if state is None:
+        state_manager = getattr(self, 'image_state_manager', None)
+        state = (state_manager.get_state(image_path) or {}) if state_manager and image_path else {}
+    texts = {}
+    for index, entry in _persisted_text_maps(state)[3].items():
+        texts.setdefault(int(index), set()).add(str(entry.get('translation') or '').strip())
+    current = getattr(getattr(self, 'image_preview_widget', None), 'current_image_path', None)
+    if current and image_path and (
+            os.path.normcase(os.path.abspath(current)) == os.path.normcase(os.path.abspath(image_path))):
+        for index, entry in (getattr(self, '_translation_data', None) or {}).items():
+            if isinstance(entry, dict):
+                texts.setdefault(int(index), set()).add(str(entry.get('translation') or '').strip())
+    taken = set()
+    boxes = []
+    for region in regions or ():
+        text = str(getattr(region, 'translated_text', None) or '').strip()
+        box = None
+        if text:
+            for index in sorted(texts):
+                if index not in taken and text in texts[index]:
+                    taken.add(index)
+                    box = index
+                    break
+        boxes.append(box)
+    return boxes
+
+
+def _attach_region_styles(self, image_path, regions):
+    """Give the regions about to be rendered their box's text style (the page state's
+    ``region_styles``: the desktop Format toolbar / the mobile box panel's Style tab), by the
+    region -> box mapping of ``_region_box_indexes``. A region that already carries a style (an
+    imported record) keeps it. A page without styles is left exactly as it was. Owner-approved
+    2026-11-06 (per-box text formatting)."""
+    try:
+        state_manager = getattr(self, 'image_state_manager', None)
+        if not image_path or not state_manager or not regions:
+            return
+        state = state_manager.get_state(image_path) or {}
+        styles = manga_ocr_io.region_styles_from_state(state)
+        if not styles:
+            return
+        for region, index in zip(regions, _region_box_indexes(self, image_path, regions, state)):
+            if index in styles and not getattr(region, 'style', None):
+                region.style = dict(styles[index])
+    except Exception as error:
+        print(f"[RENDER] Box text styles skipped: {error}")
+
+
+def _attach_region_detector_metadata(self, image_path, regions):
+    """Give the regions about to be re-rendered their box's detector class (``bubble_type``: text bubble,
+    empty bubble, free text), by the region -> box mapping of ``_region_box_indexes``: from the open
+    page's boxes, else the page state's ``viewer_rectangles`` / ``detection_regions``. The editor builds
+    its regions from the boxes' translations only, so without this the renderer guessed the class from
+    the box shape (``create_text_mask``'s fallback) and lettered free text a translate image edit prompt
+    (Translate SFX) left to the model's redraw, which the batch run does not letter
+    (``MangaTranslator._mark_regions_left_to_image_edit``). A region that has a class keeps it."""
+    try:
+        if not image_path or not regions:
+            return
+        state_manager = getattr(self, 'image_state_manager', None)
+        state = (state_manager.get_state(image_path) or {}) if state_manager else {}
+        rects = []
+        current = getattr(getattr(self, 'image_preview_widget', None), 'current_image_path', None)
+        if current and os.path.normcase(os.path.abspath(current)) == os.path.normcase(os.path.abspath(image_path)):
+            rects = list(getattr(getattr(self.image_preview_widget, 'viewer', None), 'rectangles', None) or [])
+
+        def box_class(index):
+            if index is None:
+                return None
+            if 0 <= index < len(rects) and getattr(rects[index], 'bubble_type', None):
+                return getattr(rects[index], 'bubble_type')
+            for key in ('viewer_rectangles', 'detection_regions'):
+                entries = state.get(key) or []
+                if 0 <= index < len(entries) and isinstance(entries[index], dict) and entries[index].get('bubble_type'):
+                    return entries[index]['bubble_type']
+            return None
+
+        for region, index in zip(regions, _region_box_indexes(self, image_path, regions, state)):
+            if getattr(region, 'bubble_type', None):
+                continue
+            kind = box_class(index)
+            if kind:
+                region.bubble_type = kind
+    except Exception as error:
+        print(f"[RENDER] Box detector classes skipped: {error}")
+
+
+def _newest_cleaned_image_candidate(self, current_image):
+    """The newest cleaned page of ``current_image`` (by file time) among the page state's
+    ``cleaned_image_path``, the editor's ``_cleaned_image_path`` and ``<name>_translated/<name>_cleaned<ext>``
+    under the output-directory override and the source folder; None when there is none.
+
+    Owner report 2026-11-07: after a run, moving a text box re-rendered the page on an older cleaned page
+    (an earlier Clean's) because the state still named it; the latest run's cleaning / image edit redraw was
+    lost. When a newer candidate wins, the state and ``_cleaned_image_path`` are repaired to it, so the
+    renderer's pre-clear of moved boxes (``_pending_clear_rects``) reads the same page."""
+    try:
+        if not current_image:
+            return None
+        current_base = os.path.splitext(os.path.basename(current_image))[0].replace('_cleaned', '')
+        ext = os.path.splitext(current_image)[1]
+        state_manager = getattr(self, 'image_state_manager', None)
+        saved = None
+        candidates = []
+        if state_manager:
+            saved = (state_manager.get_state(current_image) or {}).get('cleaned_image_path')
+            candidates.append(saved)
+        candidates.append(getattr(self, '_cleaned_image_path', None))
+        override_dir = ''
+        try:
+            override_dir = getattr(self.main_gui, 'config', {}).get('output_directory', '') or ''
+        except Exception:
+            pass
+        override_dir = override_dir or os.environ.get('OUTPUT_DIRECTORY', '')
+        for root in ([override_dir] if override_dir else []) + [os.path.dirname(current_image)]:
+            candidates.append(os.path.join(root, f"{current_base}_translated", f"{current_base}_cleaned{ext}"))
+        valid = []
+        for path in candidates:
+            if not path or not os.path.isfile(path):
+                continue
+            if os.path.splitext(os.path.basename(path))[0].replace('_cleaned', '') != current_base:
+                continue
+            valid.append((os.path.getmtime(path), path))
+        if not valid:
+            return None
+        newest = max(valid, key=lambda item: item[0])[1]
+        if saved != newest and state_manager:
+            try:
+                state_manager.update_state(current_image, {'cleaned_image_path': newest})
+                print(f"[CLEAN_RESOLVE] Newest cleaned image: {os.path.basename(newest)} (state named an older one)")
+            except Exception:
+                pass
+        cached = getattr(self, '_cleaned_image_path', None)
+        if cached and cached != newest and (
+                os.path.splitext(os.path.basename(cached))[0].replace('_cleaned', '') == current_base):
+            self._cleaned_image_path = newest
+        return newest
+    except Exception as error:
+        print(f"[CLEAN_RESOLVE] Newest cleaned image lookup failed: {error}")
+        return None
+
+
+def _record_region_font_sizes(self, image_path, regions, rendered=None):
+    """After a render: store the size each box was drawn with (``region.rendered_font_size``, set
+    by ``MangaTranslator.render_translated_text``: the auto fit or the box's own size) in the page
+    state as ``region_font_sizes`` = {"<region index>": px}, by the same region -> box mapping as
+    the styles (also on a page without styles). ``rendered``: the regions actually drawn (an
+    excluded box's region is not). The Format toolbar / the Style tab show it while a box is on
+    Auto. Changed in place, like ``_update_region_styles``."""
+    try:
+        state_manager = getattr(self, 'image_state_manager', None)
+        if not image_path or not state_manager or regions is None:
+            return
+        state = state_manager.get_state(image_path)
+        if not isinstance(state, dict):
+            state = {}
+        drawn = None if rendered is None else {id(region) for region in rendered}
+        sizes = {}
+        for region, index in zip(regions, _region_box_indexes(self, image_path, regions, state)):
+            if drawn is not None and id(region) not in drawn:
+                continue
+            size = manga_ocr_io.normalize_rendered_font_size(getattr(region, 'rendered_font_size', None))
+            if index is not None and size is not None:
+                sizes[str(index)] = size
+        if sizes:
+            state[manga_ocr_io.REGION_FONT_SIZES_KEY] = sizes
+        elif manga_ocr_io.REGION_FONT_SIZES_KEY in state:
+            state.pop(manga_ocr_io.REGION_FONT_SIZES_KEY, None)
+        else:
+            return
+        state_manager.set_state(image_path, state, save=True)
+    except Exception as error:
+        print(f"[RENDER] Box font sizes not recorded: {error}")
+
+
+def _region_font_sizes(self, image_path):
+    """The size each box of a page was last rendered at, by region index ({} before a render)."""
+    state_manager = getattr(self, 'image_state_manager', None)
+    if not image_path or not state_manager:
+        return {}
+    return manga_ocr_io.region_font_sizes_from_state(state_manager.get_state(image_path) or {})
+
+
+def _region_text_styles(self, image_path):
+    """The page's per-box text styles by region index ({} without a page or styles)."""
+    state_manager = getattr(self, 'image_state_manager', None)
+    if not image_path or not state_manager:
+        return {}
+    return manga_ocr_io.region_styles_from_state(state_manager.get_state(image_path) or {})
+
+
+def _update_region_styles(self, image_path, indexes, changes=None, *, reset=False):
+    """Change the text style of boxes ``indexes`` on a page and persist it (no render).
+
+    ``changes`` merges into each box's style; a None value (or align "center", size 0) goes back
+    to the Rendering Settings for that entry. ``reset`` drops the boxes' styles. Returns
+    {index: style} as stored."""
+    state_manager = getattr(self, 'image_state_manager', None)
+    if not image_path or not state_manager:
+        return {}
+    # Changed in place: a render on the executor holds this page's state dict and set_state()s it
+    # back when it finishes (last_render_positions); a replaced dict would lose this change then.
+    state = state_manager.get_state(image_path)
+    if not isinstance(state, dict):
+        state = {}
+    styles = manga_ocr_io.region_styles_from_state(state)
+    stored = {}
+    for index in sorted({int(value) for value in indexes or ()}):
+        style = {} if reset else dict(styles.get(index) or {})
+        for key, value in (changes or {}).items():
+            if value is None or value is False:
+                style.pop(key, None)
+            else:
+                style[key] = value
+        stored[index] = manga_ocr_io.set_region_style(state, index, style)
+    state_manager.set_state(image_path, state, save=True)
+    return stored
+
+
+def _clear_region_styles(self, image_path):
+    """Clear Boxes: the page's boxes are gone, so are their text styles and rendered sizes."""
+    state_manager = getattr(self, 'image_state_manager', None)
+    if not image_path or not state_manager:
+        return
+    state = state_manager.get_state(image_path)
+    keys = ('region_styles', manga_ocr_io.REGION_FONT_SIZES_KEY)
+    if isinstance(state, dict) and any(key in state for key in keys):
+        for key in keys:
+            state.pop(key, None)  # in place, like _update_region_styles
+        state_manager.set_state(image_path, state, save=True)
 
 
 # ===========================================================================
@@ -133,6 +378,17 @@ def _is_free_text_region_metadata(region=None, rect_item=None) -> bool:
         except Exception:
             continue
     return any(_normalize_region_kind(value) in ('free_text', 'text_free', 'freetext') for value in candidates)
+
+
+def _image_edit_redraws_free_text(self) -> bool:
+    """A translate image edit prompt is active (MangaTranslator._image_edit_translates_text, the Translate
+    SFX profiles): the free text is left to the model's redraw, out of the mask (the renderer does not
+    letter it either), as in the batch run."""
+    translator = getattr(self, 'translator', None)
+    try:
+        return bool(translator is not None and translator._image_edit_translates_text())
+    except Exception:
+        return False
 
 
 def _preserve_free_text_inpaint_enabled(self) -> bool:
@@ -208,6 +464,35 @@ def _manga_output_text(value):
     return value
 
 
+def _is_user_drawn_region(region) -> bool:
+    """A box the user drew in the editor (``user_drawn``, set by manga_image_preview)."""
+    if isinstance(region, dict):
+        return bool(region.get('user_drawn'))
+    return bool(getattr(region, 'user_drawn', False))
+
+
+def _blank_user_drawn_regions(self, recognized_texts) -> list:
+    """The editor boxes the user drew that OCR read no text in (``_current_regions``, the boxes the page's
+    recognition ran on). Translate still cleans them, so a box drawn around a sound effect or sign the
+    detector missed is in the inpaint / image edit mask (a Translate SFX image edit prompt redraws it)."""
+    read = set()
+    for item in recognized_texts or []:
+        if isinstance(item, dict) and str(_manga_output_text(item.get('text'))).strip():
+            try:
+                read.add(int(item['region_index']))
+            except (KeyError, TypeError, ValueError):
+                pass
+    blank = []
+    for index, region in enumerate(getattr(self, '_current_regions', None) or []):
+        if not isinstance(region, dict) or not _is_user_drawn_region(region) or index in read:
+            continue
+        if len(region.get('bbox') or ()) < 4:
+            continue
+        original_index = region.get('rect_index')
+        blank.append({**region, 'rect_index': index if original_index is None else original_index})
+    return blank
+
+
 def _regions_with_ocr_text(regions, recognized_texts):
     """Keep detected regions whose matching OCR result contains real text."""
     valid_indexes = set()
@@ -224,7 +509,7 @@ def _regions_with_ocr_text(regions, recognized_texts):
     for index, region in enumerate(regions or []):
         if index not in valid_indexes and not (
             isinstance(region, dict) and tuple(region.get('bbox') or ()) in valid_boxes
-        ):
+        ) and not _is_user_drawn_region(region):
             continue
         if isinstance(region, dict):
             original_index = region.get('rect_index')
@@ -1472,7 +1757,9 @@ def _load_inpainter_into_pool(self, local_model: str, resolved_model_path: str, 
     Used when no preload is filling the pool, e.g. the model was switched after startup preload."""
     from manga_translator import MangaTranslator
     from local_inpainter import LocalInpainter
-    new_inpainter = LocalInpainter()
+    # The endpoint-backed image edit runs in-process, as MangaTranslator's shared getter loads it:
+    # a worker process never receives the Image Gen/Edit key model copied into config below.
+    new_inpainter = LocalInpainter(enable_worker_process=not is_custom_image_edit)
     try:
         if is_custom_image_edit and hasattr(self, 'main_gui') and getattr(self.main_gui, 'config', None):
             new_inpainter.config.update(self.main_gui.config)
@@ -1678,9 +1965,11 @@ def _run_clean_background(self, image_path: str, regions: list):
         # Get inpainting settings from manga integration config
         inpaint_method = self.main_gui.config.get('manga_inpaint_method', 'local')
         local_model = self.main_gui.config.get('manga_local_inpaint_model', 'anime_onnx')
-        is_custom_image_edit = inpaint_method == 'local' and str(local_model or '').lower() == 'custom-image-edit'
+        if inpaint_method == 'api':  # API (Recommended) = the custom-image-edit inpainter
+            local_model = 'custom-image-edit'
+        is_custom_image_edit = inpaint_method in ('local', 'api') and str(local_model or '').lower() == 'custom-image-edit'
         
-        if inpaint_method == 'local':
+        if inpaint_method in ('local', 'api'):
             # Use local inpainter with the same method as manga_translator
             self._log(f"🖼️ Using local inpainter: {local_model}", "info")
             
@@ -2234,6 +2523,7 @@ def _run_inpainting_sync(
         str: Path to cleaned/translated image, or None if inpainting failed
     """
     temp_translator = None  # Track temporary translator for pool cleanup
+    inpainter = None  # Checked out of the shared pool below; every exit returns it
     try:
         # ===== CANCELLATION CHECK: At start of sync inpainting =====
         # Only abort on FORCE stop — graceful stop should let inpainting finish
@@ -2270,6 +2560,7 @@ def _run_inpainting_sync(
         excluded_count = 0
         free_text_skipped_count = 0
         preserve_free_text = _preserve_free_text_inpaint_enabled(self)
+        redraw_free_text = _image_edit_redraws_free_text(self)
         
         print(f"[INPAINT_SYNC] Processing {len(regions)} regions for inpainting")
         for i, region in enumerate(regions):
@@ -2280,16 +2571,20 @@ def _run_inpainting_sync(
                 excluded_count += 1
                 print(f"[INPAINT_SYNC] Skipping region {region_index} (excluded from clean)")
                 continue
-            if preserve_free_text and _is_free_text_region_metadata(region):
+            if (preserve_free_text or redraw_free_text) and _is_free_text_region_metadata(region):
                 free_text_skipped_count += 1
                 print(f"[INPAINT_SYNC] Skipping region {i} (free text preserved)")
                 continue
-            if isinstance(region, dict) and 'text' in region and not str(_manga_output_text(region['text'])).strip():
+            if (isinstance(region, dict) and 'text' in region and not str(_manga_output_text(region['text'])).strip()
+                    and not _is_user_drawn_region(region)):
                 print(f"[INPAINT_SYNC] Skipping region {i} (no OCR text)")
                 continue
             
             regions_to_inpaint.append((region_index, region))
         
+        # Boxes the user drew that OCR read no text in: cleaned, but not judged by the image edit's
+        # leftover-text check (LocalInpainter._without_unchecked_regions).
+        unchecked_mask = np.zeros_like(mask)
         print(f"[INPAINT_SYNC] Creating mask from {len(regions_to_inpaint)} regions ({excluded_count} excluded, {free_text_skipped_count} free-text preserved)")
         for region_index, region in regions_to_inpaint:
             # Handle both dictionary format (from detect) and object format (from translator)
@@ -2334,6 +2629,9 @@ def _run_inpainting_sync(
             else:
                 # Draw filled rectangle on mask
                 cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
+            if _is_user_drawn_region(region) and not (
+                    isinstance(region, dict) and str(_manga_output_text(region.get('text'))).strip()):
+                cv2.rectangle(unchecked_mask, (x1, y1), (x2, y2), 255, -1)
 
         if not np.any(mask):
             print("[INPAINT_SYNC] No eligible text regions; skipping inpainting")
@@ -2342,9 +2640,11 @@ def _run_inpainting_sync(
         # Get inpainting settings from manga integration config
         inpaint_method = self.main_gui.config.get('manga_inpaint_method', 'local')
         local_model = self.main_gui.config.get('manga_local_inpaint_model', 'anime_onnx')
+        if inpaint_method == 'api':  # API (Recommended) = the custom-image-edit inpainter
+            local_model = 'custom-image-edit'
         
         is_custom_image_edit = False
-        if inpaint_method == 'local':
+        if inpaint_method in ('local', 'api'):
             # Use local inpainter with the same method as manga_translator
             print(f"[INPAINT_SYNC] Using local inpainter: {local_model}")
             
@@ -2461,6 +2761,7 @@ def _run_inpainting_sync(
             # ===== CANCELLATION CHECK: Before running inpainting — only abort on force stop =====
             if _is_translation_cancelled(self) and os.environ.get('GRACEFUL_STOP') != '1':
                 print(f"[INPAINT_SYNC] Force-cancelled before inpainting")
+                _release_sync_inpainter(self, inpainter)
                 return None
             
             if inpainter is not None:
@@ -2582,6 +2883,7 @@ def _run_inpainting_sync(
                     getattr(inpainter, 'config', {}).get('manga_disable_inpaint_performance_mode', False)
                     if hasattr(inpainter, 'config') else False
                 )
+                inpainter._image_edit_unchecked_mask = unchecked_mask if np.any(unchecked_mask) else None
                 cleaned_image = inpainter.inpaint(
                     image,
                     mask,
@@ -2589,6 +2891,7 @@ def _run_inpainting_sync(
                     _skip_tiling=disable_performance_mode,
                 )
             finally:
+                inpainter._image_edit_unchecked_mask = None
                 if is_custom_image_edit:
                     inpainter.set_log_callback(previous_inpainter_log_callback)
                 if old_mp_enabled is not None:
@@ -2659,6 +2962,7 @@ def _run_inpainting_sync(
                         self.update_queue.put(('update_pool_tracker', None))
             except Exception as e:
                 logging.warning(f"⚠️ Failed to return inpainter to pool: {e}")
+            inpainter = None  # Returned: a later error must not take back another thread's checkout of it
             
         else:
             # For cloud/hybrid methods, would need more complex setup
@@ -2718,6 +3022,7 @@ def _run_inpainting_sync(
         print(f"[INPAINT_SYNC] Synchronous inpainting failed: {str(e)}")
         print(f"[INPAINT_SYNC] Traceback: {traceback.format_exc()}")
         # Return inpainter to pool on error
+        _release_sync_inpainter(self, inpainter)
         try:
             if temp_translator is not None:
                 temp_translator._return_inpainter_to_pool()
@@ -2727,6 +3032,60 @@ def _run_inpainting_sync(
         except Exception:
             pass
         return None
+
+
+def _release_sync_inpainter(self, inpainter) -> bool:
+    """Return an inpainter ``_run_inpainting_sync`` checked out of the shared pool, if it is still
+    checked out (False otherwise). Its error and force-stop exits used to leave it checked out, so
+    the manga tab's pool tracker kept counting it as in use and kept Skip Inpainter locked, also
+    after the local model was switched to another one (a failed custom image edit request)."""
+    key = getattr(inpainter, '_pool_key', None) if inpainter is not None else None
+    if key is None:
+        return False
+    try:
+        from manga_translator import MangaTranslator
+        with MangaTranslator._inpaint_pool_lock:
+            rec = MangaTranslator._inpaint_pool.get(key)
+            checked_out = rec.get('checked_out') if rec else None
+            if not checked_out or inpainter not in checked_out:
+                return False
+            checked_out.remove(inpainter)
+    except Exception as e:
+        print(f"[INPAINT_SYNC] Failed to return inpainter to pool: {e}")
+        return False
+    print(f"[INPAINT_SYNC] Returned inpainter to pool after an early exit ({key[0]})")
+    update_queue = getattr(self, 'update_queue', None)
+    if update_queue is not None:
+        update_queue.put(('update_pool_tracker', None))
+    return True
+
+
+def _wait_for_concurrent_inpainting(self, inpaint_thread, force_stopped, log_every: float = 10.0) -> bool:
+    """Translate renders after its concurrent inpainting thread has finished, however long the
+    inpainter takes to download, load and run, so the page is not rendered on the original image
+    while inpainting is enabled. A progress line is logged every ``log_every`` seconds. Only a force
+    stop (``force_stopped()``) ends the wait early: False then, True once the thread has finished."""
+    import time
+    started = time.monotonic()
+    next_log = log_every
+    logged = False
+    while inpaint_thread.is_alive():
+        inpaint_thread.join(timeout=0.5)
+        if not inpaint_thread.is_alive():
+            break
+        if force_stopped():
+            print("[TRANSLATE_CONCURRENT] Force stop while waiting for inpainting")
+            return False
+        elapsed = time.monotonic() - started
+        if elapsed >= next_log:
+            if not logged:
+                print("[TRANSLATE_CONCURRENT] Translation done, waiting for inpainting before rendering")
+            logged = True
+            self._log(f"⏳ Translation done, waiting for inpainting to finish before rendering ({int(elapsed)}s)...", "info")
+            next_log += log_every
+    if logged:
+        self._log("✅ Inpainting finished, rendering on the cleaned image", "info")
+    return True
 
 
 def _run_ocr_on_regions(self, image_path: str, regions: list, ocr_config: dict) -> list:
@@ -3227,8 +3586,8 @@ def _run_ocr_on_regions(self, image_path: str, regions: list, ocr_config: dict) 
                 self._log(f"❌ Azure OCR failed: {str(e)}", "error")
                 return []
                 
-        elif provider in ('manga-ocr', 'hayai-ocr'):
-            # For manga-ocr / hayai-ocr (crop recognizers), process each region individually (cropped) for better accuracy
+        elif provider in ('manga-ocr', 'hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl'):
+            # For manga-ocr / hayai-ocr / the kpage models (crop recognizers), process each region individually (cropped) for better accuracy
             print(f"[OCR_REGIONS] Running {provider} OCR on cropped regions")
             try:
                 # Check if provider exists in OCRManager
@@ -3728,7 +4087,7 @@ def _compress_loaded_manga_glossary_for_workflow(self, glossary_text: str, sourc
     if not glossary_text or not source_text or not _manga_workflow_glossary_compression_enabled(self):
         return glossary_text
     try:
-        from glossary_compressor import compress_glossary
+        from glossary_compressor import compress_glossary, OCR_SOURCE_MATCH_SETTINGS
         glossary_path = ""
         try:
             glossary_path = (
@@ -3751,6 +4110,8 @@ def _compress_loaded_manga_glossary_for_workflow(self, glossary_text: str, sourc
                 "chapter_num": None,
                 "chapter_file": os.path.basename(image_path) if image_path else os.getenv("CURRENT_CHAPTER_FILE", ""),
             },
+            # the page text is OCR output: its Korean word spacing is unreliable
+            settings=OCR_SOURCE_MATCH_SETTINGS,
         )
         compressed = compressed if isinstance(compressed, str) else str(compressed or "")
         reduction_pct = ((original_length - len(compressed)) / original_length * 100) if original_length else 0
@@ -3800,7 +4161,7 @@ def _append_loaded_manga_glossary_to_system_prompt(self, system_prompt: str, sou
             pass
         self._workflow_manga_glossary_prompt_logged = True
 
-    glossary_block = f"{str(append_prompt).rstrip()}\n{glossary_text}"
+    glossary_block = f"{str(append_prompt).rstrip()}\n{register_glossary_text(glossary_text)}"
     try:
         self._log(f"✅ Manga glossary appended ({len(glossary_text):,} characters)", "info")
     except Exception:
@@ -4067,6 +4428,8 @@ def _run_translate_background(self, recognized_texts: list, image_path: str):
                         'shape': 'ellipse' if getattr(self, '_use_circle_shapes', False) else 'rect'
                     }
                     regions.append(region_dict)
+                # The boxes the user drew are cleaned even when OCR read no text in them.
+                regions.extend(_blank_user_drawn_regions(self, recognized_texts))
 
                 cleaned_image_path = _run_inpainting_sync(self, image_path, regions)
 
@@ -4133,28 +4496,19 @@ def _run_translate_background(self, recognized_texts: list, image_path: str):
         # This doesn't block the translation API calls - those already happened above
         # Even if stop was requested, we wait for inpainting since discarding a
         # completed clean is equally wasteful.
+        # Every local model waits, not only the custom image edit: a first run downloads and
+        # loads the model inside the inpainting thread, and a fixed 30 s wait rendered the page
+        # on the original image. Only a force stop ends the wait early.
         if inpaint_thread is not None:
-            inpaint_wait_timeout = 30
-            try:
-                cfg = getattr(getattr(self, 'main_gui', None), 'config', {}) or {}
-                if (
-                    str(cfg.get('manga_inpaint_method', 'local') or '').lower() == 'local'
-                    and str(cfg.get('manga_local_inpaint_model', '') or '').lower() == 'custom-image-edit'
-                ):
-                    inpaint_wait_timeout = None
-            except Exception:
-                pass
-            if inpaint_wait_timeout is None:
-                print("[TRANSLATE_CONCURRENT] Waiting for custom-image-edit inpainting before rendering")
-                inpaint_thread.join()
-            else:
-                inpaint_thread.join(timeout=inpaint_wait_timeout)
+            _wait_for_concurrent_inpainting(
+                self, inpaint_thread,
+                lambda: _is_translation_cancelled(self) and os.environ.get('GRACEFUL_STOP') != '1')
 
         with inpaint_lock:
             cleaned_image_path = inpaint_result.get('cleaned_path')
             if not inpaint_result['completed']:
-                print(f"[TRANSLATE_CONCURRENT] Inpainting still running after translation, will use original image")
-                self._log(f"⏱️ Inpainting still running, rendering on original image", "info")
+                print(f"[TRANSLATE_CONCURRENT] Stopped before inpainting finished, will use original image")
+                self._log(f"⏹ Stopped before inpainting finished, rendering on original image", "warning")
         
         # NOTE: We intentionally do NOT check cancellation here if we already
         # have results.  The API call consumed quota; discarding the response
@@ -4592,6 +4946,7 @@ def _translate_individually(self, recognized_texts: list, image_path: str) -> li
         # Create fresh UnifiedClient (no caching to avoid environment variable conflicts)
         print(f"[DEBUG] Creating fresh UnifiedClient with model: {model} (multi_key={use_mk})")
         client = UnifiedClient(model=model, api_key=api_key)
+        client._text_output_only = True  # a text request: the main tab's Output mode is not applied
         # If multi-key desired, ensure pool is initialized/refreshed
         try:
             if use_mk and mk_list:
@@ -5616,8 +5971,10 @@ def _preload_shared_inpainter(self):
         # Get current inpainting settings
         inpaint_method = self.main_gui.config.get('manga_inpaint_method', 'local')
         local_model = self.main_gui.config.get('manga_local_inpaint_model', 'anime_onnx')
+        if inpaint_method == 'api':  # API (Recommended) = the custom-image-edit inpainter
+            local_model = 'custom-image-edit'
 
-        if inpaint_method != 'local':
+        if inpaint_method not in ('local', 'api'):
             print(f"[PRELOAD_INPAINTER] Skipping preload - method is {inpaint_method}, not local")
             return None
         
@@ -5727,10 +6084,12 @@ def _run_inpainting_on_region(self, image, mask, region_index, custom_iterations
         # Get inpainting settings from manga integration config (same as _run_clean_background)
         inpaint_method = self.main_gui.config.get('manga_inpaint_method', 'local')
         local_model = self.main_gui.config.get('manga_local_inpaint_model', 'anime_onnx')
+        if inpaint_method == 'api':  # API (Recommended) = the custom-image-edit inpainter
+            local_model = 'custom-image-edit'
         
         print(f"[INPAINT_REGION] Using method: {inpaint_method}, model: {local_model}")
         
-        if inpaint_method == 'local':
+        if inpaint_method in ('local', 'api'):
             # Get model path from config (same way as _run_clean_background)
             model_path = self.main_gui.config.get(f'manga_{local_model}_model_path', '')
             is_custom_image_edit = str(local_model or '').lower() == 'custom-image-edit'
@@ -6153,6 +6512,7 @@ def _translate_this_text_background(self, message: str, region_index: int):
         
         # Create unified client with main GUI config
         unified_client = UnifiedClient(model=model, api_key=api_key)
+        unified_client._text_output_only = True  # a text request: the main tab's Output mode is not applied
         try:
             if use_mk and mk_list:
                 UnifiedClient.setup_multi_key_pool(
@@ -6353,6 +6713,9 @@ def _resolve_cleaned_image_for_render(self, current_image: str):
     Returns the cleaned image path or None.
     """
     try:
+        newest = _newest_cleaned_image_candidate(self, current_image)
+        if newest:
+            return newest
         current_base = os.path.splitext(os.path.basename(current_image))[0].replace('_cleaned', '')
         
         # 1. Check state manager
@@ -6611,8 +6974,8 @@ def _update_single_text_overlay(self, region_index: int, new_translation: str, u
                 except Exception as e:
                     print(f"[DEBUG] Failed to generate output path: {e}")
                     output_path = None
-                _render_with_manga_translator(self, base_image, regions, output_path=output_path, original_image_path=current_image, switch_tab=False)
-                return True  # Success!
+                return bool(_render_with_manga_translator(self, base_image, regions, output_path=output_path,
+                                                         original_image_path=current_image, switch_tab=False))
             else:
                 print(f"[DEBUG] ❌ No regions to render")
                 self._log("⚠️ No regions to render", "warning")
@@ -6874,7 +7237,8 @@ def save_positions_and_rerender(self):
             output_path = None
         
         # Render
-        _render_with_manga_translator(self, base_image, regions, output_path=output_path, original_image_path=current_image, switch_tab=False)
+        return _render_with_manga_translator(self, base_image, regions, output_path=output_path,
+                                            original_image_path=current_image, switch_tab=False)
     except Exception as e:
         print(f"[SAVE_POS] Error: {e}")
         import traceback
@@ -7094,6 +7458,8 @@ def _render_with_manga_translator(
         
         # Call MangaTranslator's render_translated_text method with filtered regions
         print(f"[RENDER] Calling render_translated_text with {len(filtered_regions)} regions...")
+        _attach_region_styles(self, original_image_path or image_path, regions)
+        _attach_region_detector_metadata(self, original_image_path or image_path, regions)
         rendered_bgr = translator_inst.render_translated_text(image_bgr, filtered_regions)
         print(f"[RENDER] Rendering complete, output shape: {rendered_bgr.shape}")
         
@@ -7115,6 +7481,7 @@ def _render_with_manga_translator(
         
         print(f"[RENDER] Saving to: {output_path}\n")
         rendered_pil.save(output_path)
+        _record_region_font_sizes(self, original_image_path or image_path, regions, filtered_regions)
         print(f"[RENDER] Saved successfully, file exists: {os.path.exists(output_path)}")
         
         # Trigger instant preview refresh now that file is saved
@@ -7454,8 +7821,8 @@ def _run_translate_all_background(self, image_paths: list):
                         self._log(f"🚫 [{idx}/{total}] Skip Inpainter enabled — skipping cleaning", "info")
                         image_path_for_rendering = image_path
                         self._cleaned_image_path = None
-                    # Only run inpainting if method is not 'none' and is 'local' or 'hybrid'
-                    elif inpaint_method in ['local', 'hybrid']:
+                    # Only run inpainting if method is not 'none' and is 'local', 'api' or 'hybrid'
+                    elif inpaint_method in ['local', 'api', 'hybrid']:
                         self._log(f"🧹 [{idx}/{total}] Cleaning image...", "info")
                         clean_regions = _regions_with_ocr_text(regions, recognized_texts)
                         cleaned_path = _run_inpainting_sync(self, image_path, clean_regions) if clean_regions else None
@@ -8932,12 +9299,23 @@ EDITOR_FUNCTIONS = (
 )
 #: Moved functions with a listed edit (Qt lines -> hooks, the google_vision_rest fallback, the
 #: safe_image page reads: cv2_imread, open_page_image).
-EDITED_FUNCTIONS = ('_run_ocr_on_regions', '_update_rectangles_with_recognition', '_process_ocr_result', '_handle_clean_this_rectangle', '_render_with_manga_translator', '_run_detect_background', '_run_clean_background', '_run_detection_sync', '_run_inpainting_sync',)
+EDITED_FUNCTIONS = ('_regions_with_ocr_text', '_run_ocr_on_regions', '_update_rectangles_with_recognition', '_process_ocr_result', '_handle_clean_this_rectangle', '_render_with_manga_translator', '_run_detect_background', '_run_clean_background', '_run_detection_sync', '_run_inpainting_sync', '_load_inpainter_into_pool',
+                    '_run_translate_background', '_resolve_cleaned_image_for_render',
+                    '_update_single_text_overlay', 'save_positions_and_rerender')
 #: Split helpers (bodies lifted verbatim out of ImageRenderer / manga_image_preview handlers).
 SPLIT_HELPERS = ('_manual_translate_prompt', '_apply_ocr_text_edit', '_apply_translation_text_edit', '_persist_translation_text_edit', '_apply_inpaint_iterations', '_request_force_stop', '_request_graceful_stop',)
 #: Plain names the desktop namespace receives as well (constants / helpers without a Qt twin).
 SHARED_NAMES = ('_REGION_METADATA_KEYS', '_import_google_vision',
-                'delay_env')  # 2026-10-21: the API call delay field's min and range max
+                'delay_env',  # 2026-10-21: the API call delay field's min and range max
+                '_attach_region_styles',  # 2026-11-06: per-box text styles (Format toolbar)
+                '_record_region_font_sizes',  # 2026-11-06: the size each box was rendered at
+                '_release_sync_inpainter',  # 2026-11-06: Translate's inpainter goes back to the pool
+                '_wait_for_concurrent_inpainting',  # 2026-11-06: Translate renders on the cleaned page
+                '_is_user_drawn_region',  # 2026-11-07: boxes the user drew are cleaned without OCR text
+                '_blank_user_drawn_regions',
+                '_image_edit_redraws_free_text',  # 2026-11-07: a translate prompt redraws the free text
+                '_attach_region_detector_metadata',  # 2026-11-07: editor re-renders classify boxes like the run
+                '_newest_cleaned_image_candidate')  # 2026-11-07: re-render on the newest cleaned page
 
 
 # ===========================================================================
@@ -9619,6 +9997,8 @@ class MangaEditorSession:
             # maps (a batch Start; a page restored before its texts were persisted) they were empty and
             # the box sheet showed blank OCR / translation fields.
             _rec, saved_recognition, _trans, saved_translation = _persisted_text_maps(state)
+            styles = manga_ocr_io.region_styles_from_state(state)
+            rendered_sizes = manga_ocr_io.region_font_sizes_from_state(state)
             for idx, box in enumerate(self.image_preview_widget.viewer.rectangles):
                 record = box.to_dict()
                 record['index'] = idx
@@ -9627,6 +10007,8 @@ class MangaEditorSession:
                                       or (saved_recognition.get(key) or {}).get('text', ''))
                 record['translation'] = ((translation.get(key) or {}).get('translation', '')
                                          or (saved_translation.get(key) or {}).get('translation', ''))
+                record['style'] = dict(styles.get(key) or {})
+                record['rendered_font_size'] = rendered_sizes.get(key)  # what Auto drew (None: not rendered)
                 boxes.append(record)
         return {
             'image_path': image_path,
@@ -9817,7 +10199,7 @@ class MangaEditorSession:
         action(self, *args)
         self.pump_updates(before, names)
 
-    def _begin(self, owner, image_path):
+    def _begin(self, owner, image_path, *, reset_cancellation=True):
         if owner is not None:
             self.set_owner(owner)
         elif self.main_gui is not None:
@@ -9836,7 +10218,8 @@ class MangaEditorSession:
         # env, MangaTranslator / UnifiedClient / module flags), as the desktop click handlers do.
         # The per-box OCR / Clean / Save & Update Overlay handlers do not reset on their own, so
         # without this one Stop left every later step "cancelled by user".
-        _reset_cancellation_flags(self)
+        if reset_cancellation:
+            _reset_cancellation_flags(self)
         return self.image_preview_widget.current_image_path
 
     def _finish(self):
@@ -9909,13 +10292,17 @@ class MangaEditorSession:
     def save_and_update_overlay(self, image_path=None, *, owner=None):
         """Save & Update Overlay: persist the boxes and re-render the page with its translations."""
         with self._op_lock:
-            page = self._begin(owner, image_path)
-            self.image_preview_widget._persist_rectangles_state()
-            save_positions_and_rerender(self)
-            self.pump_updates()
-            self._finish()
+            self._begin(owner, image_path)
+            return self._save_open_overlay()
+
+    def _save_open_overlay(self):
+        self.image_preview_widget._persist_rectangles_state()
+        output = save_positions_and_rerender(self)
+        self.pump_updates()
+        self._finish()
+        if output:
             self.output_revision += 1
-            return (self.image_state_manager.get_state(page) or {}).get('rendered_image_path')
+        return output
 
     def render_page(self, image_path, *, owner=None):
         """Render a page from its persisted state only (imported sessions; no box reads)."""
@@ -9944,6 +10331,9 @@ class MangaEditorSession:
             idx = len(boxes) - 1
             box.region_index = idx
             box.is_recognized = False
+            # Drawn by the user (manga_image_preview marks its drawn rectangles the same way): cleaned /
+            # image-edited even when OCR reads no text in it.
+            box.user_drawn = True
             _add_context_menu_to_rectangle(self, box, idx)
             self.image_preview_widget._persist_rectangles_state()
             self.image_state_manager.flush()
@@ -10057,7 +10447,8 @@ class MangaEditorSession:
         for key in ('recognized_texts', 'translated_texts'):
             if isinstance(state.get(key), list):
                 state[key] = shift_list(state[key])
-        for key in ('last_render_positions', 'overlay_offsets', 'inpaint_iterations'):
+        for key in ('last_render_positions', 'overlay_offsets', 'inpaint_iterations', 'region_styles',
+                    manga_ocr_io.REGION_FONT_SIZES_KEY):
             if isinstance(state.get(key), dict):
                 state[key] = shift_map(state[key])
         self.image_state_manager.set_state(page, state, save=True)
@@ -10070,27 +10461,49 @@ class MangaEditorSession:
         position. With no ``indexes`` the page is rendered from the text maps at the last render
         positions (a deleted box's text goes away). Returns the rendered path (None: nothing rendered)."""
         with self._op_lock:
-            page = self._begin(owner, image_path)
-            boxes = self.image_preview_widget.viewer.rectangles
-            wanted = []
-            for value in indexes or ():
-                if 0 <= int(value) < len(boxes) and int(value) not in wanted:
-                    wanted.append(int(value))
-            rendered = False
-            if wanted:
-                for index in wanted:
-                    trans_text = _get_translation_text_for_region(self, index)
-                    if trans_text and _update_single_text_overlay(self, index, trans_text):
-                        rendered = True
-                    self.pump_updates()
-            elif _update_single_text_overlay(self, None, ''):
-                rendered = True
+            return self._rerender_open_page(indexes, self._begin(owner, image_path))
+
+    def _rerender_open_page(self, indexes, page):
+        boxes = self.image_preview_widget.viewer.rectangles
+        wanted = []
+        for value in indexes or ():
+            if 0 <= int(value) < len(boxes) and int(value) not in wanted:
+                wanted.append(int(value))
+        rendered = False
+        if wanted:
+            for index in wanted:
+                trans_text = _get_translation_text_for_region(self, index)
+                if trans_text and _update_single_text_overlay(self, index, trans_text):
+                    rendered = True
                 self.pump_updates()
-            self._finish()
-            if not rendered:
-                return None
-            self.output_revision += 1
-            return (self.image_state_manager.get_state(page) or {}).get('rendered_image_path')
+        elif _update_single_text_overlay(self, None, ''):
+            rendered = True
+            self.pump_updates()
+        self._finish()
+        if not rendered:
+            return None
+        self.output_revision += 1
+        return (self.image_state_manager.get_state(page) or {}).get('rendered_image_path')
+
+    def rerender_boxes_locally(self, indexes, image_path, config):
+        """Render without an API client. None saves the open overlay at its last rendered positions."""
+        from types import SimpleNamespace
+
+        from manga_translator import MangaTranslator
+
+        with self._op_lock:
+            previous = self.main_gui, self._tab, self._manga_translator, self.translator
+            owner = SimpleNamespace(config=config)
+            try:
+                page = self._begin(owner, image_path, reset_cancellation=False)
+                self.translator = None
+                self._manga_translator = MangaTranslator(
+                    ocr_config={}, unified_client=None, main_gui=owner, log_callback=self._log,
+                    skip_inpainter_init=True, skip_ocr_init=True, manage_print=False,
+                )
+                return self._save_open_overlay() if indexes is None else self._rerender_open_page(indexes, page)
+            finally:
+                self.main_gui, self._tab, self._manga_translator, self.translator = previous
 
     def clear_page(self, image_path=None, *, include_cleaned=False):
         """Clear Boxes (manga_image_preview's ``_on_clear_boxes_clicked``): every box of the page, its
@@ -10118,6 +10531,7 @@ class MangaEditorSession:
             try:
                 if self.image_state_manager:
                     _clear_saved_page_state(preview)
+                    _clear_region_styles(self, page)
             except Exception:
                 pass
             if include_cleaned:
@@ -10146,6 +10560,19 @@ class MangaEditorSession:
                 _handle_toggle_free_text_region(self, int(index), box)
             self.image_state_manager.flush()
             return box.is_free_text
+
+    def set_box_style(self, index, style=None, *, reset=False):
+        """Per-box text style (the desktop Format toolbar): ``style`` merges into the box's style
+        (a None / False value goes back to the Rendering Settings for that entry: font, font_size,
+        bold, italic, underline, align, color), ``reset`` drops it. Persisted with the page state;
+        call ``save_and_update_overlay`` to re-render. Returns the box's style as stored."""
+        with self._op_lock:
+            box = self._box(index)
+            key = box.region_index if box.region_index is not None else int(index)
+            page = self.image_preview_widget.current_image_path
+            stored = _update_region_styles(self, page, [key], style, reset=reset).get(int(key), {})
+            self.image_state_manager.flush()
+            return stored
 
     def set_box_excluded(self, index, excluded):
         """Exclude from Clean (session-only on the desktop too: never persisted)."""
@@ -10280,9 +10707,11 @@ class MangaEditorSession:
             path = manga_ocr_io.write_document(destination, document)
             return {'path': path, 'pages': len(pages), 'translated_regions': translated_region_count}
 
-    def import_ocr(self, path, image_paths=None, *, owner=None, render=True):
+    def import_ocr(self, path, image_paths=None, *, owner=None, render=True, merge=False):
         """Import a manga_ocr_io document onto the pages (matched by path / relative path / name);
-        pages with translations are rendered from the imported state when ``render``."""
+        pages with translations are rendered from the imported state when ``render``. ``merge``
+        (Import OCR's merge option): a page keeps its own boxes except those an imported region
+        overlaps (``manga_ocr_io.editor_state_for_import``); off, the import replaces them."""
         with self._op_lock:
             if owner is not None:
                 self.set_owner(owner)
@@ -10291,8 +10720,8 @@ class MangaEditorSession:
             matches = manga_ocr_io.match_document_pages(document, files)
             translated_region_count = 0
             for image_path, page in matches.items():
-                imported_state = manga_ocr_io.editor_state_from_page(page)
                 existing_state = self.image_state_manager.get_state(image_path) or {}
+                imported_state = manga_ocr_io.editor_state_for_import(page, existing_state, merge=merge)
                 existing_state.update(imported_state)
                 self.image_state_manager.set_state(image_path, existing_state, save=False)
                 translated_region_count += sum(

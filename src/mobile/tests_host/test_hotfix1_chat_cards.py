@@ -490,7 +490,7 @@ def test_retry_failed_turns_the_card_into_the_running_card_at_once(desktop_store
             TC._finish_all(chat.runs)
             view.render_transcript()
             ended = next(c for c in _turn_cards(view) if c.title_text.value == "novel.epub")
-            assert ended.state_text.value.startswith("Finished with issues") and "retry" in ended.action_buttons
+            assert ended.state_text.value == "Continue Translation?" and ended.status.startswith("Finished with issues") and "retry" in ended.action_buttons
             before = len(jobs.submitted)
             ended.action_buttons["retry"].on_click(None)
             live = view.live_job_card
@@ -560,9 +560,10 @@ def test_an_older_turns_resume_never_runs_the_latest_turns_job(desktop_store_cls
 
 @needs_flet
 def test_a_book_in_the_library_still_continues_in_its_translate_sheet(desktop_store_cls, isolated_env):
-    """Retry failed / Resume of a turn whose workspace moved into the Library opens the Library translate sheet
-    (its own progress file), whichever job is the chat's latest: the older-run check is the chat run's only.
-    The card is the running card until the sheet is up, then the Result again (the Library runs the book)."""
+    """Retry failed / Resume of a turn whose workspace moved into the Library resumes the Library book's run
+    (its own progress file; no sheet since the 9.15.7 batch issue 4), whichever job is the chat's latest: the
+    older-run check is the chat run's only. The card is the running card until the run is handed over, then
+    the Result again (the Library runs the book)."""
     from glossarion_mobile.ui.chat import chat_view as cv
 
     tmp_path = isolated_env

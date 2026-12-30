@@ -14,8 +14,8 @@ from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.theme import icon_data
 
-__all__ = ["CHIP_STATUS", "JobEnds", "MangaTab", "TranslationModel", "export_sheet", "option_chip", "push",
-           "reason_or_chip"]
+__all__ = ["CHIP_STATUS", "JobEnds", "MangaTab", "TranslationModel", "export_sheet", "font_choices", "option_chip",
+           "push", "reason_or_chip"]
 
 log = logging.getLogger("glossarion.tools.manga")
 
@@ -42,6 +42,25 @@ def push(*controls: Any) -> None:
             control.update()
         except Exception:  # not mounted (host tests) / detached
             pass
+
+
+def font_choices(cfg: dict) -> list:
+    """Font files a page can render with: the shared core's font catalog (platform folders, src/fonts,
+    imported fonts) + the config's imported ``custom_fonts`` (Rendering › Font, the box Style tab)."""
+    from glossarion_mobile.services import manga as svc
+
+    found: list = []
+    catalog = svc.core_attr("manga_settings_defaults", "available_fonts", "list_fonts")
+    if callable(catalog):
+        try:
+            found.extend(str(p) for p in catalog(cfg) or ())
+        except Exception:
+            log.debug("font catalog failed", exc_info=True)
+    for entry in (cfg or {}).get("custom_fonts") or []:
+        path = entry.get("path") if isinstance(entry, dict) else entry
+        if path and os.path.isfile(str(path)) and str(path) not in found:
+            found.append(str(path))
+    return found
 
 
 class JobEnds:
@@ -184,13 +203,13 @@ class MangaTab:
 class TranslationModel:
     """The manga translator's own model + API key (``services.manga`` PREF_MODEL / PREF_API_KEY in
     Prefs, the key ``ENC:``), remembered between runs: the shared ``ModelPicker`` (the ModelSheet in
-    field mode) and the KeyEditor's ``KeyField`` (Paste · Copy · Test). Empty = the main model /
+    field mode) and the KeyEditor's ``KeyField`` (Save · Copy · Test). Empty = the main model /
     API key, which the field shows as its hint; "Use main" forgets both. Start and the editor steps
     send them with every job (``services.manga.translation_params``)."""
 
     def __init__(self, ctx: Any) -> None:
         from glossarion_mobile.services import manga as svc
-        from glossarion_mobile.ui.screens.key_editor import KeyField
+        from glossarion_mobile.ui.screens.key_editor import KeyField, store_saver
         from glossarion_mobile.ui.sheets.model_sheet import ModelPicker, sheet_env
 
         self.ctx = ctx
@@ -204,6 +223,10 @@ class TranslationModel:
         key = svc.translation_api_key(self.prefs)
         self.key_field = KeyField(
             value=key, label="API key", on_change=self._on_key,
+            # Save calls the service itself: ``_on_key`` reports a refused key (this phone cannot encrypt) in a
+            # snackbar and returns, which Save would show as "Saved".
+            on_save=store_saver(lambda value: svc.save_translation_api_key(self.prefs, value), self.prefs)
+            if self.prefs is not None else None,
             hint="Empty: the main API key",
             on_test=(lambda value: env.test_key(value or str(ctx.cfg("api_key", "") or ""), self.model))
             if env.test_key is not None else None,

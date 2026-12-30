@@ -4,6 +4,7 @@ from safe_image import open_image
 # -*- coding: utf-8 -*-
 import json
 import logging
+import filecmp
 import shutil
 import threading
 import queue
@@ -12,6 +13,8 @@ import copy
 import inspect
 import html
 import os, sys, io, zipfile, time, re, mimetypes, subprocess, tiktoken
+from subtitle_processor import SUBTITLE_EXTENSIONS
+from urllib.parse import unquote
 import builtins
 import ebooklib
 from ebooklib import epub
@@ -31,6 +34,7 @@ from chapter_display_numbering import (
     nonreset_chapter_display_numbers,
 )
 import mobile_runtime
+import tts_core
 from epub_package import find_epub_opf_member, find_opf_path
 from title_tag_translation import (
     DEFAULT_IMAGE_ONLY_TITLE_TAG_SYSTEM_PROMPT,
@@ -104,7 +108,7 @@ def _direct_text_html_source_name(chapter):
     subtitle_basename = os.path.basename(
         str(subtitle_source or "").replace("\\", "/")
     ).strip()
-    if os.path.splitext(subtitle_basename)[1].lower() in (".srt", ".ass", ".lrc"):
+    if os.path.splitext(subtitle_basename)[1].lower() in SUBTITLE_EXTENSIONS:
         return subtitle_basename
     for key in (
         "original_basename",
@@ -228,6 +232,26 @@ def _install_actual_request_metadata(model=None, key_identifier=None):
         pass
 
 
+def _actual_model_refresh_scope():
+    """unified_api_client.actual_model_refresh_scope for one API request on this thread."""
+    import contextlib
+    try:
+        from unified_api_client import actual_model_refresh_scope
+    except Exception:
+        return contextlib.nullcontext()
+    return actual_model_refresh_scope()
+
+
+def _register_actual_model_refresher(refresher):
+    """Refresh a row this request marked in progress if another model serves it (see
+    unified_api_client.register_actual_model_refresher)."""
+    try:
+        from unified_api_client import register_actual_model_refresher
+    except Exception:
+        return False
+    return register_actual_model_refresher(refresher)
+
+
 def _aggregate_actual_request_metadata(metadata_items):
     def _unique(values):
         result = []
@@ -263,13 +287,16 @@ import re
 import time
 import request_schedule
 from glossary_matching import is_entry_type_token
+from glossary_usage import split_head_desc
 from history_manager import HistoryManager
+SUBTITLE_FILE_HISTORY_PREFIX = "translation_history_subtitle_file_"
 from chapter_splitter import ChapterSplitter
 from chapter_chunk_progress import (
     CHUNK_PROGRESS_SCHEMA_VERSION,
     chunk_entry_is_fully_completed,
     chunk_entry_needs_translation,
     chunk_failure_summary,
+    completed_plan_split,
     ensure_chunk_entry_schema,
     extract_marked_chunks,
     extract_marked_chunks_for_entry,
@@ -291,17 +318,22 @@ from txt_processor import TextFileProcessor, build_source_structure_metadata
 from ai_hunter_enhanced import ImprovedAIHunterDetection
 import GlossaryManager  # Module with glossary functions
 from _empty_attr_fix import fix_empty_attr_tags as _fix_empty_attr_tags_bs
+from _empty_attr_fix import fix_missing_tag_bracket as _fix_missing_tag_bracket
 from html_duplicate_cleanup import prepare_html_for_model, remove_duplicate_heading_paragraph_pairs
 from html_tag_entities import (
     VALID_ENTITY_TAGS as _VALID_ENTITY_HTML_TAGS,
     fix_stray_p_gt_artifacts as _fix_stray_p_gt_artifacts,
 )
 from html_output_utils import convert_br_to_paragraphs, write_utf8_html_file
+from epub_image_html import (
+    load_image_rename_map, migrate_legacy_image_html, prepare_source_html, write_epub_image_html,
+)
 from pdf_output_naming import (
     move_pdf_output_to_readable_name,
     readable_pdf_section_filename,
 )
 from progress_core import cleanup_missing_files as _progress_core_cleanup_missing_files
+from progress_core import progress_entry_is_qa_ignored
 from metadata_progress import (
     METADATA_PROGRESS_KEY,
     build_metadata_progress_plan,
@@ -319,6 +351,8 @@ from translation_artifacts import (
     translation_artifact_target_fragment,
 )
 from refinement_prompts import (
+    DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT,
+    DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX,
     DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,
     DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER,
     DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_HEADER,
@@ -880,6 +914,22 @@ def _retry_invalid_structured_batch_output(
         candidate = _clean_structured_batch_output(
             retry_request(retries_used, issue, detail)
         )
+
+
+def _subtitle_file_history(history_manager, chapter):
+    """A subtitle ZIP's files take turns in the batch queue, so each keeps its own history:
+    one shared history would give a file the dialogue of the others as its context."""
+    source_index = (chapter or {}).get("subtitle_bundle_source_index")
+    if source_index is None:
+        return history_manager
+    managers = history_manager.__dict__.setdefault("_subtitle_file_managers", {})
+    return managers.setdefault(
+        source_index,
+        HistoryManager(
+            history_manager.payloads_dir,
+            f"{SUBTITLE_FILE_HISTORY_PREFIX}{source_index}.json",
+        ),
+    )
 
 
 def _materialize_completed_subtitle_bundle_file(chapter, output_dir):
@@ -1631,6 +1681,8 @@ def _load_qa_scanner_settings_from_env():
             "check_glossary_leakage": _env_bool("QA_CHECK_GLOSSARY_LEAKAGE", True),
             "check_glossary_names": _env_bool("QA_CHECK_GLOSSARY_NAMES", False),
             "check_missing_images": _env_bool("QA_CHECK_MISSING_IMAGES", True),
+            "check_link_targets": _env_bool("QA_CHECK_LINK_TARGETS", False),
+            "auto_repair_image_links": _env_bool("QA_AUTO_REPAIR_IMAGE_LINKS", False),
             "min_file_length": _env_int("QA_MIN_FILE_LENGTH", 0),
             "report_format": os.getenv("QA_REPORT_FORMAT", "detailed"),
             "auto_save_report": _env_bool("QA_AUTO_SAVE_REPORT", True),
@@ -1815,16 +1867,19 @@ def _run_multipass_refinement_qa_scan(
     progress_path,
     config,
     selected_files=None,
+    scan_path=None,
 ):
     from qa_scan_runtime import run_qa_scan_path
 
+    scan_path = scan_path or run_qa_scan_path
     qa_log = _BufferedQAScanLog()
+    scan_stopped = threading.Event()
 
     def _scan():
-        return run_qa_scan_path(
+        return scan_path(
             folder_path,
             log=qa_log,
-            stop_flag=stop_flag,
+            stop_flag=lambda: scan_stopped.is_set() or _multipass_stop_requested(stop_flag),
             mode=mode,
             qa_settings=qa_settings,
             epub_path=epub_path,
@@ -1846,13 +1901,15 @@ def _run_multipass_refinement_qa_scan(
             # shared stop flags underneath a still-running multipass phase.
             if _multipass_hard_stop_requested(stop_flag):
                 hard_stopped = True
+                scan_stopped.set()
                 print("⏹️ Force stop requested during multipass QA scan; abandoning scan wait.")
                 break
             if _multipass_graceful_stop_requested() and not graceful_announced:
                 graceful_announced = True
+                scan_stopped.set()
                 print("⏳ Graceful stop requested during multipass QA scan; waiting for active scan work to finish...")
             time.sleep(0.05)
-        while qa_log.flush(force=True):
+        while not hard_stopped and qa_log.flush(force=True):
             time.sleep(0.01)
         if future.done():
             return future.result()
@@ -1933,6 +1990,8 @@ class TranslationConfig:
         _full_with_raw_user = _prompt_env_raw("REFINEMENT_FULL_WITH_RAW_USER_PROMPT")
         _full_with_raw_raw_header = _prompt_env_raw("REFINEMENT_FULL_WITH_RAW_RAW_HEADER")
         _full_with_raw_raw_footer = _prompt_env_raw("REFINEMENT_FULL_WITH_RAW_RAW_FOOTER")
+        _enhanced_system = _prompt_env_raw("REFINEMENT_ENHANCED_SYSTEM_PROMPT")
+        _enhanced_user_prefix = _prompt_env_raw("REFINEMENT_ENHANCED_USER_PREFIX")
         _partial_system = _prompt_env_raw("REFINEMENT_PARTIAL_SYSTEM_PROMPT")
         _partial_user = _prompt_env_raw("REFINEMENT_PARTIAL_USER_PROMPT")
         _partial_b_system = _prompt_env_raw("REFINEMENT_PARTIAL_B_SYSTEM_PROMPT")
@@ -1988,6 +2047,17 @@ class TranslationConfig:
             DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER
             if _full_with_raw_raw_footer is None
             else str(_full_with_raw_raw_footer)
+        )
+        # Blank on purpose sends nothing; only an unset variable means the default.
+        self.REFINEMENT_ENHANCED_SYSTEM_PROMPT = (
+            DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT
+            if _enhanced_system is None
+            else str(_enhanced_system).strip()
+        )
+        self.REFINEMENT_ENHANCED_USER_PREFIX = (
+            DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX
+            if _enhanced_user_prefix is None
+            else str(_enhanced_user_prefix)
         )
         self.REFINEMENT_PARTIAL_SYSTEM_PROMPT = partial_system_prompt
         self.REFINEMENT_PARTIAL_USER_PROMPT = partial_user_prompt
@@ -3808,8 +3878,9 @@ class ProgressManager:
 
     METADATA_PROGRESS_KEY = METADATA_PROGRESS_KEY
 
-    def __init__(self, payloads_dir):
+    def __init__(self, payloads_dir, *, source_path=None):
         self.payloads_dir = payloads_dir
+        self.source_path = source_path
         self.PROGRESS_FILE = os.path.join(payloads_dir, "translation_progress.json")
         mirror_path = os.getenv("SUBTITLE_PROGRESS_MIRROR_FILE", "").strip()
         self.PROGRESS_MIRROR_FILE = (
@@ -4032,6 +4103,7 @@ class ProgressManager:
         # next normal save also removes them from disk.
         prune_single_chunk_entries(prog.get("chapter_chunks"))
 
+        migrate_legacy_image_html(self.source_path, self.payloads_dir, prog)
         _env_output_mode = os.getenv("OUTPUT_MODE", "").lower().strip()
         if _env_output_mode == "refine":
             _env_output_mode = "refinement"
@@ -4279,13 +4351,48 @@ class ProgressManager:
         """Persist pending/in-progress at the real request lifecycle boundary."""
         with self._save_lock:
             entry = self.prog.get("chapter_chunks", {}).get(str(chapter_key))
-            return set_chunk_runtime_status(
+            changed = set_chunk_runtime_status(
                 entry,
                 chunk_idx,
                 status,
                 model_name=model_name,
                 key_identifier=key_identifier,
             )
+        if changed and str(status or "").strip().lower() == "in_progress":
+            _register_actual_model_refresher(
+                lambda model, key, _chapter_key=chapter_key, _chunk_idx=chunk_idx: (
+                    self.refresh_in_progress_chunk_model(_chapter_key, _chunk_idx, model, key)
+                )
+            )
+        return changed
+
+    def refresh_in_progress_chunk_model(self, chapter_key, chunk_idx, model_name, key_identifier=None):
+        """Show the model that really answers on a chunk still in progress, and save.
+
+        Only the chunk's model/key change: the request has already been dispatched and announced.
+        """
+        model_name = self._clean_model_name(model_name)
+        if not model_name:
+            return False
+        with self._save_lock:
+            entry = self.prog.get("chapter_chunks", {}).get(str(chapter_key))
+            records = entry.get("entries") if isinstance(entry, dict) else None
+            try:
+                record = records.get(str(int(chunk_idx))) if isinstance(records, dict) else None
+            except (TypeError, ValueError):
+                record = None
+            if not isinstance(record, dict) or str(record.get("status") or "").lower() != "in_progress":
+                return False
+            if not set_chunk_runtime_status(
+                entry,
+                chunk_idx,
+                "in_progress",
+                model_name=model_name,
+                key_identifier=self._clean_key_identifier(key_identifier),
+            ):
+                return False
+        self.save()
+        return True
 
     def reset_in_progress_chapter_chunks(self, chapter_key):
         """Make interrupted API requests resumable without touching results."""
@@ -4427,16 +4534,30 @@ class ProgressManager:
                 pass
         return content_hash
 
-    def metadata_regeneration_request(self):
-        """Return ``(reset_all, fields)`` requested by pending metadata rows."""
+    def metadata_regeneration_request(self, left_to_refinement=None):
+        """Return ``(reset_all, fields)`` requested by pending metadata rows.
+
+        A QA-failed row is redone like a Progress Manager reset, unless
+        ``left_to_refinement(entry)`` says this run refines it instead.
+        """
         reset_all = False
         fields = set()
         retry_statuses = {
-            "pending", "failed", "error", "file_missing", "not_translated"
+            "pending", "failed", "error", "file_missing", "not_translated",
+            "qa_failed",
         }
         for _key, entry in self.metadata_entries():
             status = str(entry.get("status", "")).lower()
             if status not in retry_statuses and not entry.get("metadata_regeneration_requested"):
+                continue
+            if progress_entry_is_qa_ignored(entry) and not entry.get("metadata_regeneration_requested"):
+                continue
+            if (
+                status == "qa_failed"
+                and not entry.get("metadata_regeneration_requested")
+                and left_to_refinement is not None
+                and left_to_refinement(entry)
+            ):
                 continue
             phase_fields = entry.get("metadata_fields")
             if isinstance(phase_fields, list) and phase_fields:
@@ -4565,11 +4686,18 @@ class ProgressManager:
                 "special_type": "metadata",
                 "metadata_progress_key": entry_key,
             })
-            self._apply_model_info(
-                entry,
-                existing,
-                prefer_thread=status in ("in_progress", "completed", "failed", "error"),
-            )
+            if status == "in_progress":
+                # The phase starts before its request has picked a key: the model on the row is
+                # the previous run's (owner 2026-11-20: a retranslated metadata row showed the old
+                # model while in progress). publish_metadata_request_model sets the real one.
+                for stale_field in ("model_name", "model", "key_identifier"):
+                    entry.pop(stale_field, None)
+            else:
+                self._apply_model_info(
+                    entry,
+                    existing,
+                    prefer_thread=status in ("completed", "failed", "error"),
+                )
             if (
                 status in ("completed", "failed", "error")
                 and not self._clean_model_name(entry.get("model_name"))
@@ -4581,12 +4709,66 @@ class ProgressManager:
                 entry["failure_reason"] = str(error)
                 entry["error_message"] = str(error)
             elif status == "completed":
-                entry.pop("failure_reason", None)
-                entry.pop("error_message", None)
-                entry.pop("metadata_regeneration_requested", None)
+                for field in (
+                    "failure_reason", "error_message",
+                    "metadata_regeneration_requested",
+                    "qa_issues", "qa_timestamp", "qa_issues_found",
+                    "qa_issue_previews", "duplicate_confidence",
+                ):
+                    entry.pop(field, None)
             chapters[entry_key] = entry
             updated = entry
         return updated
+
+    def publish_metadata_request_model(self, field_names=None, *, _served_model_refresh=False):
+        """Show the model and key of the request this thread is about to send on the in-progress
+        metadata rows of *field_names* (every in-progress metadata row when omitted), and save.
+
+        Called at the provider boundary (send_with_interrupt's before_send_callback), where the
+        request's key has been selected.
+        """
+        model_name, key_identifier = _capture_thread_actual_request_metadata()
+        model_name = self._clean_model_name(model_name)
+        if not model_name:
+            return False
+        key_identifier = self._clean_key_identifier(key_identifier)
+        if not _served_model_refresh:
+            # Another model may answer this request: show that one instead (rows still in progress).
+            _register_actual_model_refresher(
+                lambda _model, _key, _fields=field_names: self.publish_metadata_request_model(
+                    _fields, _served_model_refresh=True,
+                )
+            )
+        wanted = {str(field) for field in (field_names or ())}
+        changed = False
+        with self._save_lock:
+            for _key, entry in self.metadata_entries():
+                if str(entry.get("status", "")).lower() != "in_progress":
+                    continue
+                phase_fields = entry.get("metadata_fields")
+                if (
+                    wanted
+                    and isinstance(phase_fields, list)
+                    and phase_fields
+                    and not wanted.intersection(str(field) for field in phase_fields)
+                ):
+                    continue
+                if (
+                    entry.get("model_name") == model_name
+                    and entry.get("key_identifier") == key_identifier
+                ):
+                    continue
+                entry["model_name"] = model_name
+                entry.pop("model", None)
+                if key_identifier:
+                    entry["key_identifier"] = key_identifier
+                else:
+                    entry.pop("key_identifier", None)
+                entry["last_updated"] = time.time()
+                changed = True
+            if changed:
+                self.save()
+        return changed
 
     def reset_in_progress_metadata(self):
         """Return interrupted metadata phases to pending without touching completed rows."""
@@ -5657,8 +5839,14 @@ class ProgressManager:
         # Persist the configured request model as a terminal fallback instead
         # of leaving successfully translated entries as ``model unknown``.
         # Whenever actual routing metadata is available above, it still wins.
+        # A caller passing prefer_thread_model=False is not recording a request
+        # it just made (refinement re-asserting an existing "completed" row
+        # before its own skip checks), so it must not label the row with the
+        # configured model either: that showed the new model on unrefined
+        # chapters before their refinement was sent.
         if (
             status in ("completed", "failed", "qa_failed", "error")
+            and prefer_thread_model
             and not self._clean_model_name(chapter_info.get("model_name"))
         ):
             configured_model = self._clean_model_name(os.getenv("MODEL"))
@@ -5832,12 +6020,44 @@ class ProgressManager:
         self._remember_progress_output_index(chapter_key, chapter_info)
         if content_hash:
             self.mark_chapter_chunk_progress_status(content_hash, status)
+        if status == "in_progress":
+            _register_actual_model_refresher(
+                lambda model, key, _chapter_key=chapter_key: (
+                    self.refresh_in_progress_model(_chapter_key, model, key)
+                )
+            )
 
         # A newly written translation must replace its historical image
         # bindings, including unresolved refs whose filenames were reused.
         if output_file and status in ("completed", "qa_failed") and existing_info.get("status") == "in_progress":
             from image_reference_map import record_translated_page
             record_translated_page(self.payloads_dir, output_file)
+
+    def refresh_in_progress_model(self, chapter_key, model_name, key_identifier=None):
+        """Show the model that really answers on a row still in progress (its request marked it
+        with the model it asked for, then another model answered), and save.
+
+        Only the row's model/key change: the request has already been dispatched and announced.
+        """
+        model_name = self._clean_model_name(model_name)
+        if not model_name:
+            return False
+        key_identifier = self._clean_key_identifier(key_identifier)
+        with self._save_lock:
+            entry = self.prog.get("chapters", {}).get(chapter_key)
+            if not isinstance(entry, dict) or str(entry.get("status") or "").lower() != "in_progress":
+                return False
+            if entry.get("model_name") == model_name and (
+                not key_identifier or entry.get("key_identifier") == key_identifier
+            ):
+                return False
+            entry["model_name"] = model_name
+            entry.pop("model", None)
+            if key_identifier:
+                entry["key_identifier"] = key_identifier
+            entry["last_updated"] = time.time()
+        self.save()
+        return True
 
     def update_ocr_progress(self, actual_num, done, total, output_file=None, chapter_obj=None, content_hash=None):
         """Update per-chapter Vision OCR request progress without changing translation status."""
@@ -6417,15 +6637,15 @@ class ProgressManager:
                 _chunk_entry_for(entry, fallback_key)
             )
 
-        def _marked_multi_chunk_output(entry):
-            """Return an existing marked output when its active ledger is absent."""
+        def _output_chunk_totals(entry):
+            """Return an existing output and the plan sizes its chunk markers state."""
             entry = entry if isinstance(entry, dict) else {}
             existing_output = _existing_output_match(
                 entry.get("output_file"),
                 entry,
             )
             if not existing_output:
-                return None
+                return None, set()
             output_path = (
                 existing_output
                 if os.path.isabs(existing_output)
@@ -6440,11 +6660,16 @@ class ProgressManager:
                 ) as translated_file:
                     marked = extract_marked_chunks(translated_file.read())
             except OSError:
-                return None
-            if any(int(block.get("total") or 0) > 1 for block in marked.values()):
-                return existing_output
-            return None
-        
+                return None, set()
+            return existing_output, {
+                int(block.get("total") or 0) for block in marked.values()
+            }
+
+        def _marked_multi_chunk_output(entry):
+            """Return an existing marked output when its active ledger is absent."""
+            existing_output, totals = _output_chunk_totals(entry)
+            return existing_output if any(total > 1 for total in totals) else None
+
         # Check if we have tracking for this chapter
         if chapter_key in self.prog["chapters"]:
             chapter_info = self.prog["chapters"][chapter_key]
@@ -6458,6 +6683,18 @@ class ProgressManager:
                 )
             status = chapter_info.get("status")
             status_l = status.lower() if isinstance(status, str) else status or ""
+            # A QA failure the user ignored counts as completed while its
+            # output still exists (its QA status and message are kept).
+            if progress_entry_is_qa_ignored(chapter_info):
+                ignored_output = _existing_output_match(
+                    chapter_info.get("output_file"), chapter_info
+                )
+                if ignored_output:
+                    return (
+                        False,
+                        f"Chapter {actual_num} QA failure ignored (counts as completed): {ignored_output}",
+                        ignored_output,
+                    )
             # A saved truncated/partial HTML file is evidence to retain, not
             # evidence that the chapter is complete. The chunk ledger is the
             # authority whenever it still contains pending or QA-failed work.
@@ -6486,6 +6723,18 @@ class ProgressManager:
                     self.prog["chapters"][chapter_key] = chapter_info
                     self.save()
                     return True, None, marked_output
+            else:
+                other_plan_output, output_totals = _output_chunk_totals(chapter_info)
+                if output_totals - {active_chunk_entry.get("total")}:
+                    # The file holds another split's chunks next to this plan's,
+                    # so the same text appears twice. The ledger's finished
+                    # results rebuild it without a request.
+                    chapter_info["status"] = "pending"
+                    chapter_info.pop("auto_restored_from_output", None)
+                    chapter_info["last_updated"] = time.time()
+                    self.prog["chapters"][chapter_key] = chapter_info
+                    self.save()
+                    return True, None, other_plan_output
             if chapter_obj and chapter_obj.get("subtitle_batch"):
                 final_subtitle = str(
                     chapter_info.get("subtitle_output_file") or ""
@@ -6513,8 +6762,6 @@ class ProgressManager:
                 if (
                     status_l
                     in ("completed", "completed_empty", "completed_image_only")
-                    and final_subtitle
-                    and os.path.isfile(final_subtitle)
                     and not hash_matches
                 ):
                     return True, None, None
@@ -6600,6 +6847,10 @@ class ProgressManager:
             expected_norm = _norm(output_filename)
             for k, info in self.prog.get("chapters", {}).items():
                 if _norm(info.get("output_file")) == expected_norm:
+                    if progress_entry_is_qa_ignored(info):
+                        ignored_output = _existing_output_match(info.get("output_file"), info)
+                        if ignored_output:
+                            return False, f"Chapter {info.get('actual_num', actual_num)} QA failure ignored (counts as completed): {ignored_output}", ignored_output
                     if _chunk_work_remains(info, k):
                         return True, None, info.get("output_file")
                     status = info.get("status")
@@ -7112,17 +7363,18 @@ class ProgressManager:
                     new_chapters[new_key] = chapter_info
                 else:
                     loser = chapter_info
-                # SPECIAL FILES FIX: multiple distinct special files (cover/info/
-                # notices) all share actual_num == 0, so they all collide on key
-                # "0" here. Dropping the losers destroys their refinement_status/
-                # tts_status every run, which makes multipass refinement re-send
-                # already-refined special files forever. Keep the losing chapter-0
-                # row under the same "<num>_<basename>" composite key shape that
-                # _get_chapter_key() resolves for same-number/different-file cases;
-                # the output_file fallbacks in update()/update_refinement_status()
-                # and _find_progress_entry_for_output() find it there. Non-zero
-                # collisions keep the previous behavior.
-                if str(loser.get("actual_num")) == "0":
+                # Distinct output files can share a chapter number: special
+                # files (cover/info/notices) all have actual_num == 0, and
+                # multi-volume books repeat numbers (v01_c062 / v02_c062).
+                # Dropping the loser here lost its refinement_status/model on
+                # every run start; the next range run then auto-discovered the
+                # file as a bare "completed" row and multipass refined it again.
+                # Keep the losing row under the same "<num>_<basename>"
+                # composite key shape that _get_chapter_key() resolves for
+                # same-number/different-file cases; the output_file fallbacks in
+                # check_chapter_status(), update()/update_refinement_status()
+                # and _find_progress_entry_for_output() find it there.
+                if loser.get("output_file"):
                     loser_norm = _normalize_out(loser.get("output_file"))
                     if loser_norm:
                         composite_key = f"{loser.get('actual_num')}_{loser_norm}"
@@ -9670,7 +9922,8 @@ class TranslationProcessor:
                 if "cancelled" in error_msg or "Gemini client not initialized" in error_msg:
                     # Check stop flag before retrying
                     if self.check_stop():
-                        print("❌ Translation stopped by user during timeout retry")
+                        # Stop closed the request: nothing timed out
+                        print("❌ Translation stopped by user during API call")
                         _restore_single_pass_glossary_in_progress(
                             self.out_dir,
                             chapter_num=actual_num,
@@ -10432,15 +10685,9 @@ class BatchTranslationProcessor:
                 filename=chapter_filename,
             )
             total_chunks = len(chunks)
-            chunk_source_by_idx = {}
-            for chunk_source_html, chunk_source_idx, _chunk_source_total in chunks:
-                try:
-                    chunk_source_by_idx[int(chunk_source_idx)] = chunk_source_html
-                except Exception:
-                    pass
-            
+
             file_ref = chapter.get('original_basename', f'{terminology}_{chap_num}')
-            
+
             cached_chunk_entry = None
             if self.progress_manager is not None:
                 with self.progress_lock:
@@ -10462,6 +10709,21 @@ class BatchTranslationProcessor:
                         f"🧹 Chapter {log_num}: invalidated cached chunks — "
                         f"{invalidation_reason}"
                     )
+
+            finished_plan = completed_plan_split(cached_chunk_entry, chunks)
+            if finished_plan is not chunks:
+                print(
+                    f"♻️ Chapter {log_num}: keeping its finished {len(finished_plan)}-chunk "
+                    f"translation (current limits would split it into {total_chunks})"
+                )
+                chunks = finished_plan
+                total_chunks = len(chunks)
+            chunk_source_by_idx = {}
+            for chunk_source_html, chunk_source_idx, _chunk_source_total in chunks:
+                try:
+                    chunk_source_by_idx[int(chunk_source_idx)] = chunk_source_html
+                except Exception:
+                    pass
 
             # Initialize shared structures for chunk processing (works for 1 or many chunks)
             translated_chunks = [None] * total_chunks  # Pre-allocate to maintain order
@@ -10571,13 +10833,15 @@ class BatchTranslationProcessor:
                 ):
                     try:
                         # Thread-safe history access - load_history() already has internal locking
-                        history = self.history_manager.load_history()
+                        history = _subtitle_file_history(self.history_manager, chapter).load_history()
                         hist_limit = getattr(self.config, 'HIST_LIMIT', 0)
                         trimmed = history[-hist_limit * 2:]
                         include_source = os.getenv("INCLUDE_SOURCE_IN_HISTORY", "0") == "1"
 
                         model_lower = getattr(self.config, 'MODEL', '').lower()
-                        is_gemini_3 = ('gemini-3' in model_lower) or ('gemini-exp-' in model_lower)
+                        from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
+                        is_gemini_3 = (('gemini-3' in model_lower) or ('gemini-exp-' in model_lower)
+                                       or uses_gemini_thinking_level(model_lower))
 
                         if is_gemini_3:
                             # Preserve raw content (thought signatures) and reconstruct text when missing
@@ -10867,7 +11131,8 @@ class BatchTranslationProcessor:
                         if "cancelled" in error_msg or "Gemini client not initialized" in error_msg:
                             # Check stop flag before retrying
                             if local_stop_cb():
-                                print(f"❌ Chapter {log_num}, Chunk {chunk_idx}/{total_chunks}: Translation stopped by user during timeout retry")
+                                # Stop closed the request: nothing timed out
+                                print(f"❌ Chapter {log_num}, Chunk {chunk_idx}/{total_chunks}: Translation stopped by user during API call")
                                 _restore_single_pass_glossary_in_progress(
                                     self.out_dir,
                                     chapter_num=actual_num,
@@ -11995,6 +12260,10 @@ class BatchTranslationProcessor:
                 print(f"🔄 Converting translated markdown back to HTML...")
                 result = convert_enhanced_text_to_html(result, chapter)
             
+            # Restore a dropped tag bracket before anything parses the response.
+            if os.getenv('FIX_MISSING_TAG_BRACKET', '1') == '1':
+                result = _fix_missing_tag_bracket(result)
+
             # Emergency Image Restoration (if enabled)
             if result and self.config.EMERGENCY_IMAGE_RESTORE:
                 # Use original HTML if available (for enhanced extraction), otherwise use chapter_body
@@ -12572,6 +12841,10 @@ class BatchTranslationProcessor:
                 "chapter_num": parent_actual_num,
                 "chapter_file": _single_pass_progress_chapter_file(parent_chapter, parent_fname),
             }
+            # Relations Tracker cut-off: the last chapter of the merged group.
+            merged_num_end = _merged_chapter_num_end(cn for cn, _, _, _, _ in chapters_data)
+            if merged_num_end is not None:
+                chapter_ref["chapter_num_end"] = merged_num_end
             os.environ["CURRENT_CHAPTER_FILE"] = str(chapter_ref["chapter_file"] or "")
             os.environ["CURRENT_CHAPTER_NUM"] = str(parent_actual_num or "")
             chapter_system_prompt = build_system_prompt(
@@ -12783,6 +13056,7 @@ class BatchTranslationProcessor:
                         chapter_num=parent_actual_num,
                         source_text=merged_content,
                         chapter_file=chapter_ref.get("chapter_file"),
+                        merged_units=_single_pass_merged_units(chapters_data),
                     )
                 # Preserve the finish reason from the merged API call for later status decisions.
                 merged_finish_reason = finish_reason
@@ -12917,6 +13191,7 @@ class BatchTranslationProcessor:
                                         chapter_num=parent_actual_num,
                                         source_text=merged_content,
                                         chapter_file=chapter_ref.get("chapter_file"),
+                                        merged_units=_single_pass_merged_units(chapters_data),
                                     )
                             finally:
                                 if tls_retry_client is not None:
@@ -12962,6 +13237,8 @@ class BatchTranslationProcessor:
                 
                 # Clean the merged response
                 cleaned = merged_response
+                if os.getenv('FIX_MISSING_TAG_BRACKET', '1') == '1':
+                    cleaned = _fix_missing_tag_bracket(cleaned)
                 if self.config.REMOVE_AI_ARTIFACTS != "off":
                     cleaned = ContentProcessor.clean_ai_artifacts(cleaned, self.config.REMOVE_AI_ARTIFACTS)
                 cleaned = ContentProcessor.clean_memory_artifacts(cleaned)
@@ -13564,6 +13841,115 @@ def _request_glossary_setting(settings, name, default=None):
     return os.getenv(name, default)
 
 
+# Relations Tracker settings read per request (snapshot first, then the env),
+# with the defaults run_env writes.
+_RELATIONS_SETTING_DEFAULTS = (
+    ("GLOSSARY_ENABLE_RELATIONS_TRACKER", "0"),
+    ("GLOSSARY_RELATIONS_HISTORY_MODE", "previous"),
+    ("GLOSSARY_RELATIONS_FIELD", "relations"),
+)
+
+
+def _inject_glossary_relations(glossary_text, glossary_path, chapter_ref=None, settings=None):
+    """Add the Relations column (known up to this request's chapter) to the book glossary text.
+
+    Returns ``(text, log_line, field)``. ``field`` is the column name when
+    something was added, else None. With the toggle off nothing is imported
+    and the text comes back untouched.
+    """
+    relations_settings = {
+        name: _request_glossary_setting(settings, name, default)
+        for name, default in _RELATIONS_SETTING_DEFAULTS
+    }
+    enabled = str(relations_settings["GLOSSARY_ENABLE_RELATIONS_TRACKER"]).strip().lower()
+    if enabled not in ("1", "true", "yes", "on"):
+        return glossary_text, None, None
+    try:
+        import relations_tracking
+        injected, stats = relations_tracking.inject_relations_column(
+            glossary_text,
+            glossary_path,
+            chapter_ref=chapter_ref,
+            settings=relations_settings,
+        )
+        field = None
+        if injected != glossary_text:
+            field = relations_tracking.field_name(relations_settings)
+        return injected, relations_tracking.relations_log_line(stats), field
+    except Exception as e:
+        print(f"⚠️ Relations tracker skipped: {e}")
+        return glossary_text, None, None
+
+
+def _is_relations_tracker_file(name):
+    """True for a Relations Tracker sidecar (never a glossary)."""
+    try:
+        import relations_tracking
+    except Exception:
+        return False
+    return relations_tracking.is_tracker_file(name)
+
+
+def _is_description_tracker_file(name):
+    """True for a Description tracker sidecar (never a glossary)."""
+    try:
+        from glossary_paths import is_description_tracker_file
+    except Exception:
+        return False
+    return is_description_tracker_file(name)
+
+
+def _copy_relations_tracker_with_glossary(source_glossary, target_glossary):
+    """Copy the Relations Tracker and Description tracker sidecars of ``source_glossary`` next to its copy.
+
+    Does nothing for a sidecar the source does not have or the copy already has. Returns the copied
+    relations tracker's path (None when it was not copied).
+    """
+    copied = {}
+
+    def _relations():
+        import relations_tracking
+        return relations_tracking
+
+    def _descriptions():
+        import description_tracking
+        return description_tracking
+
+    for label, module_name, load in (("relations tracker", "relations_tracking", _relations),
+                                     ("description tracker", "description_tracking", _descriptions)):
+        try:
+            module = load()
+            source_tracker = module.tracker_path_for_glossary(source_glossary)
+            target_tracker = module.tracker_path_for_glossary(target_glossary)
+            if (
+                not source_tracker
+                or not target_tracker
+                or not os.path.isfile(source_tracker)
+                or os.path.exists(target_tracker)
+                or os.path.abspath(source_tracker) == os.path.abspath(target_tracker)
+            ):
+                continue
+            shutil.copy(source_tracker, target_tracker)
+            print(f"📑 Copied {label} to output: {os.path.basename(target_tracker)}")
+            copied[module_name] = target_tracker
+        except Exception as e:
+            print(f"⚠️ Failed to copy {label}: {e}")
+    return copied.get("relations_tracking")
+
+
+def _merged_chapter_num_end(chapter_nums):
+    """The highest actual chapter number of a merged request, or None."""
+    best = None
+    for value in chapter_nums:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if best is None or number > best[0]:
+            best = (number, value)
+    return best[1] if best else None
+
+
 def _multipass_exclude_applied_glossary_entries():
     """Multipass sends only glossary entries not yet applied in the translated output."""
     return str(os.getenv("COMPRESS_GLOSSARY_MULTIPASS_EXCLUDE_MATCHING", "1")).strip().lower() in (
@@ -13571,20 +13957,52 @@ def _multipass_exclude_applied_glossary_entries():
     )
 
 
+_GLOSSARY_EXTENSION_FORMATS = (".csv", ".md", ".txt", ".json")
+
+
+def glossary_extension_path(glossary_dir, settings=None):
+    """The glossary extension a request sends: the file chosen for Add Additional Glossary, or the
+    copy in ``glossary_dir`` when that file is gone or is not text (a PDF)."""
+    source = str(_request_glossary_setting(settings, "ADDITIONAL_GLOSSARY_PATH", "") or "").strip()
+    if os.path.splitext(source)[1].lower() in _GLOSSARY_EXTENSION_FORMATS and os.path.isfile(source):
+        return source
+    for ext in _GLOSSARY_EXTENSION_FORMATS:
+        copy_path = os.path.join(glossary_dir, f"glossary_extension{ext}")
+        if os.path.isfile(copy_path):
+            return copy_path
+    return None
+
+
+def _copy_glossary_extension(output_dir):
+    """Put a copy of the chosen glossary extension into the output folder. A copy that is already
+    there is left alone; requests read the chosen file itself (glossary_extension_path)."""
+    if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') != '1':
+        return
+    source = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
+    if not source or not os.path.exists(source):
+        return
+    target = os.path.join(output_dir, f"glossary_extension{os.path.splitext(source)[1]}")
+    try:
+        if not os.path.exists(target):
+            shutil.copy(source, target)
+            print(f"📑 Copied glossary extension: {os.path.basename(source)}")
+        elif filecmp.cmp(source, target, shallow=False):
+            print("📑 Using existing glossary extension in output folder")
+        else:
+            print(f"📑 Using glossary extension: {source} (the copy in the output folder is different)")
+    except Exception as e:
+        print(f"⚠️ Failed to copy glossary extension: {e}")
+
+
 def secondary_glossary_paths(actual_glossary_path, settings=None):
     """The glossaries sent after the book glossary, in priority order: the glossary
-    extension next to it (Add Additional Glossary) and the cross-novel unified
+    extension (Add Additional Glossary, glossary_extension_path) and the cross-novel unified
     glossary (Enable Unified Glossary); None when switched off or missing. A raw
     name is taken from the first of book glossary > extension > unified that has
     it. Shared by the request builder and the glossary name check."""
     extension_path = unified_path = None
     if str(_request_glossary_setting(settings, "ADD_ADDITIONAL_GLOSSARY", "0")) == "1":
-        glossary_dir = os.path.dirname(actual_glossary_path)
-        for ext in ['.csv', '.md', '.txt', '.json']:
-            candidate = os.path.join(glossary_dir, f"glossary_extension{ext}")
-            if os.path.exists(candidate):
-                extension_path = candidate
-                break
+        extension_path = glossary_extension_path(os.path.dirname(actual_glossary_path), settings)
     if str(_request_glossary_setting(settings, "ENABLE_UNIFIED_GLOSSARY", "0")) == "1":
         try:
             import unified_glossary
@@ -13623,6 +14041,8 @@ def find_glossary_file(
                 and "progress" not in stem_cf
                 and not stem_cf.endswith("_gender_tracker")
                 and not stem_cf.endswith("_glossary_history")
+                and not _is_relations_tracker_file(path)
+                and not _is_description_tracker_file(path)
             )
         except Exception:
             return False
@@ -13665,6 +14085,8 @@ def find_glossary_file(
                         "progress" in stem_cf
                         or stem_cf.endswith("_gender_tracker")
                         or stem_cf.endswith("_glossary_history")
+                        or _is_relations_tracker_file(name)
+                        or _is_description_tracker_file(name)
                     ):
                         continue
                     if preferred and stem_cf in preferred:
@@ -13885,6 +14307,60 @@ def _single_pass_progress_chapter_file(chapter=None, fallback=None):
             return name
     return _clean(fallback)
 
+def _single_pass_spine_from_opf_text(opf_text):
+    """The OPF's spine as the basenames of its HTML items, in reading order."""
+    import xml.etree.ElementTree as _ET
+    root = _ET.fromstring(opf_text)
+    ns = {'opf': 'http://www.idpf.org/2007/opf'}
+    if root.tag.startswith('{'):
+        ns = {'opf': root.tag[1:root.tag.index('}')]}
+
+    manifest = {}
+    for item in root.findall('.//opf:manifest/opf:item', ns):
+        iid = item.get('id')
+        href = unquote(item.get('href') or '')
+        mtype = item.get('media-type', '')
+        if iid and href and ('html' in mtype.lower() or href.lower().endswith(('.html', '.xhtml', '.htm'))):
+            manifest[iid] = os.path.basename(href)
+
+    spine = []
+    spine_el = root.find('.//opf:spine', ns)
+    if spine_el is not None:
+        for itemref in spine_el.findall('opf:itemref', ns):
+            idref = itemref.get('idref')
+            if idref and idref in manifest:
+                spine.append(manifest[idref])
+    return spine
+
+def _single_pass_spines(output_dir, epub_path=None):
+    """Yield the spines to look in: the workspace OPF's, then the source EPUB's (``epub_path``, else EPUB_PATH)."""
+    if output_dir:
+        opf_path = find_opf_path(output_dir)
+        try:
+            if opf_path and os.path.exists(opf_path):
+                with open(opf_path, "r", encoding="utf-8") as f:
+                    yield _single_pass_spine_from_opf_text(f.read())
+        except Exception:
+            pass
+
+    epub_path = epub_path or os.getenv("EPUB_PATH", "")
+    try:
+        if epub_path and os.path.exists(epub_path):
+            import zipfile
+            with zipfile.ZipFile(epub_path, "r") as zf:
+                opf_member = find_epub_opf_member(zf)
+                if opf_member:
+                    yield _single_pass_spine_from_opf_text(zf.read(opf_member).decode("utf-8", errors="replace"))
+    except Exception:
+        pass
+
+def _single_pass_spine_files(output_dir, epub_path=None):
+    """The book's spine (HTML basenames in reading order), or [] when no OPF is found."""
+    for spine in _single_pass_spines(output_dir, epub_path):
+        if spine:
+            return spine
+    return []
+
 def _single_pass_spine_ref_for_file(output_dir, chapter_basename):
     """Return (zero_based_index, one_based_position) for a source spine filename."""
     target = os.path.basename(str(chapter_basename or "")).lower()
@@ -13892,65 +14368,12 @@ def _single_pass_spine_ref_for_file(output_dir, chapter_basename):
         return None, None
     target_stem = os.path.splitext(target)[0]
 
-    def _spine_from_opf_text(opf_text):
-        import xml.etree.ElementTree as _ET
-        root = _ET.fromstring(opf_text)
-        ns = {'opf': 'http://www.idpf.org/2007/opf'}
-        if root.tag.startswith('{'):
-            ns = {'opf': root.tag[1:root.tag.index('}')]}
-
-        manifest = {}
-        for item in root.findall('.//opf:manifest/opf:item', ns):
-            iid = item.get('id')
-            href = item.get('href')
-            mtype = item.get('media-type', '')
-            if iid and href and ('html' in mtype.lower() or href.lower().endswith(('.html', '.xhtml', '.htm'))):
-                manifest[iid] = os.path.basename(href)
-
-        spine = []
-        spine_el = root.find('.//opf:spine', ns)
-        if spine_el is not None:
-            for itemref in spine_el.findall('opf:itemref', ns):
-                idref = itemref.get('idref')
-                if idref and idref in manifest:
-                    spine.append(manifest[idref])
-        return spine
-
-    def _match(spine):
+    for spine in _single_pass_spines(output_dir):
         for idx, fname in enumerate(spine or []):
             base = os.path.basename(str(fname or "")).lower()
             stem = os.path.splitext(base)[0]
             if base == target or stem == target_stem:
                 return idx, idx + 1
-        return None, None
-
-    opf_candidates = []
-    if output_dir:
-        workspace_opf = find_opf_path(output_dir)
-        if workspace_opf:
-            opf_candidates.append(workspace_opf)
-    for opf_path in opf_candidates:
-        try:
-            if opf_path and os.path.exists(opf_path):
-                with open(opf_path, "r", encoding="utf-8") as f:
-                    idx, pos = _match(_spine_from_opf_text(f.read()))
-                    if idx is not None:
-                        return idx, pos
-        except Exception:
-            pass
-
-    epub_path = os.getenv("EPUB_PATH", "")
-    try:
-        if epub_path and os.path.exists(epub_path):
-            import zipfile
-            with zipfile.ZipFile(epub_path, "r") as zf:
-                opf_member = find_epub_opf_member(zf)
-                if opf_member:
-                    idx, pos = _match(_spine_from_opf_text(zf.read(opf_member).decode("utf-8", errors="replace")))
-                    if idx is not None:
-                        return idx, pos
-    except Exception:
-        pass
 
     return None, None
 
@@ -14093,12 +14516,26 @@ def _seed_single_pass_glossary_with_minimal(chapters, output_dir, check_stop=Non
         # Single Pass keeps its own progress file, so hand the pass that
         # context or its status row would be written to the wrong book.
         context = _single_pass_glossary_context(glossary_extractor, json_path, progress_path)
+        progress = glossary_extractor.load_progress(context=context)
+
+        def _chapter_refs(_index, chapter):
+            # The refs the Single Pass responses date relations with (spine index, not
+            # the position in this list). A chapter without a spine file keeps the default.
+            if not isinstance(chapter, dict):
+                return None
+            chapter_file = _single_pass_progress_chapter_file(chapter)
+            if not chapter_file:
+                return None
+            return _single_pass_chapter_refs(
+                output_dir, chapter.get('actual_chapter_num', chapter.get('num')), chapter_file, progress)
+
         glossary_extractor.seed_glossary_with_minimal_pass(
             chapters,
             glossary_dir,
             json_path,
             check_stop=check_stop,
             context=context,
+            chapter_refs=_chapter_refs,
         )
     except Exception as e:
         print(f"⚠️ Minimal glossary pass failed for Single Pass, continuing: {e}")
@@ -14232,9 +14669,62 @@ def _restore_single_pass_glossary_in_progress(output_dir, chapter_num=None, chap
     except Exception as e:
         print(f"⚠️ Single Pass Glossary: failed to restore in-progress: {e}")
 
-def _persist_single_pass_glossary(output_dir, glossary_block, chapter_num=None, source_text=None, chapter_file=None):
+def _record_single_pass_relations(glossary_extractor, entries, json_path, output_dir, progress,
+                                  chapter_idx, actual_num, chapter_basename, merged_units=None):
+    """Relations Tracker for a Single Pass response: record the relations cells under their chapter
+    and take the field off ``entries`` (it is never saved in the glossary). Does nothing while the
+    tracker is off.
+
+    ``merged_units`` is ``[(chapter_num, chapter_file, text)]`` for the chapters of a merged request:
+    each relation is then filed under the first of them whose text shows both names.
+    """
+    source_path = os.getenv("EPUB_PATH", "")
+    units, positions, filenames = [], {}, {}
+    for unit_num, unit_file, unit_text in merged_units or []:
+        idx, actual, basename = _single_pass_chapter_refs(output_dir, unit_num, unit_file, progress)
+        if idx is None or idx in positions:
+            continue
+        units.append((idx, unit_text or ""))
+        positions[idx] = actual
+        filenames[idx] = basename or ""
+    if len(units) > 1:
+        return glossary_extractor.update_relations_tracker_for_group(
+            entries,
+            json_path,
+            units,
+            chapter_idx,
+            source_path=source_path,
+            chapter_positions=positions,
+            chapter_filenames=filenames,
+        )
+    return glossary_extractor.update_relations_tracker(
+        entries,
+        json_path,
+        source_path=source_path,
+        chapter_index=chapter_idx,
+        chapter_num=actual_num,
+        chapter_file=chapter_basename,
+    )
+
+
+def _single_pass_merged_units(chapters_data):
+    """``[(chapter_num, chapter_file, text)]`` for the chapters of a merged request."""
+    units = []
+    for item in chapters_data or []:
+        try:
+            unit_num, unit_text, unit_chapter = item[0], item[1], item[3]
+        except (IndexError, TypeError):
+            continue
+        fallback = FileUtilities.create_chapter_filename(unit_chapter, unit_num) if unit_num is not None else ""
+        units.append((unit_num, _single_pass_progress_chapter_file(unit_chapter, fallback), unit_text))
+    return units
+
+
+def _persist_single_pass_glossary(output_dir, glossary_block, chapter_num=None, source_text=None, chapter_file=None,
+                                  merged_units=None):
     """Parse, dedupe, and save inline glossary output using the glossary pipeline."""
     global _single_pass_glossary_active_indices
+    global _single_pass_run_stop
     if not _single_pass_glossary_mode():
         return 0
 
@@ -14279,6 +14769,15 @@ def _persist_single_pass_glossary(output_dir, glossary_block, chapter_num=None, 
                 print("📑 Single Pass Glossary: no valid glossary entries found in response")
                 return 0
 
+            # Relations first: it takes the relations field off the entries before anything is saved.
+            try:
+                _record_single_pass_relations(
+                    glossary_extractor, valid, json_path, output_dir, progress,
+                    chapter_idx, actual_num, chapter_basename, merged_units=merged_units,
+                )
+            except Exception as e:
+                print(f"⚠️ Single Pass Glossary: failed to update relations tracker: {e}")
+
             try:
                 glossary_extractor.update_gender_tracker(
                     valid,
@@ -14295,10 +14794,18 @@ def _persist_single_pass_glossary(output_dir, glossary_block, chapter_num=None, 
             progress_existing = progress.get("glossary", []) if isinstance(progress, dict) else []
             json_existing = glossary_extractor._load_glossary_file(json_path)
             combined = existing + progress_existing + json_existing + valid
+            if _single_pass_run_stop is None:
+                # the diff history: the glossary before this run's first chapter, for the version a stop records
+                import glossary_history
+                _single_pass_run_stop = glossary_history.RunStop(
+                    glossary_history.glossary_file_for(json_path), "stop_single_pass", "Single Pass glossary")
             deduped = glossary_extractor.skip_duplicate_entries(
                 combined,
                 output_dir=glossary_dir,
                 glossary_path=json_path,
+                history_operation="dedup_single_pass",
+                history_context=(f"Single Pass glossary – chapter {actual_num} dedup "
+                                 f"({len(valid)} new entr{'y' if len(valid) == 1 else 'ies'})"),
             )
 
             completed, failed, merged_indices = _single_pass_progress_lists_for_ref(progress, chapter_idx, chapter_basename)
@@ -14307,6 +14814,7 @@ def _persist_single_pass_glossary(output_dir, glossary_block, chapter_num=None, 
 
             glossary_extractor.save_glossary_json(deduped, json_path)
             glossary_extractor.save_glossary_csv(deduped, json_path)
+            _single_pass_run_stop.where = f"after chapter {actual_num}"
             try:
                 legacy_json_path = os.path.join(output_dir, "glossary.json")
                 glossary_extractor.save_glossary_csv(deduped, legacy_json_path)
@@ -14523,22 +15031,7 @@ def _prepare_emergency_glossary_compliance(
         current_type = "term"
 
         def _token_entry_head(entry_text):
-            paren_depth = 0
-            bracket_depth = 0
-            split_idx = -1
-            for idx, ch in enumerate(entry_text):
-                if ch == '(' and bracket_depth == 0:
-                    paren_depth += 1
-                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                    paren_depth -= 1
-                elif ch == '[' and paren_depth == 0:
-                    bracket_depth += 1
-                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                    bracket_depth -= 1
-                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                    split_idx = idx
-                    break
-            head = entry_text[:split_idx] if split_idx != -1 else entry_text
+            head = split_head_desc(entry_text)[0]
 
             def _strip_custom_tails(text):
                 while True:
@@ -14726,7 +15219,8 @@ def _run_glossary_name_check(output_dir, output_file, chapter):
     """Glossary Name Check After Translation (experimental, GLOSSARY_NAME_CHECK).
 
     Auto-fix mode rewrites the saved chapter when exactly one close spelling of a
-    character name replaced the glossary name; Review first mode only logs.
+    character name replaced the glossary name; Review first mode (the default) only logs.
+    Names are found with the NER model only; without it nothing is checked.
     """
     try:
         import glossary_name_check as name_check
@@ -14741,7 +15235,9 @@ def _run_glossary_name_check(output_dir, output_file, chapter):
         if not entries:
             return
         auto_fix = name_check.auto_fix_from_env()
-        ner = name_check.resolve_ner(name_check.use_ner_from_env(), print)
+        ner = name_check.resolve_ner(print)
+        if ner is None:
+            return  # NER only: resolve_ner logged why no names are checked
         result, replaced = name_check.check_and_fix_file(
             output_path, name_check.html_to_text(source_html), entries, auto_fix=auto_fix, ner=ner,
             record=True)
@@ -14814,6 +15310,21 @@ def set_direct_text_glossary_approval_callback(callback):
     _direct_text_glossary_approval_callback = callback
 
 
+_glossary_stage_callback = None
+
+
+def set_glossary_stage_callback(callback):
+    """Tell a host when the run's own glossary pass starts (True) and ends (False)."""
+    global _glossary_stage_callback
+    _glossary_stage_callback = callback
+
+
+def _report_glossary_stage(active):
+    callback = _glossary_stage_callback
+    if callback is not None:
+        callback(active)
+
+
 def _approve_direct_text_generated_glossary(glossary_path):
     """Return False only when an installed Direct Text gate rejects the file."""
     callback = _direct_text_glossary_approval_callback
@@ -14829,6 +15340,35 @@ def set_stop_flag(value):
     """Set the global stop flag"""
     global _stop_requested
     _stop_requested = value
+
+
+#: the running translation's Single Pass glossary stop tracker (glossary_history.RunStop), made with its
+#: first chapter's glossary; a stop that ends the translation records it (_records_stopped_single_pass)
+_single_pass_run_stop = None
+
+
+def _records_stopped_single_pass(main_fn):
+    """A translation a stop flag ended gets a Single Pass glossary diff history version: the glossary before
+    the run's first chapter -> what the run left behind. Never raises; tracking off: nothing is read."""
+    import functools
+
+    @functools.wraps(main_fn)
+    def wrapper(log_callback=None, stop_callback=None):
+        global _single_pass_run_stop
+        _single_pass_run_stop = None
+        try:
+            return main_fn(log_callback=log_callback, stop_callback=stop_callback)
+        finally:
+            run_stop, _single_pass_run_stop = _single_pass_run_stop, None
+            try:
+                stopped = (is_stop_requested() or os.environ.get("GRACEFUL_STOP") == "1"
+                           or os.environ.get("TRANSLATION_CANCELLED") == "1"
+                           or bool(stop_callback and stop_callback()))
+                if run_stop is not None and run_stop.tracking and stopped:
+                    run_stop.record()
+            except Exception:
+                pass
+    return wrapper
 
 def is_stop_requested():
     """Check if stop was requested"""
@@ -15964,7 +16504,10 @@ def _process_chapter_images_vision_ocr_combined(
 
     ocr_by_index = {}
     batch_enabled = bool(getattr(image_translator, "_vision_ocr_batch_enabled", lambda: False)())
-    batch_size = min(len(jobs), int(getattr(image_translator, "_vision_ocr_batch_size", lambda: 1)())) if batch_enabled and jobs else 1
+    ocr_budget = int(getattr(image_translator, "_vision_ocr_batch_size", lambda: 1)()) if batch_enabled and jobs else 1
+    batch_size = min(len(jobs), ocr_budget) if batch_enabled and jobs else 1
+    # Tall images OCR their chunks inside a page worker: keep that within this budget
+    _page_ocr_worker = _vision_ocr_scheduler_worker(image_translator, _ocr_page_image, ocr_budget, batch_size)
     previous_batch_env = os.environ.get("BATCH_TRANSLATION")
     previous_suppress_detail_logs = getattr(image_translator, "_suppress_image_detail_logs", False)
     image_translator._suppress_image_detail_logs = True
@@ -15990,7 +16533,7 @@ def _process_chapter_images_vision_ocr_combined(
                         if next_job_idx >= len(jobs):
                             return False
                         job = jobs[next_job_idx]
-                        active_futures[executor.submit(_ocr_page_image, job)] = job
+                        active_futures[executor.submit(_page_ocr_worker, job)] = job
                         next_job_idx += 1
                         return True
 
@@ -16040,7 +16583,7 @@ def _process_chapter_images_vision_ocr_combined(
                     executor = ThreadPoolExecutor(max_workers=min(batch_size, len(current_group)))
                     force_cancelled = False
                     try:
-                        pending = {executor.submit(_ocr_page_image, job) for job in current_group}
+                        pending = {executor.submit(_page_ocr_worker, job) for job in current_group}
                         while pending:
                             done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
                             for future in done:
@@ -16489,7 +17032,9 @@ def ocr_chapter_images_for_vision_glossary(
 
     ocr_by_index = {}
     batch_enabled = bool(getattr(image_translator, "_vision_ocr_batch_enabled", lambda: False)())
-    batch_size = min(len(jobs), int(getattr(image_translator, "_vision_ocr_batch_size", lambda: 1)())) if batch_enabled and jobs else 1
+    ocr_budget = int(getattr(image_translator, "_vision_ocr_batch_size", lambda: 1)()) if batch_enabled and jobs else 1
+    batch_size = min(len(jobs), ocr_budget) if batch_enabled and jobs else 1
+    _glossary_ocr_worker = _vision_ocr_scheduler_worker(image_translator, _glossary_ocr_job, ocr_budget, batch_size)
     if batch_enabled and batch_size > 1 and len(jobs) > 1:
         if log_batch:
             print(f"   Vision glossary OCR batch mode enabled: {batch_size} parallel OCR workers")
@@ -16505,7 +17050,7 @@ def ocr_chapter_images_for_vision_glossary(
                 if next_job_idx >= len(jobs):
                     return False
                 job = jobs[next_job_idx]
-                pending[executor.submit(_glossary_ocr_job, job)] = job
+                pending[executor.submit(_glossary_ocr_worker, job)] = job
                 next_job_idx += 1
                 return True
 
@@ -16621,6 +17166,23 @@ def _set_image_translator_chapter_progress_context(image_translator, chapter, ch
         os.environ["CURRENT_CHAPTER_FILE"] = str(chapter_file or "")
         os.environ["CURRENT_CHAPTER_NUM"] = str(actual_num)
     return progress_ref
+
+
+def _vision_ocr_scheduler_worker(image_translator, fn, budget, workers):
+    """*fn* limited to its share (budget // workers) of the Vision OCR request budget.
+
+    Vision OCR started inside the worker (tall-image chunks, a nested page
+    scheduler) then stays within the scheduler's budget instead of taking the
+    whole batch budget again in every worker (ImageTranslator.vision_ocr_worker).
+    """
+    wrap = getattr(image_translator, "vision_ocr_worker", None)
+    if not inspect.isfunction(wrap):  # a stand-in translator without the budget hook
+        return fn
+    try:
+        share = max(1, int(budget or 1) // max(1, int(workers or 1)))
+    except (TypeError, ValueError):
+        share = 1
+    return wrap(fn, share)
 
 
 def _clone_image_translator_for_vision_ocr(parent):
@@ -16878,6 +17440,46 @@ def _vision_ocr_glossary_should_skip_special_chapter(chapter):
     return any(stem in special_exact or any(kw in stem for kw in special_keywords) for stem in stems)
 
 
+def _vision_image_chapter_count(chapters):
+    """Chapters of *chapters* that hold images (Vision OCR work); ``(idx, chapter)``
+    pairs are accepted. A chapter without image metadata counts as one with images."""
+    count = 0
+    for item in chapters or []:
+        chapter = item[-1] if isinstance(item, tuple) and item else item
+        if not isinstance(chapter, dict):
+            count += 1
+            continue
+        has_images = chapter.get('has_images')
+        image_count = chapter.get('image_count')
+        if has_images is None and image_count is None and not chapter.get('images'):
+            count += 1
+            continue
+        try:
+            images_counted = int(image_count or 0) > 0
+        except (TypeError, ValueError):
+            images_counted = False
+        if str(has_images).strip().lower() in ('1', 'true', 'yes') or images_counted or chapter.get('images'):
+            count += 1
+    return count
+
+
+def _vision_ocr_batch_chapter_workers(batch_size, unit_count):
+    """Chapter workers of a translation batch that share the Vision OCR budget.
+
+    Every queued unit (text chapters make API calls too) up to BATCH_SIZE, so the
+    image chapters' OCR requests plus the text chapters' calls stay <= BATCH_SIZE.
+    """
+    try:
+        batch_size = max(1, int(batch_size or 1))
+    except (TypeError, ValueError):
+        batch_size = 1
+    try:
+        unit_count = max(1, int(unit_count or 1))
+    except (TypeError, ValueError):
+        unit_count = 1
+    return min(batch_size, unit_count)
+
+
 def run_vision_ocr_source_epub_prepass(chapters, image_translator, input_path, output_dir=None, check_stop_fn=None):
     """OCR the EPUB into this book's output/OCR *_OCR.epub before translation/glossary compression."""
     if not _vision_ocr_mode_enabled():
@@ -17036,6 +17638,13 @@ def run_vision_ocr_source_epub_prepass(chapters, image_translator, input_path, o
     chapter_workers = min(len(chapter_jobs), max(1, requested_chapter_workers)) if chapter_batch_enabled else 1
     if chapter_workers > 1:
         print(f"📖 Vision OCR source EPUB chapter batch enabled: {chapter_workers} parallel chapter worker(s)")
+    # The OCR workers of each chapter share the batch budget with the chapter
+    # workers that actually run (one chapter: all BATCH_SIZE OCR requests).
+    previous_chapter_workers_env = os.environ.get("VISION_OCR_CHAPTER_WORKERS")
+    # Text-only chapters (nav, title pages) need no OCR, so only image chapters count.
+    os.environ["VISION_OCR_CHAPTER_WORKERS"] = str(
+        max(1, min(chapter_workers, _vision_image_chapter_count([c for _i, c in chapter_jobs]) or 1))
+    )
 
     try:
         if chapter_workers > 1 and len(chapter_jobs) > 1:
@@ -17070,6 +17679,10 @@ def run_vision_ocr_source_epub_prepass(chapters, image_translator, input_path, o
     finally:
         image_translator._suppress_ocr_save_logs = previous_suppress_save
         image_translator._suppress_vision_ocr_summary_log = previous_suppress_summary
+        if previous_chapter_workers_env is None:
+            os.environ.pop("VISION_OCR_CHAPTER_WORKERS", None)
+        else:
+            os.environ["VISION_OCR_CHAPTER_WORKERS"] = previous_chapter_workers_env
 
     if not chapter_text_by_filename:
         print("⚠️ Vision OCR source EPUB prepass found no OCR/text content")
@@ -17497,7 +18110,8 @@ def run_vision_ocr_source_pdf_prepass(image_translator, input_path, output_dir, 
     try:
         if workers > 1 and len(jobs) > 1:
             with ThreadPoolExecutor(max_workers=workers) as executor:
-                future_to_job = {executor.submit(_ocr_pdf_image, job): job for job in jobs}
+                _pdf_ocr_worker = _vision_ocr_scheduler_worker(image_translator, _ocr_pdf_image, requested_workers, workers)
+                future_to_job = {executor.submit(_pdf_ocr_worker, job): job for job in jobs}
                 for future in as_completed(future_to_job):
                     job_idx, job_image_path = future_to_job[future]
                     try:
@@ -17991,8 +18605,10 @@ def run_vision_glossary_prepass(chapters, image_translator, check_stop_fn=None):
             group_results = []
             if batch_enabled and chapter_batch_size > 1 and len(group) > 1:
                 executor = ThreadPoolExecutor(max_workers=min(chapter_batch_size, len(group)))
+                _merge_chapter_worker = _vision_ocr_scheduler_worker(
+                    image_translator, _ocr_merge_chapter_job, requested_workers, min(chapter_batch_size, len(group)))
                 try:
-                    future_to_job = {executor.submit(_ocr_merge_chapter_job, job): job for job in group}
+                    future_to_job = {executor.submit(_merge_chapter_worker, job): job for job in group}
                     while future_to_job:
                         done, _ = wait(future_to_job.keys(), timeout=0.5, return_when=FIRST_COMPLETED)
                         if not done:
@@ -18144,13 +18760,15 @@ def run_vision_glossary_prepass(chapters, image_translator, check_stop_fn=None):
                 return order, bool(result)
 
             executor = ThreadPoolExecutor(max_workers=workers)
+            _nonmerge_glossary_worker = _vision_ocr_scheduler_worker(
+                image_translator, _run_nonmerge_glossary_job, nonmerge_batch_size, workers)
             future_to_job = {}
             try:
                 for job in chapter_jobs:
                     if check_stop_fn and check_stop_fn():
                         stopped = True
                         break
-                    future_to_job[executor.submit(_run_nonmerge_glossary_job, job)] = job
+                    future_to_job[executor.submit(_nonmerge_glossary_worker, job)] = job
                 while future_to_job:
                     done, _ = wait(future_to_job.keys(), timeout=0.5, return_when=FIRST_COMPLETED)
                     if not done:
@@ -19118,14 +19736,7 @@ def _find_existing_translated_output(out_dir, chapter, actual_num, progress_mana
         pass
     return expected, None
 
-def _html_to_tts_text(html_content: str) -> str:
-    try:
-        soup = BeautifulSoup(html_content or "", "html.parser")
-        for tag in soup(["script", "style", "nav"]):
-            tag.decompose()
-        return soup.get_text("\n", strip=True)
-    except Exception:
-        return re.sub(r"<[^>]+>", " ", html_content or "").strip()
+_html_to_tts_text = tts_core.html_to_tts_text
 
 def _backup_unrefined_file(source_path: str, backup_dir: str) -> str:
     os.makedirs(backup_dir, exist_ok=True)
@@ -19137,26 +19748,7 @@ def _backup_unrefined_file(source_path: str, backup_dir: str) -> str:
     shutil.move(source_path, target)
     return target
 
-def _preferred_tts_audio_extension(config, client) -> str:
-    """Pick an on-disk extension that matches the TTS route we will use."""
-    audio_format = str(os.getenv("TTS_AUDIO_FORMAT", "mp3") or "mp3").lower().strip().lstrip(".")
-    provider = str(os.getenv("TTS_PROVIDER", "") or "").lower().strip()
-    model = str(os.getenv("TTS_MODEL", "") or getattr(client, "model", "") or "").lower().strip()
-    explicit_openai_endpoint = bool(str(os.getenv("OPENAI_TTS_ENDPOINT", "") or "").strip())
-    custom_base_url = str(os.getenv("OPENAI_CUSTOM_BASE_URL", "") or "").strip()
-    use_custom_endpoint = os.getenv("USE_CUSTOM_OPENAI_ENDPOINT", "0") == "1"
-    google_key = (
-        os.getenv("GOOGLE_TTS_API_KEY")
-        or os.getenv("GOOGLE_API_KEY")
-        or os.getenv("GEMINI_API_KEY")
-        or (getattr(client, "api_key", "") if str(getattr(client, "api_key", "") or "").startswith("AIza") else "")
-    )
-    google_cloud_requested = provider in ("google_cloud", "google-cloud", "cloud_tts", "google_cloud_tts") or model.startswith(("google-tts", "google/cloud-tts"))
-    gemini_requested = provider in ("google", "gemini", "google_ai", "google-ai", "google_tts", "gemini_tts") or model.startswith(("gemini-", "models/gemini-"))
-    gemini_auto = google_key and not explicit_openai_endpoint and not (use_custom_endpoint and custom_base_url)
-    if not google_cloud_requested and (gemini_requested or gemini_auto):
-        return "wav"
-    return audio_format or "mp3"
+_preferred_tts_audio_extension = tts_core.preferred_tts_audio_extension
 
 
 def _process_direct_text_tts_input(input_path: str, out: str, config, client, check_stop) -> str:
@@ -19573,6 +20165,7 @@ def _text_has_foreign_characters_for_partial_refinement(text, qa_settings) -> bo
         has_issue, issues = detect_non_english_content(
             _partial_refinement_detection_text(text, qa_settings),
             _partial_refinement_detection_settings(qa_settings),
+            check_language=False,
         )
         return bool(has_issue and any(_is_foreign_character_qa_issue(issue) for issue in issues))
     except Exception:
@@ -19587,6 +20180,7 @@ def _foreign_character_qa_issues_for_partial_refinement_text(text, qa_settings):
         has_issue, issues = detect_non_english_content(
             _partial_refinement_detection_text(text, qa_settings),
             _partial_refinement_detection_settings(qa_settings),
+            check_language=False,
         )
     except Exception:
         return []
@@ -20239,6 +20833,39 @@ def _html_to_enhanced_refinement_text(html_content, chapter):
     return refinement_text, enhanced_info
 
 
+def _partial_b_artifact_refinement_mode(config):
+    """Return the Partial.b/b2 mode that refines translation artifacts, or ''."""
+    mode = str(
+        getattr(config, "MULTIPASS_REFINEMENT_MODE", "") or ""
+    ).strip().lower()
+    if mode not in ("partial.b", "partial.b2"):
+        return ""
+    if parse_chapter_range(os.getenv("CHAPTER_RANGE", "")):
+        # Metadata/TOC/header compilation artifacts are not separate entries in
+        # the chapter-range preview. Do not append whole-book targets to a
+        # range-limited Partial.b/b2 run; any in-range spine HTML already in
+        # ``chapters`` remains eligible normally.
+        return ""
+    return mode
+
+
+def _metadata_qa_failure_left_to_refinement(config, entry, *, is_subtitle_file=False):
+    """Whether this run's Partial.b/b2 pass refines a QA-failed metadata row.
+
+    Such a row is not retranslated first. These are the runs that reach
+    ``_append_partial_b_translation_artifact_chapters`` with a QA match.
+    """
+    if not _partial_b_artifact_refinement_mode(config):
+        return False
+    output_mode = str(getattr(config, "OUTPUT_MODE", "") or "")
+    refinement_runs = output_mode == "refinement" or (
+        bool(getattr(config, "MULTIPASS_MODE", False))
+        and output_mode not in ("refinement", "audio", "image", "video")
+        and not is_subtitle_file
+    )
+    return refinement_runs and _entry_has_foreign_character_qa_issue(entry)
+
+
 def _append_partial_b_translation_artifact_chapters(
     chapters,
     out,
@@ -20246,17 +20873,9 @@ def _append_partial_b_translation_artifact_chapters(
     config,
 ):
     """Add QA-failed metadata/TOC/header artifacts to Partial.b/b2 input."""
-    mode = str(
-        getattr(config, "MULTIPASS_REFINEMENT_MODE", "") or ""
-    ).strip().lower()
+    mode = _partial_b_artifact_refinement_mode(config)
     result = list(chapters or [])
-    if mode not in ("partial.b", "partial.b2"):
-        return result
-    if parse_chapter_range(os.getenv("CHAPTER_RANGE", "")):
-        # Metadata/TOC/header compilation artifacts are not separate entries in
-        # the chapter-range preview. Do not append whole-book targets to a
-        # range-limited Partial.b/b2 run; any in-range spine HTML already in
-        # ``chapters`` remains eligible normally.
+    if not mode:
         return result
 
     existing_names = {
@@ -20630,6 +21249,9 @@ def _process_refinement_or_tts_mode(config, client, chapters, out, progress_mana
         status = str(entry.get("status", "") or "").strip().lower()
         if failed_mode and status == "completed" and not _entry_has_chunk_qa_failures(entry):
             return "completed"
+        # An ignored QA failure counts as completed: not a failed-mode target.
+        if failed_mode and progress_entry_is_qa_ignored(entry):
+            return "completed"
         if status == "qa_failed":
             _collect(status)
 
@@ -20713,14 +21335,13 @@ def _process_refinement_or_tts_mode(config, client, chapters, out, progress_mana
             qa_issues_text=qa_issues_text,
         ).strip()
         if enhanced:
-            enhanced_system = (
-                "For this request, the input is the translated chapter converted through the Enhanced "
-                "html2text extraction path, so it may be markdown/plain text with preserved HTML snippets "
-                "such as images or ruby. Refine that markdown/plain text directly, preserve its structure "
-                "and any embedded valid HTML snippets, and return only the refined markdown/plain text. "
-                "Do not wrap it in a full HTML document."
-            )
-            refine_system = f"{refine_system}\n\n{enhanced_system}"
+            enhanced_system = _format_refinement_prompt(
+                getattr(config, "REFINEMENT_ENHANCED_SYSTEM_PROMPT", DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT),
+                None,
+                qa_issues_text=qa_issues_text,
+            ).strip()
+            if enhanced_system:
+                refine_system = f"{refine_system}\n\n{enhanced_system}"
         refine_system = refine_system.strip()
 
         # Append glossary (with compression) to the refinement system prompt,
@@ -20762,11 +21383,11 @@ def _process_refinement_or_tts_mode(config, client, chapters, out, progress_mana
             qa_issues_text=qa_issues_text,
         )
         if enhanced:
-            refine_user = (
-                "Refine only this enhanced extraction markdown/plain text. "
-                "Return only the refined markdown/plain text.\n\n"
-                f"{refine_user}"
-            )
+            refine_user = _format_refinement_prompt(
+                getattr(config, "REFINEMENT_ENHANCED_USER_PREFIX", DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX),
+                None,
+                qa_issues_text=qa_issues_text,
+            ) + refine_user
 
         messages = []
         if refine_system:
@@ -22993,7 +23614,9 @@ def send_with_interrupt(messages, client, temperature, max_tokens, stop_check_fn
                 _mark_provider_call_started()
 
             try:
-                result = client.send(**send_params)
+                # Rows marked in progress during this send follow the model that really answers.
+                with _actual_model_refresh_scope():
+                    result = client.send(**send_params)
             finally:
                 if tls_for_callback is not None:
                     try:
@@ -23500,16 +24123,23 @@ def build_system_prompt(
             # The book glossary, the extension and the unified glossary are merged into one
             # block (one header, each section once) and appended after the append prompt below.
             glossary_pieces = []
+            glossary_piece_paths = []
+            relations_log = relations_field = None
             # Skip appending if compression returned empty (0 matching entries)
             if glossary_text and glossary_text.strip():
+                # Relations Tracker: only the book's own glossary gets the column.
+                glossary_text, relations_log, relations_field = _inject_glossary_relations(
+                    glossary_text, actual_glossary_path, chapter_ref=chapter_ref, settings=settings,
+                )
                 glossary_pieces.append(glossary_text)
+                glossary_piece_paths.append(actual_glossary_path)
                 if not glossary_compression_logged:
                     glossary_log_parts.append(f"✅ Glossary appended ({len(glossary_text):,} characters)")
             else:
                 glossary_log_parts.append("ℹ️ Glossary skipped for this chapter (no matching entries after compression)")
 
             def _append_secondary_glossary(system_text, path, label, max_uncompressed_chars=None,
-                                           exclude_raw_names=None):
+                                           exclude_raw_names=None, companion_path=None):
                 """Read, optionally compress, and append a companion glossary.
 
                 Shared by the glossary extension and the unified glossary so
@@ -23525,6 +24155,8 @@ def build_system_prompt(
                 append a huge glossary that did not get compressed.
                 ``exclude_raw_names`` leaves out entries another glossary in
                 this request already carries, compressed or not.
+                ``companion_path`` names the file whose neighbours (gender tracker,
+                match allowlist) apply, when that is not ``path`` itself.
                 """
                 nonlocal glossary_token_encoder
                 # The request is being aborted; do not start seconds of work.
@@ -23545,7 +24177,7 @@ def build_system_prompt(
                                 secondary_text,
                                 compression_source_text,
                                 glossary_format='auto',
-                                glossary_path=path,
+                                glossary_path=companion_path or path,
                                 chapter_ref=chapter_ref,
                                 settings=settings,
                                 exclude_raw_names=exclude_raw_names,
@@ -23567,7 +24199,7 @@ def build_system_prompt(
                                 from glossary_compressor import compress_glossary
                                 secondary_text = compress_glossary(
                                     secondary_text, " ", glossary_format='auto',
-                                    glossary_path=path, chapter_ref=chapter_ref, settings=settings,
+                                    glossary_path=companion_path or path, chapter_ref=chapter_ref, settings=settings,
                                     exclude_raw_names=exclude_raw_names, keep_all=True,
                                 )
                             except Exception as e:
@@ -23616,10 +24248,15 @@ def build_system_prompt(
                 actual_glossary_path, settings
             )
             if additional_glossary_path:
+                # wherever the extension is, the book glossary's gender tracker applies to it
+                extension_companion = os.path.join(
+                    os.path.dirname(actual_glossary_path), "glossary_extension.csv"
+                )
                 glossary_pieces.append(_append_secondary_glossary(
                     "", additional_glossary_path, "Glossary Extension",
-                    exclude_raw_names=sent_raw_names,
+                    exclude_raw_names=sent_raw_names, companion_path=extension_companion,
                 ))
+                glossary_piece_paths.append(extension_companion)
                 try:
                     sent_raw_names = sent_raw_names | unified_glossary.glossary_raw_names(
                         additional_glossary_path
@@ -23637,18 +24274,38 @@ def build_system_prompt(
                     max_uncompressed_chars=200_000,
                     exclude_raw_names=sent_raw_names,
                 ))
+                glossary_piece_paths.append(unified_glossary_path)
 
-            from glossary_compressor import merge_glossary_texts
-            merged_glossary = merge_glossary_texts(glossary_pieces)
+            from auto_redaction import register_glossary_text
+            from glossary_compressor import drop_covered_names, merge_glossary_texts
+            if compress_glossary_enabled and compression_source_text and len(glossary_pieces) > 1:
+                # A short name that is only there inside a longer name another of these
+                # glossaries sends (compress_glossary checked each glossary on its own).
+                glossary_pieces = drop_covered_names(
+                    glossary_pieces, compression_source_text,
+                    glossary_paths=glossary_piece_paths, settings=settings,
+                )
+            if relations_field:
+                # The book glossary's header gained the relations column; the
+                # extension / unified glossary still share it.
+                merged_glossary = merge_glossary_texts(
+                    glossary_pieces, extra_header_columns=(relations_field,)
+                )
+            else:
+                merged_glossary = merge_glossary_texts(glossary_pieces)
             if merged_glossary:
                 if system:
                     system += "\n\n"
-                system += f"{custom_prompt}\n{merged_glossary}"
+                # Nothing is written about the relations column: the user explains
+                # it in their own prompt if they want it explained.
+                system += f"{custom_prompt}\n{register_glossary_text(merged_glossary)}"
 
             # One line for everything glossary-related in this request, e.g.
             # 🗜️ Glossary: … chars, … tokens | Unified Glossary: … chars, … tokens
             if glossary_log_parts:
                 defer_batch_log(" | ".join(glossary_log_parts))
+            if relations_log:
+                defer_batch_log(relations_log)
 
         except Exception as e:
             print(f"[ERROR] Could not load glossary: {e}")
@@ -23770,6 +24427,7 @@ def translate_title(
     glossary_path=None,
     source_path=None,
     settings=None,
+    before_send_callback=None,
 ):
     """Translate the book title using the configured settings"""
     def _result(value, succeeded):
@@ -23870,6 +24528,7 @@ def translate_title(
                 max_tokens=max_tokens,
                 stop_check_fn=_stop_check,
                 context='book_title',
+                before_send_callback=before_send_callback,
             )
         
         # Extract content from response
@@ -24549,7 +25208,9 @@ def convert_enhanced_text_to_html(plain_text, chapter_info=None):
     _escape_fired = [False]
 
     def _escape_tag_like(m):
-        inner = m.group(1)
+        if m.group('link_target'):
+            return m.group(0)
+        inner = m.group('inner')
         try:
             mname = re.match(r'\s*/?\s*([a-zA-Z0-9]+)', inner)
             tag = (mname.group(1) if mname else "").lower()
@@ -24582,7 +25243,18 @@ def convert_enhanced_text_to_html(plain_text, chapter_info=None):
             _escape_fired[0] = True
         return "&lt;" + inner + "&gt;"
 
-    plain_text = re.sub(r'<(/?[a-zA-Z][^>]*)>', _escape_tag_like, plain_text)
+    # Markdown link targets are not tags: enhanced extraction (html2text)
+    # writes every link as [text](<href>) and a link whose text is its URL as
+    # <https://...>. Escaping them made the href "&lt;https://...&gt;".
+    _md_link_target = (
+        r'\]\(<[^<>\n]*>'
+        r'|<(?:(?:https?|ftps?)://|mailto:)[^\s<>]+>'
+    )
+    plain_text = re.sub(
+        rf'(?P<link_target>{_md_link_target})|<(?P<inner>/?[a-zA-Z][^>]*)>',
+        _escape_tag_like,
+        plain_text,
+    )
 
     # Disabled: the escape-pass above already handles these sequences, so this
     # warning was confusing users who thought something went wrong. Left in
@@ -24606,7 +25278,7 @@ def convert_enhanced_text_to_html(plain_text, chapter_info=None):
         rf'</?(?!(?:{_allowed_alt})(?:[\s/>]))[a-zA-Z][^>]*>',
         re.DOTALL | re.IGNORECASE
     )
-    if _html_tag_re.search(plain_text):
+    if _html_tag_re.search(re.sub(_md_link_target, '', plain_text)):
         try:
             import html2text as _html2text_mod
             _h = _html2text_mod.HTML2Text()
@@ -24692,6 +25364,29 @@ def convert_enhanced_text_to_html(plain_text, chapter_info=None):
         )
         result = _fix_img_p_nesting(result)
         return result
+
+    # A picture inside a link: enhanced extraction writes it as
+    # [<img .../>](<href>), and wrote it as <img .../>[](<href>) (the picture
+    # before an empty link) until the extractor opened the link first; chapter
+    # extractions cached on disk still have that form. Either one becomes
+    # <a href="..."><img .../></a> here, because the markdown link parser
+    # stops at a "]" inside an alt text.
+    def _linked_picture(m):
+        href = m.group('href') if m.group('href') is not None else m.group('bare')
+        href = re.sub(r'\\([\\\[\]()])', r'\1', href)
+        href = re.sub(r'&(?!(?:#[0-9]+|#x[0-9a-f]+|[0-9a-z]+);)', '&amp;', href, flags=re.IGNORECASE)
+        return '<a href="{}">{}</a>'.format(
+            href.replace('"', '&quot;'), m.group('before') or m.group('inside')
+        )
+
+    _picture = r'<img\b[^<>]*>'
+    plain_text = re.sub(
+        rf'(?:(?P<before>{_picture})\[\]|\[(?P<inside>(?:{_picture})+)\])'
+        r'\((?:<(?P<href>[^<>\n]*)>|(?P<bare>[^\s()<>]+))\)',
+        _linked_picture,
+        plain_text,
+        flags=re.IGNORECASE,
+    )
 
     if os.getenv('PRESERVE_ASTERISK_SEPARATOR_LINES', '1') == '1':
         plain_text = _protect_asterisk_separator_lines(plain_text)
@@ -25012,15 +25707,29 @@ def convert_enhanced_text_to_html(plain_text, chapter_info=None):
     html = _fix_img_p_nesting(html)
 
     return html
+
+
+def _report_compiled_output(kind, path):
+    """The compile at the end of the run produced *path*: tell the front end (the desktop Library's
+    Google Drive sync listens; with no listener this does nothing). Never raises."""
+    try:
+        import drive_sync_core
+        drive_sync_core.compile_finished(kind, path)
+    except Exception:
+        pass
+
+
 # =====================================================
 # MAIN TRANSLATION FUNCTION
 # =====================================================
+@_records_stopped_single_pass
 def main(log_callback=None, stop_callback=None):
     """Main translation function with enhanced duplicate detection and progress tracking"""
     global STOP_LOGGED, _stop_requested
     STOP_LOGGED = False
     _stop_requested = False  # Reset stop flag for new translation instance
     os.environ.pop('TRANSLATION_CANCELLED', None)
+    os.environ.pop('VISION_OCR_CHAPTER_WORKERS', None)  # set again by this run's chapter batch
     os.environ['GRACEFUL_STOP'] = '0'
     os.environ['GRACEFUL_STOP_COMPLETED'] = '0'
     os.environ['WAIT_FOR_CHUNKS'] = '0'
@@ -25056,9 +25765,9 @@ def main(log_callback=None, stop_callback=None):
         input_path = sys.argv[1]
     
     is_sdlxliff_file = input_path.lower().endswith('.sdlxliff')
-    is_subtitle_file = input_path.lower().endswith(('.srt', '.ass', '.lrc'))
+    is_subtitle_file = input_path.lower().endswith(SUBTITLE_EXTENSIONS)
     is_text_file = input_path.lower().endswith(
-        ('.txt', '.csv', '.json', '.md', '.srt', '.ass', '.lrc')
+        ('.txt', '.csv', '.json', '.md', *SUBTITLE_EXTENSIONS)
     ) or is_sdlxliff_file
     is_pdf_file = input_path.lower().endswith('.pdf')
     subtitle_bundle_files = []
@@ -25084,7 +25793,7 @@ def main(log_callback=None, stop_callback=None):
             if isinstance(parsed_bundle_files, list):
                 seen_bundle_files = set()
                 for path in parsed_bundle_files:
-                    if not str(path or "").lower().endswith((".srt", ".ass", ".lrc")):
+                    if not str(path or "").lower().endswith(SUBTITLE_EXTENSIONS):
                         continue
                     absolute_path = os.path.abspath(str(path))
                     normalized_path = os.path.normcase(absolute_path)
@@ -25167,7 +25876,7 @@ def main(log_callback=None, stop_callback=None):
     else:
         print("✅ AI artifact removal is OFF - preserving all content as-is")
        
-    if '--epub' in sys.argv or (len(sys.argv) > 1 and sys.argv[1].lower().endswith(('.epub', '.txt', '.csv', '.json', '.pdf', '.md', '.sdlxliff', '.srt', '.ass', '.lrc'))):
+    if '--epub' in sys.argv or (len(sys.argv) > 1 and sys.argv[1].lower().endswith(('.epub', '.txt', '.csv', '.json', '.pdf', '.md', '.sdlxliff', *SUBTITLE_EXTENSIONS))):
         import argparse
         parser = argparse.ArgumentParser()
         parser.add_argument('epub', help='Input EPUB or text file')
@@ -25179,9 +25888,9 @@ def main(log_callback=None, stop_callback=None):
         os.environ["EPUB_PATH"] = input_path
     
     is_sdlxliff_file = input_path.lower().endswith('.sdlxliff')
-    is_subtitle_file = input_path.lower().endswith(('.srt', '.ass', '.lrc'))
+    is_subtitle_file = input_path.lower().endswith(SUBTITLE_EXTENSIONS)
     is_text_file = input_path.lower().endswith(
-        ('.txt', '.csv', '.json', '.md', '.srt', '.ass', '.lrc')
+        ('.txt', '.csv', '.json', '.md', *SUBTITLE_EXTENSIONS)
     ) or is_sdlxliff_file
     is_pdf_file = input_path.lower().endswith('.pdf')
     
@@ -25339,10 +26048,14 @@ def main(log_callback=None, stop_callback=None):
             os.remove(history_file)
             print("[DEBUG] CONTEXTUAL disabled - cleared translation history")
             
+    if not metadata_only and not (config.CONTEXTUAL and config.TRANSLATION_HISTORY_ROLLING):
+        for payload_name in os.listdir(payloads_dir):
+            if payload_name.startswith(SUBTITLE_FILE_HISTORY_PREFIX):
+                os.remove(os.path.join(payloads_dir, payload_name))
     history_manager = HistoryManager(payloads_dir)
     chapter_splitter = ChapterSplitter(model_name=config.MODEL)
     chunk_context_manager = ChunkContextManager()
-    progress_manager = ProgressManager(payloads_dir)
+    progress_manager = ProgressManager(payloads_dir, source_path=None if metadata_only else input_path)
     metadata_progress_enabled = (
         config.TRANSLATE_BOOK_TITLE
         and not is_text_file
@@ -25350,7 +26063,11 @@ def main(log_callback=None, stop_callback=None):
     )
     _metadata_path_before_extraction = os.path.join(out, "metadata.json")
     metadata_reset_all, metadata_reset_fields = (
-        progress_manager.metadata_regeneration_request()
+        progress_manager.metadata_regeneration_request(
+            lambda entry: _metadata_qa_failure_left_to_refinement(
+                config, entry, is_subtitle_file=is_subtitle_file
+            )
+        )
     )
     if metadata_only:
         # The Library's explicit action is a regeneration request. Reuse the
@@ -25663,8 +26380,11 @@ def main(log_callback=None, stop_callback=None):
                             # and during PDF extraction all children belong to our executor.
                             try:
                                 import psutil
+                                from instance_plan import in_instance_process_tree
                                 _current = psutil.Process(os.getpid())
                                 for _child in _current.children(recursive=True):
+                                    if in_instance_process_tree(_child):
+                                        continue  # another instance of a multi-instance run: its own Stop
                                     try:
                                         _child.kill()
                                     except Exception:
@@ -26330,7 +27050,7 @@ def main(log_callback=None, stop_callback=None):
         or not config.TRANSLATE_BOOK_TITLE
     )
     _non_book_ext = input_path.lower().endswith(
-        ('.csv', '.json', '.md', '.sdlxliff', '.srt', '.ass', '.lrc')
+        ('.csv', '.json', '.md', '.sdlxliff', *SUBTITLE_EXTENSIONS)
     )
     is_txt = input_path.lower().endswith(('.txt',))
     is_pdf_title = input_path.lower().endswith(('.pdf',))
@@ -26472,6 +27192,10 @@ def main(log_callback=None, stop_callback=None):
                 return_status=True,
                 output_dir=out,
                 source_path=input_path,
+                before_send_callback=(
+                    (lambda: progress_manager.publish_metadata_request_model(["title"]))
+                    if metadata_progress_enabled else None
+                ),
             )
             if title_request_succeeded:
                 if translated_title != original_title:
@@ -26567,6 +27291,10 @@ def main(log_callback=None, stop_callback=None):
                         if metadata_translation_mode == 'parallel' else None
                     ),
                 )
+                if metadata_progress_enabled:
+                    translator.before_send_callback = (
+                        progress_manager.publish_metadata_request_model
+                    )
                 try:
                     translated_metadata = translator.translate_metadata(
                         metadata, fields_to_translate, mode=translator_mode
@@ -26845,21 +27573,7 @@ def main(log_callback=None, stop_callback=None):
                 print("📑 Using existing glossary:", config.MANUAL_GLOSSARY)
             
             # Copy glossary extension if configured
-            if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') == '1':
-                additional_glossary_path = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
-                if additional_glossary_path and os.path.exists(additional_glossary_path):
-                    # Preserve original extension
-                    ext = os.path.splitext(additional_glossary_path)[1]
-                    additional_target = os.path.join(out, f"glossary_extension{ext}")
-                    # Only copy if target doesn't already exist
-                    if not os.path.exists(additional_target):
-                        try:
-                            shutil.copy(additional_glossary_path, additional_target)
-                            print(f"📑 Copied glossary extension: {os.path.basename(additional_glossary_path)}")
-                        except Exception as e:
-                            print(f"⚠️ Failed to copy glossary extension: {e}")
-                    else:
-                        print(f"📑 Using existing glossary extension in output folder")
+            _copy_glossary_extension(out)
         # If existing glossaries in output are empty, delete them so they don't block auto-gen
         if os.path.exists(existing_glossary_csv) and not _has_glossary_data(existing_glossary_csv):
             try:
@@ -26963,21 +27677,7 @@ def main(log_callback=None, stop_callback=None):
             # ----------------------------------------------
 
             # Copy glossary extension if configured
-            if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') == '1':
-                additional_glossary_path = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
-                if additional_glossary_path and os.path.exists(additional_glossary_path):
-                    # Preserve original extension
-                    ext = os.path.splitext(additional_glossary_path)[1]
-                    additional_target = os.path.join(out, f"glossary_extension{ext}")
-                    # Only copy if target doesn't already exist
-                    if not os.path.exists(additional_target):
-                        try:
-                            shutil.copy(additional_glossary_path, additional_target)
-                            print(f"📑 Copied glossary extension: {os.path.basename(additional_glossary_path)}")
-                        except Exception as e:
-                            print(f"⚠️ Failed to copy glossary extension: {e}")
-                    else:
-                        print(f"📑 Using existing glossary extension in output folder")
+            _copy_glossary_extension(out)
         elif os.getenv("ENABLE_AUTO_GLOSSARY", "0") == "1":
             model = os.getenv("MODEL", "gpt-4")
             if is_traditional_translation_api(model):
@@ -26989,6 +27689,7 @@ def main(log_callback=None, stop_callback=None):
                     return
             else:
                 print("📑 Starting automatic glossary generation...")
+                _report_glossary_stage(True)
                 try:
                     # Use the new process-safe glossary worker
                     from glossary_process_worker import generate_glossary_in_process
@@ -27020,6 +27721,10 @@ def main(log_callback=None, stop_callback=None):
                         'GLOSSARY_CUSTOM_ENTRY_TYPES', 'GLOSSARY_CUSTOM_FIELDS', 'GLOSSARY_ENTRY_TYPE_FILTER_MODE',
                         'GLOSSARY_SKIP_GENDER_TRACKING',
                         'GLOSSARY_GENDER_NOISE_THRESHOLD', 'GLOSSARY_GENDER_TRACKING_BIAS',
+                        'GLOSSARY_ENABLE_RELATIONS_TRACKER', 'GLOSSARY_RELATIONS_HISTORY_MODE', 'GLOSSARY_RELATIONS_FIELD', 'GLOSSARY_PLACEHOLDER_TEXTS',
+                        'GLOSSARY_MINIMAL_INCLUDE_RELATIONS',
+                        'GLOSSARY_DESCRIPTION_TRACKER', 'GLOSSARY_DESCRIPTION_TRACKER_MODE',
+                        'GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES',
                         'GLOSSARY_PARTIAL_RATIO_GENDER_ONLY', 'GLOSSARY_ALIAS_AWARE_NAME_MATCHING',
                         'GLOSSARY_ALIAS_AWARE_GENDER_ONLY',
                         # Match GUI batching settings
@@ -27490,21 +28195,7 @@ def main(log_callback=None, stop_callback=None):
                         return
                     
                     # Copy glossary extension if configured (after auto-glossary generation)
-                    if os.getenv('ADD_ADDITIONAL_GLOSSARY', '0') == '1':
-                        additional_glossary_path = os.getenv('ADDITIONAL_GLOSSARY_PATH', '')
-                        if additional_glossary_path and os.path.exists(additional_glossary_path):
-                            # Preserve original extension
-                            ext = os.path.splitext(additional_glossary_path)[1]
-                            additional_target = os.path.join(out, f"glossary_extension{ext}")
-                            # Only copy if target doesn't already exist
-                            if not os.path.exists(additional_target):
-                                try:
-                                    shutil.copy(additional_glossary_path, additional_target)
-                                    print(f"📑 Copied glossary extension: {os.path.basename(additional_glossary_path)}")
-                                except Exception as e:
-                                    print(f"⚠️ Failed to copy glossary extension: {e}")
-                            else:
-                                print(f"📑 Using existing glossary extension in output folder")
+                    _copy_glossary_extension(out)
                     
                     # Handle deferred glossary appending
                     if os.getenv('DEFER_GLOSSARY_APPEND') == '1':
@@ -27562,6 +28253,8 @@ def main(log_callback=None, stop_callback=None):
                     
                 except Exception as e:
                     print(f"❌ Glossary generation failed: {e}")
+                finally:
+                    _report_glossary_stage(False)
         else:
             # Check if the new AUTO_GLOSSARY_MODE is balanced/full
             # (glossary was pre-extracted by the GUI before translation started)
@@ -27617,6 +28310,8 @@ def main(log_callback=None, stop_callback=None):
                                     '_progress' in stem_lower
                                     or stem_lower.endswith('_gender_tracker')
                                     or stem_lower.endswith('_glossary_history')
+                                    or _is_relations_tracker_file(fn)
+                                    or _is_description_tracker_file(fn)
                                 ):
                                     continue
                                 if _preextracted_glossary_matches_input(fp, input_path):
@@ -27639,6 +28334,8 @@ def main(log_callback=None, stop_callback=None):
                                 print(f"📑 Copied glossary to output: {target_name}")
                             except Exception as e:
                                 print(f"⚠️ Failed to copy glossary: {e}")
+                            else:
+                                _copy_relations_tracker_with_glossary(best_match, target_path)
                         else:
                             print(f"📑 Glossary already exists in output: {target_name}")
                     else:
@@ -27665,22 +28362,7 @@ def main(log_callback=None, stop_callback=None):
                     is_token_efficient = "=== " in raw_glossary_text and "* " in raw_glossary_text
                     if is_token_efficient:
                         def _token_entry_head(entry_text):
-                            paren_depth = 0
-                            bracket_depth = 0
-                            split_idx = -1
-                            for idx, ch in enumerate(entry_text):
-                                if ch == '(' and bracket_depth == 0:
-                                    paren_depth += 1
-                                elif ch == ')' and bracket_depth == 0 and paren_depth > 0:
-                                    paren_depth -= 1
-                                elif ch == '[' and paren_depth == 0:
-                                    bracket_depth += 1
-                                elif ch == ']' and paren_depth == 0 and bracket_depth > 0:
-                                    bracket_depth -= 1
-                                elif ch == ':' and paren_depth == 0 and bracket_depth == 0:
-                                    split_idx = idx
-                                    break
-                            head = entry_text[:split_idx] if split_idx != -1 else entry_text
+                            head = split_head_desc(entry_text)[0]
 
                             def _strip_custom_tails(text):
                                 while True:
@@ -27775,13 +28457,7 @@ def main(log_callback=None, stop_callback=None):
                 
                 # Check for glossary extension (after all glossary types)
                 if add_additional_enabled:
-                    # Check for extension with any supported format
-                    additional_glossary = None
-                    for ext in ['.csv', '.md', '.txt', '.json']:
-                        candidate = os.path.join(out, f"glossary_extension{ext}")
-                        if os.path.exists(candidate):
-                            additional_glossary = candidate
-                            break
+                    additional_glossary = glossary_extension_path(os.path.dirname(glossary_file))
                     
                     if additional_glossary:
                         try:
@@ -28121,7 +28797,7 @@ def main(log_callback=None, stop_callback=None):
                 _manifest = {}
                 for _item in _opf_root.findall('.//opf:manifest/opf:item', _ns):
                     _iid = _item.get('id')
-                    _href = _item.get('href')
+                    _href = unquote(_item.get('href') or '')
                     _mtype = _item.get('media-type', '')
                     if _iid and _href and (
                         'html' in _mtype.lower() or
@@ -28441,6 +29117,12 @@ def main(log_callback=None, stop_callback=None):
                 "❌ Translation force-stopped during chunk preflight."
             )
         return
+
+    # An expired browser sign-in shows here, before the chapters are queued behind their send delays.
+    # (Audio output reads the chapters aloud: another model.)
+    if (total_chunks_needed > 0 and config.OUTPUT_MODE != "audio" and hasattr(client, 'check_sign_in')
+            and not client.check_sign_in(context="refinement" if config.OUTPUT_MODE == "refinement" else None)):
+        return False
             
     # Print range skip summary if any chapters were skipped
     if hasattr(config, '_range_skipped_chapters') and config._range_skipped_chapters:
@@ -28608,68 +29290,21 @@ def main(log_callback=None, stop_callback=None):
         print("=" * 50)
         print("Copying raw HTML files, generating images, and preserving original CSS.")
 
-        os.environ["IMAGE_MODE_EPUB_PASSTHROUGH"] = "1"
-
-        # 1) Copy raw chapter HTML as response_ files so epub converter finds them
-        #    Read bytes directly from the source EPUB zip to get truly unmodified markup.
-        epub_path = os.getenv("EPUB_PATH", "").strip()
-        _epub_zip = None
-        if epub_path and os.path.isfile(epub_path) and epub_path.lower().endswith(('.epub',)):
-            try:
-                import zipfile as _zf
-                _epub_zip = _zf.ZipFile(epub_path, 'r')
-            except Exception as _ze:
-                print(f"  ⚠️ Could not open source EPUB for raw copy: {_ze}")
-
-        _image_mode_rename_map = {}
-        _rename_map_path = os.path.join(out, "image_rename_map.json")
-        if os.path.isfile(_rename_map_path):
-            try:
-                with open(_rename_map_path, 'r', encoding='utf-8') as _rmf:
-                    loaded_map = json.load(_rmf)
-                if isinstance(loaded_map, dict):
-                    _image_mode_rename_map = loaded_map
-            except Exception as _rme:
-                print(f"  ⚠️ Could not load image rename map for passthrough HTML: {_rme}")
-
-        def _apply_image_mode_rename_map(raw_markup):
-            if not raw_markup or not _image_mode_rename_map:
-                return raw_markup
-            try:
-                from bs4 import BeautifulSoup as _BeautifulSoup
-                soup = _BeautifulSoup(raw_markup, 'html.parser')
-                if Chapter_Extractor._update_image_refs_in_soup(soup, _image_mode_rename_map):
-                    return str(soup)
-            except Exception as _ime:
-                print(f"  ⚠️ Could not apply image rename map to passthrough HTML: {_ime}")
-            return raw_markup
-
-        copied_count = 0
-        for c in chapters:
-            if check_stop():
-                if _epub_zip:
-                    _epub_zip.close()
+        raw_epub_html = input_path.lower().endswith(".epub")
+        if raw_epub_html:
+            copied_count = write_epub_image_html(input_path, out, chapters, check_stop)
+            if copied_count is None:
                 return
-            actual_num = c.get('actual_chapter_num', c.get('num'))
+            progress_manager.prog["epub_image_html_in_raw"] = True
+        else:
+            from instance_plan import scoped_env
 
-            # Try reading the exact raw bytes from the source EPUB zip
-            raw_markup = None
-            zip_internal_path = c.get("filename", "")
-            if _epub_zip and zip_internal_path:
-                try:
-                    raw_bytes = _epub_zip.read(zip_internal_path)
-                    # Decode, trying common encodings
-                    for enc in ('utf-8', 'utf-16', 'gb18030', 'shift_jis', 'euc-kr'):
-                        try:
-                            raw_markup = raw_bytes.decode(enc)
-                            break
-                        except (UnicodeDecodeError, LookupError):
-                            continue
-                except Exception:
-                    pass
-
-            # Fallback to in-memory fields if zip read failed
-            if not raw_markup:
+            copied_count = 0
+            image_rename_map = load_image_rename_map(out)
+            for c in chapters:
+                if check_stop():
+                    return
+                actual_num = c.get('actual_chapter_num', c.get('num'))
                 raw_markup = (
                     c.get("original_html")
                     or c.get("source_html")
@@ -28677,25 +29312,19 @@ def main(log_callback=None, stop_callback=None):
                     or c.get("body")
                     or ""
                 )
-
-            raw_markup = _apply_image_mode_rename_map(raw_markup)
-
-            fname = FileUtilities.create_chapter_filename(c, actual_num)
-            output_path = os.path.join(out, fname)
-            write_utf8_html_file(output_path, raw_markup)
-
-            content_hash = c.get("content_hash") or ContentProcessor.get_content_hash(c.get("body", ""))
-            idx = c.get("_progress_idx", c.get("num", 0))
-            progress_manager.update(idx, actual_num, content_hash, fname, status="completed", chapter_obj=c)
-            copied_count += 1
-
-        if _epub_zip:
-            _epub_zip.close()
+                try:
+                    raw_markup = prepare_source_html(raw_markup, image_rename_map)
+                except Exception as exc:
+                    print(f"  ⚠️ Could not apply image rename map to passthrough HTML: {exc}")
+                fname = FileUtilities.create_chapter_filename(c, actual_num)
+                write_utf8_html_file(os.path.join(out, fname), raw_markup)
+                content_hash = c.get("content_hash") or ContentProcessor.get_content_hash(c.get("body", ""))
+                idx = c.get("_progress_idx", c.get("num", 0))
+                with scoped_env("IMAGE_MODE_EPUB_PASSTHROUGH", "1"):
+                    progress_manager.update(idx, actual_num, content_hash, fname, status="completed", chapter_obj=c)
+                copied_count += 1
         progress_manager.save()
-        if _image_mode_rename_map:
-            print(f"✅ Copied {copied_count} HTML files from source EPUB with renamed image refs (no translation)")
-        else:
-            print(f"✅ Copied {copied_count} HTML files as-is from source EPUB (no translation)")
+        print(f"✅ Prepared {copied_count} source HTML files for image-mode compilation")
 
         # 2) Copy CSS from source epub to css subfolder (already extracted by Chapter_Extractor)
         css_dir = os.path.join(out, "css")
@@ -28881,8 +29510,10 @@ def main(log_callback=None, stop_callback=None):
                     pass
 
                 _already_skipped = set()
-                # Scan OCR cache directories for "No" responses (illustration-only images)
-                for _ocr_subdir in ("single", "translations"):
+                # EPUB image edits need their own result. A previous OCR run
+                # can say "No" for a cover that the image editor should edit.
+                ocr_cache_dirs = () if raw_epub_html else ("single", "translations")
+                for _ocr_subdir in ocr_cache_dirs:
                     _ocr_scan_dir = os.path.join(out, "OCR", _ocr_subdir)
                     try:
                         if os.path.isdir(_ocr_scan_dir):
@@ -28960,6 +29591,10 @@ def main(log_callback=None, stop_callback=None):
                             print(f"    ✅ [{img_idx}/{len(image_files)}] {img_name}: Generated successfully")
                             return (img_idx, img_name, 'success', result)
 
+                        if raw_epub_html:
+                            print(f"    ⚠️ [{img_idx}/{len(image_files)}] {img_name}: No edited image returned")
+                            return (img_idx, img_name, 'fail', result)
+
                         # Text was translated but no image generated — this means
                         # the model returned a text translation, not an edited image.
                         # Still count as success since the translation was produced.
@@ -29012,20 +29647,20 @@ def main(log_callback=None, stop_callback=None):
                         gen_fail += 1
                         _igen_progress_image(img_idx, img_name, 'failed')
                         return
-                    gen_success += 1
-                    _igen_progress_image(img_idx, img_name, 'completed')
-                    if not result:
-                        return
                     img_path = os.path.join(images_dir, img_name)
-                    _gen_match = _re_gen.search(r'\[GENERATED_IMAGE:(.+?)\]', result)
+                    _gen_match = _re_gen.search(r'\[GENERATED_IMAGE:(.+?)\]', result or '')
+                    generated_path = _gen_match.group(1).strip() if _gen_match else ''
+                    if raw_epub_html and not os.path.isfile(generated_path):
+                        gen_fail += 1
+                        _igen_progress_image(img_idx, img_name, 'failed', 'Edited image file missing')
+                        return
                     if _gen_match:
-                        generated_path = _gen_match.group(1).strip()
                         if os.path.isfile(generated_path):
                             with _gen_lock:
                                 gen_archive_path = os.path.join(images_generated_dir, img_name)
+                                _shutil_gen.copy2(generated_path, img_path)
                                 _shutil_gen.copy2(generated_path, gen_archive_path)
                                 print(f"    📂 [{img_idx}] Archived → images_generated/{img_name}")
-                                _shutil_gen.copy2(generated_path, img_path)
                                 print(f"    🔄 [{img_idx}] Replaced original with generated version")
                                 try:
                                     os.unlink(generated_path)
@@ -29033,7 +29668,7 @@ def main(log_callback=None, stop_callback=None):
                                     pass
                         else:
                             print(f"    ⚠️ [{img_idx}] Generated image path not found: {generated_path}")
-                    else:
+                    elif result:
                         _check_name = os.path.splitext(img_name)[0]
                         with _gen_lock:
                             for _f in os.listdir(out):
@@ -29049,6 +29684,8 @@ def main(log_callback=None, stop_callback=None):
                                         except Exception:
                                             pass
                                         break
+                    gen_success += 1
+                    _igen_progress_image(img_idx, img_name, 'completed')
 
                 if _img_batch_enabled and _img_batch_size > 1:
                     # ── Parallel mode ────────────────────────────────────────
@@ -29198,7 +29835,7 @@ def main(log_callback=None, stop_callback=None):
         else:
             print("ℹ️ No images directory found")
 
-        # 4) Build final EPUB (epub converter will respect IMAGE_MODE_EPUB_PASSTHROUGH)
+        # 4) Build final EPUB with the image-mode chapter source.
         if (os.getenv("SINGLE_CHAPTER_FILTER", "") or "").strip():
             print("🎯 Single-chapter mode: skipping EPUB converter phase")
         elif not check_stop():
@@ -29206,18 +29843,17 @@ def main(log_callback=None, stop_callback=None):
             try:
                 from epub_converter import fallback_compile_epub
                 compiled_epub = fallback_compile_epub(
-                    out, log_callback=log_callback
+                    out, log_callback=log_callback, image_passthrough=True,
+                    raw_epub_html=raw_epub_html,
                 )
                 if not compiled_epub or not os.path.isfile(compiled_epub):
                     print("❌ EPUB build did not produce an output file")
                     return False
+                _report_compiled_output("epub", compiled_epub)
                 print("✅ Image mode EPUB passthrough complete:", out)
             except Exception as e:
                 print(f"❌ EPUB build failed: {e}")
                 return False
-
-        # Clean up passthrough env var
-        os.environ.pop("IMAGE_MODE_EPUB_PASSTHROUGH", None)
 
         total_time = time.time() - translation_start_time
         hours = int(total_time // 3600)
@@ -29705,6 +30341,13 @@ def main(log_callback=None, stop_callback=None):
             # Finalize chapter order and Pending rows in memory. No worker has
             # reached a provider call, so nothing may be In Progress here.
             chapters_to_translate.sort(key=_batch_spine_order_key)
+            if is_subtitle_bundle:
+                from subtitle_processor import interleave_bundle_batches
+
+                chapters_to_translate = interleave_bundle_batches(
+                    chapters_to_translate,
+                    lambda item: item[1].get("subtitle_bundle_source_index"),
+                )
             for idx, c in chapters_to_translate:
                 prequeue_stop_mode = _translation_prequeue_stop_mode(
                     stop_callback
@@ -30110,7 +30753,13 @@ def main(log_callback=None, stop_callback=None):
         
         total_to_process = len(chapters_to_translate)
         processed = 0
-        
+        # Vision OCR inside a chapter splits the batch budget with the chapter
+        # workers this batch actually runs (image_translator._vision_ocr_batch_size).
+        # Text chapters make API calls too, so every queued unit counts.
+        os.environ["VISION_OCR_CHAPTER_WORKERS"] = str(
+            _vision_ocr_batch_chapter_workers(config.BATCH_SIZE, len(units_to_process) or len(chapters_to_translate))
+        )
+
         # ==========================
         # Batching mode selection
         # ==========================
@@ -30161,6 +30810,8 @@ def main(log_callback=None, stop_callback=None):
                 # the executor's remaining queued futures merely because the
                 # context manager is exiting.
                 executor.shutdown(wait=True, cancel_futures=cancel_queued)
+                # The chapter worker count only holds for this batch.
+                os.environ.pop("VISION_OCR_CHAPTER_WORKERS", None)
                 # Worker stop updates were intentionally memory-only.  Flush
                 # the fully settled mapping exactly once here.
                 progress_manager.save()
@@ -30420,7 +31071,7 @@ def main(log_callback=None, stop_callback=None):
                                     user_content, assistant_content, raw_obj = batch_history_map[idx]
                                     try:
                                         time.sleep(0.000001)
-                                        history_manager.append_to_history(
+                                        _subtitle_file_history(history_manager, chapter).append_to_history(
                                             user_content,
                                             assistant_content,
                                             hist_limit,
@@ -30586,7 +31237,7 @@ def main(log_callback=None, stop_callback=None):
                                 user_content, assistant_content, raw_obj = batch_history_map[idx]
                                 try:
                                     time.sleep(0.000001)
-                                    history_manager.append_to_history(
+                                    _subtitle_file_history(history_manager, chapter).append_to_history(
                                         user_content,
                                         assistant_content,
                                         hist_limit,
@@ -30674,8 +31325,10 @@ def main(log_callback=None, stop_callback=None):
                     {},
                 )
             status = chapter_info.get("status")
-            
-            if status == "qa_failed":
+
+            if progress_entry_is_qa_ignored(chapter_info):
+                actual_successful += 1
+            elif status == "qa_failed":
                 qa_failed_count += 1
             elif status == "completed":
                 actual_successful += 1
@@ -30707,7 +31360,7 @@ def main(log_callback=None, stop_callback=None):
                         content_hash,
                         {},
                     )
-                if chapter_info.get("status") == "qa_failed":
+                if chapter_info.get("status") == "qa_failed" and not progress_entry_is_qa_ignored(chapter_info):
                     qa_failed_chapters.append(actual_num)
             
             print(f"   Failed chapters: {', '.join(map(str, sorted(qa_failed_chapters)))}")
@@ -31257,10 +31910,12 @@ def main(log_callback=None, stop_callback=None):
                             translated_headers = soup_headers.find_all(header_names)
                             original_headers = soup_body.find_all(header_names)
                             
-                            # Match and replace headers
+                            # Match and replace headers (only their text: a link or picture inside stays)
+                            from metadata_batch_translator import replace_heading_text_keep_markup
                             for orig, trans in zip(original_headers, translated_headers):
                                 if trans and trans.get_text(strip=True):
-                                    orig.string = trans.get_text(strip=True)
+                                    if replace_heading_text_keep_markup(orig, trans.get_text(strip=True)) == "kept":
+                                        print(f"⚠️ Kept the <{orig.name}> as it is: it contains markup the translated header cannot be placed in")
                             
                             translated_html = str(soup_body)
                             print(f"✅ Headers translated successfully")
@@ -31602,6 +32257,13 @@ def main(log_callback=None, stop_callback=None):
                     f"🧹 Chapter {log_num}: invalidated cached chunks — "
                     f"{invalidation_reason}"
                 )
+            finished_plan = completed_plan_split(cached_chunk_entry, chunks)
+            if finished_plan is not chunks:
+                print(
+                    f"♻️ Chapter {log_num}: keeping its finished {len(finished_plan)}-chunk "
+                    f"translation (current limits would split it into {len(chunks)})"
+                )
+                chunks = finished_plan
             cached_chunk_results = (
                 progress_manager.get_reusable_chapter_chunks(chapter_key_str)
                 if isinstance(cached_chunk_entry, dict)
@@ -31617,7 +32279,8 @@ def main(log_callback=None, stop_callback=None):
             translated_chunks = []
             chunk_abort = False  # Flag to abort chapter processing on QA failures
             chapter_truncated = False  # Track explicit truncation across all chunks
-            
+            finish_reason = None  # Stays None when every chunk comes from the cache
+
             for chunk_idx_enumerate, (chunk_html, chunk_idx, total_chunks) in enumerate(chunks):
                 previous_chunk_html = chunks[chunk_idx_enumerate - 1][0] if chunk_idx_enumerate > 0 else ""
                 title_tag_only_request = bool(
@@ -31810,7 +32473,9 @@ def main(log_callback=None, stop_callback=None):
 
                     include_source = os.getenv("INCLUDE_SOURCE_IN_HISTORY", "0") == "1"
                     model_name = getattr(config, 'MODEL', '').lower()
-                    is_gemini_3 = ('gemini-3' in model_name) or ('gemini-exp-' in model_name)
+                    from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
+                    is_gemini_3 = (('gemini-3' in model_name) or ('gemini-exp-' in model_name)
+                                   or uses_gemini_thinking_level(model_name))
 
                     memory_msgs = []
                     if is_gemini_3:
@@ -31890,6 +32555,11 @@ def main(log_callback=None, stop_callback=None):
                         "chapter_num": actual_num,
                         "chapter_file": _single_pass_progress_chapter_file(c, FileUtilities.create_chapter_filename(c, actual_num)),
                     }
+                    if merge_info:
+                        # Relations Tracker cut-off: the last chapter of the merged group.
+                        merged_num_end = _merged_chapter_num_end(merge_info.get('expected_chapters') or [])
+                        if merged_num_end is not None:
+                            current_chapter_ref["chapter_num_end"] = merged_num_end
                     os.environ["CURRENT_CHAPTER_FILE"] = str(current_chapter_ref["chapter_file"] or "")
                     os.environ["CURRENT_CHAPTER_NUM"] = str(actual_num)
                     if os.getenv("COMPRESS_GLOSSARY_PROMPT", "0") == "1" and current_glossary_path and os.path.exists(current_glossary_path):
@@ -32413,6 +33083,13 @@ def main(log_callback=None, stop_callback=None):
                 # If truncation retries were exhausted, skip further processing
                 if chunk_abort:
                     break
+
+                # Restore a dropped tag bracket before anything parses the response.
+                if (
+                    not _is_structured_translation_batch(c)
+                    and os.getenv('FIX_MISSING_TAG_BRACKET', '1') == '1'
+                ):
+                    result = _fix_missing_tag_bracket(result)
 
                 if (
                     not _is_structured_translation_batch(c)
@@ -33719,6 +34396,7 @@ def main(log_callback=None, stop_callback=None):
             print(f"⚠️ PDF bookmark/header batch translation failed: {artifact_exc}")
 
     if is_subtitle_file:
+        subtitles_created = False
         try:
             if is_subtitle_bundle:
                 from subtitle_processor import convert_subtitle_bundle
@@ -33802,6 +34480,7 @@ def main(log_callback=None, stop_callback=None):
                 f"{hours}h {minutes}m {seconds}s"
             )
             print(f"📊 Subtitle batches completed: {chapters_completed}")
+            subtitles_created = bool(result.get("success"))
             if log_callback:
                 if result.get("success"):
                     log_callback(
@@ -33818,7 +34497,8 @@ def main(log_callback=None, stop_callback=None):
             if log_callback:
                 log_callback(f"❌ Error creating translated subtitle: {e}")
         print("TRANSLATION_COMPLETE_SIGNAL")
-        return
+        # A missing subtitle is a failed run: the caller reads False as unfinished, and a Stop reports itself.
+        return bool(subtitles_created or check_stop())
 
     if is_sdlxliff_file:
         try:
@@ -33917,7 +34597,9 @@ def main(log_callback=None, stop_callback=None):
                     shutil.copy2(src_file, combined_path)
                 
                 print(f"   • Output: {combined_path}")
-                
+                if combined_path.lower().endswith('.pdf'):
+                    _report_compiled_output("pdf", combined_path)
+
                 total_time = time.time() - translation_start_time
                 hours = int(total_time // 3600)
                 minutes = int((total_time % 3600) // 60)
@@ -34224,7 +34906,9 @@ def main(log_callback=None, stop_callback=None):
                             combined.write(content)
             
             print(f"   • Combined file with preserved sections: {combined_path}")
-            
+            if input_path.lower().endswith('.pdf'):
+                _report_compiled_output("pdf", combined_path)
+
             total_time = time.time() - translation_start_time
             hours = int(total_time // 3600)
             minutes = int((total_time % 3600) // 60)
@@ -34328,6 +35012,7 @@ def main(log_callback=None, stop_callback=None):
                 if not compiled_epub or not os.path.isfile(compiled_epub):
                     print("❌ EPUB build did not produce an output file")
                     return False
+                _report_compiled_output("epub", compiled_epub)
                 print("✅ All done: your final EPUB is in", out)
 
             total_time = time.time() - translation_start_time

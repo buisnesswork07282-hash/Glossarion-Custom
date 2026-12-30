@@ -311,10 +311,14 @@ def test_continue_button_only_from_m_up_and_the_title_shrinks_to_fit_two_lines()
     model = build_card(_book("in_progress"), key="k", bid="b", has_continue=True)
     small = BookCard(model, card_w=110, cover_h=162, show_continue=False)
     large = BookCard(model, card_w=180, cover_h=260)
-    stacks = {card: card.control.content.content.controls[0] for card in (small, large)}
+    stacks = {card: card.control.content.content.content.controls[0] for card in (small, large)}
     assert not [c for c in stacks[small].controls if c.key == "continue"]
     assert [c for c in stacks[large].controls if c.key == "continue"]
-    title = large.control.content.content.controls[1]
+    unread = build_card(_book("in_progress"), key="unread", bid="u", can_read=True)
+    unread_large = BookCard(unread, card_w=180, cover_h=260)
+    unread_stack = unread_large.control.content.content.content.controls[0]  # right-click detector > Semantics > Column
+    assert next(c for c in unread_stack.controls if c.key == "continue").content.tooltip == "Start reading"
+    title = large.control.content.content.content.controls[1]
     assert title.key == "title" and title.size == large.title_size() and title.max_lines == 2
 
 
@@ -558,11 +562,11 @@ def test_real_library_scan_card_and_details(real_env):
     assert len(full["chapters_info"]) == 4
     model = service.details_model(book, full)
     assert model.title() == "Raw Book" and model.tags() == ["Fantasy"]
-    from glossarion_mobile.ui.library.overview_tab import hero_values, primary_read_label, progress_strip_text
+    from glossarion_mobile.ui.library.overview_tab import hero_values, opens_raw_only, progress_strip_text
 
     hero = hero_values(book, full, model)
     assert hero["author"] == "Author" and hero["language"] == "ko"
-    assert primary_read_label(book, full["chapters_info"])[0] == "\U0001f4d6  Read translated"
+    assert opens_raw_only(book, full["chapters_info"]) is False  # translated chapters: not the raw-only Reader
     strip = progress_strip_text(book, model)
     assert strip is None or strip.startswith("⏳  Translation in progress")
     # the service resolved the raw file through the shared resolver too
@@ -598,6 +602,53 @@ def test_real_progress_view_rows_chunks_and_status_groups(real_env):
     again = pm.load_progress_view(service, book, show_special=False, show_model_info=True, previous=view)
     assert again.state is not None and [r.key for r in again.rows] == [r.key for r in view.rows]
     assert pm.progress_signature(service, book, again) == sig
+
+
+def test_open_book_updates_progress_when_output_mode_changes(real_env, tmp_path):
+    from glossarion_mobile.state.config_store import MobileConfigStore
+    from glossarion_mobile.ui.library.book_page import BookPageScreen
+    from glossarion_mobile.ui.router import parse_route
+
+    service = real_env["service"]
+    config = MobileConfigStore(tmp_path / "mobile-config.json", backup_first_save=False)
+    service.config = config
+
+    async def scenario():
+        _, session = _TB._fake_session("android")
+        await service.refresh()
+        book = service.snapshot.in_progress[0]
+        screen = BookPageScreen(parse_route(f"/library/book/{service.bid_for(book)}?tab=chapters"),
+                                _ctx(session.page, service))
+        screen.actions()
+        _mount(session.page, screen.get_body())
+        screen.did_show()
+        screen.poller.stop()
+
+        async def mode_is(mode):
+            for _ in range(100):
+                if screen.progress is not None and screen.progress.mode == mode:
+                    return
+                await asyncio.sleep(0.025)
+            pytest.fail(f"The open progress view did not switch to {mode}")
+
+        try:
+            await mode_is("text")
+            initial = screen.progress
+            config.set("output_mode", "image")
+            await mode_is("image")
+            assert screen.progress.signature == initial.signature
+            assert any(row.label == "No Images" for row in screen.chapters.visible)
+            assert any(chip.group == "skipped" and chip.count > 0 for chip in screen.progress.chips)
+            config.set("output_mode", "text")
+            await mode_is("text")
+            assert all(row.label != "No Images" for row in screen.chapters.visible)
+        finally:
+            screen.dispose()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        config.close()
 
 
 def test_real_progress_action_writes_through_mutate_progress(real_env):
@@ -745,7 +796,7 @@ def test_library_home_shelves_selection_and_delete_levels(tmp_path):
         page.update()
         assert screen.selection_bar.count_text.value == "2 selected" and screen.bulk_bar.control.visible
         labels = [a.label for a in screen.bulk_bar.actions]
-        assert labels[:4] == ["Load 2 for translation", "Translate Metadata for 0 EPUBs", "Compile", "Delete 2"]
+        assert labels[:4] == ["Load Translation", "Translate Metadata", "Compile", "Delete 2"]
         assert "Delete glossary files (2)" in labels and "Restore glossary backup" in labels
         assert "Clear saved raw link (for 2 items)" in labels and "Share" in labels
         assert "Organize selected" not in labels
@@ -855,15 +906,111 @@ def test_book_page_tabs_render_progress_glossary_and_overview(real_env):
         assert ctx.navigated[-1][0] == "reader" and ctx.navigated[-1][2]["mode"] == "original"
         glossary = screen.glossary_tab
         assert glossary.view is not None and glossary.visible_rows()[0].kind == "minimal"
-        assert glossary.title_text.value == "\U0001f4d6 Book" and glossary.file_chip.visible
+        # owner 2026-11-16: no file button (⋯ › Files and ⋯'s first line cover it); ⋯ ends the buttons' row
+        assert not hasattr(glossary, "file_chip")
+        header = glossary.root.controls[0].content.controls
+        tools_row = next(c for c in header if getattr(c, "key", None) == "gp-tools")
+        assert tools_row.controls[-1] is glossary.more_menu and glossary.extract_button in tools_row.controls[0].controls
+        assert all(glossary.more_menu not in getattr(c, "controls", ()) for c in header if c is not tools_row)
+        assert [i.key for i in glossary.more_menu.items][:1] == ["gp-file-name"]
+        assert any(i.key == "gp-files" for i in glossary.more_menu.items)
         overview = screen.overview
-        assert overview.title_text.value == "Raw Book" and overview.read_button.content == "\U0001f4d6  Read translated"
+        assert overview.title_text.value == "Raw Book" and overview.read_button.content == "\U0001f4d6  Open Reader"
+        assert not overview.raw_only and not hasattr(overview, "raw_button")
+        assert not hasattr(overview, "migrate_button")
         assert overview.strip.visible and overview.strip.content.value.startswith("⏳  Translation in progress")
         screen.set_tab("output")
         await screen.output.reload()
         page.update()
         assert screen.output.raw == real_env["raw"]
         screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_a_book_with_only_glossary_progress_gets_a_library_card(real_env):
+    """The owner's report: Library cards were not created while a book had only glossary progress. Extract
+    Glossary writes ``Output/Glossary/<book>/`` and no workspace; the Library home now shows a Not started
+    card for ``Output/<book>`` and its Book page opens on the book's Glossary progress."""
+    if _core("glossary_progress_core", "open_glossary_progress") is None:
+        pytest.skip("glossary_progress_core not importable")
+    from glossarion_mobile.ui.library import progress_model as pm
+    from glossarion_mobile.ui.library.book_page import BookPageScreen
+    from glossarion_mobile.ui.library.home import LibraryScreen
+    from glossarion_mobile.ui.router import parse_route
+
+    service = real_env["service"]
+    output = real_env["output"]
+
+    def glossary_only(name):
+        folder = output / "Glossary" / name
+        folder.mkdir(parents=True)
+        progress = folder / f"{name}_glossary_progress.json"
+        progress.write_text(json.dumps({
+            "progress_schema_version": "2.2", "indexing": "chapter_index_zero_based", "chapter_count": 2,
+            "chapters": {"0": {"chapter_index": 0, "status": "completed"}}, "completed": [0],
+            "chapter_filenames": {"0": "ch001.xhtml", "1": "ch002.xhtml"}, "book_title": name}), encoding="utf-8")
+        (folder / f"{name}_glossary.csv").write_text("type,raw_name,translated_name\ncharacter,김,Kim\n",
+                                                     encoding="utf-8")
+        return folder, progress
+
+    gdir, gp = glossary_only("Gloss Book")
+    doomed_dir, _doomed_gp = glossary_only("Delete Me")
+    (output / "Unrelated").mkdir()
+
+    async def scenario():
+        conn, session = _TB._fake_session("android")
+        page = session.page
+        ctx = _ctx(page, service)
+        screen = LibraryScreen(parse_route("/library"), ctx)
+        screen.actions()
+        _mount(page, screen.get_body())
+        await _scanned_screen(screen)
+        page.update()
+        names = sorted(b["name"] for b in service.snapshot.in_progress)
+        assert names == ["Book", "Delete Me", "Gloss Book"] and not service.snapshot.completed
+        # Delete on a glossary-only card: the simple Not started confirmation names the book's glossary folder,
+        # which goes, so the card does not come back; the other books keep their folders
+        doomed = next(b for b in service.snapshot.in_progress if b["name"] == "Delete Me")
+        plan = await asyncio.to_thread(service.plan_delete_blocking, [doomed])
+        assert [(t.label, t.path, t.is_folder) for t in plan.targets] == [("Delete Me glossary", str(doomed_dir), True)]
+        assert not plan.needs_keyword and str(doomed_dir) in plan.simple_prompt
+        assert any("glossary files" in line for line in plan.targets[0].contents), plan.targets[0].contents
+        report = await asyncio.to_thread(service.execute_delete_blocking, plan)
+        assert report.deleted == 1 and not doomed_dir.exists()
+        assert gdir.is_dir() and real_env["ws"].is_dir() and real_env["gp"].is_file()
+        await service.refresh()
+        assert sorted(b["name"] for b in service.snapshot.in_progress) == ["Book", "Gloss Book"]
+        book = next(b for b in service.snapshot.in_progress if b["name"] == "Gloss Book")
+        assert book["output_folder"] == str(output / "Gloss Book") and book["translation_state"] == "not_started"
+        card = screen.cards[book_key(book)]
+        texts = _texts(card.control)
+        assert "Gloss Book" in texts and "NOT STARTED" in texts, texts
+        screen._on_card_tap(card.model)
+        assert ctx.navigated[-1] == ("library.book", {"bid": card.model.bid}, None)
+        screen.dispose()
+        # the Book page of that card: its Glossary progress, the Chapters tab empty but working
+        assert pm.find_glossary_progress_path(service, book) == str(gp)
+        bid = service.bid_for(book)
+        page_screen = BookPageScreen(parse_route(f"/library/book/{bid}?tab=glossary"), _ctx(page, service))
+        page_screen.actions()
+        _mount(page, page_screen.get_body())
+        await page_screen.load()
+        await page_screen.reload_glossary()
+        page.update()
+        glossary = page_screen.glossary_tab
+        assert glossary.view is not None and glossary.view.path == str(gp) and not glossary.view.empty
+        assert [r.status for r in glossary.visible_rows() if r.kind == "chapter"] == ["completed", "not_completed"]
+        page_screen.set_tab("chapters")
+        page.update()
+        page_screen.dispose()
+        # the Book page's Progress manager made the book's workspace (the desktop's empty v2.1 progress file,
+        # progress_core._ensure_progress_view_workspace): still the same one card
+        assert (output / "Gloss Book" / "translation_progress.json").is_file()
+        await service.refresh()
+        assert [b["output_folder"] for b in service.snapshot.in_progress if b["name"] == "Gloss Book"] == [
+            str(output / "Gloss Book")]
 
     asyncio.run(scenario())
 
@@ -940,11 +1087,159 @@ def test_translate_sheet_submits_a_library_translate_job(tmp_path):
         assert "Model: authgpt/gpt-6-luna" in texts and "→ English" in texts
         # U9: the translate job honours "Review glossary before translating" (job_kinds.translate gate)
         assert not sheet.review_switch.disabled and sheet.start_reason is None
+        # Owner: the sheet took more of the screen than it should. One book: the title names it, no row repeats it;
+        # the summary stays on one line, and the review hint shows only with its switch on.
+        assert not any("Book.epub" in text for text in texts)
+        assert sheet.run_panel is None or sheet.run_panel.summary_text.max_lines == 1
+        assert sheet.review_hint.visible is False
+        sheet.review_switch.value = True
+        sheet.review_switch.on_change(None)
+        assert sheet.review_hint.visible is True
+        sheet.review_switch.value = False
+        sheet.review_switch.on_change(None)
+        assert sheet.review_hint.visible is False
+        several = TranslateSheet(ctx, [book, book], [str(raw), str(raw)])
+        assert sum("Book.epub" in text for text in _texts(several.sheet.content)) == 2
+        assert any("missing raw" in text for text in _texts(TranslateSheet(ctx, [book], [""]).sheet.content))
         job = await sheet.start()
         assert job == "job1" and submitted[0].kind == "translate" and submitted[0].inputs == (str(raw),)
         assert submitted[0].origin["type"] == "library" and len(submitted[0].origin["bid"]) == 12
         missing = TranslateSheet(ctx, [book], [""])
         assert missing.start_reason == "No raw source file resolves for the selection" and missing.start_button.disabled
+
+    asyncio.run(scenario())
+
+
+def test_translate_sheet_changes_its_settings_and_fits_its_content(tmp_path):
+    """The sheet (owner: "It even won't let me change the default model, output language and profiles from its pop
+    up, which also takes up more screen space than it should"): each chip opens the picker on its tab, the pick shows
+    at once and Start follows it, an excluded route still blocks Start; the body takes its measured height."""
+    from glossarion_mobile.ui.library.translate_sheet import TranslateSheet
+
+    raw = tmp_path / "Raw" / "Book.epub"
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(b"PK")
+    submitted = []
+
+    class Jobs:
+        def has_kind(self, kind):
+            return kind == "translate"
+
+        async def submit(self, spec):
+            submitted.append(spec)
+            return "job1"
+
+    config = {"model": "authnan/GLM-4.6-Derestricted-v5", "output_language": "English", "active_profile": "Korean"}
+    service = LibraryService(core=SharedCore({"library_core": types.ModuleType("library_core")}),
+                             prefs=FakePrefs(), jobs=Jobs(), config=config)
+    book = _book("not_started", name="Book", raw_source_path=str(raw))
+    opened = []
+
+    def choose(tab, on_picked):
+        opened.append(tab)
+        key = {"model": "model", "profile": "active_profile", "language": "output_language"}[tab]
+        config[key] = picks[tab]
+        on_picked(tab, picks[tab])
+        return "sheet"
+
+    picks = {"model": "authnan/z-ai/glm-5.3", "profile": "Japanese", "language": "Korean"}
+
+    async def scenario():
+        conn, session = _TB._fake_session("android")
+        session.page.width, session.page.height = 400, 800
+        ctx = _ctx(session.page, service)
+        ctx.choose_setting = choose
+        sheet = TranslateSheet(ctx, [book], [str(raw)])
+        sheet.show(session.page)
+        for tab, chip in sheet.setting_chips.items():
+            assert chip.on_click is not None  # a chip without one draws disabled
+            assert chip.on_click(None) == "sheet"
+        assert opened == ["model", "profile", "language"]
+        texts = _texts(sheet.sheet.content)
+        assert {"Model: authnan/z-ai/glm-5.3", "Profile: Japanese", "→ Korean"} <= set(texts)
+        assert await sheet.start() == "job1"
+        assert "model" not in (submitted[-1].params.get("config_overrides") or {})  # the config has it now
+
+        sheet = TranslateSheet(ctx, [book], [str(raw)])
+        sheet.show(session.page)
+        assert sheet.start_reason is None
+        picks["model"] = "ocz/some-model"
+        sheet.setting_chips["model"].on_click(None)
+        assert sheet.start_reason and sheet.start_button.disabled and sheet.start_reason_text.visible
+        assert sheet.model_block_chip in sheet.facts_row.controls
+        picks["model"] = "authnan/z-ai/glm-5.3"
+        sheet.setting_chips["model"].on_click(None)
+        assert sheet.start_reason is None and not sheet.start_button.disabled and not sheet.start_reason_text.visible
+        assert sheet.model_block_chip is None and len(sheet.facts_row.controls) == len(sheet.fact_chips)
+
+        ctx.choose_setting = None
+        notes = []
+        ctx.say = lambda *a, **k: notes.append(a[0])
+        assert sheet.choose_setting("model") is None and notes  # no picker in this session: says so
+
+    asyncio.run(scenario())
+
+
+def test_fitted_column_takes_its_measured_height(monkeypatch):
+    import flet as ft
+    from glossarion_mobile.ui.components import sheet as sheet_module
+
+    box = sheet_module.fitted_column([ft.Text("a")], estimate=360)
+    content = box.content.controls[0]
+    assert box.height == 360 and box.content.scroll is not None and content.on_size_change is not None
+    measure = lambda height: content.on_size_change(types.SimpleNamespace(height=height, width=300))
+    monkeypatch.setattr(sheet_module, "_page_size", lambda page: (400.0, 800.0))
+    monkeypatch.setattr(ft.Container, "page", types.SimpleNamespace(), raising=False)
+    measure(402.5)
+    assert box.height == 402.5  # as tall as its content
+    measure(800)
+    assert box.height is None  # past the screen: the full sheet, scrolling
+    measure(300)
+    assert box.height == 300  # Run options closed again
+    measure(None)
+    assert box.height == 300
+
+
+def test_translate_sheet_runs_with_the_model_picked_last(tmp_path):
+    """Progress manager › Run translation (owner: GLM 5.3 was picked, the run used GLM 4.6): the sheet shows and runs
+    the model picked last; the All-chats model only while nothing else was picked; Run options still come along."""
+    from glossarion_mobile.ui.library.translate_sheet import TranslateSheet
+
+    raw = tmp_path / "Raw" / "Book.epub"
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(b"PK")
+    submitted = []
+
+    class Jobs:
+        def has_kind(self, kind):
+            return kind == "translate"
+
+        async def submit(self, spec):
+            submitted.append(spec)
+            return "job1"
+
+    service = LibraryService(core=SharedCore({"library_core": types.ModuleType("library_core")}),
+                             prefs=FakePrefs(), jobs=Jobs(), config={"model": "authnan/GLM-4.6-Derestricted-v5",
+                                                                     "output_language": "English"})
+    book = _book("not_started", name="Book", raw_source_path=str(raw))
+
+    async def scenario():
+        conn, session = _TB._fake_session("android")
+        ctx = _ctx(session.page, service)
+        ctx.picked_model = lambda: "authnan/z-ai/glm-5.3"
+        sheet = TranslateSheet(ctx, [book], [str(raw)])
+        sheet.show(session.page)
+        texts = _texts(sheet.sheet.content)
+        assert "Model: authnan/z-ai/glm-5.3" in texts and "Model: authnan/GLM-4.6-Derestricted-v5" not in texts
+        assert await sheet.start() == "job1"
+        assert submitted[-1].params["config_overrides"]["model"] == "authnan/z-ai/glm-5.3"
+
+        ctx.picked_model = lambda: ""
+        sheet = TranslateSheet(ctx, [book], [str(raw)])
+        sheet.show(session.page)
+        assert "Model: authnan/GLM-4.6-Derestricted-v5" in _texts(sheet.sheet.content)
+        assert await sheet.start() == "job1"
+        assert "model" not in (submitted[-1].params.get("config_overrides") or {})  # it inherits the All-chats model
 
     asyncio.run(scenario())
 
@@ -1721,6 +2016,124 @@ def test_pdf_without_a_workspace_is_not_offered_to_the_reader(tmp_path):
     asyncio.run(scenario())
 
 
+def _keys(control, out=None):
+    """Every control ``key`` under a control (the ``_texts`` walk)."""
+    import flet as ft
+
+    out = out if out is not None else []
+    if control is None:
+        return out
+    if getattr(control, "key", None):
+        out.append(str(control.key))
+    for name in ("content", "controls", "leading", "title", "subtitle", "trailing"):
+        value = getattr(control, name, None)
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, ft.BaseControl):
+                    _keys(item, out)
+        elif isinstance(value, ft.BaseControl):
+            _keys(value, out)
+    return out
+
+
+# (row, chapters_info, format_of, the open_reader call the old label made: "Start reading" /
+# "Read translated" / "Read raw source")
+_OPEN_READER_STATES = [
+    ({"name": "Done", "type": "epub", "translation_state": "completed", "output_folder": "W"},
+     [{"translated_path": "t1"}], "epub", {}),
+    ({"name": "Half", "type": "epub", "is_in_progress": True, "output_folder": "W"},
+     [{"translated_path": "t1"}, {}], "epub", {}),
+    ({"name": "Half txt", "type": "txt", "is_in_progress": True, "output_folder": "W"},
+     [{"translated_path": "t1"}], "txt", {"mode": "translated"}),
+    ({"name": "Fresh", "type": "epub", "is_in_progress": True, "output_folder": "W"},
+     [{}, {}], "epub", {"mode": "original", "raw_only": True}),
+    ({"name": "Scan", "type": "pdf", "raw_source_path": "Scan.pdf", "output_folder": "W"},
+     [], "pdf", {"mode": "original", "raw_only": True}),
+    ({"name": "Scan done", "type": "pdf", "raw_source_path": "Scan.pdf", "output_folder": "W"},
+     [{"translated_path": "t1"}], "pdf", {"mode": "translated"}),
+]
+
+
+@needs_flet
+@pytest.mark.parametrize("platform", ["android", "ios"])
+@pytest.mark.parametrize("row,chapters,fmt,expected", _OPEN_READER_STATES)
+def test_overview_has_one_open_reader_button_and_no_raw_or_migrate_buttons(platform, row, chapters, fmt, expected):
+    """Owner request: the Overview's "📖  Read translated" / "📖  Read raw source" / "📖  Start reading"
+    is one "📖  Open Reader" that opens what each state opened before (the Reader switches Original /
+    Translated / Bilingual itself); the tonal "📜  Read raw source" and the "🖥 Migrate Job to PC" text
+    button are gone (Migrate stays in the Book page ⋯ menu, enabled under the same workspace rule)."""
+    from glossarion_mobile.ui.library.book_page import BookPageScreen
+    from glossarion_mobile.ui.library.common import LibraryContext
+    from glossarion_mobile.ui.library.overview_tab import OPEN_READER, OverviewTab, opens_raw_only
+
+    service = types.SimpleNamespace(covers={}, format_of=lambda book: fmt,
+                                    workspace_for=lambda book: book.get("output_folder") or "")
+    ctx = LibraryContext(service=service, platform=platform)
+    opened = []
+    page = types.SimpleNamespace(
+        ctx=ctx, service=service, book=dict(row), bid="b1", details={"chapters_info": chapters},
+        details_model=lambda: None, metadata_reason=lambda: None, progress=None, glossary=None, job_view=None,
+        open_reader=lambda **kw: opened.append(kw))
+    overview = OverviewTab(page)
+    body = overview.build()
+    keys = _keys(body)
+    texts = " ".join(_texts(body))
+    assert "ov-read" in keys and "ov-read-raw" not in keys and "ov-migrate-job" not in keys
+    assert "Read raw source" not in texts and "Migrate" not in texts
+    assert "Read translated" not in texts and "Start reading" not in texts
+    assert overview.read_button.content == OPEN_READER == "\U0001f4d6  Open Reader"
+    assert not hasattr(overview, "raw_button") and not hasattr(overview, "migrate_button")
+    assert overview.raw_only is opens_raw_only(row, chapters) is bool(expected.get("raw_only"))
+    overview._on_read()
+    assert opened == [expected]
+
+    # the Book page ⋯ menu keeps "🖥 Migrate Job to PC", enabled when the book has a workspace
+    screen = BookPageScreen.__new__(BookPageScreen)
+    screen.service, screen.ctx, screen.book, screen.bid = service, ctx, dict(row), "b1"
+    screen.metadata_reason = lambda: None
+    for folder in ("W", ""):
+        screen.book = dict(row, output_folder=folder)
+        migrate = [i for i in screen._menu_items() if i.content == "🖥 Migrate Job to PC"]
+        assert len(migrate) == 1 and migrate[0].disabled is (not folder)
+
+
+@needs_flet
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_overview_tags_sit_beside_the_cover(platform):
+    """Owner: the space beside the cover, under the language / type chips, was empty while the tags had
+    their own section at the bottom. The tags are in the hero column now; a book without tags shows none."""
+    from glossarion_mobile.ui.library.common import LibraryContext
+    from glossarion_mobile.ui.library.overview_tab import OverviewTab
+
+    service = types.SimpleNamespace(covers={}, format_of=lambda book: "epub",
+                                    workspace_for=lambda book: book.get("output_folder") or "")
+    ctx = LibraryContext(service=service, platform=platform)
+
+    def overview_for(metadata):
+        page = types.SimpleNamespace(
+            ctx=ctx, service=service, book={"name": "Novel", "output_folder": "W"}, bid="b1",
+            details={"chapters_info": [], "metadata_json": metadata}, details_model=lambda: None,
+            metadata_reason=lambda: None, progress=None, glossary=None, job_view=None,
+            open_reader=lambda **kw: None)
+        overview = OverviewTab(page)
+        return overview, overview.build()
+
+    overview, body = overview_for({"language": "ko", "tags": "Fantasy, TS, Academy, Growth"})
+    hero_column = overview.hero.controls[1]
+    assert overview.hero.controls[0] is overview.cover
+    # right under the chips; the metadata editor's ✏️ Edit follows them (m5: no METADATA section)
+    assert hero_column.controls[-3:] == [overview.hero_chips, overview.tags_row, overview.edit_button]
+    assert overview.tags_row.visible and overview.tags_row.wrap
+    assert [chip.label.value for chip in overview.tags_row.controls] == ["Fantasy", "TS", "Academy", "Growth"]
+    assert "TAGS" not in _texts(body)  # no section of its own
+    assert all(item is not overview.tags_row for item in [*overview.left_items, *overview.right_items])
+    assert all(control is not overview.tags_row for control in body.controls)  # only inside the hero
+
+    overview, body = overview_for({"language": "ko"})
+    assert overview.tags_row.visible is False and overview.tags_row.controls == []
+    assert "TAGS" not in _texts(body)
+
+
 def test_compile_spec_uses_the_workspace_compile_kind():
     """Integrate (U6): the Book page / Library "Compile EPUB" / "Compile PDF" run the compiler of the
     workspace's source format like the desktop (library_core._workspace_compile_kind): a PDF workspace
@@ -1893,6 +2306,52 @@ def test_every_completed_card_opens_the_book_page(tmp_path):
 
 
 @needs_flet
+def test_library_share_warns_about_edits_and_shares_the_new_compile(tmp_path):
+    from glossarion_mobile.services.jobs import JobState
+    from glossarion_mobile.services.library import LibraryService
+    from glossarion_mobile.ui.library.common import LibraryContext
+
+    folder = tmp_path / "workspace"
+    folder.mkdir()
+    compiled = folder / "Old.epub"
+    compiled.write_bytes(b"old")
+    chapter = folder / "chapter01.html"
+    chapter.write_text("<p>edited</p>", encoding="utf-8")
+    os.utime(chapter, (compiled.stat().st_mtime + 2,) * 2)
+    rebuilt = folder / "New.epub"
+    book = {"name": "Book", "path": str(compiled), "output_folder": str(folder)}
+    shared, queued, unsubscribed = [], [], []
+
+    async def share(paths):
+        shared.append(paths)
+        return True
+
+    async def submit(spec):
+        queued.append(spec)
+        rebuilt.write_bytes(b"new")
+        return "compile-1"
+
+    jobs = types.SimpleNamespace(
+        submit=submit,
+        on_transition=lambda callback: lambda: unsubscribed.append(True),
+        snapshot=lambda job_id: types.SimpleNamespace(id=job_id, state=JobState.DONE, is_terminal=True,
+                                                       outputs=(str(rebuilt),)),
+    )
+    service = LibraryService(jobs=jobs, prefs=FakePrefs())
+    ctx = LibraryContext(service, jobs=jobs, files=types.SimpleNamespace(share=share),
+                         extras={"answers": ["cancel", "share", "compile"]})
+
+    async def scenario():
+        assert not await ctx.share_books([book]) and not shared
+        assert await ctx.share_books([book]) and shared[-1] == [str(compiled)]
+        assert await ctx.share_books([book]) and shared[-1] == [str(rebuilt)]
+
+    asyncio.run(scenario())
+    assert [s.kind for s in queued] == ["compile_epub"]
+    assert unsubscribed == [True] and len(ctx.extras["asked"]) == 3
+
+
+@needs_flet
 def test_reader_actions_open_txt_books_in_the_reader(tmp_path):
     """Device fix #2 (Library part): a TXT book (standalone, a finished TXT workspace, an In-progress row
     whose raw is a .txt, with or without a workspace) gets "📖 Open in Reader"; a PDF without a workspace
@@ -1951,7 +2410,7 @@ def test_card_model_for_book_list_row_and_cover_queue_are_shared(tmp_path):
         screen.get_body()
         model = screen._card_model(key)
         assert model == card_model_for(service, alpha, views=snap.views, raw_titles=False, dark=screen.ctx.dark,
-                                       has_continue=True)
+                                       has_continue=True, can_read=True)
         screen.dispose()
 
     asyncio.run(scenario())
@@ -2114,15 +2573,18 @@ def test_output_root_mismatch_uses_the_shared_shelf_and_waits_for_jobs(real_env,
 
 
 @needs_flet
-def test_confirm_output_root_asks_before_a_library_translation(tmp_path):
-    """Device fix #8: ``confirm_output_root`` (TranslateSheet Start and the chat's Library attach) is the
-    desktop _ensure_output_override_matches: no question when the roots match; "Output Folder Mismatch"
-    with the shared prompt otherwise; Yes switches the root, Cancel keeps the sheet and starts nothing."""
+def test_confirm_output_root_never_asks_before_a_library_translation(tmp_path, monkeypatch):
+    """Owner ("Auto resolve this. Don't disturb the user."): ``confirm_output_root`` (TranslateSheet Start, Resume
+    and the chat's Library attach) never asks "Output Folder Mismatch" and never points the process at the
+    book's folder; when the process root names another folder than the Library's, it goes back silently."""
     from glossarion_mobile.ui.library.translate_sheet import TranslateSheet, confirm_output_root
 
     raw = tmp_path / "Raw" / "Book.epub"
     raw.parent.mkdir(parents=True)
     raw.write_bytes(b"PK")
+    output = tmp_path / "Output"
+    output.mkdir()
+    monkeypatch.setenv("OUTPUT_DIRECTORY", str(output))
     submitted, applied, mismatch = [], [], {"info": None}
 
     class Jobs:
@@ -2134,27 +2596,27 @@ def test_confirm_output_root_asks_before_a_library_translation(tmp_path):
             return f"job{len(submitted)}"
 
     service = LibraryService(core=SharedCore({"library_core": types.ModuleType("library_core")}),
-                             prefs=FakePrefs(), jobs=Jobs(), config={"model": "authgpt/gpt-6-luna"})
+                             prefs=FakePrefs(), jobs=Jobs(), config={"model": "authgpt/gpt-6-luna"},
+                             paths=types.SimpleNamespace(output=str(output)))
     service.output_root_mismatch_blocking = lambda books: mismatch["info"]
-    service.apply_output_override_blocking = lambda root: applied.append(root) or "/other"
+    service.apply_output_override_blocking = lambda root: applied.append(root) or str(output)
     book = _book("not_started", name="Book", raw_source_path=str(raw))
 
     async def scenario():
         ctx = _ctx(None, service)
-        ctx.extras["answers"] = []
+        ctx.extras["answers"] = ["yes"]
         assert await confirm_output_root(ctx, [book]) is True and "asked" not in ctx.extras
         mismatch["info"] = {"prompt": "The selected translation is saved under a different folder …",
                             "new_override": "/other"}
-        ctx.extras["answers"] = ["cancel"]
-        assert await confirm_output_root(ctx, [book]) is False and applied == []
-        assert ctx.extras["asked"][-1] == ("Output Folder Mismatch", mismatch["info"]["prompt"])
-        ctx.extras["answers"] = ["yes"]
-        assert await confirm_output_root(ctx, [book]) is True and applied == ["/other"]
+        # the process root is the Library's: the run continues there, nothing is asked or switched
+        assert await confirm_output_root(ctx, [book]) is True and applied == [] and "asked" not in ctx.extras
+        # the process root names another folder (an earlier switch): back to the Library's folder, never "/other"
+        monkeypatch.setenv("OUTPUT_DIRECTORY", str(tmp_path / "Elsewhere"))
+        assert await confirm_output_root(ctx, [book]) is True and applied == [""] and "asked" not in ctx.extras
+        monkeypatch.setenv("OUTPUT_DIRECTORY", str(output))
         sheet = TranslateSheet(ctx, [book], [str(raw)])
-        ctx.extras["answers"] = ["cancel"]
-        assert await sheet.start() is None and submitted == [] and sheet.started_job is None
-        ctx.extras["answers"] = ["yes"]
-        assert await sheet.start() == "job1" and submitted[0].inputs == (str(raw),) and applied[-1] == "/other"
+        assert await sheet.start() == "job1" and submitted[0].inputs == (str(raw),)
+        assert "asked" not in ctx.extras and "/other" not in applied
 
         def broken(books):
             raise OSError("unreadable")

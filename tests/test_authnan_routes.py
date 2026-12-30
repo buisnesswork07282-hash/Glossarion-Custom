@@ -17,6 +17,12 @@ MESSAGES = [{'role': 'user', 'content': 'Reply OK.'}]
 
 
 @pytest.fixture(autouse=True)
+def _fake_sdk_replies_are_not_streams(monkeypatch):
+    """These fakes answer with one reply; tests/test_nanogpt_quiet_stream.py covers the stream itself."""
+    monkeypatch.setattr(api.UnifiedClient, "_must_stream_to_stay_connected", lambda self, provider: False)
+
+
+@pytest.fixture(autouse=True)
 def isolation(monkeypatch, tmp_path):
     monkeypatch.setattr(auth, '_DEFAULT_TOKEN_DIR', str(tmp_path))
     monkeypatch.setattr(auth, '_DEFAULT_TOKEN_FILE', str(tmp_path / 'authnan_tokens.json'))
@@ -234,6 +240,54 @@ def test_media_uses_separate_routes_and_key(monkeypatch, tmp_path, mode, url):
     if mode == 'video': assert calls[1][0] == 'https://nano-gpt.com/api/generate-video/status'
 
 
+EDIT_MESSAGES = [{'role': 'user', 'content': [{'type': 'text', 'text': 'Remove the text.'},
+    {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}]}]
+
+
+@pytest.mark.parametrize('forced,env_size,ui_resolution,sent', [
+    ('1K', None, None, '2k'),  # the custom image edit's forced default
+    (None, None, None, '2k'),  # nothing set: NanoGPT's old 1024x1024 default
+    (None, None, '1K', '2k'),
+    (None, '1024x1024', None, '2k'),
+    (None, 'auto', None, '2k'),
+    ('0.5K', None, None, '2k'),
+    ('2K', None, None, '2k'),
+    ('4K', None, None, '4k'),  # a larger size is kept
+    (None, '2048x2048', None, '2048x2048'),
+    (None, None, '4K', '4k'),
+])
+def test_authnan_image_requests_ask_for_at_least_2k(monkeypatch, tmp_path, forced, env_size, ui_resolution, sent):
+    auth.get_store().save_tokens({'key': 'media-key'})
+    client = make_client(monkeypatch, tmp_path, 'authnan/nano-banana-2.1')
+    client._force_image_output_mode = True
+    if forced: client._forced_image_output_resolution = forced
+    for name, value in (('NANOGPT_IMAGE_SIZE', env_size), ('IMAGE_OUTPUT_RESOLUTION', ui_resolution)):
+        if value: monkeypatch.setenv(name, value)
+        else: monkeypatch.delenv(name, raising=False)
+    calls = []
+    monkeypatch.setattr(api.requests, 'post', lambda url, **kw: calls.append((url, kw)) or Response(payload={'data': [{'url': 'edited'}]}))
+    monkeypatch.setattr(client, '_shrink_nanogpt_image_data_url', lambda url, force_webp=False: url)
+    assert client._send_authnan(EDIT_MESSAGES, 0.5, 30, 'test').content == 'edited'
+    assert len(calls) == 1 and calls[0][0] == 'https://nano-gpt.com/api/v1/images/generations'
+    payload = calls[0][1]['json']
+    assert payload['model'] == 'nano-banana-2.1' and payload['size'] == sent
+    assert payload['imageDataUrl'] == 'data:image/png;base64,AAAA'
+
+
+def test_nan_api_key_image_requests_keep_their_size(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path, 'nan/nano-banana-2.1')
+    client._forced_image_output_resolution = '1K'
+    monkeypatch.delenv('NANOGPT_IMAGE_SIZE', raising=False)
+    calls = []
+    monkeypatch.setattr(api.requests, 'post', lambda url, **kw: calls.append((url, kw)) or Response(payload={'data': [{'url': 'edited'}]}))
+    client._send_nanogpt_image(MESSAGES, 'nano-banana-2.1', 'https://nano-gpt.com', 'api-key', 'test')
+    assert calls[0][0] == 'https://nano-gpt.com/v1/images/generations'
+    assert calls[0][1]['json']['size'] == '1024x1024'
+    monkeypatch.setenv('NANOGPT_IMAGE_SIZE', '1k')
+    client._send_nanogpt_image(MESSAGES, 'nano-banana-2.1', 'https://nano-gpt.com', 'api-key', 'test')
+    assert calls[1][1]['json']['size'] == '1k'
+
+
 def test_authenticated_catalog_keeps_pool_prefix_and_never_logs_in(monkeypatch):
     monkeypatch.setattr(auth, 'run_oauth_flow', lambda **_: pytest.fail('catalog login'))
     with pytest.raises(RuntimeError): model_options._fetch_authenticated_catalog('authnan/model', 5)
@@ -261,7 +315,7 @@ def test_enabled_pools_reveal_login_controls(pool):
 def gui_methods():
     tree = ast.parse((Path(__file__).parents[1] / 'src/translator_gui.py').read_text(encoding='utf-8-sig'))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'TranslatorGUI')
-    names = {'_get_authnan_account_id', '_update_authnan_login_status', '_authnan_login_clicked', '_refresh_auth_account_arrows', '_on_auth_acct_combo_changed'}
+    names = {'_get_authnan_account_id', '_update_authnan_login_status', '_authnan_login_clicked', '_refresh_auth_account_arrows', '_on_auth_acct_combo_changed', '_reserve_auth_account_slot'}
     ns = {'threading': threading, 'Qt': SimpleNamespace(QueuedConnection=1), 'QMetaObject': SimpleNamespace(invokeMethod=lambda *a: None)}
     exec(compile(ast.Module(body=[n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names], type_ignores=[]), '<gui>', 'exec'), ns)
     return ns
@@ -327,7 +381,7 @@ def test_status_and_billing_tooltip(gui_methods):
 def test_all_desktop_packages_and_shutdown_include_authnan():
     src = Path(__file__).parents[1] / 'src'
     variants = [path for path in src.glob('*.spec') if 'authgpt_auth' in path.read_text(encoding='utf-8-sig')]
-    assert len(variants) == 14
+    assert len(variants) == 15
     for path in variants:
         tree = ast.parse(path.read_text(encoding='utf-8-sig'))
         literals = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)]
@@ -437,6 +491,7 @@ def test_desktop_account_selector_and_add_account(qapp, gui_methods, monkeypatch
         _authgem_vertex_control_model=lambda: '')
     gui._refresh_auth_account_arrows = lambda: gui_methods['_refresh_auth_account_arrows'](gui)
     gui._get_authnan_account_id = lambda: gui_methods['_get_authnan_account_id'](gui)
+    gui._reserve_auth_account_slot = lambda *args: gui_methods['_reserve_auth_account_slot'](gui, *args)
     gui._refresh_auth_account_arrows()
     assert combo.isVisible() == visible and gui._get_authnan_account_id() == slot
     if visible:
@@ -455,6 +510,7 @@ def test_desktop_logout_removes_only_captured_slot(gui_methods, monkeypatch):
     auth.get_store(2).save_tokens({'key': 'keep'})
     gui = SimpleNamespace(_get_authnan_account_id=lambda: 1,
         _auth_status_cache={('authnan', 1): SimpleNamespace(has_tokens=True)}, _update_authnan_login_status=lambda: None)
+    gui._auth_prompt_parent = lambda: gui
     monkeypatch.setitem(gui_methods, 'QMessageBox', SimpleNamespace(Yes=1, No=2, question=lambda *a: 1))
     work = []
     monkeypatch.setitem(gui_methods, 'threading', SimpleNamespace(Thread=lambda target, **_: SimpleNamespace(start=lambda: work.append(target))))

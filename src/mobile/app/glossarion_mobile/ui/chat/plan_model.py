@@ -25,8 +25,11 @@ from __future__ import annotations
 
 import copy
 import os
+from urllib.parse import unquote
 import zipfile
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+
+from glossarion_mobile.services.media_types import MEDIA_EXTENSIONS
 
 __all__ = [
     "BATCH_EXTENSIONS",
@@ -72,13 +75,13 @@ SUMMARY_KEYS = (*RUN_OPTION_KEYS, "contextual", "use_rolling_summary", "rolling_
 #: desktop-only; mobile picks a game folder in Tools › RPG Maker).
 BATCH_EXTENSIONS = (
     ".epub", ".zip", ".cbz", ".pdf", ".html", ".htm", ".xhtml", ".txt", ".json", ".csv", ".md", ".sdlxliff", ".srt",
-    ".ass", ".lrc", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".mp4",
+    ".ass", ".ssa", ".vtt", ".sbv", ".lrc", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", *MEDIA_EXTENSIONS,
 )
 #: The desktop "No Files Found" text (``browse_folder``).
 NO_FILES_TEXT = ("No supported files found in:\n{folder}\n\nSupported formats: EPUB, HTML, HTM, XHTML, SDLXLIFF, SRT, "
-                 "ASS, LRC, TXT, MD, PNG, JPG, JPEG, GIF, BMP, WebP, MP4")
+                 "ASS, SSA, VTT, SBV, LRC, TXT, MD, PNG, JPG, JPEG, GIF, BMP, WebP, video and audio files")
 _IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff")
-_SUBTITLE_EXTENSIONS = (".srt", ".ass", ".lrc", ".vtt")
+_SUBTITLE_EXTENSIONS = (".srt", ".ass", ".ssa", ".vtt", ".sbv", ".lrc")
 _MISSING = object()
 
 
@@ -308,7 +311,7 @@ def _epub_chapters(path: str) -> tuple:
             ns = {"opf": root.tag[1:root.tag.index("}")]} if root.tag.startswith("{") else {"opf": ""}
             manifest = {}
             for item in root.findall(".//opf:manifest/opf:item", ns):
-                href = item.get("href") or ""
+                href = unquote(item.get("href") or "")
                 if "html" in (item.get("media-type") or "").lower() or href.endswith((".html", ".xhtml", ".htm")):
                     manifest[item.get("id")] = href
             spine = [manifest[ref.get("idref")] for ref in root.findall(".//opf:spine/opf:itemref", ns)
@@ -376,7 +379,7 @@ def plan_facts(path: str) -> dict:
         info = classify_archive(path)
         facts["conversion"] = info["label"]
         facts["archive"] = info["kind"]
-    elif ext in (".txt", ".md", ".markdown", ".html", ".htm", ".xhtml", ".srt", ".ass", ".lrc", ".csv", ".json"):
+    elif ext in (".txt", ".md", ".markdown", ".html", ".htm", ".xhtml", *_SUBTITLE_EXTENSIONS, ".csv", ".json"):
         if size:
             parts.append(_token_text(size))
     text = _size_text(size) if size is not None else ""

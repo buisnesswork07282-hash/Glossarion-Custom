@@ -122,7 +122,12 @@ PLAN_BLOCKS = [
     # (frozen start, end, edits) -- dedented 12 -> 4 inside plan_retranslation
     (21925, 22006, []),
     (22095, 22207, [("manual_editing_retranslation = _manual_editing_enabled()",
-                     "manual_editing_retranslation = _manual_editing_enabled()", 1)]),
+                     "manual_editing_retranslation = _manual_editing_enabled()", 1),
+                    # 2026-12-22: the rows of an RPG Maker game are named by their file
+                    ("f\"{'Section' if chapter.get('pdf_toc_section') else 'Ch.'}\"\n"
+                     "            f\"{chapter.get('num')} chunk \"",
+                     "f\"{_row_label(chapter, 'Section' if chapter.get('pdf_toc_section') else 'Ch.')} chunk \"", 1),
+                    ("else f\"Ch.{ch['num']}\"", "else _row_label(ch)", 1)]),
     (22210, 22235, []),
     (22245, 22253, []),
 ]
@@ -169,7 +174,30 @@ def test_apply_body_is_verbatim():
         anchor + "        if sidecar_workers_override is not None:\n"
                  "            sidecar_workers = sidecar_workers_override\n",
         1,
-    )])
+    ),
+        # 2026-12-22: RPG Maker games (DISCREPANCIES.md): a chunk without translations has no block in the
+        # game's page, a file reset takes its partly answered chunks too, and rows are named by their file
+        ("                            chunk_segment_deleted_count += len(removed)\n"
+         "                        response_segment_removed = True\n",
+         "                            chunk_segment_deleted_count += len(removed)\n"
+         "                        response_segment_removed = True\n"
+         "                    elif rpgmaker_file_of(parent_entry):\n"
+         "                        # a game's page has no block for a chunk without any translation\n"
+         "                        response_segment_removed = True\n", 1),
+        ("actual_num,\n                                \",\".join(",
+         "_row_label(ch_info, \"Section \"),\n                                \",\".join(", 1),
+        ("actual_num,\n                            \",\".join(",
+         "_row_label(ch_info, \"Section \"),\n                            \",\".join(", 1),
+        ("                    reset = reset_chunks_for_retranslation(\n"
+         "                        parent_chunk_entry,\n"
+         "                        list(parent_chunk_entry.get(\"chunks\", {})),\n",
+         "                    # A game's failed chunk keeps the strings its reply did bring\n"
+         "                    # outside \"chunks\": every record is reset, not only the results.\n"
+         "                    reset = reset_chunks_for_retranslation(\n"
+         "                        parent_chunk_entry,\n"
+         "                        list(parent_chunk_entry.get(\n"
+         "                            \"entries\" if rpgmaker_file_of(ch_entry) else \"chunks\", {})),\n", 1),
+    ])
     assert body in apply_source
     # the two path closures the body uses are the frozen ones
     assert _legacy_lines(21748, 21757, 8, 4) in apply_source
@@ -191,14 +219,22 @@ def test_result_message_is_verbatim():
          "        return ('info', \"Success\", success_msg)", 1),
         ("        self._styled_msgbox(QMessageBox.Information, data.get('dialog', self), \"Info\", \"No changes made.\")",
          "        return ('info', \"Info\", \"No changes made.\")", 1),
+        # 2026-12-22: the row's label comes with the failure ("Section 3", or an RPG Maker game's file name)
+        ("f\"Section {chapter_num} chunk {chunk_index}: \"", "f\"{label} chunk {chunk_index}: \"", 1),
+        ("for chapter_num, chunk_index, path, reason", "for label, chunk_index, path, reason", 1),
     ])
     assert block in message_source
 
 
 def test_qa_preflight_is_verbatim():
     source = _top_level(_source("progress_actions"))["prepare_single_qa_resolution"]
-    for start, end in ((16651, 16653), (16668, 16669), (16679, 16685), (16694, 16701), (16708, 16713)):
+    for start, end in ((16651, 16653), (16668, 16669), (16694, 16701), (16708, 16713)):
         assert _legacy_lines(start, end, 8, 4) in source, (start, end)
+    # Deliberate change (owner 2026-12-13, "tie it to the entire PySide6 stop logic, and the FletUI job process";
+    # DISCREPANCIES.md "Progress Manager writes refused while a job runs"): the frozen translation / glossary thread
+    # check (RG 16679-16685) became the shared any-job refusal.
+    assert _legacy_lines(16679, 16685, 8, 4) not in source
+    assert "job_refusal = progress_write_refusal(self)" in source
 
 
 def test_desktop_generator_calls_the_shared_plan_and_apply():
@@ -819,12 +855,16 @@ def test_qa_preflight_refusals_and_run_state(fixture_root, tmp_path):
     owner = book.owner
     outcome = pa.prepare_single_qa_resolution(owner, book.data, ch1)
     assert outcome["refusal"][1] == "QA Issue Already Resolved" and outcome["refresh"]
-    owner.translation_thread = _Thread(True)
+    # Owner 2026-12-13 ("tie it to the entire PySide6 stop logic, and the FletUI job process"): the refusal
+    # follows any running job (the owner's _is_any_process_running; a ProgressOwner's job_running), not only a
+    # translation or glossary thread, and says why.
+    owner.job_running = lambda: True
     outcome = pa.prepare_single_qa_resolution(owner, book.data, ch2)
-    assert outcome["refusal"] == ("info", "Process Running",
-                                  "Wait for the current translation or glossary process to finish first.")
+    assert outcome["refusal"] == ("info", "Process Running", pc.PROCESS_RUNNING_MESSAGE)
+    assert pc.PROCESS_RUNNING_MESSAGE == ("Wait for the running job to finish (or stop it) first. "
+                                          "It saves its own copy of the progress and would undo this change.")
     assert getattr(owner, "_single_qa_resolution_request", None) is None
-    owner.translation_thread = _Thread(False)
+    owner.job_running = lambda: False
     owner._metadata_only_run = True
     owner._single_chapter_filter = "x"
     owner._force_stream_all = True
@@ -866,6 +906,9 @@ def _qa_desktop(module, fixture, work, prepare):
 def test_qa_resolution_desktop_matches_frozen(case, fixture_root, tmp_path):
     def prepare(host, data, ch2):
         host.translation_thread = _Thread(case == "busy")
+        # The desktop window's Stop-button state (translator_gui._is_any_process_running) is what the current
+        # preflight asks (owner 2026-12-13); the frozen one reads translation_thread, which says the same here.
+        host._is_any_process_running = lambda: case == "busy"
         host._metadata_only_run = True
         host._single_chapter_filter = "only"
         host._force_stream_all = True
@@ -876,6 +919,13 @@ def test_qa_resolution_desktop_matches_frozen(case, fixture_root, tmp_path):
 
     legacy = _qa_desktop(legacy_rg(), fixture_root["epub"], tmp_path / "legacy", prepare)
     current = _qa_desktop(pl.current_rg(), fixture_root["epub"], tmp_path / "current", prepare)
+    if case == "busy":
+        # Deliberate change (owner 2026-12-13, "tie it to the entire PySide6 stop logic, and the FletUI job
+        # process"; DISCREPANCIES.md "Progress Manager writes refused while a job runs"): the refusal names any
+        # running job and why the change would be undone. Only the message text differs from the frozen one.
+        frozen = ["info", "Process Running", "Wait for the current translation or glossary process to finish first."]
+        assert legacy["messages"] == [frozen]
+        legacy["messages"] = [["info", "Process Running", pc.PROCESS_RUNNING_MESSAGE]]
     assert current == legacy
     if case == "ready":
         assert legacy["captured"]["request"]["output_file"] == "response_chapter0002.html"
@@ -1001,6 +1051,17 @@ IMAGE_ACTIONS = {
     "skip_then_delete": [("Mark as Skipped", lambda t: "| a |" in t),
                          ("Delete Selected", lambda t: "| c |" in t)],
 }
+#: 2026-11-06: the view lists the folder's untranslated images like the text view's untranslated
+#: chapters (the frozen dialog never did): the source whose translation an action deleted.
+IMAGE_UNTRANSLATED_AFTER = {
+    "mark_skipped": [],
+    "delete_selected": ["🖼️ b.png | ⬜ Not Translated"],
+    "skip_then_delete": ["🖼️ c.png | ⬜ Not Translated"],
+}
+
+
+def _untranslated_rows(rows):
+    return [text for text in rows if text.endswith("| ⬜ Not Translated")]
 
 
 @pytest.mark.parametrize("layout", IMAGE_LAYOUTS)
@@ -1009,7 +1070,9 @@ def test_image_folder_actions_match_frozen_desktop(layout, action, image_roots, 
     base = image_roots[layout]
     legacy = _image_run(legacy_rg(), base, tmp_path / "legacy", IMAGE_ACTIONS[action])
     current = _image_run(pl.current_rg(), base, tmp_path / "current", IMAGE_ACTIONS[action])
-    assert current["lists"] == legacy["lists"]
+    assert _untranslated_rows(current["lists"][0]) == []
+    assert _untranslated_rows(current["lists"][-1]) == IMAGE_UNTRANSLATED_AFTER[action]
+    assert [[t for t in rows if t not in _untranslated_rows(rows)] for rows in current["lists"]] == legacy["lists"]
     assert current["messages"] == legacy["messages"]
     assert current["tree"] == legacy["tree"], _diff(legacy["tree"], current["tree"])
     assert legacy["messages"]
@@ -1073,9 +1136,69 @@ _GLOSSARY_CSV = (
 
 def test_manual_refinement_code_is_verbatim():
     funcs = _top_level(_source("glossary_progress_core"))
-    run_body = _legacy_lines(15100, 15196, 4, 0)
+    run_body = _apply_edits(_legacy_lines(15100, 15196, 4, 0), [  # 2026-10-31: the refinement key pool's limit
+        ("    effective_output_tokens = extractor._effective_glossary_output_limit(config, model)\n",
+         "    effective_output_tokens = extractor._refinement_pool_output_limit(\n"
+         "        config, extractor._effective_glossary_output_limit(config, model, from_config=live), from_config=live)\n", 1),
+        # 2026-12-15: the current Output Token Limit / compression factor / key pools, not the previous run's env
+        ("    os.environ.update({key: str(value or '') for key, value in env_updates.items()})\n",
+         "    # The current Output Token Limit / compression factor, set at run start as a glossary\n"
+         "    # extraction run does (run_env._build_glossary_extraction_env), not the previous run's.\n"
+         "    live_output_tokens, live_compression = _live_refinement_limits(self, config)\n"
+         "    if live_output_tokens is not None:\n"
+         "        env_updates['MAX_OUTPUT_TOKENS'] = str(live_output_tokens)\n"
+         "        env_updates['GLOSSARY_MAX_OUTPUT_TOKENS'] = str(live_output_tokens)\n"
+         "    if live_compression is not None:\n"
+         "        env_updates['GLOSSARY_REFINEMENT_COMPRESSION_FACTOR'] = str(live_compression)\n"
+         "    live = live_output_tokens is not None  # a GUI owner: its config holds the key pools as shown now\n"
+         "    if live:\n"
+         "        # the key pools as the Multi API Key Manager shows them now (the client reads these first)\n"
+         "        env_updates['USE_MULTI_API_KEYS'] = '1' if config.get('use_multi_api_keys', False) else '0'\n"
+         "        env_updates['GLOSSARY_API_KEYS'] = json.dumps(config.get('glossary_keys', []) or [])\n"
+         "    os.environ.update({key: str(value or '') for key, value in env_updates.items()})\n"
+         "    if live:\n"
+         "        import key_pools\n"
+         "        key_pools.export_key_pool_env(config)\n", 1),
+        # 2026-12-17: the glossary diff history: the glossary before the refinement, then the refined file
+        ("    original_entries = copy.deepcopy(entries)\n",
+         "    original_entries = copy.deepcopy(entries)\n"
+         "    import glossary_history  # the diff history: the glossary before the refinement first\n"
+         "    history_path = glossary_history.glossary_file_for(glossary_path)\n"
+         "    glossary_history.catch_up(history_path, config)\n", 1),
+        ("        extractor.save_glossary_json(refined, json_path)\n",
+         "        extractor.save_glossary_json(refined, json_path)\n"
+         '    glossary_history.record(glossary_history.glossary_file_for(json_path), "refinement", config)\n', 1),
+        # 2026-12-20: the Description tracker settings go to the refinement run
+        ("        'GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE': '1' if config.get('glossary_refinement_reopen_on_source_change', False) else '0',\n",
+         "        'GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE': '1' if config.get('glossary_refinement_reopen_on_source_change', False) else '0',\n"
+         "        'GLOSSARY_DESCRIPTION_TRACKER': '1' if config.get('glossary_description_tracker', False) else '0',\n"
+         "        'GLOSSARY_DESCRIPTION_TRACKER_MODE': config.get('glossary_description_tracker_mode', 'characters'),\n"
+         "        'GLOSSARY_DESCRIPTION_TRACKER_CUSTOM_TYPES': ','.join(config.get('glossary_description_tracker_custom_types', []) or []),\n"
+         "        'GLOSSARY_DESCRIPTION_TRACKER_MAX': str(config.get('glossary_description_tracker_max', 3)),\n", 1),
+    ])
     assert run_body in funcs["run_manual_glossary_refinement"]
     prepare = _apply_edits(_legacy_lines(18239, 18324, 8, 0), [
+        # the refinement key pool's limit; 2026-12-15: the preview reads the current Output Token
+        # Limit / compression factor (_live_refinement_limits), not the previous run's env
+        ("        effective_output_tokens = extractor._effective_glossary_output_limit(config, model)\n"
+         "        compression_factor = float(os.getenv(\n"
+         "            'GLOSSARY_REFINEMENT_COMPRESSION_FACTOR',\n"
+         "            os.getenv('COMPRESSION_FACTOR', str(config.get('compression_factor', 1.0))),\n"
+         "        ))\n",
+         "        live_output_tokens, live_compression = _live_refinement_limits(self, config)\n"
+         "        live = live_output_tokens is not None  # a GUI owner: its config holds the key pools as shown now\n"
+         "        effective_output_tokens = extractor._refinement_pool_output_limit(\n"
+         "            config,\n"
+         "            extractor._effective_glossary_output_limit(\n"
+         "                config, model, output_tokens=live_output_tokens, from_config=live),\n"
+         "            from_config=live)\n"
+         "        if live_compression is not None:\n"
+         "            compression_factor = live_compression\n"
+         "        else:\n"
+         "            compression_factor = float(os.getenv(\n"
+         "                'GLOSSARY_REFINEMENT_COMPRESSION_FACTOR',\n"
+         "                os.getenv('COMPRESSION_FACTOR', str(config.get('compression_factor', 1.0))),\n"
+         "            ))\n", 1),
         ("        self._show_message(\n"
          "            'warning',\n"
          "            'Glossary Not Found',\n"
@@ -1215,6 +1338,81 @@ def test_manual_refinement_plan_matches_the_frozen_closure(case, tmp_path, monke
     _options, forced = gpc.finish_manual_glossary_refinement(preview, preview.selected_types, 2)
     assert _options.target_chunk_count == 2
     assert _plan_view(forced) == _plan_view(preview.plan_for(preview.selected_types, 2))
+
+
+@pytest.mark.parametrize("glossary_limit", [-1, 300000])
+def test_refinement_preview_uses_the_current_output_limit(glossary_limit, tmp_path, monkeypatch):
+    """Owner 2026-12-15: raising the Output Token Limit from 128k to 512k left the refine preview at
+    the old split until a restart. The env still held the previous run's / startup's values."""
+    import extract_glossary_from_epub as extractor
+
+    glossary, progress = _refine_workspace(tmp_path)
+    config = {"output_directory": str(tmp_path / "out"), "glossary_max_output_tokens": glossary_limit}
+    source = str(tmp_path / "Book.epub")
+    locator = gpc.glossary_progress_locator(_RefineOwner(config), source, None)
+    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "128000")
+    monkeypatch.setenv("GLOSSARY_MAX_OUTPUT_TOKENS", "128000")
+    monkeypatch.setenv("GLOSSARY_REFINEMENT_COMPRESSION_FACTOR", "3.0")
+    monkeypatch.setattr(extractor, "_peek_live_pool_output_limit", lambda: None)
+    owner = _RefineOwner(config)
+    owner.max_output_tokens = 512000
+    owner.compression_factor_var = "2.0"
+    preview = gpc.prepare_manual_glossary_refinement(
+        owner, source, str(progress), ["character"], "gpt-x",
+        find_glossary=locator._find_glossary_for_refinement,
+        active_types_fn=locator._active_glossary_refinement_types)
+    wanted = 512000 if glossary_limit == -1 else glossary_limit
+    assert preview.safe_budget == extractor._compute_safe_input_tokens(wanted, 2.0)
+
+    # no GUI values (e.g. a headless owner): the environment as before
+    bare = _RefineOwner(config)
+    preview = gpc.prepare_manual_glossary_refinement(
+        bare, source, str(progress), ["character"], "gpt-x",
+        find_glossary=locator._find_glossary_for_refinement,
+        active_types_fn=locator._active_glossary_refinement_types)
+    wanted = 128000 if glossary_limit == -1 else glossary_limit
+    assert preview.safe_budget == extractor._compute_safe_input_tokens(wanted, 3.0)
+
+
+@pytest.mark.parametrize("pool", ["translation", "glossary", "refinement", "refinement_without_limits"])
+def test_refinement_preview_uses_the_current_key_pools(pool, tmp_path, monkeypatch):
+    """Owner 2026-12-15: the preview must also take the per-key output limits of the key pools as the
+    Multi API Key Manager holds them now (translation, glossary, refinement keys), not the environment
+    or the live pool a previous run left behind."""
+    import extract_glossary_from_epub as extractor
+
+    glossary, progress = _refine_workspace(tmp_path)
+    config = {
+        "output_directory": str(tmp_path / "out"),
+        "use_multi_api_keys": pool == "translation",
+        "multi_api_keys": [{"api_key": "t", "individual_output_token_limit": 200000},
+                           {"api_key": "t2", "enabled": False, "individual_output_token_limit": 1000}],
+        "use_glossary_keys": pool == "glossary",
+        "glossary_keys": [{"api_key": "g", "individual_output_token_limit": 300000}],
+        "use_glossary_refinement_keys": pool.startswith("refinement"),
+        "glossary_refinement_keys": (
+            [{"api_key": "r"}] if pool == "refinement_without_limits"
+            else [{"api_key": "r", "individual_output_token_limit": 400000}]),
+    }
+    source = str(tmp_path / "Book.epub")
+    locator = gpc.glossary_progress_locator(_RefineOwner(config), source, None)
+    # what an earlier run left behind: other pools, other limits
+    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "128000")
+    monkeypatch.setenv("GLOSSARY_MAX_OUTPUT_TOKENS", "128000")
+    monkeypatch.setenv("USE_GLOSSARY_KEYS", "1")
+    monkeypatch.setenv("GLOSSARY_API_KEYS", '[{"api_key": "old", "individual_output_token_limit": 9000}]')
+    monkeypatch.setenv("USE_GLOSSARY_REFINEMENT_KEYS", "0")
+    monkeypatch.setattr(extractor, "_peek_live_pool_output_limit", lambda: 7000)
+    owner = _RefineOwner(config)
+    owner.max_output_tokens = 512000
+    owner.compression_factor_var = "1.0"
+    preview = gpc.prepare_manual_glossary_refinement(
+        owner, source, str(progress), ["character"], "gpt-x",
+        find_glossary=locator._find_glossary_for_refinement,
+        active_types_fn=locator._active_glossary_refinement_types)
+    wanted = {"translation": 200000, "glossary": 300000, "refinement": 400000,
+              "refinement_without_limits": 512000}[pool]
+    assert preview.safe_budget == extractor._compute_safe_input_tokens(wanted, 1.0)
 
 
 def test_mobile_plan_manual_refinement(tmp_path):

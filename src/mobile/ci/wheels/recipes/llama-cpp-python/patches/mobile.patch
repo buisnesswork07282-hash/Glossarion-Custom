@@ -2,7 +2,11 @@ Glossarion overlay of flet-dev/mobile-forge recipes/llama-cpp-python/patches/mob
 (0fadbfab0d63d11164030dfddc955ed980e32e2c, BSD-3-Clause, see ../../LICENSE.mobile-forge):
 upstream's five changes below, unchanged, plus a sixth one for the vision build (LLAVA_BUILD=ON),
 a seventh one for the runtime CPU variants of the Android arm64 build, an eighth one for the
-optional GPU backends and a ninth one for the DRY sampler:
+optional GPU backends, a ninth one for the DRY sampler, a tenth one for the optional NPU
+backend, an eleventh one for tensor split across the NPU and the GPU and a twelfth one for
+tensor split with a weight the meta device cannot hold and a thirteenth one for tensor
+split's AllReduce on OpenCL and a fourteenth one for the optional NPU backend on iOS (its C,
+Objective-C and CMake side is patches/ane-backend.patch, applied after this one):
 
 6. Drops SONAME versioning from libmtmd too (single unversioned libmtmd, like the others).
 
@@ -37,6 +41,100 @@ optional GPU backends and a ninth one for the DRY sampler:
    (multiplier, base, allowed_length, penalty_last_n, seq_breakers) with a multiplier above 0;
    create_chat_completion has no DRY parameters, so the app sets the attribute per request.
 
+10. Optional NPU backend (Qualcomm Hexagon HTP, ggml-hexagon), registered only when the app asks
+    (its NPU check; meta.yaml builds Android arm64 with GGML_HEXAGON=ON when wheelhouse.toml
+    [hexagon] enabled = true, through the CMake initial cache wheels.py stage-hexagon writes):
+    - ggml/src/ggml-hexagon/CMakeLists.txt: the HTP skeletons (Hexagon DSP ELF files, one per arch
+      v73/v75/v79/v81/v85) are neither built nor installed: the Hexagon SDK licence does not allow
+      shipping them, so no build_htp_skel() ExternalProject runs and upstream's
+      install(FILES ${HTP_SKELS} TYPE LIB) is gone. The SDK still provides the ARM side's headers and
+      qaic stub (htp_iface). libggml-hexagon.so is a GGML_BACKEND_DL module next to libggml-opencl, and
+      the package data file llama_cpp/npu-backend.txt marks a build that has it.
+    - ggml/src/ggml-hexagon/ggml-hexagon.cpp: glossarion_hexagon_session_check(), an exported C
+      function that opens a device's real session through ggml_backend_dev_init() and returns the
+      C++ exception text instead of letting it cross the C ABI (sessions open lazily; a cDSP that
+      refuses the unsigned PD only shows there).
+    - _ctypes_extensions.py: npu_skeleton_source() (a constant: llama.cpp's own release b12387 of the
+      vendored commit a956a852, the archive's url / size / sha256 and each arch's member, size and
+      sha256; the app downloads the phone's skeleton from it; the same pins are in wheelhouse.toml
+      [hexagon]); npu_backend_shipped() (the marker and the library, loads nothing); npu_precheck()
+      (the cheap steps shipped, libcdsprpc, arch; loads no backend, sets no environment);
+      register_npu_backend(skel_dir, options) (never raises): loads libcdsprpc.so, asks the cDSP's arch
+      itself (DSPRPC_GET_DSP_INFO, as htp-drv.cpp does, so upstream's silent v73 fallback never decides),
+      checks that skel_dir holds the downloaded libggml-htp-v<arch>.so with the pinned size ("NPU files
+      not downloaded" otherwise: nothing is registered or remembered, a later call can succeed), sets
+      GGML_HEXAGON_ARCH, the caller's GGML_HEXAGON_* options and GGML_HEXAGON_LIBHTP_DIR before the only
+      ggml_backend_load("libggml-hexagon.so") (from then on its result stays for the process), then runs
+      the session check; it reports each step (shipped, libcdsprpc, arch, skeletons, registry,
+      session). device_index(name) is the main_gpu of a registered backend ("HTP", "OpenCL") in
+      llama.cpp's own device order (llama_prepare_model_devices). The GPU path shares the backend
+      loading helpers (_load_backend, _beside_libggml, _android_arm64).
+
+11. Tensor split across the NPU and the GPU (split_mode TENSOR over HTP0 + GPUOpenCL):
+    - ggml/src/ggml-backend-meta.cpp: ggml_backend_meta_buffer_set_tensor stages a whole-tensor write
+      (offset 0 and the tensor's full size: how the model loader writes each weight) in one host buffer
+      per device, with the function's own index arithmetic (glossarion_meta_set_2d copies what
+      ggml_backend_tensor_set_2d would write, to the same offsets), and sends each device's slice with
+      ONE ggml_backend_tensor_set (glossarion_meta_flush). Upstream writes an axis-0 slice row by row
+      (one set_tensor per row on a backend without set_tensor_2d, as OpenCL) and a multi-segment slice
+      segment by segment; OpenCL's quantised set_tensor (Q4_0, Q8_0, the K-quants) ignores offset and
+      size, converts the whole slice on the first write, and the second write aborts in
+      clCreateSubBuffer (CL_CHECK). Partial writes, mirrored tensors and slices that are one chunk
+      already go straight to the devices as before.
+
+12. Tensor split with a dense FFN weight the meta device cannot hold (split_mode TENSOR):
+    - src/llama-model.cpp: llama_model_base::load_tensors notes, before any buffer is allocated, the
+      layers whose ffn_gate / ffn_up / ffn_gate_up weight landed outside the meta device's buffer while
+      another dense FFN weight of that layer is in it (glossarion_ffn_mirrored_layers, logged once per
+      layer; layers wholly outside the meta buffer are left alone). The meta device takes a weight only when
+      every device supports its op, and Hexagon has no IQ4_XS matmul, so Unsloth's UD quants put those
+      layers' gate/up on the CPU while ffn_down stays split on axis 0; the CPU's activation comes back
+      mirrored and ggml-backend-meta.cpp aborts ("unsupported mul_mat split states: node=ffn_out-8
+      src0=blk.8.ffn_down.weight axis=0 src1=ffn_swiglu-8 axis=10"). llama_meta_device_get_split_state
+      mirrors the dense FFN weights and biases of those layers that are in the meta buffer, so each
+      device runs the whole projection, exactly as without a split. Nothing changes without a meta
+      device, for MoE expert tensors, or for layers whose gate/up are in the meta buffer.
+    - src/llama-model.h: the layer set in llama_meta_device_get_split_state_userdata.
+
+13. Tensor split's AllReduce on a backend that keeps per-tensor state in tensor->extra (OpenCL):
+    - ggml/src/ggml-backend-meta.cpp: ggml_backend_meta_graph_compute's generic AllReduce (allreduce_fallback)
+      copies each device's partial result into a temp tensor on the other device and adds it there. The temp
+      tensor (set_tmp_data) only got a buffer and a data pointer. OpenCL keeps a tensor's device buffer and
+      offset in .extra, which only init_tensor sets, so the first copy aborted in OpenCL's set_tensor
+      ("ggml-opencl.cpp:15816: GGML_ASSERT(extra) failed"). set_tmp_data now resets the temp buffer (OpenCL
+      takes the previous temp tensor's extra back into its pool) and has the owning backend initialise the
+      tensor. The zero-fill node of a device with an empty slice had the same gap: it is now a view of its
+      node, initialised by ggml_backend_view_init as upstream's node_red is. Hexagon's init_tensor only clears
+      its flags; CUDA, which upstream develops the split for, never reads .extra.
+
+14. Optional NPU backend on iOS (Apple Neural Engine, ggml-ane from llama.cpp pull request 31969, a
+    draft that uses Apple's private AppleNeuralEngine framework; built when wheelhouse.toml [ane]
+    enabled = true, see patches/ane-backend.patch for the backend and its Glossarion changes). The
+    same functions as 10., with the ANE's own steps; only _ctypes_extensions.py changes here:
+    - the preload chains load libggml-ane before libggml (which links it; loading it calls nothing),
+      skipped silently where it does not exist (_LIBGGML_ANE).
+    - npu_backend_name() reads the marker llama_cpp/npu-backend.txt: "ANE" (libggml-ane.dylib),
+      "HTP" (libggml-hexagon.so) or None; NPU_STEPS_BY_BACKEND gives each backend's steps (ANE:
+      shipped, device, framework, registry, compile; the first three are npu_precheck()'s). Every
+      returned state carries "backend", the ANE's also "chip" (its sub type, e.g. "h15"; "arch"
+      stays None so no Hexagon arch rule applies).
+    - iOS: npu_backend_shipped() is the ANE marker plus ggml_backend_ane_reg in the preloaded
+      library (looked up, not called); npu_skeleton_source() names release b12387 / commit a956a852
+      and no files (nothing to download); npu_precheck() checks "device" with platform.ios_ver() (no
+      simulator, iOS 18 or later) before "framework" (glossarion_ane_probe: dlopen and class lookups,
+      nothing compiled or registered), so a simulator never touches the private framework;
+      register_npu_backend(skel_dir, options) (never raises; skel_dir is ignored) repeats them, sets
+      GGML_ANE_WEIGHTS (int8 unless the options give it) and GGML_ANE_SEG_WEIGHT_MB from the options,
+      removes GGML_ANE_PURGE_CACHE / GGML_ANE_DUMP_DIR / GGML_ANE_PROFILE from the environment (never
+      sets GLOSSARION_GGML_EAGER_ANE), then registers the backend (ggml_backend_register; from here on
+      the answer stays for the process) and runs glossarion_ane_selftest ("compile": one test program
+      compiled, or loaded from the iOS compile cache, and run).
+    - npu_model_begin(n_ctx_cache, n_threads) (one KV bucket = the context size, the CPU fallback's
+      threads, not frozen, counters reset), npu_collect(on), npu_freeze(on) and npu_stats() (the
+      backend's counters: struct glossarion_ane_stats) drive the app's per-model compile pass; no-ops
+      (None / {}) without libggml-ane. There is no purge: the backend has none that frees the iOS
+      compile cache.
+
 Upstream's description:
 
 It does five things:
@@ -67,9 +165,10 @@ It does five things:
    main load, so the Android linker resolves them from jniLibs.
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 89c1295..9912977 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -67,8 +67,11 @@
+@@ -67,8 +67,11 @@ if (LLAMA_BUILD)
      set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
      set(CMAKE_SKIP_RPATH FALSE)
  
@@ -83,7 +182,7 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
  
      # Disable building curl support
      set(LLAMA_CURL OFF CACHE BOOL "llama.cpp: enable curl" FORCE)
-@@ -100,7 +103,11 @@
+@@ -100,7 +103,11 @@ if (LLAMA_BUILD)
      endif()
  
      # Architecture detection and settings for Apple platforms
@@ -97,9 +196,10 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
          execute_process(
              COMMAND uname -m
 diff --git a/llama_cpp/_ctypes_extensions.py b/llama_cpp/_ctypes_extensions.py
+index 02cee8a..f5a95bd 100644
 --- a/llama_cpp/_ctypes_extensions.py
 +++ b/llama_cpp/_ctypes_extensions.py
-@@ -21,39 +21,285 @@
+@@ -21,39 +21,883 @@ from typing_extensions import TypeAlias
  
  _EMSCRIPTEN_SIDE_MODULE_SUFFIX = ".cpython-00-wasm32-emscripten.so"
  
@@ -230,25 +330,38 @@ diff --git a/llama_cpp/_ctypes_extensions.py b/llama_cpp/_ctypes_extensions.py
 +GPU_STATE: dict = {}
 +_LIBGGML = None
 +_LIBGGML_METAL = None
++_LIBGGML_ANE = None  # iOS: the NPU backend, preloaded before libggml (which links it); registered on demand only
 +_BASE_PATH: Optional[pathlib.Path] = None
++
++
++def _beside_libggml(soname: str) -> bool:
++    """A backend module is a file next to libggml (desktop, legacy-extracted jniLibs)."""
++    base = _BASE_PATH
++    if base is None:
++        return False
++    try:
++        return (base / soname).exists()
++    except OSError:
++        return False
++
++
++def _android_arm64() -> bool:
++    """Android arm64: the build whose optional backend modules sit in the APK's jniLibs."""
++    if sys.platform == "android" or hasattr(sys, "getandroidapilevel"):
++        import platform as _platform
++
++        return _platform.machine().lower() in ("aarch64", "arm64")
++    return False
 +
 +
 +def gpu_backend_name() -> Optional[str]:
 +    """The GPU backend this build ships ("Metal", "OpenCL") or None; loads nothing."""
 +    if _LIBGGML_METAL is not None:
 +        return "Metal"
-+    base = _BASE_PATH
-+    if base is not None:
-+        try:
-+            if (base / "libggml-opencl.so").exists():
-+                return "OpenCL"
-+        except OSError:
-+            pass
-+    if sys.platform == "android" or hasattr(sys, "getandroidapilevel"):
-+        import platform as _platform
-+
-+        if _platform.machine().lower() in ("aarch64", "arm64"):
-+            return "OpenCL"  # the arm64 wheel's libggml-opencl.so sits in the APK's jniLibs
++    if _beside_libggml("libggml-opencl.so"):
++        return "OpenCL"
++    if _android_arm64():
++        return "OpenCL"  # the arm64 wheel's libggml-opencl.so sits in the APK's jniLibs
 +    return None
 +
 +
@@ -257,6 +370,21 @@ diff --git a/llama_cpp/_ctypes_extensions.py b/llama_cpp/_ctypes_extensions.py
 +    fn.restype = restype
 +    fn.argtypes = argtypes
 +    return fn
++
++
++def _load_backend(soname: str):
++    """ggml_backend_load() of one optional GGML_BACKEND_DL module (the file next to libggml, else the bare
++    soname: the APK's jniLibs): (registry or None, the path it loaded, why it did not load or None)."""
++    path = str(_BASE_PATH / soname) if _beside_libggml(soname) else soname
++    reg = _ggml("ggml_backend_load", ctypes.c_void_p, [ctypes.c_char_p])(path.encode("utf-8"))
++    if reg:
++        return reg, path, None
++    # ggml only logs dlerror(); load it once more to say why
++    try:
++        ctypes.CDLL(path, mode=getattr(ctypes, "RTLD_LOCAL", 0))
++        return None, path, None
++    except OSError as exc:
++        return None, path, str(exc).strip() or "the backend did not load"
 +
 +
 +def _gpu_devices(reg) -> List[str]:
@@ -305,19 +433,10 @@ diff --git a/llama_cpp/_ctypes_extensions.py b/llama_cpp/_ctypes_extensions.py
 +                else:
 +                    state["error"] = "Metal found no usable GPU"
 +        else:
-+            load = _ggml("ggml_backend_load", ctypes.c_void_p, [ctypes.c_char_p])
-+            base = _BASE_PATH
-+            path = str(base / "libggml-opencl.so") if base is not None and (base / "libggml-opencl.so").exists() \
-+                else "libggml-opencl.so"
-+            reg = load(path.encode("utf-8"))
++            reg, _path, why = _load_backend("libggml-opencl.so")
 +            if not reg:
-+                # ggml only logs dlerror(); load it once more to say why (usually: no libOpenCL.so)
-+                try:
-+                    ctypes.CDLL(path, mode=getattr(ctypes, "RTLD_LOCAL", 0))
-+                    why = "the OpenCL backend did not register"
-+                except OSError as exc:
-+                    why = str(exc).strip() or "the OpenCL backend did not load"
-+                state["error"] = f"no OpenCL driver ({why})"
++                # usually no libOpenCL.so on the phone
++                state["error"] = f"no OpenCL driver ({why or 'the OpenCL backend did not register'})"
 +            else:
 +                devices = _gpu_devices(reg)
 +                if devices:
@@ -329,6 +448,585 @@ diff --git a/llama_cpp/_ctypes_extensions.py b/llama_cpp/_ctypes_extensions.py
 +        state["error"] = f"{type(exc).__name__}: {exc}"
 +    GPU_STATE.update(state)
 +    return dict(GPU_STATE)
++
++
++# Glossarion: optional NPU backend (Qualcomm Hexagon HTP, ggml-hexagon), registered on demand only (the
++# app's NPU check), the third backend next to the CPU variants and the GPU above:
++#   * Android arm64: libggml-hexagon.so, a GGML_BACKEND_DL module in the APK's jniLibs. It dlopens the
++#     vendor's libcdsprpc.so itself (never NEEDED), so a phone without FastRPC just gets an error. A build
++#     with it also installs the package data file llama_cpp/npu-backend.txt (npu_backend_shipped()).
++#   * The HTP skeletons (libggml-htp-vNN.so: Hexagon DSP code the cDSP loads through FastRPC, one per HTP
++#     arch) are not part of this build: the Hexagon SDK licence does not allow shipping them. The app
++#     downloads the phone's one from llama.cpp's own release of the vendored commit (npu_skeleton_source())
++#     into skel_dir; register_npu_backend() only checks that it is there.
++#   * ggml-hexagon reads GGML_HEXAGON_* once, when its registry starts (htpdrv_init() then answers
++#     "Driver already loaded"), so the environment is set before the only load, which happens here and
++#     never through ggml_backend_load_all() (that one would load "hexagon" too). Until every check before
++#     that load has passed nothing is loaded or remembered, so a call after the download can still succeed.
++#   * Its arch query falls back to v73 without a word when it fails; ours runs first and decides, and
++#     GGML_HEXAGON_ARCH carries the answer.
++# Glossarion: the iOS build's NPU backend (Apple Neural Engine, ggml-ane: llama.cpp pull request 31969, a draft,
++# patches/ane-backend.patch), the same functions with their own steps:
++#   * libggml-ane.dylib is linked into libggml (like libggml-metal), so the preload chain loads it before libggml;
++#     loading it calls nothing. The marker llama_cpp/npu-backend.txt says "libggml-ane.dylib" (npu_backend_name()).
++#   * It uses Apple's private AppleNeuralEngine.framework (dlopen, classes by name). The framework is touched only
++#     by npu_precheck()'s "framework" step (glossarion_ane_probe: dlopen and class lookups, nothing compiled), after
++#     the "device" step passed (an iPhone, not a simulator, iOS 18 or later: the programs use the iOS 18 opset), and
++#     by register_npu_backend(), which registers the backend (the patched registry never does) and compiles one
++#     test program (glossarion_ane_selftest).
++#   * Nothing to download: npu_skeleton_source() names no files.
++#   * Compiled programs land in the OS compile cache, which the app cannot remove; the backend's own purge does not
++#     give the space back on iOS, so GGML_ANE_PURGE_CACHE (and the other development switches) are removed from the
++#     environment, never set. npu_model_begin / npu_collect / npu_freeze / npu_stats drive the app's per-model compile
++#     pass: one KV bucket, collect the shapes, compile each program family once, then freeze (a new shape runs on the
++#     CPU instead of compiling another copy).
++#: {"backend", "device", "arch", "error", "steps"} (ANE: and "chip") once register_npu_backend() has loaded the
++#: backend; {} before.
++NPU_STATE: dict = {}
++NPU_BACKEND = "HTP"  # ggml-hexagon's registry name
++NPU_LIBRARY = "libggml-hexagon.so"
++NPU_MARKER = "npu-backend.txt"  # package data of a build with an NPU backend (ggml-hexagon/ or ggml-ane/CMakeLists.txt)
++NPU_STEPS = ("shipped", "libcdsprpc", "arch", "skeletons", "registry", "session")
++NPU_PRECHECK_STEPS = NPU_STEPS[:3]  # the steps before the skeletons are needed (npu_precheck)
++ANE_BACKEND = "ANE"  # ggml-ane's registry (and device) name
++ANE_LIBRARY = "libggml-ane.dylib"
++ANE_STEPS = ("shipped", "device", "framework", "registry", "compile")
++#: The steps of each backend; the first three are npu_precheck()'s.
++NPU_STEPS_BY_BACKEND = {NPU_BACKEND: NPU_STEPS, ANE_BACKEND: ANE_STEPS}
++ANE_MIN_IOS = (18, 0)  # the programs use the MIL <ios18> opset
++ANE_OPTIONS = ("GGML_ANE_WEIGHTS", "GGML_ANE_SEG_WEIGHT_MB")  # the options register_npu_backend accepts on iOS
++ANE_DEFAULT_WEIGHTS = "int8"  # every weight requantised to int8 per row: half the cache of fp16 for F16 models
++ANE_DROPPED_ENV = ("GGML_ANE_PURGE_CACHE", "GGML_ANE_DUMP_DIR", "GGML_ANE_PROFILE")  # development switches
++# iOS: nothing to download (the shape of the Hexagon pins below, no files)
++_ANE_SOURCE = {"release": "b12387", "commit": "a956a852c9c8bc1fb07206364838ddef299178c0", "url": "", "size": 0,
++               "sha256": "", "files": {}}
++_NPU_MARKER_SOURCE = None  # the file standing in for llama_cpp/npu-backend.txt (tests); None: the package's own
++# The HTP skeletons of llama.cpp's own release of the commit this package vendors (vendor/llama.cpp), built by
++# upstream's CI from the same ggml-hexagon sources (its htp_iface matches this libggml-hexagon). The same values
++# are pinned in src/mobile/ci/wheels/wheelhouse.toml [hexagon] (a host test compares them); they move together
++# with any llama-cpp-python bump.
++_NPU_SKELETONS = {
++    "release": "b12387",
++    "commit": "a956a852c9c8bc1fb07206364838ddef299178c0",
++    "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12387/llama-b12387-bin-linux-arm64-snapdragon.tar.gz",
++    "size": 26027402,
++    "sha256": "0fca14a6c6427f9baab799dc4324a06423fbc7de8944cc829eeb93d897924d1a",
++    "files": {
++        "v73": {"name": "libggml-htp-v73.so", "member": "llama-b12387/lib/libggml-htp-v73.so", "size": 1009416,
++                "sha256": "7f1d429176aa3d2683df8d984f5645c818a6468aa3cc362c71420b71b60609ee"},
++        "v75": {"name": "libggml-htp-v75.so", "member": "llama-b12387/lib/libggml-htp-v75.so", "size": 1013512,
++                "sha256": "f977cf79cdb6edf564a74c5e6aabf707fb1ea871b707ab907a0e839d8a1a660e"},
++        "v79": {"name": "libggml-htp-v79.so", "member": "llama-b12387/lib/libggml-htp-v79.so", "size": 1034088,
++                "sha256": "d92f8f270d799184ba22893568fa574335e06e1bc3aa60384d27b1a8d554b01b"},
++        "v81": {"name": "libggml-htp-v81.so", "member": "llama-b12387/lib/libggml-htp-v81.so", "size": 1046408,
++                "sha256": "f635668d342ff7cb7c088795d549bc8a94ba11a4c8afa2384e610ad61c925526"},
++        "v85": {"name": "libggml-htp-v85.so", "member": "llama-b12387/lib/libggml-htp-v85.so", "size": 1046408,
++                "sha256": "35cb77a2447b98451b2c5919bdf1feba5d0b1b32e9786341c10cb1e27488201d"},
++    },
++}
++# FastRPC (remote.h of the Hexagon SDK; the same values in github.com/quic/fastrpc inc/remote.h), as
++# htp-drv.cpp's htpdrv_get_arch() asks: remote_handle_control(DSPRPC_GET_DSP_INFO, remote_dsp_capability)
++_DSPRPC_GET_DSP_INFO = 2  # enum handle_control_req_id
++_CDSP_DOMAIN_ID = 3
++_UNSIGNED_PD_SUPPORT, _ARCH_VER = 1, 6  # enum remote_dsp_attributes
++
++
++def npu_skeleton_source() -> dict:
++    """Where this engine build's HTP skeletons come from (a constant, returned as a copy): llama.cpp's release
++    tag, the commit it is built from (the one this package vendors), the archive's url / size / sha256 and, per
++    HTP arch ("v73" ... "v85"), the file name, the archive member, its size and sha256. iOS (the ANE): the same
++    release and commit, no url and no files (nothing to download)."""
++    if _npu_kind() == ANE_BACKEND:
++        return {**_ANE_SOURCE, "files": {}}
++    return {**_NPU_SKELETONS, "files": {arch: dict(f) for arch, f in _NPU_SKELETONS["files"].items()}}
++
++
++def _npu_marker_source():
++    source = _NPU_MARKER_SOURCE
++    if source is None:
++        import importlib.resources
++
++        source = importlib.resources.files(globals().get("__package__") or "llama_cpp") / NPU_MARKER
++    return source
++
++
++def _npu_marker() -> bool:
++    """llama_cpp/npu-backend.txt is in the package (a directory, or sitepackages.zip on Android)."""
++    try:
++        return bool(_npu_marker_source().is_file())
++    except Exception:
++        return False
++
++
++def npu_backend_name() -> Optional[str]:
++    """The NPU backend this build ships, from its marker's text: "ANE" (libggml-ane.dylib), "HTP"
++    (libggml-hexagon.so) or None. Loads nothing."""
++    try:
++        source = _npu_marker_source()
++        text = source.read_text(encoding="utf-8").strip() if source.is_file() else ""
++    except Exception:
++        return None
++    return {ANE_LIBRARY: ANE_BACKEND, NPU_LIBRARY: NPU_BACKEND}.get(text)
++
++
++def _ios() -> bool:
++    return sys.platform == "ios"
++
++
++def _npu_kind() -> str:
++    """Whose steps apply: the shipped backend's, else the platform's (iOS: ANE, otherwise HTP)."""
++    return npu_backend_name() or (ANE_BACKEND if _ios() else NPU_BACKEND)
++
++
++def npu_backend_shipped() -> bool:
++    """This build carries its NPU backend. Android: libggml-hexagon's marker in the package, and the library next to
++    libggml (or in the APK's jniLibs on Android arm64). iOS: the marker says libggml-ane.dylib and the preloaded
++    libggml-ane has ggml_backend_ane_reg (looked up, not called). Loads nothing."""
++    if npu_backend_name() == ANE_BACKEND:
++        return _LIBGGML_ANE is not None and getattr(_LIBGGML_ANE, "ggml_backend_ane_reg", None) is not None
++    return _npu_marker() and (_beside_libggml(NPU_LIBRARY) or _android_arm64())
++
++
++def _npu_step(state: dict, name: str, ok: bool, detail: str) -> bool:
++    state["steps"].append({"name": name, "ok": bool(ok), "detail": str(detail)})
++    if not ok and not state["error"]:
++        state["error"] = str(detail)
++    return bool(ok)
++
++
++def _npu_fill(state: dict, names, exc=None) -> None:
++    """An exception becomes the failure of the first step not run yet; the steps after the first failure are
++    "not checked"."""
++    done = [s["name"] for s in state["steps"]]
++    if exc is not None:
++        _npu_step(state, next((n for n in names if n not in done), names[-1]), False, f"{type(exc).__name__}: {exc}")
++        done = [s["name"] for s in state["steps"]]
++    state["steps"] += [{"name": n, "ok": False, "detail": "not checked (an earlier step failed)"}
++                       for n in names if n not in done]
++
++
++def _dsp_info(remote_handle_control, attribute: int):
++    """(capability, None) or (None, why) of one DSPRPC_GET_DSP_INFO query on the cDSP."""
++
++    class _Capability(ctypes.Structure):  # struct remote_dsp_capability
++        _fields_ = [("domain", ctypes.c_uint32), ("attribute_ID", ctypes.c_uint32), ("capability", ctypes.c_uint32)]
++
++    remote_handle_control.restype = ctypes.c_int
++    remote_handle_control.argtypes = [ctypes.c_uint32, ctypes.POINTER(_Capability), ctypes.c_uint32]
++    cap = _Capability()
++    cap.domain, cap.attribute_ID, cap.capability = _CDSP_DOMAIN_ID, attribute, 0
++    err = int(remote_handle_control(_DSPRPC_GET_DSP_INFO, ctypes.byref(cap), ctypes.sizeof(cap)))
++    if err != 0:
++        return None, f"remote_handle_control(DSPRPC_GET_DSP_INFO) failed (error {err & 0xFFFFFFFF:#x})"
++    return int(cap.capability), None
++
++
++def _npu_prechecks(state: dict):
++    """NPU_PRECHECK_STEPS: this build has the backend, the phone's libcdsprpc.so opens, the cDSP reports an
++    arch llama.cpp's release has a skeleton for. The arch (an int), or None after the first failure. Loads no
++    backend and sets no environment."""
++    shipped = npu_backend_shipped()
++    if not _npu_step(state, "shipped", shipped, NPU_LIBRARY if shipped
++                     else "this build carries no NPU backend (libggml-hexagon)"):
++        return None
++    try:
++        rpc = ctypes.CDLL("libcdsprpc.so", mode=getattr(ctypes, "RTLD_LOCAL", 0))
++    except OSError as exc:
++        _npu_step(state, "libcdsprpc", False, f"no FastRPC driver ({str(exc).strip() or 'libcdsprpc.so did not load'})")
++        return None
++    _npu_step(state, "libcdsprpc", True, "libcdsprpc.so loaded")
++    control = getattr(rpc, "remote_handle_control", None)
++    if control is None:
++        _npu_step(state, "arch", False, "libcdsprpc.so has no remote_handle_control")
++        return None
++    value, why = _dsp_info(control, _ARCH_VER)
++    if value is None:
++        _npu_step(state, "arch", False, why)
++        return None
++    value &= 0xFF  # htp-drv.cpp: arch = (val >> 4) * 10 + (val & 0x0f)
++    arch = (value >> 4) * 10 + (value & 0x0F)
++    unsigned, _why = _dsp_info(control, _UNSIGNED_PD_SUPPORT)
++    pd = "unknown" if unsigned is None else ("supported" if unsigned else "not supported")
++    files = _NPU_SKELETONS["files"]
++    if arch <= 0:
++        detail = f"the cDSP reported arch value {value:#x}"
++    elif f"v{arch}" not in files:
++        detail = f"Hexagon v{arch}: llama.cpp {_NPU_SKELETONS['release']} has NPU files for {', '.join(files)} only"
++    else:
++        detail = f"Hexagon v{arch}; unsigned PD {pd}"
++    return arch if _npu_step(state, "arch", arch > 0 and f"v{arch}" in files, detail) else None
++
++
++def _ane_fn(name: str, restype, argtypes):
++    """A function of the preloaded libggml-ane (None when this build or this platform has none)."""
++    fn = getattr(_LIBGGML_ANE, name, None) if _LIBGGML_ANE is not None else None
++    if fn is not None:
++        fn.restype = restype
++        fn.argtypes = argtypes
++    return fn
++
++
++def _ios_device():
++    """(ok, detail) of the ANE's "device" step: an iPhone or iPad, not a simulator, iOS ANE_MIN_IOS or later
++    (platform.ios_ver(), Python 3.13: system, release, model, is_simulator)."""
++    import platform as _platform
++
++    ios_ver = getattr(_platform, "ios_ver", None)
++    info = ios_ver() if ios_ver is not None else None
++    release = str(info[1] or "") if info is not None else ""
++    if not release:
++        return False, "not an iPhone or iPad"
++    model, simulator = str(info[2] or "iPhone"), bool(info[3])
++    if simulator:
++        return False, "iPhone simulator: no Neural Engine"
++    parts = []
++    for piece in release.split(".")[:2]:
++        digits = "".join(c for c in piece if c.isdigit())
++        parts.append(int(digits) if digits else 0)
++    if tuple(parts + [0] * (2 - len(parts))) < ANE_MIN_IOS:
++        return False, f"needs iOS {ANE_MIN_IOS[0]} or later (this phone: iOS {release})"
++    return True, f"{model}, iOS {release}"
++
++
++def _ane_prechecks(state: dict) -> bool:
++    """ANE_STEPS[:3]: this build has libggml-ane, the device can run it (the framework is never touched on a
++    simulator or below iOS 18), the private framework and its classes load (glossarion_ane_probe: dlopen and class
++    lookups, nothing compiled or registered). Sets state["chip"]; sets no environment."""
++    shipped = npu_backend_shipped()
++    if not _npu_step(state, "shipped", shipped, ANE_LIBRARY if shipped
++                     else "this build carries no NPU backend (libggml-ane)"):
++        return False
++    ok, detail = _ios_device()
++    if not _npu_step(state, "device", ok, detail):
++        return False
++    probe = _ane_fn("glossarion_ane_probe", ctypes.c_int, [ctypes.c_char_p, ctypes.c_size_t])
++    if probe is None:
++        _npu_step(state, "framework", False, "not checked: this build has no framework check")
++        return False
++    chip = ctypes.create_string_buffer(64)
++    if int(probe(chip, 64)) != 1:
++        _npu_step(state, "framework", False, "the Apple Neural Engine framework did not load")
++        return False
++    state["chip"] = (chip.value or b"").decode("utf-8", "replace").strip() or "unknown"
++    return _npu_step(state, "framework", True, f"Apple Neural Engine {state['chip']}")
++
++
++def npu_precheck() -> dict:
++    """The cheap NPU checks, before the skeletons are needed (NPU_PRECHECK_STEPS: shipped, libcdsprpc, arch):
++    {"backend": "HTP", "arch": "v81" or None, "error": None or why, "steps": [{"name", "ok", "detail"}]}, one entry
++    per step, the steps after the first failure "not checked". Loads no backend, sets no GGML_HEXAGON_* variable,
++    never raises; any number of calls. iOS (the ANE): the steps shipped, device, framework, and "chip" (the ANE sub
++    type, e.g. "h15") next to "arch" (always None there); registers nothing."""
++    if _npu_kind() == ANE_BACKEND:
++        state = {"backend": ANE_BACKEND, "arch": None, "chip": None, "error": None, "steps": []}
++        try:
++            _ane_prechecks(state)
++            _npu_fill(state, ANE_STEPS[:3])
++        except Exception as exc:  # a missing symbol, a bad handle: report, never raise into the app
++            _npu_fill(state, ANE_STEPS[:3], exc)
++        return state
++    state = {"backend": NPU_BACKEND, "arch": None, "error": None, "steps": []}
++    try:
++        arch = _npu_prechecks(state)
++        state["arch"] = f"v{arch}" if arch is not None else None
++        _npu_fill(state, NPU_PRECHECK_STEPS)
++    except Exception as exc:  # a missing symbol, a bad handle: report, never raise into the app
++        _npu_fill(state, NPU_PRECHECK_STEPS, exc)
++    return state
++
++
++def _register_npu(state: dict, skel_dir, options: dict) -> None:
++    arch = _npu_prechecks(state)
++    if arch is None:
++        return
++    state["arch"] = arch
++    want = _NPU_SKELETONS["files"][f"v{arch}"]
++    path = pathlib.Path(skel_dir) / want["name"]
++    try:
++        ready = path.is_file() and not path.is_symlink() and path.stat().st_size == want["size"]
++    except OSError:
++        ready = False
++    if not _npu_step(state, "skeletons", ready, f"{want['name']} in {skel_dir} (llama.cpp {_NPU_SKELETONS['release']})"
++                     if ready else "NPU files not downloaded"):
++        return
++    if _LIBGGML is None:
++        _npu_step(state, "registry", False, "the engine's libraries are not loaded")
++        return
++    # the environment, before the only load: our arch, the caller's options, the skeleton directory
++    os.environ["GGML_HEXAGON_ARCH"] = str(arch)
++    ignored = []
++    for key, setting in (options or {}).items():
++        if str(key).startswith("GGML_HEXAGON_") and str(key) != "GGML_HEXAGON_LIBHTP_DIR":
++            os.environ[str(key)] = str(setting)
++        else:
++            ignored.append(str(key))
++    os.environ["GGML_HEXAGON_LIBHTP_DIR"] = str(skel_dir)
++    state["_loaded"] = True  # from here on ggml-hexagon may have read the environment: remember the answer
++    reg, lib_path, why = _load_backend(NPU_LIBRARY)
++    if not reg:
++        _npu_step(state, "registry", False, f"the Hexagon backend did not load ({why})" if why
++                  else "the Hexagon backend did not start (ggml_backend_init returned NULL: see the ggml-hex log)")
++        return
++    count = int(_ggml("ggml_backend_reg_dev_count", ctypes.c_size_t, [ctypes.c_void_p])(reg))
++    dev = _ggml("ggml_backend_reg_dev_get", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t])(reg, 0) if count \
++        else None
++    name = (_ggml("ggml_backend_dev_name", ctypes.c_char_p, [ctypes.c_void_p])(dev) or b"").decode("utf-8", "replace") \
++        if dev else ""
++    note = f"; ignored options {ignored} (only GGML_HEXAGON_*)" if ignored else ""
++    if not _npu_step(state, "registry", bool(name), f"{NPU_BACKEND} registered, {count} device(s): {name}{note}"
++                     if name else f"{NPU_BACKEND} registered without a device{note}"):
++        return
++    state["device"] = name
++    try:
++        check = getattr(ctypes.CDLL(lib_path, mode=getattr(ctypes, "RTLD_LOCAL", 0)), "glossarion_hexagon_session_check")
++    except (OSError, AttributeError):
++        _npu_step(state, "session", False, "not checked: this build has no session check")
++        return
++    check.restype = ctypes.c_int
++    check.argtypes = [ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
++    err = ctypes.create_string_buffer(512)
++    if int(check(0, err, 512)) == 0:
++        _npu_step(state, "session", True, f"{name}: session opened (the model load reuses it)")
++    else:
++        _npu_step(state, "session", False, (err.value or b"").decode("utf-8", "replace").strip()
++                  or "the session did not open")
++
++
++def _register_ane(state: dict, options: dict) -> None:
++    if not _ane_prechecks(state):
++        return
++    if _LIBGGML is None:
++        _npu_step(state, "registry", False, "the engine's libraries are not loaded")
++        return
++    # the environment, before the backend reads it (once, at its first graph): the accepted options, int8 weights
++    # unless the caller says otherwise, and none of the development switches (GGML_ANE_PURGE_CACHE cannot give
++    # the cache space back on iOS)
++    ignored = []
++    for key, setting in (options or {}).items():
++        if str(key) in ANE_OPTIONS:
++            os.environ[str(key)] = str(setting)
++        else:
++            ignored.append(str(key))
++    if "GGML_ANE_WEIGHTS" not in (options or {}):
++        os.environ["GGML_ANE_WEIGHTS"] = ANE_DEFAULT_WEIGHTS
++    for key in ANE_DROPPED_ENV:
++        os.environ.pop(key, None)
++    reg_fn = _ane_fn("ggml_backend_ane_reg", ctypes.c_void_p, [])
++    state["_loaded"] = True  # from here on the backend may be registered: remember the answer
++    reg = reg_fn() if reg_fn is not None else None
++    if not reg:
++        _npu_step(state, "registry", False, "the ANE backend did not start")
++        return
++    _ggml("ggml_backend_register", None, [ctypes.c_void_p])(reg)
++    count = int(_ggml("ggml_backend_reg_dev_count", ctypes.c_size_t, [ctypes.c_void_p])(reg))
++    dev = _ggml("ggml_backend_reg_dev_get", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t])(reg, 0) if count \
++        else None
++    name = (_ggml("ggml_backend_dev_name", ctypes.c_char_p, [ctypes.c_void_p])(dev) or b"").decode("utf-8", "replace") \
++        if dev else ""
++    note = f"; ignored options {ignored} (only {', '.join(ANE_OPTIONS)})" if ignored else ""
++    good = count == 1 and name == ANE_BACKEND
++    if not _npu_step(state, "registry", good, f"{ANE_BACKEND} registered, 1 device: {name}{note}" if good
++                     else f"{ANE_BACKEND} registered with {count} device(s){': ' + name if name else ''}{note}"):
++        return
++    state["device"] = name
++    selftest = _ane_fn("glossarion_ane_selftest", ctypes.c_int,
++                       [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_int)])
++    if selftest is None:
++        _npu_step(state, "compile", False, "not checked: this build has no test program")
++        return
++    err = ctypes.create_string_buffer(512)
++    cached = ctypes.c_int(0)
++    if int(selftest(err, 512, ctypes.byref(cached))) == 0:
++        _npu_step(state, "compile", True, "test program ran (from the iOS cache)" if cached.value
++                  else "test program compiled and ran")
++    else:
++        _npu_step(state, "compile", False, (err.value or b"").decode("utf-8", "replace").strip()
++                  or "the test program failed")
++
++
++def register_npu_backend(skel_dir, options=None) -> dict:
++    """Register the Hexagon NPU backend with ggml. Never raises. ``skel_dir``: the directory that holds the
++    phone's downloaded libggml-htp-v<arch>.so (npu_skeleton_source()); ``options``: {GGML_HEXAGON_* name:
++    value} set before the load. Once a call has loaded the backend, later calls return its result (ggml-hexagon
++    reads its environment only once); a call that stops before the load (no backend, no FastRPC, an arch
++    without NPU files, the skeleton not in skel_dir yet: "NPU files not downloaded") registers and remembers
++    nothing. Returns {"backend": "HTP", "device": "HTP0" or "", "arch": int or None, "error": "" or why,
++    "steps": [{"name", "ok", "detail"}]} with one entry per NPU_STEPS name, in order; the steps after the
++    first failure are "not checked".
++
++    iOS (the ANE): ``skel_dir`` is ignored; ``options`` may hold GGML_ANE_WEIGHTS (default int8) and
++    GGML_ANE_SEG_WEIGHT_MB; GGML_ANE_PURGE_CACHE / GGML_ANE_DUMP_DIR / GGML_ANE_PROFILE are removed from the
++    environment. The steps (ANE_STEPS) repeat the prechecks, then "registry" (ggml_backend_register of
++    ggml_backend_ane_reg(): one device, "ANE"; from here on the answer stays for the process) and "compile" (one test
++    program compiled, or loaded from the iOS compile cache, and run). Returns {"backend": "ANE", "device": "ANE" or "",
++    "arch": None, "chip": the ANE sub type or None, "error", "steps"}."""
++    if NPU_STATE:
++        return {**NPU_STATE, "steps": [dict(s) for s in NPU_STATE["steps"]]}
++    if _npu_kind() == ANE_BACKEND:
++        state = {"backend": ANE_BACKEND, "device": "", "arch": None, "chip": None, "error": "", "steps": []}
++        names = ANE_STEPS
++    else:
++        state = {"backend": NPU_BACKEND, "device": "", "arch": None, "error": "", "steps": []}
++        names = NPU_STEPS
++    try:
++        if names is ANE_STEPS:
++            _register_ane(state, dict(options or {}))
++        else:
++            _register_npu(state, skel_dir, dict(options or {}))
++        _npu_fill(state, names)
++    except Exception as exc:  # a missing symbol, a bad handle: report, never raise into the app
++        _npu_fill(state, names, exc)
++    if state.pop("_loaded", False):
++        NPU_STATE.update(state)
++    return {**state, "steps": [dict(s) for s in state["steps"]]}
++
++
++#: The fields of struct glossarion_ane_stats (ggml-ane.h, patches/ane-backend.patch), in order.
++ANE_STATS_FIELDS = ("families_pending", "bytes_pending", "compiles_fresh", "compiles_cached", "bytes_fresh",
++                    "compile_failures", "cpu_segments", "storage_refused")
++_ANE_STATS: list = []
++
++
++def _ane_stats_type():
++    """struct glossarion_ane_stats: seven int64_t, then int32_t storage_refused; defined once."""
++    if not _ANE_STATS:
++
++        class _AneStats(ctypes.Structure):
++            _fields_ = [(name, ctypes.c_int64) for name in ANE_STATS_FIELDS[:-1]] + [(ANE_STATS_FIELDS[-1], ctypes.c_int32)]
++
++        _ANE_STATS.append(_AneStats)
++    return _ANE_STATS[0]
++
++
++def npu_model_begin(n_ctx_cache: int, n_threads: int) -> None:
++    """iOS: before a model's compile pass. One KV bucket, the context's KV cache size (llama_n_ctx), so attention
++    keeps one shape; the CPU fallback's threads; not frozen; the counters reset. A no-op elsewhere."""
++    kv = _ane_fn("ggml_backend_ane_set_kv_buckets", None, [ctypes.POINTER(ctypes.c_int), ctypes.c_int])
++    if kv is None:
++        return None
++    kv((ctypes.c_int * 1)(int(n_ctx_cache)), 1)
++    threads = _ane_fn("glossarion_ane_set_cpu_threads", None, [ctypes.c_int])
++    if threads is not None:
++        threads(int(n_threads))
++    npu_freeze(False)
++    reset = _ane_fn("glossarion_ane_reset_stats", None, [])
++    if reset is not None:
++        reset()
++    return None
++
++
++def npu_collect(on: bool) -> None:
++    """iOS: collect mode (graphs only translated, their shapes added to the program families; nothing compiled or
++    run). A no-op elsewhere."""
++    fn = _ane_fn("ggml_backend_ane_collect_shapes", None, [ctypes.c_bool])
++    if fn is not None:
++        fn(bool(on))
++    return None
++
++
++def npu_freeze(on: bool) -> None:
++    """iOS: frozen, a shape without a compiled program runs on the CPU instead of compiling. A no-op elsewhere."""
++    fn = _ane_fn("glossarion_ane_freeze", None, [ctypes.c_bool])
++    if fn is not None:
++        fn(bool(on))
++    return None
++
++
++def npu_stats() -> dict:
++    """iOS: the backend's counters (families_pending, bytes_pending, compiles_fresh, compiles_cached, bytes_fresh,
++    compile_failures, cpu_segments, storage_refused); {} elsewhere. Safe from another thread while a decode runs
++    (ctypes releases the GIL)."""
++    if _LIBGGML_ANE is None:
++        return {}
++    stats_type = _ane_stats_type()
++    fn = _ane_fn("glossarion_ane_get_stats", None, [ctypes.POINTER(stats_type)])
++    if fn is None:
++        return {}
++    stats = stats_type()
++    fn(ctypes.byref(stats))
++    return {name: int(getattr(stats, name)) for name in ANE_STATS_FIELDS}
++
++
++def _device_props_type():
++    """struct ggml_backend_dev_props (ggml-backend.h at the pin), defined once."""
++    if not _DEV_PROPS:
++
++        class _Caps(ctypes.Structure):
++            _fields_ = [("async_", ctypes.c_bool), ("host_buffer", ctypes.c_bool),
++                        ("buffer_from_host_ptr", ctypes.c_bool), ("events", ctypes.c_bool),
++                        ("mmap_support", ctypes.c_bool)]
++
++        class _Props(ctypes.Structure):
++            _fields_ = [("name", ctypes.c_char_p), ("description", ctypes.c_char_p),
++                        ("memory_free", ctypes.c_size_t), ("memory_total", ctypes.c_size_t),
++                        ("type", ctypes.c_int), ("device_id", ctypes.c_char_p), ("caps", _Caps)]
++
++        _DEV_PROPS.append(_Props)
++    return _DEV_PROPS[0]
++
++
++_DEV_PROPS: list = []
++# enum ggml_backend_dev_type (ggml-backend.h at the pin)
++_DEV_CPU, _DEV_GPU, _DEV_IGPU, _DEV_ACCEL, _DEV_META = 0, 1, 2, 3, 4
++
++
++def device_index(name: str) -> int:
++    """The main_gpu that puts a split_mode NONE model on the registered backend whose registry name is
++    ``name`` ("HTP", "OpenCL"; iOS: "ANE", whose device type is GPU, and "MTL", Metal's registry name); -1 when it is
++    not registered. Repeats llama.cpp's default device list
++    (vendor/llama.cpp/src/llama.cpp, llama_prepare_model_devices, at the pin) over ggml's devices in
++    registration order:
++        case GGML_BACKEND_DEVICE_TYPE_CPU:
++        case GGML_BACKEND_DEVICE_TYPE_ACCEL:
++            // skip CPU backends since they are handled separately
++        case GGML_BACKEND_DEVICE_TYPE_GPU: {
++            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++            if (ggml_backend_reg_name(reg) == std::string("RPC")) {
++                rpc_servers.push_back({false, dev});
++            } else {
++                // check if there is already a GPU with the same device id
++                ... if (props.device_id && d_props.device_id) { return strcmp(props.device_id, d_props.device_id) == 0; }
++                ... gpus.push_back({false, dev});
++        case GGML_BACKEND_DEVICE_TYPE_IGPU:
++            if (igpus.empty() || ggml_backend_dev_backend_reg(dev) == ggml_backend_dev_backend_reg(igpus.back().dev)) {
++                igpus.push_back({false, dev});
++        model->devices.insert(model->devices.begin(), rpc_servers.begin(), rpc_servers.end());
++        model->devices.insert(model->devices.end(), gpus.begin(), gpus.end());
++        if (gpus.empty()) {
++            model->devices.insert(model->devices.end(), igpus.begin(), igpus.end());
++    then main_gpu indexes model->devices."""
++    if _LIBGGML is None:
++        return -1
++    try:
++        props_type = _device_props_type()
++        count = _ggml("ggml_backend_dev_count", ctypes.c_size_t, [])
++        get = _ggml("ggml_backend_dev_get", ctypes.c_void_p, [ctypes.c_size_t])
++        dev_type = _ggml("ggml_backend_dev_type", ctypes.c_int, [ctypes.c_void_p])
++        dev_reg = _ggml("ggml_backend_dev_backend_reg", ctypes.c_void_p, [ctypes.c_void_p])
++        reg_name = _ggml("ggml_backend_reg_name", ctypes.c_char_p, [ctypes.c_void_p])
++        get_props = _ggml("ggml_backend_dev_get_props", None, [ctypes.c_void_p, ctypes.POINTER(props_type)])
++        rpc_servers, gpus, igpus = [], [], []  # (registry, registry name, device id)
++        for i in range(int(count())):
++            dev = get(i)
++            kind = int(dev_type(dev))
++            reg = dev_reg(dev)
++            reg_label = (reg_name(reg) or b"").decode("utf-8", "replace")
++            if kind == _DEV_GPU:
++                if reg_label == "RPC":
++                    rpc_servers.append((reg, reg_label, None))
++                    continue
++                props = props_type()
++                get_props(dev, ctypes.byref(props))
++                device_id = props.device_id
++                if device_id and any(other and other == device_id for _r, _n, other in gpus):
++                    continue
++                gpus.append((reg, reg_label, device_id))
++            elif kind == _DEV_IGPU and (not igpus or reg == igpus[-1][0]):
++                igpus.append((reg, reg_label, None))
++        devices = rpc_servers + gpus + (igpus if not gpus else [])
++        return next((i for i, (_r, label, _d) in enumerate(devices) if label == name), -1)
++    except Exception:  # an older libggml without one of these: no answer rather than a wrong device
++        return -1
 +
  
  # Load the library
@@ -411,7 +1109,7 @@ diff --git a/llama_cpp/_ctypes_extensions.py b/llama_cpp/_ctypes_extensions.py
      if sys.platform == "win32":
          os.add_dll_directory(str(base_path))
          os.environ["PATH"] = str(base_path) + os.pathsep + os.environ["PATH"]
-@@ -67,9 +313,14 @@
+@@ -67,9 +911,14 @@ def load_shared_library(lib_base_name: str, base_path: pathlib.Path):
              os.add_dll_directory(os.path.join(os.environ["HIP_PATH"], "bin"))
              os.add_dll_directory(os.path.join(os.environ["HIP_PATH"], "lib"))
          cdll_args["winmode"] = ctypes.RTLD_GLOBAL
@@ -427,7 +1125,7 @@ diff --git a/llama_cpp/_ctypes_extensions.py b/llama_cpp/_ctypes_extensions.py
          lib_dir = str(base_path)
          ld_library_path = os.environ.get("LD_LIBRARY_PATH", "")
          if lib_dir not in ld_library_path.split(os.pathsep):
-@@ -79,43 +330,70 @@
+@@ -79,43 +928,72 @@ def load_shared_library(lib_base_name: str, base_path: pathlib.Path):
                  else f"{lib_dir}{os.pathsep}{ld_library_path}"
              )
  
@@ -456,14 +1154,14 @@ diff --git a/llama_cpp/_ctypes_extensions.py b/llama_cpp/_ctypes_extensions.py
 +    # that dyld cannot resolve on its own, but each preloaded framework's
 +    # install-id (@rpath/lib<name>.dylib, which serious-python leaves unchanged for
 +    # dylibs) matches the ref, so RTLD_GLOBAL preloading satisfies them.
-+    # ggml-metal (iOS only; linked into libggml, so it must be loaded before it) is skipped
-+    # silently where it does not exist.
++    # ggml-metal and ggml-ane (iOS only; linked into libggml, so they must be loaded before it;
++    # loading them calls nothing) are skipped silently where they do not exist.
 +    dependencies = {
-+        "llama": ("ggml-base", "ggml-cpu", "ggml-metal", "ggml"),
-+        "mtmd": ("ggml-base", "ggml-cpu", "ggml-metal", "ggml", "llama"),
-+        "llava": ("ggml-base", "ggml-cpu", "ggml-metal", "ggml", "llama"),
++        "llama": ("ggml-base", "ggml-cpu", "ggml-metal", "ggml-ane", "ggml"),
++        "mtmd": ("ggml-base", "ggml-cpu", "ggml-metal", "ggml-ane", "ggml", "llama"),
++        "llava": ("ggml-base", "ggml-cpu", "ggml-metal", "ggml-ane", "ggml", "llama"),
 +    }
-+    global _LIBGGML, _LIBGGML_METAL, _BASE_PATH
++    global _LIBGGML, _LIBGGML_METAL, _LIBGGML_ANE, _BASE_PATH
 +    _BASE_PATH = base_path
 +    libggml = None
 +    for dependency in dependencies.get(lib_base_name, ()):
@@ -491,6 +1189,8 @@ diff --git a/llama_cpp/_ctypes_extensions.py b/llama_cpp/_ctypes_extensions.py
 +            libggml = loaded
 +        elif dependency == "ggml-metal" and loaded is not None:
 +            _LIBGGML_METAL = loaded
++        elif dependency == "ggml-ane" and loaded is not None:
++            _LIBGGML_ANE = loaded
 +
 +    # Glossarion: with GGML_BACKEND_DL (the Android arm64 wheel) libggml links no CPU
 +    # backend; register the best CPU variant before libllama runs.
@@ -530,33 +1230,34 @@ diff --git a/llama_cpp/_ctypes_extensions.py b/llama_cpp/_ctypes_extensions.py
      CtypesCData = TypeVar("CtypesCData", bound=ctypes._CData)  # type: ignore
  
 diff --git a/llama_cpp/llama.py b/llama_cpp/llama.py
+index 14e2f85..ef1a363 100644
 --- a/llama_cpp/llama.py
 +++ b/llama_cpp/llama.py
-@@ -747,6 +747,20 @@
-             # penalize_nl=penalize_nl,
+@@ -755,6 +755,19 @@ class Llama:
              # ignore_eos=False,
          )
-+
+ 
 +        # Glossarion: llama.cpp's DRY sampler, from the instance's dry_sampling dict (multiplier,
 +        # base, allowed_length, penalty_last_n, seq_breakers); unset or multiplier 0 adds nothing
 +        dry = getattr(self, "dry_sampling", None) or {}
 +        if float(dry.get("multiplier") or 0.0) > 0.0:
 +            sampler.add_dry(
 +                self._model,
-+                self._model.n_ctx_train(),
 +                float(dry["multiplier"]),
 +                float(dry.get("base", 1.75)),
 +                int(dry.get("allowed_length", 2)),
 +                int(dry.get("penalty_last_n", -1)),
 +                [str(s) for s in (dry.get("seq_breakers") or ["\n", ":", '"', "*"])],
 +            )
- 
++
          if grammar is not None:
              sampler.add_grammar(self._model, grammar)
+ 
 diff --git a/vendor/llama.cpp/ggml/src/CMakeLists.txt b/vendor/llama.cpp/ggml/src/CMakeLists.txt
+index 5ff78f2..8f22817 100644
 --- a/vendor/llama.cpp/ggml/src/CMakeLists.txt
 +++ b/vendor/llama.cpp/ggml/src/CMakeLists.txt
-@@ -208,10 +208,13 @@
+@@ -202,10 +202,13 @@ add_library(ggml-base
              ggml-quants.h
              gguf.cpp)
  
@@ -572,9 +1273,9 @@ diff --git a/vendor/llama.cpp/ggml/src/CMakeLists.txt b/vendor/llama.cpp/ggml/sr
 +#     SOVERSION ${GGML_VERSION_MAJOR}
 +# )
  
- target_include_directories(ggml-base PRIVATE .)
- if (GGML_BACKEND_DL)
-@@ -244,10 +247,10 @@
+ configure_file(ggml-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/ggml-version.h @ONLY)
+ 
+@@ -360,10 +363,10 @@ add_library(ggml
              ggml-backend-reg.cpp)
  add_library(ggml::ggml ALIAS ggml)
  
@@ -589,7 +1290,7 @@ diff --git a/vendor/llama.cpp/ggml/src/CMakeLists.txt b/vendor/llama.cpp/ggml/sr
  
  if (GGML_BACKEND_DIR)
      if (NOT GGML_BACKEND_DL)
-@@ -291,10 +294,11 @@
+@@ -407,10 +410,11 @@ function(ggml_add_backend_library backend)
      # Set versioning properties for all backend libraries
      # Building a MODULE library with a version is not supported on macOS (https://gitlab.kitware.com/cmake/cmake/-/issues/20782)
      if (NOT (APPLE AND GGML_BACKEND_DL))
@@ -605,7 +1306,7 @@ diff --git a/vendor/llama.cpp/ggml/src/CMakeLists.txt b/vendor/llama.cpp/ggml/sr
      endif()
  
      if(NOT GGML_AVAILABLE_BACKENDS)
-@@ -401,7 +405,16 @@
+@@ -519,7 +523,16 @@ if (GGML_CPU_ALL_VARIANTS)
              ggml_add_cpu_backend_variant(sapphirerapids SSE42 AVX F16C FMA AVX2 BMI2 AVX512 AVX512_VBMI AVX512_VNNI AVX512_BF16 AMX_TILE AMX_INT8)
          endif()
      elseif(GGML_SYSTEM_ARCH STREQUAL "ARM")
@@ -623,7 +1324,7 @@ diff --git a/vendor/llama.cpp/ggml/src/CMakeLists.txt b/vendor/llama.cpp/ggml/sr
              # Many of these features are optional so we build versions with popular
              # combinations and name the backends based on the version they were
              # first released with
-@@ -413,15 +426,6 @@
+@@ -531,15 +544,6 @@ if (GGML_CPU_ALL_VARIANTS)
              ggml_add_cpu_backend_variant(armv8.6_2    DOTPROD FP16_VECTOR_ARITHMETIC SVE MATMUL_INT8 SVE2)
              ggml_add_cpu_backend_variant(armv9.2_1    DOTPROD FP16_VECTOR_ARITHMETIC SVE MATMUL_INT8 SME)
              ggml_add_cpu_backend_variant(armv9.2_2    DOTPROD FP16_VECTOR_ARITHMETIC SVE MATMUL_INT8 SVE2 SME)
@@ -639,10 +1340,161 @@ diff --git a/vendor/llama.cpp/ggml/src/CMakeLists.txt b/vendor/llama.cpp/ggml/sr
          elseif (APPLE)
              ggml_add_cpu_backend_variant(apple_m1             DOTPROD)
              ggml_add_cpu_backend_variant(apple_m2_m3          DOTPROD MATMUL_INT8)
+diff --git a/vendor/llama.cpp/ggml/src/ggml-backend-meta.cpp b/vendor/llama.cpp/ggml/src/ggml-backend-meta.cpp
+index 595a582..7c496a6 100644
+--- a/vendor/llama.cpp/ggml/src/ggml-backend-meta.cpp
++++ b/vendor/llama.cpp/ggml/src/ggml-backend-meta.cpp
+@@ -1502,11 +1502,72 @@ static void ggml_backend_meta_buffer_memset_tensor(
+     }
+ }
+ 
++// Glossarion: a whole-tensor write of a split weight is staged per device and sent with ONE set_tensor each:
++// OpenCL's quantised set_tensor converts the whole slice on its first call and aborts on a second partial write.
++struct glossarion_meta_stage {
++    std::vector<uint8_t> bytes;   // the slice as a backend that honours offsets would hold it after the writes
++    size_t               written = 0;
++};
++
++// ggml_backend_tensor_set_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data), into stage->bytes
++// instead of the tensor when stage != nullptr (same bytes, same destination offsets).
++static void glossarion_meta_set_2d(glossarion_meta_stage * stage, ggml_tensor * tensor, const void * data, size_t offset,
++        size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
++    if (stage == nullptr) {
++        ggml_backend_tensor_set_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
++        return;
++    }
++    GGML_ASSERT(tensor);
++    GGML_ASSERT((tensor->view_src ? tensor->view_src->buffer : tensor->buffer) != NULL && "tensor buffer not set");
++    if (size == 0) {
++        return; // ggml_backend_tensor_set_2d writes nothing either
++    }
++    GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
++    if (stage->bytes.empty()) {
++        stage->bytes.resize(ggml_nbytes(tensor)); // zero-filled; glossarion_meta_flush checks the writes cover it
++    }
++    for (size_t i = 0; i < n_copies; i++) {
++        GGML_ASSERT(offset + i*stride_tensor + size <= stage->bytes.size() && "tensor write out of bounds");
++        memcpy(stage->bytes.data() + offset + i*stride_tensor, (const char *) data + i*stride_data, size);
++    }
++    stage->written += n_copies*size;
++}
++
++// the one whole write of a staged slice; an empty slice is skipped (the old writes sent it nothing)
++static void glossarion_meta_flush(glossarion_meta_stage * stage, ggml_tensor * tensor) {
++    const size_t nbytes = ggml_nbytes(tensor);
++    if (stage == nullptr || nbytes == 0) {
++        return;
++    }
++    GGML_ASSERT(stage->written == nbytes && stage->bytes.size() == nbytes);
++    ggml_backend_tensor_set(tensor, stage->bytes.data(), 0, nbytes);
++    std::vector<uint8_t>().swap(stage->bytes);
++}
++
+ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
+     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+ 
++    // Glossarion: stage(j) is device j's host copy when this call writes the whole tensor (the model loader does),
++    // nullptr for a partial write, which goes straight to the devices as before.
++    const bool whole = offset == 0 && size == ggml_nbytes(tensor);
++    std::vector<glossarion_meta_stage> stages; // allocated on first use: mirrored and partial calls pay nothing
++    auto stage = [&](size_t j) -> glossarion_meta_stage * {
++        if (!whole) {
++            return nullptr;
++        }
++        if (stages.empty()) {
++            stages.resize(n_bufs);
++        }
++        return &stages[j];
++    };
++    auto flush_all = [&]() {
++        for (size_t j = 0; j < n_bufs; j++) {
++            glossarion_meta_flush(stage(j), ggml_backend_meta_buffer_simple_tensor(tensor, j));
++        }
++    };
++
+     if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
+         GGML_ASSERT(split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS);
+         GGML_ASSERT(split_state.nr[0] != 0);
+@@ -1531,7 +1592,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+                         ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                         GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
+                         const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
+-                        ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_data,
++                        glossarion_meta_set_2d(stage(j), simple_tensor, (const char *) data + offset_data,
+                             simple_offsets[j] + row_start * simple_tensor->nb[1], nbytes,
+                             row_count, simple_tensor->nb[1], tensor->nb[1]);
+                         offset_data       += nbytes;
+@@ -1540,6 +1601,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+                 }
+             }
+             GGML_ASSERT(offset_data*row_count == size);
++            flush_all();
+             return;
+         }
+         GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
+@@ -1556,7 +1618,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+                 for (size_t j = 0; j < n_bufs; j++) {
+                     ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                     const size_t nbytes = split_state.ne[s*n_bufs + j] * tensor->nb[1];
+-                    ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_data,
++                    glossarion_meta_set_2d(stage(j), simple_tensor, (const char *) data + offset_data,
+                         simple_offsets[j] + row_start * simple_tensor->nb[2], nbytes,
+                         row_count, simple_tensor->nb[2], tensor->nb[2]);
+                     offset_data       += nbytes;
+@@ -1565,6 +1627,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+             }
+         }
+         GGML_ASSERT(offset_data*row_count == size);
++        flush_all();
+         return;
+     }
+ 
+@@ -1586,7 +1649,10 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+                     continue;
+                 }
+                 const size_t simple_offset = i_start * chunk_size_j;
+-                ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full);
++                // Glossarion: one chunk is already one whole write of the slice; only several chunks are staged
++                glossarion_meta_stage * stage_j = i_stop - i_start > 1 ? stage(j) : nullptr;
++                glossarion_meta_set_2d(stage_j, simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full);
++                glossarion_meta_flush(stage_j, simple_tensor);
+                 offset_j += chunk_size_j;
+             }
+             GGML_ASSERT(offset_j == chunk_size_full);
+@@ -2403,6 +2469,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+         }
+         tensor->buffer = buf_ptr.get();
+         tensor->data   = ggml_backend_buffer_get_base(buf_ptr.get());
++        // Glossarion: the owning backend prepares the temp tensor. get_node_aux zeroed it, and OpenCL keeps a tensor's
++        // device buffer and offset in .extra, which only init_tensor sets: the first AllReduce copy into it aborted
++        // (GGML_ASSERT(extra)). The reset first returns the extra of the buffer's previous temp tensor to the pool.
++        ggml_backend_buffer_reset(buf_ptr.get());
++        const ggml_status status_init = ggml_backend_buffer_init_tensor(buf_ptr.get(), tensor);
++        GGML_ASSERT(status_init == GGML_STATUS_SUCCESS);
+     };
+     // FIXME usage_counts
+     auto get_cgraph_aux = [&]() -> ggml_cgraph * {
+@@ -2426,8 +2498,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                 node_zero->op = GGML_OP_FILL;
+                 node_zero->src[0] = node; // only used for the shape, the data is not read
+                 ggml_set_op_params_f32(node_zero, 0, 0.0f);
+-                node_zero->data = node->data;
+-                node_zero->buffer = node->buffer;
++                // Glossarion: a view of the node, initialised by its backend as node_red is below (the same missing
++                // .extra on OpenCL as the temp tensor; only reached when a device's slice is empty)
++                node_zero->view_src = node->view_src == nullptr ? node : node->view_src;
++                node_zero->view_offs = node->view_offs;
++                ggml_backend_view_init(node_zero);
+                 node_zero->flags |= GGML_TENSOR_FLAG_COMPUTE;
+ 
+                 step_cgraphs[j] = get_cgraph_aux();
 diff --git a/vendor/llama.cpp/ggml/src/ggml-backend-reg.cpp b/vendor/llama.cpp/ggml/src/ggml-backend-reg.cpp
+index c3bc926..bbe39fc 100644
 --- a/vendor/llama.cpp/ggml/src/ggml-backend-reg.cpp
 +++ b/vendor/llama.cpp/ggml/src/ggml-backend-reg.cpp
-@@ -117,7 +117,12 @@
+@@ -121,7 +121,12 @@ struct ggml_backend_registry {
          register_backend(ggml_backend_cuda_reg());
  #endif
  #ifdef GGML_USE_METAL
@@ -656,33 +1508,199 @@ diff --git a/vendor/llama.cpp/ggml/src/ggml-backend-reg.cpp b/vendor/llama.cpp/g
  #endif
  #ifdef GGML_USE_SYCL
          register_backend(ggml_backend_sycl_reg());
+diff --git a/vendor/llama.cpp/ggml/src/ggml-hexagon/CMakeLists.txt b/vendor/llama.cpp/ggml/src/ggml-hexagon/CMakeLists.txt
+index fea5770..d91440a 100644
+--- a/vendor/llama.cpp/ggml/src/ggml-hexagon/CMakeLists.txt
++++ b/vendor/llama.cpp/ggml/src/ggml-hexagon/CMakeLists.txt
+@@ -97,14 +97,15 @@ function(build_htp_skel V)
+     set(HTP_PROJECTS ${HTP_PROJECTS} PARENT_SCOPE)
+ endfunction()
+ 
+-build_htp_skel(v73)
+-build_htp_skel(v75)
+-build_htp_skel(v79)
+-build_htp_skel(v81)
+-build_htp_skel(v85)
+-
+-# Install Hexagon skels required at runtime
+-install(FILES ${HTP_SKELS} TYPE LIB)
++# Glossarion: no HTP skels are built or installed (so none can reach the wheel or the APK). They are Hexagon
++# DSP files that link the Hexagon SDK's runtime, which its licence does not allow us to ship; the app
++# downloads the phone's one at first NPU use from llama.cpp's own release of this commit
++# (llama_cpp._ctypes_extensions.npu_skeleton_source). The SDK is still needed for the ARM side above: its
++# headers and the qaic stub generator (build_idl) of htp_iface. Nothing else uses build_htp_skel, HTP_SKELS or
++# HTP_PROJECTS outside the Windows signing block below. The marker file tells the loader that this build
++# carries libggml-hexagon (npu_backend_shipped), without loading it.
++file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/npu-backend.txt "libggml-hexagon.so\n")
++install(FILES ${CMAKE_CURRENT_BINARY_DIR}/npu-backend.txt DESTINATION llama_cpp)
+ 
+ if (CMAKE_SYSTEM_NAME MATCHES Windows AND GGML_HEXAGON_HTP_CERT)
+     file(TO_CMAKE_PATH "$ENV{WINDOWS_SDK_BIN}/arm64"      WINSDK_BIN0_ARM64)
+diff --git a/vendor/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/vendor/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index f9daf10..64b1d5d 100644
+--- a/vendor/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/vendor/llama.cpp/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -3883,3 +3883,44 @@ ggml_backend_reg_t ggml_backend_hexagon_reg(void) {
+ }
+ 
+ GGML_BACKEND_DL_IMPL(ggml_backend_hexagon_reg)
++
++// Glossarion: the session check of the app's NPU probe (llama_cpp._ctypes_extensions.register_npu_backend).
++// Sessions open lazily, so a cDSP that refuses the app's unsigned PD only shows when a backend starts.
++// ggml_backend_dev_init() runs ggml_backend_hexagon_device_init(), which opens the device's real session
++// (ggml_hexagon_session::allocate: remote_session_control, unsigned PD, htp_iface open, dspqueue, iface
++// start) and throws std::runtime_error when the DSP refuses. A C++ exception must not cross the C ABI
++// into ctypes (std::terminate), so it is caught here and its text returned. The backend is freed again;
++// the session itself stays with the registry (upstream frees sessions only with it) and the model load
++// reuses it. Returns 0 when the session opened, -1 otherwise (``err`` says why).
++extern "C" {
++GGML_BACKEND_API int glossarion_hexagon_session_check(size_t index, char * err, size_t err_len);
++}
++
++int glossarion_hexagon_session_check(size_t index, char * err, size_t err_len) {
++    auto fail = [&](const char * why) {
++        if (err && err_len) {
++            snprintf(err, err_len, "%s", why);
++        }
++        return -1;
++    };
++    ggml_backend_reg_t reg = ggml_backend_hexagon_reg();
++    if (!reg) {
++        return fail("the Hexagon registry did not start");
++    }
++    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, index);
++    if (!dev) {
++        return fail("no such HTP device");
++    }
++    try {
++        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++        if (!backend) {
++            return fail("ggml_backend_dev_init returned NULL");
++        }
++        ggml_backend_free(backend);
++    } catch (const std::exception & exc) {
++        return fail(exc.what());
++    } catch (...) {
++        return fail("unknown C++ exception while opening the session");
++    }
++    return 0;
++}
 diff --git a/vendor/llama.cpp/src/CMakeLists.txt b/vendor/llama.cpp/src/CMakeLists.txt
+index 426c487..e81d676 100644
 --- a/vendor/llama.cpp/src/CMakeLists.txt
 +++ b/vendor/llama.cpp/src/CMakeLists.txt
-@@ -43,8 +43,9 @@
+@@ -52,8 +52,9 @@ add_library(llama
              )
  
  set_target_properties(llama PROPERTIES
--    VERSION ${LLAMA_INSTALL_VERSION}
--    SOVERSION 0
+-    VERSION ${LLAMA_VERSION_BASE}
+-    SOVERSION ${LLAMA_VERSION_MAJOR}
 +    # mobile-forge: drop SONAME versioning (single unversioned libllama)
-+    # VERSION ${LLAMA_INSTALL_VERSION}
-+    # SOVERSION 0
++    # VERSION ${LLAMA_VERSION_BASE}
++    # SOVERSION ${LLAMA_VERSION_MAJOR}
      MACHO_CURRENT_VERSION 0 # keep macOS linker from seeing oversized version number
- )
+     UNITY_BUILD ON
+     UNITY_BUILD_BATCH_SIZE 16
+diff --git a/vendor/llama.cpp/src/llama-model.cpp b/vendor/llama.cpp/src/llama-model.cpp
+index a5435cb..d882b34 100644
+--- a/vendor/llama.cpp/src/llama-model.cpp
++++ b/vendor/llama.cpp/src/llama-model.cpp
+@@ -467,6 +467,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+     static const std::regex pattern_ffn_up_shexp_weight   ("blk\\.\\d*\\.ffn_up_shexp.weight");
+     static const std::regex pattern_ffn_gate_shexp_weight ("blk\\.\\d*\\.ffn_gate_shexp.weight");
+     static const std::regex pattern_ffn_down_shexp_weight ("blk\\.\\d*\\.ffn_down_shexp.weight");
++    static const std::regex pattern_glossarion_ffn_dense  ("blk\\.\\d+\\.ffn_(gate|up|gate_up|down)\\.(weight|bias)");
  
+     static const std::regex pattern_output_weight("output\\.weight");
+     static const std::regex pattern_output_bias  ("output\\.bias");
+@@ -639,6 +640,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+         }
+ 
++        // Glossarion: a layer whose dense FFN gate/up weight is outside the meta buffer (a type the meta device cannot
++        // multiply, e.g. IQ4_XS on Hexagon, goes to the CPU) gets that projection back as a mirrored activation, which
++        // an axis-0 down projection cannot take: its FFN weights in the meta buffer are mirrored, so every device runs
++        // the whole projection, as without a split
++        if (!ud->glossarion_ffn_mirrored_layers.empty() && std::regex_match(tensor_name, pattern_glossarion_ffn_dense)) {
++            const tensor_config tc_mirrored = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
++            if (ud->glossarion_ffn_mirrored_layers.count(tc_mirrored.il) > 0) {
++                return tc_mirrored;
++            }
++        }
++
+         // FFN
+         if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_gate_weight)) {
+             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", "ffn_down_exps.weight");
+@@ -1999,6 +2011,42 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+             (output_s || output_in_s)) {
+         throw std::runtime_error("output scales require a separate output weight");
+     }
++
++    // Glossarion: with a meta device (split mode TENSOR), note the layers whose dense FFN gate/up weight was placed
++    // outside the meta buffer while another dense FFN weight of the same layer is in it, before any meta buffer asks
++    // llama_meta_device_get_split_state for a split state
++    get_split_state_ud.glossarion_ffn_mirrored_layers.clear();
++    if (std::any_of(devices.begin(), devices.end(), [](const llama_device & d) { return d.is_meta; })) {
++        static const std::regex pattern_ffn_dense("blk\\.(\\d+)\\.ffn_(gate|up|gate_up|down)\\.(weight|bias)");
++        std::unordered_set<uint32_t> layers_in_meta;
++        std::map<uint32_t, std::pair<const ggml_tensor *, ggml_backend_buffer_type_t>> gate_up_outside;
++        for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
++            ggml_backend_dev_t buft_dev = ggml_backend_buft_get_device(ctx_key.buft);
++            const bool in_meta = buft_dev != nullptr && std::any_of(devices.begin(), devices.end(),
++                [buft_dev](const llama_device & d) { return d.is_meta && d.dev == buft_dev; });
++            for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
++                std::cmatch m;
++                if (!std::regex_match(ggml_get_name(cur), m, pattern_ffn_dense)) {
++                    continue;
++                }
++                const uint32_t il = (uint32_t) std::stoul(m[1].str());
++                if (in_meta) {
++                    layers_in_meta.insert(il);
++                } else if (m[2].str() != "down" && m[3].str() == "weight") {
++                    gate_up_outside.emplace(il, std::make_pair(cur, ctx_key.buft));
++                }
++            }
++        }
++        for (const auto & [il, where] : gate_up_outside) {
++            if (layers_in_meta.count(il) == 0) {
++                continue; // the whole FFN of this layer is outside the meta buffer: nothing to mirror
++            }
++            get_split_state_ud.glossarion_ffn_mirrored_layers.insert(il);
++            LLAMA_LOG_WARN("%s: %s (%s) is in %s, not in the meta buffer: layer %u's FFN weights in the meta buffer are mirrored, not split\n",
++                __func__, ggml_get_name(where.first), ggml_type_name(where.first->type), ggml_backend_buft_name(where.second), il);
++        }
++    }
++
+     // populate tensors_by_name
+     for (auto & [_, ctx_ptr] : ml.ctx_map) {
+         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
+diff --git a/vendor/llama.cpp/src/llama-model.h b/vendor/llama.cpp/src/llama-model.h
+index 1b7ea1c..72a5216 100644
+--- a/vendor/llama.cpp/src/llama-model.h
++++ b/vendor/llama.cpp/src/llama-model.h
+@@ -693,6 +693,9 @@ struct llama_device {
+ struct llama_meta_device_get_split_state_userdata {
+     size_t                     n_devices;
+     const struct llama_model * model;
++
++    // Glossarion: layers with a dense FFN gate/up weight outside the meta device's buffer (load_tensors fills it)
++    std::unordered_set<uint32_t> glossarion_ffn_mirrored_layers;
+ };
+ 
+ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
 diff --git a/vendor/llama.cpp/tools/mtmd/CMakeLists.txt b/vendor/llama.cpp/tools/mtmd/CMakeLists.txt
+index 44ad177..0c0410e 100644
 --- a/vendor/llama.cpp/tools/mtmd/CMakeLists.txt
 +++ b/vendor/llama.cpp/tools/mtmd/CMakeLists.txt
-@@ -54,8 +54,9 @@
+@@ -99,8 +99,9 @@ add_library(mtmd
              )
  
  set_target_properties(mtmd PROPERTIES
--    VERSION ${LLAMA_INSTALL_VERSION}
--    SOVERSION 0
+-    VERSION ${LLAMA_VERSION_BASE}
+-    SOVERSION ${LLAMA_VERSION_MAJOR}
 +    # Glossarion: drop SONAME versioning (single unversioned libmtmd, as mobile-forge does for the others)
-+    # VERSION ${LLAMA_INSTALL_VERSION}
-+    # SOVERSION 0
++    # VERSION ${LLAMA_VERSION_BASE}
++    # SOVERSION ${LLAMA_VERSION_MAJOR}
      MACHO_CURRENT_VERSION 0 # keep macOS linker from seeing oversized version number
- )
- 
+     UNITY_BUILD ON
+     UNITY_BUILD_BATCH_SIZE 16

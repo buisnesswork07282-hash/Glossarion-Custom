@@ -11,7 +11,8 @@ stay visible, disabled, with a ReasonChip under the label (nothing hidden,
 
 The rows scroll when they may not fit (a 14-row chapter menu on a phone, any
 menu at large text); a scrolling body makes a Flet 1.0.3 sheet full height, so
-a menu that surely fits at 200 % text keeps a compact body (``show``).
+a menu that surely fits at 200 % text keeps a compact body, and a longer one is
+measured and only as tall as its rows (``show``: ``sheet.compact_or_fitted``).
 """
 
 from __future__ import annotations
@@ -23,12 +24,12 @@ import flet as ft
 
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components._handlers import call_handler
-from glossarion_mobile.ui.components.dialogs import close_dialog
+from glossarion_mobile.ui.components.dialogs import close_dialog, dialog_body
 from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subtitle
-from glossarion_mobile.ui.components.sheet import fits_compact, page_width, sheet_frame, text_height
+from glossarion_mobile.ui.components.sheet import compact_or_fitted, fits_compact, page_width, sheet_frame, text_height
 from glossarion_mobile.ui.theme import icon_data
 
-__all__ = ["ActionItem", "ActionSheet"]
+__all__ = ["ActionItem", "ActionSheet", "action_tile", "explain_item"]
 
 
 @dataclass
@@ -39,6 +40,33 @@ class ActionItem:
     destructive: bool = False
     disabled_reason: Optional[str] = None  # shown as a ReasonChip; the row is disabled
     key: Optional[str] = None
+
+
+def action_tile(item: ActionItem, on_click: Callable[[Any], Any], **tile: Any) -> ft.ListTile:
+    """One action row (the sheet's rows; the Reader's Settings page lists the same items). A disabled item keeps an
+    enabled row (Flet disables every child of a disabled ListTile, so its ReasonChip would never open): muted label,
+    and ``on_click`` decides what a tap does (the sheet shows the reason, ``explain_item``)."""
+    unavailable = item.disabled_reason is not None
+    color = ft.Colors.ON_SURFACE_VARIANT if unavailable else (ft.Colors.ERROR if item.destructive else None)
+    return ft.ListTile(
+        title=ft.Text(item.label, color=color),
+        subtitle=reason_subtitle(ReasonChip(reason=item.disabled_reason)) if unavailable else None,
+        leading=ft.Icon(icon_data(item.icon), color=color) if item.icon is not None else None,
+        on_click=on_click,
+        min_height=tile.pop("min_height", tokens.SIZES["hit_target"]),
+        key=item.key or item.label,
+        **tile,
+    )
+
+
+def explain_item(page: Any, item: ActionItem) -> Any:
+    """A tap on an unavailable item: its reason (the InfoSheet the ReasonChip opens)."""
+    from glossarion_mobile.ui.components.info_sheet import InfoSheet
+
+    sheet = InfoSheet(title=item.label, body=str(item.disabled_reason or ""))
+    if page is not None:
+        sheet.show(page)
+    return sheet
 
 
 class ActionSheet:
@@ -92,12 +120,13 @@ class ActionSheet:
         )
         if tablet:
             self.dialog: Any = ft.AlertDialog(
-                content=ft.Container(width=tokens.SIZES["dialog_max"], content=body),
+                content=dialog_body(body),
                 content_padding=ft.Padding.symmetric(vertical=12),
             )
         else:
+            self.frame = sheet_frame(body, padding=ft.Padding.only(bottom=8))
             self.dialog = ft.BottomSheet(
-                content=sheet_frame(body, padding=ft.Padding.only(bottom=8)),
+                content=self.frame,
                 show_drag_handle=True,
                 scrollable=True,
                 draggable=True,  # slides closed (hotfix 3 issue 1); on_cancel answers as for back
@@ -108,18 +137,7 @@ class ActionSheet:
             self.dialog.on_dismiss = self._on_dismiss
 
     def _tile(self, item: ActionItem) -> ft.ListTile:
-        # A disabled item keeps an enabled row (Flet disables every child of a disabled ListTile, so its
-        # ReasonChip would never open): muted label, and a tap shows the reason instead of selecting.
-        unavailable = item.disabled_reason is not None
-        color = ft.Colors.ON_SURFACE_VARIANT if unavailable else (ft.Colors.ERROR if item.destructive else None)
-        return ft.ListTile(
-            title=ft.Text(item.label, color=color),
-            subtitle=reason_subtitle(ReasonChip(reason=item.disabled_reason)) if unavailable else None,
-            leading=ft.Icon(icon_data(item.icon), color=color) if item.icon is not None else None,
-            on_click=lambda e, it=item: self._on_select(e, it),
-            min_height=tokens.SIZES["hit_target"],
-            key=item.key or item.label,
-        )
+        return action_tile(item, lambda e, it=item: self._on_select(e, it))
 
     def estimated_height(self, width: float) -> float:
         """Upper estimate (dp, at 200 % text) of the header, rows and Cancel at ``width``."""
@@ -140,7 +158,11 @@ class ActionSheet:
     def show(self, page: Any) -> None:
         self._page = page
         width = min(page_width(page), float(tokens.SIZES["dialog_max"])) if self.tablet else page_width(page)
-        self.body.scroll = None if fits_compact(page, self.estimated_height(width)) else ft.ScrollMode.AUTO
+        estimate = self.estimated_height(width)
+        if self.tablet:
+            self.body.scroll = None if fits_compact(page, estimate) else ft.ScrollMode.AUTO
+        else:  # a long menu is as tall as its rows (measured), scrolling only past the screen
+            self.frame.content.content = compact_or_fitted(self.body, page, estimate)
         page.show_dialog(self.dialog)
 
     def close(self) -> None:
@@ -170,13 +192,8 @@ class ActionSheet:
 
     def explain(self, item: ActionItem) -> Any:
         """Tap on an unavailable item: its reason (the InfoSheet the ReasonChip opens)."""
-        from glossarion_mobile.ui.components.info_sheet import InfoSheet
-
         self.explained = item
-        sheet = InfoSheet(title=item.label, body=str(item.disabled_reason or ""))
-        if self._page is not None:
-            sheet.show(self._page)
-        return sheet
+        return explain_item(self._page, item)
 
     def item(self, label: str) -> ActionItem:
         for candidate in self.items:

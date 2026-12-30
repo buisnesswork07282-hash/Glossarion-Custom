@@ -199,6 +199,7 @@ from library_covers import (
     _find_folder_cover,
     _find_halgakos_icon,
 )
+from reader_tts_ui import ReaderTtsMixin  # read-aloud bar (shared core: tts_core.ReadAloud)
 from reader_doc import (
     EpubCacheLoaderMixin,
     EpubLoaderMixin,
@@ -280,6 +281,9 @@ def _configure_epub_reader_web_settings(view) -> bool:
             QWebEngineSettings.LocalContentCanAccessRemoteUrls,
             True,
         )
+        # read-aloud plays its clips in the page, started from the Qt bar (not a click in the page); Chromium reads
+        # this when the page is made, so it is set before the first chapter loads
+        settings.setAttribute(QWebEngineSettings.PlaybackRequiresUserGesture, False)
         return True
     except Exception:
         logger.debug(
@@ -289,75 +293,9 @@ def _configure_epub_reader_web_settings(view) -> bool:
         return False
 
 
-class _FlowLayout(QLayout):
-    """Compact wrapping layout used by metadata tag chips."""
-
-    def __init__(self, parent=None, horizontal_spacing=8, vertical_spacing=8):
-        super().__init__(parent)
-        self._items = []
-        self._horizontal_spacing = int(horizontal_spacing)
-        self._vertical_spacing = int(vertical_spacing)
-        self.setContentsMargins(0, 0, 0, 0)
-
-    def addItem(self, item):
-        self._items.append(item)
-
-    def count(self):
-        return len(self._items)
-
-    def itemAt(self, index):
-        if 0 <= index < len(self._items):
-            return self._items[index]
-        return None
-
-    def takeAt(self, index):
-        if 0 <= index < len(self._items):
-            return self._items.pop(index)
-        return None
-
-    def hasHeightForWidth(self):
-        return True
-
-    def heightForWidth(self, width):
-        return self._do_layout(QRect(0, 0, max(0, int(width)), 0), True)
-
-    def setGeometry(self, rect):
-        super().setGeometry(rect)
-        self._do_layout(rect, False)
-
-    def sizeHint(self):
-        return self.minimumSize()
-
-    def minimumSize(self):
-        size = QSize()
-        for item in self._items:
-            size = size.expandedTo(item.minimumSize())
-        left, top, right, bottom = self.getContentsMargins()
-        return size + QSize(left + right, top + bottom)
-
-    def _do_layout(self, rect, test_only):
-        left, top, right, bottom = self.getContentsMargins()
-        available = rect.adjusted(left, top, -right, -bottom)
-        x = available.x()
-        y = available.y()
-        line_height = 0
-
-        for item in self._items:
-            hint = item.sizeHint().expandedTo(item.minimumSize())
-            next_x = x + hint.width()
-            if (line_height > 0
-                    and next_x > available.right() + 1):
-                x = available.x()
-                y += line_height + self._vertical_spacing
-                next_x = x + hint.width()
-                line_height = 0
-
-            if not test_only:
-                item.setGeometry(QRect(QPoint(x, y), hint))
-            x = next_x + self._horizontal_spacing
-            line_height = max(line_height, hint.height())
-
-        return max(0, y + line_height - rect.y() + bottom)
+# the wrapping row layout and its row widget are shared (qt_widget_helpers: also the Interactive Images
+# character cards)
+from qt_widget_helpers import FlowLayout as _FlowLayout, FlowRow as _FlowRow  # noqa: E402
 
 
 def _disconnect_thread_signals(thread, signal_names=()) -> None:
@@ -659,6 +597,33 @@ class _NoWheelComboBox(QComboBox):
 # _find_halgakos_icon moved verbatim to library_covers (imported above).
 
 
+def reader_combo_style(bg="#2a2a3e", fg="#e0e0e0", border="#3a3a5e", hover="#6c63ff", view_bg="#1e1e2e",
+                       selection="#3a3a5e"):
+    """The reader toolbar's dropdown sheet (dark field, Halgakos icon as the arrow): line spacing, TTS speed. The
+    colours default to the reader's own; the Aa panel passes an interactive style's (``_apply_chrome_style``)."""
+    icon_path = (_find_halgakos_icon() or "").replace("\\", "/")
+    return f"""
+            QComboBox {{
+                background: {bg}; border: 1px solid {border}; border-radius: 4px;
+                color: {fg}; font-size: 8.5pt; padding: 2px 4px; padding-right: 18px;
+            }}
+            QComboBox:hover {{ border-color: {hover}; }}
+            QComboBox::drop-down {{
+                border: none; width: 18px;
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+            }}
+            QComboBox::down-arrow {{
+                image: url("{icon_path}");
+                width: 12px; height: 12px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: {view_bg}; color: {fg}; selection-background-color: {selection};
+                border: 1px solid {border};
+            }}
+        """
+
+
 def _find_translator_gui(widget):
     """Walk up the Qt parent chain to the main TranslatorGUI instance.
 
@@ -872,6 +837,80 @@ def _parse_pt(pt_str) -> float:
         return float(str(pt_str).replace("pt", "").strip())
     except (ValueError, TypeError):
         return 9.0
+
+
+# The reader's top bar and read-aloud bar are dark unless an interactive style colours them: their tooltips match.
+READER_CHROME_TOOLTIP = ("#2a2a3e", "#e0e0e0", "#4a4a5e")
+
+
+def reader_tooltip_rule(bg, fg, border):
+    """A ``QToolTip`` rule in these colours. Qt styles a tooltip from the stylesheets of the widget it belongs to and
+    that widget's parents, nearest first, so the rule goes on the reader sheet and on each bar's own sheet (a bar's
+    bare ``background:`` would otherwise reach its buttons' tooltips)."""
+    return (f"QToolTip {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; "
+            f"padding: 4px 6px; border-radius: 3px; }}")
+
+
+READER_TOOLTIP_WRAP = 60   # characters: a longer plain tooltip wraps instead of running across the whole bar
+
+
+def wrapped_tooltip(text):
+    """``text`` as the app's wrapping rich-text tooltip (``other_settings._wrapped_tooltip_html``), when it is plain
+    and longer than ``READER_TOOLTIP_WRAP`` (rich text is left as it is)."""
+    from PySide6.QtGui import Qt   # Qt.mightBeRichText lives in QtGui's Qt namespace
+    from other_settings import _wrapped_tooltip_html
+    text = text or ""
+    if len(text) <= READER_TOOLTIP_WRAP or Qt.mightBeRichText(text):
+        return text
+    return _wrapped_tooltip_html(text, width=360)
+
+
+def wrap_reader_tooltips(root):
+    """Every long plain tooltip under ``root`` (the reader and its bars) wraps: one place for the whole reader."""
+    from PySide6.QtWidgets import QWidget
+    for widget in [root] + root.findChildren(QWidget):
+        tip = widget.toolTip()
+        wrapped = wrapped_tooltip(tip)
+        if wrapped != tip:
+            widget.setToolTip(wrapped)
+
+
+def with_tooltip_rule(sheet, bg, fg, border):
+    """``sheet`` plus :func:`reader_tooltip_rule`. A sheet of bare declarations (``background: ...;``) becomes a
+    ``* { }`` rule first: Qt does not parse bare declarations followed by a rule."""
+    sheet = (sheet or "").strip()
+    if sheet and "{" not in sheet:
+        sheet = "* { %s }" % sheet
+    return sheet + reader_tooltip_rule(bg, fg, border)
+
+
+def reader_dialog_sheet(bg, fg, border, button, hover, accent):
+    """The EPUB reader's own stylesheet: its background, and every ``QMessageBox`` / ``QInputDialog`` it parents in the
+    reader's colours (an interactive style's or the reader theme's), so a box over a light page is never pale text on
+    a pale panel. The reader itself is matched by its object name: a dialog of its own keeps the app's look.
+
+    Tooltips too: Qt styles a tooltip from the stylesheets of the widget it belongs to, so this ``QToolTip`` rule
+    reaches the reader's own buttons only (the main window's tooltips keep the app's look, open reader or not)."""
+    from interactive_css_presets import contrast
+    on_accent = contrast(accent)
+    boxes = ("QMessageBox", "QInputDialog")
+
+    def each(tail):
+        return ", ".join(f"{box} {tail}".strip() for box in boxes)
+
+    return (reader_tooltip_rule(button, fg, border) +
+            f"QDialog#epubReaderDialog {{ background: {bg}; }}"
+            f"{each('')} {{ background: {bg}; color: {fg}; }}"
+            f"{each('QLabel')} {{ color: {fg}; background: transparent; }}"
+            f"{each('QPushButton')} {{ background: {button}; color: {fg}; border: 1px solid {border}; "
+            f"border-radius: 4px; padding: 5px 14px; min-width: 72px; }}"
+            f"{each('QPushButton:hover')} {{ background: {hover}; }}"
+            f"{each('QPushButton:default')} {{ border: 1px solid {accent}; }}"
+            f"{each('QPushButton:pressed')} {{ background: {accent}; color: {on_accent}; }}"
+            f"{each('QLineEdit')}, {each('QPlainTextEdit')}, {each('QTextEdit')}, {each('QListView')} "
+            f"{{ background: {button}; color: {fg}; border: 1px solid {border}; border-radius: 3px; "
+            f"selection-background-color: {accent}; selection-color: {on_accent}; }}"
+            f"{each('QCheckBox')} {{ color: {fg}; background: transparent; }}")
 
 
 def _create_styled_checkbox(text: str = "", parent=None):
@@ -3582,6 +3621,17 @@ class EpubLibraryDialog(LibraryShelfMixin, QDialog):
         refresh_btn.clicked.connect(self._load_books)
         header.addWidget(refresh_btn)
 
+        # Library settings: Google Drive sync and Share via link
+        # (library_cloud_ui.LibrarySettingsDialog).
+        self._library_settings_btn = QPushButton("⚙️  Settings")
+        self._library_settings_btn.setToolTip(
+            "Library settings: Google Drive sync and Share via link")
+        self._library_settings_btn.setFixedHeight(28)
+        self._library_settings_btn.setCursor(Qt.PointingHandCursor)
+        self._library_settings_btn.setStyleSheet(refresh_btn.styleSheet())
+        self._library_settings_btn.clicked.connect(self._open_library_settings)
+        header.addWidget(self._library_settings_btn)
+
         root.addLayout(header)
         root.addSpacing(6)
 
@@ -5085,6 +5135,31 @@ class EpubLibraryDialog(LibraryShelfMixin, QDialog):
             return
         self._set_cards_compiling(folder, True)
         self._watch_compile_for_folder(folder, gui)
+
+    # -- Library settings / Share / Drive sync (library_cloud_ui) ------------
+
+    def _open_library_settings(self):
+        from library_cloud_ui import open_library_settings
+        return open_library_settings(self)
+
+    def _compile_callback_for(self, book: dict):
+        """The Library's own Compile EPUB / PDF for *book* (None when it has no workspace)."""
+        from library_cloud_ui import book_can_compile, book_output_folder
+        kind = book_can_compile(book)
+        if not kind:
+            return None
+        folder = book_output_folder(book)
+        if kind == "pdf":
+            return lambda: self._compile_pdf_for_folder(folder)
+        return lambda: self._compile_epub_for_folder(folder)
+
+    def _share_book(self, book: dict):
+        from library_cloud_ui import open_share_dialog
+        return open_share_dialog(self, book, compile_cb=self._compile_callback_for(book))
+
+    def _sync_book_to_drive(self, book: dict):
+        from library_cloud_ui import sync_book_now
+        return sync_book_now(self, book)
 
     def _translate_metadata_for_books(self, books: list[dict]) -> bool:
         """Run the normal metadata phase for every resolvable selected EPUB."""
@@ -6797,6 +6872,24 @@ class EpubLibraryDialog(LibraryShelfMixin, QDialog):
             )
             translation_action.triggered.connect(
                 lambda: _open_folder_in_explorer(translation_target))
+        # Share by link / Google Drive sync (Library settings; library_cloud_ui).
+        menu.addSeparator()
+        share_action = menu.addAction("\U0001f4e4  Share…")
+        share_action.setToolTip(
+            "Upload this book's compiled file to a sharing site and get a link "
+            "(sites are set up in Library settings).")
+        share_action.triggered.connect(lambda: self._share_book(book))
+        try:
+            from library_cloud_ui import drive_sync_on
+            _drive_on = drive_sync_on(self)
+        except Exception:
+            _drive_on = False
+        if _drive_on:
+            drive_action = menu.addAction("☁️  Sync to Drive now")
+            drive_action.setToolTip(
+                "Upload this book to your Google Drive folder now, in the "
+                "mode chosen in Library settings.")
+            drive_action.triggered.connect(lambda: self._sync_book_to_drive(book))
         menu.addSeparator()
         copy_path_action = menu.addAction("\U0001f4cb  Copy Path")
         copy_path_action.triggered.connect(lambda: QApplication.clipboard().setText(book["path"]))
@@ -8091,16 +8184,9 @@ class _ChapterVirtualList(QWidget):
 # (library_core, imported above; see DISCREPANCIES U5 "Phase-1 splits").
 
 
-class _BookMetadataEditDialog(QDialog):
-    """Compact editor for the output workspace's metadata.json."""
-
-    def __init__(self, values: dict, parent=None):
-        super().__init__(parent)
-        self._initial_values = dict(values or {})
-        self.setWindowTitle("Edit EPUB Metadata")
-        self.setModal(True)
-        self.setMinimumWidth(620)
-        self.setStyleSheet("""
+#: The Library's small form dialogs (Edit EPUB Metadata; Library settings and Share in
+#: library_cloud_ui).
+_LIBRARY_FORM_STYLE = """
             QDialog { background: #161622; color: #e0e0e0; }
             QLabel { color: #aeb3c7; font-size: 9pt; }
             QLineEdit, QPlainTextEdit {
@@ -8119,7 +8205,19 @@ class _BookMetadataEditDialog(QDialog):
             QPushButton:hover {
                 background: #3a3a5e; border-color: #6c63ff;
             }
-        """)
+        """
+
+
+class _BookMetadataEditDialog(QDialog):
+    """Compact editor for the output workspace's metadata.json."""
+
+    def __init__(self, values: dict, parent=None):
+        super().__init__(parent)
+        self._initial_values = dict(values or {})
+        self.setWindowTitle("Edit EPUB Metadata")
+        self.setModal(True)
+        self.setMinimumWidth(620)
+        self.setStyleSheet(_LIBRARY_FORM_STYLE)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 18, 18, 18)
@@ -8402,12 +8500,12 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         body = QWidget()
         self._scroll.setWidget(body)
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(32, 14, 48, 32)
-        body_layout.setSpacing(18)
+        body_layout.setContentsMargins(24, 12, 24, 24)
+        body_layout.setSpacing(16)
 
         # ── Hero row: cover + title + actions + metadata ──
         hero = QHBoxLayout()
-        hero.setSpacing(28)
+        hero.setSpacing(20)
 
         # Cover
         self._cover_lbl = QLabel()
@@ -8447,9 +8545,9 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         self._progress_strip.hide()
         center.addWidget(self._progress_strip)
 
-        # Action row
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
+        # Action row: wraps onto a second line instead of widening the page past the window
+        actions_row = _FlowRow(horizontal_spacing=8, vertical_spacing=8)
+        actions = actions_row.flow
         self._start_btn = QPushButton("\U0001f4d6  Start reading")
         self._start_btn.setObjectName("start")
         self._start_btn.setCursor(Qt.PointingHandCursor)
@@ -8533,8 +8631,16 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
             self._translate_metadata_btn.setVisible(False)
         actions.addWidget(self._translate_metadata_btn)
 
-        actions.addStretch()
-        center.addLayout(actions)
+        # Share by link (Library settings › Share via link; library_cloud_ui).
+        self._share_btn = QPushButton("\U0001f4e4  Share")
+        self._share_btn.setCursor(Qt.PointingHandCursor)
+        self._share_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self._share_btn.setToolTip(
+            "Upload this book's compiled file to a sharing site and get a link.")
+        self._share_btn.setStyleSheet(self._translate_metadata_btn.styleSheet())
+        self._share_btn.clicked.connect(self._on_share_clicked)
+        actions.addWidget(self._share_btn)
+        center.addWidget(actions_row)
 
         # Synopsis block
         synopsis_heading = QLabel("SYNOPSIS")
@@ -8624,7 +8730,7 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         # Wider column so long titles / author names don't wrap aggressively
         # and collide with the next metadata row. Bumped further so the
         # common CJK novel title fits on one line in the Title row.
-        meta_wrapper.setMinimumWidth(400)
+        meta_wrapper.setMinimumWidth(300)
         meta_wrapper.setMaximumWidth(700)
         meta_wrapper.setSizePolicy(
             QSizePolicy.Expanding, QSizePolicy.Preferred
@@ -8634,8 +8740,9 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         body_layout.addLayout(hero)
 
         # ── Chapters section ──
-        chap_header = QHBoxLayout()
-        chap_header.setSpacing(10)
+        # wraps like the action row, so a narrow window never needs a horizontal scroll bar
+        chap_header_row = _FlowRow(horizontal_spacing=10, vertical_spacing=8)
+        chap_header = chap_header_row.flow
         self._toc_title = QPushButton("Chapters")
         self._toc_title.setObjectName("toc-title")
         self._toc_title.setCursor(Qt.PointingHandCursor)
@@ -8684,8 +8791,6 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         except Exception:
             pass
         chap_header.addWidget(self._compile_epub_btn)
-
-        chap_header.addStretch()
 
         self._toc_first_btn = QPushButton("\u00ab")
         self._toc_first_btn.setObjectName("toc-page-first")
@@ -8786,7 +8891,7 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         self._toc_search.setFixedWidth(260)
         self._toc_search.textChanged.connect(self._apply_chapter_filter)
         chap_header.addWidget(self._toc_search)
-        body_layout.addLayout(chap_header)
+        body_layout.addWidget(chap_header_row)
 
         self._chap_container = QWidget()
         self._chap_layout = QVBoxLayout(self._chap_container)
@@ -9916,6 +10021,12 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
                 parent_lib._watch_compile_for_folder(out_folder, gui)
             except Exception:
                 pass
+
+    def _on_share_clicked(self):
+        """Share this book's compiled file by link (compile first from here when it has none)."""
+        from library_cloud_ui import book_can_compile, open_share_dialog
+        compile_cb = self._on_compile_epub_clicked if book_can_compile(self._book) else None
+        return open_share_dialog(self, self._book, compile_cb=compile_cb)
 
     # _metadata_editor_values, _source_metadata_values moved verbatim to library_core.BookDetailsMixin (inherited).
 
@@ -11315,7 +11426,271 @@ def _persist_config_via_parent(widget) -> bool:
 # _READER_THEMES moved verbatim to reader_doc (imported above).
 
 
-class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
+#: The font dropdown's first entry (stored as ``"Embedded CSS"``, the value the mobile reader shares): the interactive
+#: style's font when one applies to the page (its ``.glx-book`` rules win over the reader's own font), else the
+#: book's embedded CSS fonts.
+DEFAULT_FONT_LABEL = "Default Font"
+_EMBEDDED_CSS = "Embedded CSS"
+
+
+def _font_choice_label(family):
+    """The font dropdown's text for a stored ``epub_reader_font_family``."""
+    family = str(family or "").strip()
+    return DEFAULT_FONT_LABEL if not family or family == _EMBEDDED_CSS else family
+
+
+def _font_choice_value(text):
+    """The stored ``epub_reader_font_family`` for the font dropdown's text."""
+    text = str(text or "").strip()
+    return _EMBEDDED_CSS if text.casefold() == DEFAULT_FONT_LABEL.casefold() else text
+
+
+def _qcolor(value, fallback):
+    """``QColor`` of a CSS colour string (names and hex; ``rgb()`` and others fall back)."""
+    colour = QColor(str(value or "").strip())
+    return colour if colour.isValid() else QColor(fallback)
+
+
+#: the Aa panel's theme circles (all of them and ⋯ on one row)
+_THEME_CIRCLE = 28
+_THEME_CIRCLE_GAP = 6
+
+
+def _theme_circle_style(bg, fg):
+    """A theme circle (reader settings panel): the theme's page colour with an "A" in its text colour; the theme
+    in use gets an accent ring."""
+    bg_c, fg_c = _qcolor(bg, "#1e1e1e").name(), _qcolor(fg, "#ffffff").name()
+    # no padding: the default button padding cut the "A" off at the top and bottom of a 28 px circle
+    return (f"QPushButton {{ background: {bg_c}; color: {fg_c}; border: 1px solid #55556a; padding: 0px; "
+            f"border-radius: {_THEME_CIRCLE // 2}px; font-size: 9pt; font-weight: bold; }}"
+            "QPushButton:hover { border: 2px solid #8a84ff; }"
+            "QPushButton:checked { border: 3px solid #6c63ff; }")
+
+
+def _colour_dot_icon(bg, fg, size=14):
+    """A round icon of an interactive style's page colour with a dot of its text colour (style dropdown rows)."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor("#77778a"), 1))
+        painter.setBrush(_qcolor(bg, "#808080"))
+        painter.drawEllipse(1, 1, size - 2, size - 2)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(_qcolor(fg, "#ffffff"))
+        inner = max(2, size // 3)
+        painter.drawEllipse((size - inner) // 2, (size - inner) // 2, inner, inner)
+    finally:
+        painter.end()
+    return QIcon(pixmap)
+
+
+#: the inline theme editor's colour swatches (two rows): neutrals, then page tints and accents
+_THEME_SWATCHES = ("#000000", "#121212", "#1e1e1e", "#2b2b35", "#3c3f4a", "#5c6370", "#9aa0a6", "#d4d4d4", "#ffffff",
+                   "#fbf8f1", "#f4ecd8", "#e8dcc0", "#c8e6c9", "#bbdefb", "#f8bbd0", "#6c9bd2", "#8a84ff", "#e0a050")
+_THEME_EDITOR_BUTTON = ("QPushButton { background: #2a2a3e; border: 1px solid #3a3a5e; border-radius: 4px; color: #e0e0e0; "
+                        "font-size: 9pt; padding: 4px 12px; } QPushButton:hover { background: #3a3a5e; }")
+
+
+class _CustomThemeEditor(QWidget):
+    """The reader's own colour theme, inline in the Aa panel under the Theme row (⋯ opens and closes it; the mobile
+    reader's Themes page editor): a name, Background / Text / Links (pick one, then a swatch or a hex value; no
+    separate window, so the Aa popup stays open) and "Use dark interface". Its values are a theme as
+    ``interactive_css_presets.custom_themes`` stores it. Emits ``saved(theme)``, ``deleted()`` and ``cancelled()``."""
+
+    saved = Signal(dict)
+    deleted = Signal()
+    cancelled = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setProperty("role", "rs-row")
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.editing = False
+        self._colours = {"bg": "#1e1e1e", "fg": "#d4d4d4", "link": "#6c9bd2"}
+        self._key = "bg"
+        field = ("QLineEdit { background: #2a2a3e; color: #e0e0e0; border: 1px solid #3a3a5e; border-radius: 4px; "
+                 "padding: 3px 6px; font-size: 9pt; }")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 4, 0, 2)
+        layout.setSpacing(6)
+
+        def label(text):
+            widget = QLabel(text)
+            widget.setProperty("role", "rs-label")
+            return widget
+
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        name_row.addWidget(label("Name"))
+        self.name_edit = QLineEdit("Custom")
+        self.name_edit.setMaxLength(40)
+        self.name_edit.setStyleSheet(field)
+        name_row.addWidget(self.name_edit, 1)
+        layout.addLayout(name_row)
+
+        targets = QHBoxLayout()
+        targets.setSpacing(6)
+        self._colour_buttons = {}
+        for key, text in (("bg", "Background"), ("fg", "Text"), ("link", "Links")):
+            button = QPushButton(text)
+            button.setCheckable(True)
+            button.setAutoDefault(False)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setFixedHeight(26)
+            button.setToolTip(f"{text} colour: pick it, then a swatch or a hex value")
+            button.clicked.connect(lambda _checked=False, k=key: self._select(k))
+            targets.addWidget(button, 1)
+            self._colour_buttons[key] = button
+        layout.addLayout(targets)
+
+        swatches = QGridLayout()
+        swatches.setHorizontalSpacing(5)
+        swatches.setVerticalSpacing(5)
+        self._swatch_buttons = []
+        for index, colour in enumerate(_THEME_SWATCHES):
+            button = QPushButton()
+            button.setAutoDefault(False)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setFixedSize(22, 22)
+            button.setToolTip(colour)
+            button.setStyleSheet(f"QPushButton {{ background: {colour}; border: 1px solid #55556a; border-radius: 11px; }}"
+                                 "QPushButton:hover { border: 2px solid #8a84ff; }")
+            button.clicked.connect(lambda _checked=False, c=colour: self.set_colour(c))
+            swatches.addWidget(button, index // 9, index % 9)
+            self._swatch_buttons.append(button)
+        layout.addLayout(swatches)
+
+        hex_row = QHBoxLayout()
+        hex_row.setSpacing(8)
+        hex_row.addWidget(label("Hex"))
+        self.hex_edit = QLineEdit()
+        self.hex_edit.setMaxLength(7)
+        self.hex_edit.setFixedWidth(90)
+        self.hex_edit.setStyleSheet(field)
+        self.hex_edit.editingFinished.connect(lambda: self.set_colour(self.hex_edit.text()))
+        hex_row.addWidget(self.hex_edit)
+        hex_row.addStretch()
+        self.dark_check = _create_styled_checkbox("Use dark interface")
+        self.dark_check.setToolTip("Dark bars and panels, like the built-in dark themes")
+        hex_row.addWidget(self.dark_check)
+        layout.addLayout(hex_row)
+
+        self.preview = QLabel()
+        self.preview.setTextFormat(Qt.RichText)
+        self.preview.setWordWrap(True)
+        layout.addWidget(self.preview)
+
+        buttons = QHBoxLayout()
+        self.delete_btn = QPushButton("🗑 Delete")
+        self.delete_btn.clicked.connect(self.deleted.emit)
+        buttons.addWidget(self.delete_btn)
+        buttons.addStretch()
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.clicked.connect(self.cancelled.emit)
+        buttons.addWidget(self.cancel_btn)
+        self.save_btn = QPushButton("💾 Save")
+        self.save_btn.clicked.connect(self._save)
+        buttons.addWidget(self.save_btn)
+        for button in (self.delete_btn, self.cancel_btn, self.save_btn):
+            button.setAutoDefault(False)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(_THEME_EDITOR_BUTTON)
+        layout.addLayout(buttons)
+        self._refresh()
+
+    def load(self, theme, *, editing=False):
+        """Show ``theme`` (a new one, or one of your own when ``editing``: Delete is offered then)."""
+        self.editing = bool(editing)
+        self.name_edit.setText(str(theme.get("name") or "Custom"))
+        self._colours = {key: str(theme.get(key) or default)
+                         for key, default in (("bg", "#1e1e1e"), ("fg", "#d4d4d4"), ("link", "#6c9bd2"))}
+        self.dark_check.setChecked(bool(theme.get("dark", True)))
+        self.delete_btn.setVisible(self.editing)
+        self._key = "bg"
+        self._refresh()
+
+    def _select(self, key):
+        self._key = key
+        self._refresh()
+
+    def set_colour(self, value):
+        """The selected colour (Background / Text / Links) becomes ``value`` (a hex colour; others are ignored)."""
+        import interactive_css_presets as presets
+
+        colour = presets.hex_colour(str(value or "").strip())
+        if colour:
+            self._colours[self._key] = colour
+        self._refresh()
+
+    def _refresh(self):
+        import interactive_css_presets as presets
+
+        for key, button in self._colour_buttons.items():
+            value = presets.hex_colour(self._colours[key]) or "#808080"
+            ring = "3px solid #6c63ff" if key == self._key else "1px solid #55556a"
+            button.setChecked(key == self._key)
+            button.setStyleSheet(f"QPushButton {{ background: {value}; color: {presets.contrast(value)}; border: {ring}; "
+                                 "border-radius: 4px; font-size: 8.5pt; font-weight: bold; }")
+        self.hex_edit.setText(self._colours[self._key])
+        self.preview.setStyleSheet(f"QLabel {{ background: {self._colours['bg']}; color: {self._colours['fg']}; "
+                                   "padding: 8px; border-radius: 4px; font-size: 9.5pt; }")
+        self.preview.setText(f"A paragraph in this theme, and <a href='#' style='color: {self._colours['link']};'>"
+                             "a link</a>.")
+
+    def theme(self):
+        """The edited theme (name, bg, fg, link, dark)."""
+        return {"name": self.name_edit.text().strip() or "Custom", **self._colours, "dark": self.dark_check.isChecked()}
+
+    def _save(self):
+        try:
+            from qt_widget_helpers import saved_beep
+            saved_beep()
+        except Exception:
+            pass
+        self.saved.emit(self.theme())
+
+
+class _ReaderSettingsPanel(QFrame):
+    """The reader's Aa panel: a popup under the top bar (closes on an outside click). ``closed_at`` lets the Aa
+    button tell its own second click (which first closes the popup) from a click that should open it."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
+        self.closed_at = 0.0
+        self.setAttribute(Qt.WA_TranslucentBackground, True)  # the rounded corners show the page, not a square
+        self.setObjectName("readerSettingsPanel")
+        self.set_colours(None)
+
+    def set_colours(self, colours):
+        """``(card, border, label)`` colours (an interactive style's palette), or ``None`` for the reader's own."""
+        self._card, self._border, label = colours or ("#252536", "#3a3a5e", "#ffffff")
+        # rows (Size, Theme) stay see-through: an inherited sheet must never paint them over the card
+        self.setStyleSheet(
+            f"QLabel[role=\"rs-label\"] {{ color: {label}; font-size: 9pt; background: transparent; }}"
+            "QWidget[role=\"rs-row\"] { background: transparent; }"
+            "QFrame#readerSettingsPanel { background: transparent; }"
+        )
+        self.update()
+
+    def paintEvent(self, event):
+        """The card: a rounded panel (a translucent popup paints nothing of its own)."""
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(QPen(QColor(self._border), 1))
+            painter.setBrush(QColor(self._card))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        finally:
+            painter.end()
+
+    def hideEvent(self, event):
+        self.closed_at = time.monotonic()
+        super().hideEvent(event)
+
+
+class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog):
     """EPUB reader with chapter navigation, layout modes, and theme support."""
 
     _SEARCH_DEBOUNCE_MS = 650
@@ -11343,6 +11718,7 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
                  initial_show_raw: bool | None = None,
                  toc_output_dir: str | None = None):
         super().__init__(parent)
+        self.setObjectName("epubReaderDialog")  # its own background rule (reader_dialog_sheet)
         self._config = config or {}
         self._workspace_manifest: dict = {}
         self._workspace_mode = False
@@ -11424,6 +11800,12 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         self._font_size = self._config.get('epub_reader_font_size', 14)
         self._line_spacing = self._config.get('epub_reader_line_spacing', 1.8)
         self._theme_index = self._config.get('epub_reader_theme', 0)
+        # the colour themes: built-in, then the reader's own (shared with the mobile reader; _get_theme)
+        import interactive_css_presets as _presets
+        self._theme_list = _presets.theme_list(
+            _READER_THEMES, self._config.get(_presets.CUSTOM_THEMES_KEY, []))
+        # an interactive style preset forced over the book's own ('' = the book's own; reader_doc)
+        self._style_preset = str(self._config.get('epub_reader_style_preset', '') or '').strip()
         self._font_family = self._config.get('epub_reader_font_family', 'Embedded CSS')
         self._native_toc_enabled = bool(
             self._config.get('epub_reader_native_toc', False))
@@ -11651,10 +12033,7 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
             self._layout_combo.blockSignals(True)
             self._layout_combo.setCurrentIndex(modes.index(self._layout_mode))
             self._layout_combo.blockSignals(False)
-        if 0 <= self._theme_index < len(_READER_THEMES):
-            self._theme_combo.blockSignals(True)
-            self._theme_combo.setCurrentIndex(self._theme_index)
-            self._theme_combo.blockSignals(False)
+        self._sync_style_controls()
         # Restore spacing combo
         spacing_str = str(self._line_spacing)
         idx = self._spacing_combo.findText(spacing_str)
@@ -11665,12 +12044,12 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
             self._spacing_combo.setCurrentText(spacing_str)
         self._spacing_combo.blockSignals(False)
         # Restore font family combo
-        fam_idx = self._font_combo.findText(self._font_family)
+        fam_idx = self._font_combo.findText(_font_choice_label(self._font_family))
         self._font_combo.blockSignals(True)
         if fam_idx >= 0:
             self._font_combo.setCurrentIndex(fam_idx)
         else:
-            self._font_combo.setCurrentText(self._font_family)
+            self._font_combo.setCurrentText(_font_choice_label(self._font_family))
         self._font_combo.blockSignals(False)
         # The EPUB loader starts together with the deferred reader views from
         # showEvent. Starting the spinner here gives the lightweight shell
@@ -11700,6 +12079,7 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         title_lbl.setStyleSheet("font-size: 11pt; font-weight: bold; color: #e0e0e0;")
         title_lbl.setMaximumWidth(400)
         toolbar.addWidget(title_lbl)
+        self._title_lbl = title_lbl
 
         # TOC toggle button
         self._toc_btn = self._make_toolbar_btn("📑", "Toggle table of contents")
@@ -11731,7 +12111,7 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         toolbar.addStretch()
 
         # Translate-current-chapter button: keep this action at the left edge
-        # of the reader controls, immediately before the page-layout selector.
+        # of the reader controls, immediately before the reader settings (Aa).
         # It runs a single-chapter translation through the main GUI and
         # replaces the page with raw streaming output while it runs. While a
         # run is active the button flips between the live and normal reader.
@@ -11756,28 +12136,22 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
 
         toolbar.addSpacing(6)
 
-        # Layout mode dropdown
-        self._layout_combo = QComboBox()
-        self._layout_combo.addItems(["📄 Single Page", "📖 Double Page", "📜 Scroll", "📃 Scroll All"])
-        self._layout_combo.setFixedWidth(100)
-        self._layout_combo.setCursor(Qt.PointingHandCursor)
-        self._layout_combo.setStyleSheet("""
-            QComboBox {
-                background: #2a2a3e; border: 1px solid #3a3a5e; border-radius: 4px;
-                color: #e0e0e0; font-size: 8.5pt; padding: 3px 8px;
-            }
-            QComboBox:hover { border-color: #6c63ff; }
-            QComboBox::drop-down { border: none; width: 0px; }
-            QComboBox::down-arrow { width: 0px; height: 0px; }
-            QComboBox QAbstractItemView {
-                background: #1e1e2e; color: #e0e0e0; selection-background-color: #3a3a5e;
-                border: 1px solid #3a3a5e; font-size: 8.5pt;
-            }
+        # Reader settings (the mobile reader's Aa card): page layout, font, size, line spacing,
+        # colour theme and interactive style in one panel, where the layout selector used to be.
+        self._settings_btn = QPushButton("\u2699  Aa")
+        self._settings_btn.setToolTip("Reader settings: layout, font, size, line spacing, theme and interactive style")
+        self._settings_btn.setFixedHeight(26)
+        self._settings_btn.setCursor(Qt.PointingHandCursor)
+        self._settings_btn.setStyleSheet("""
+            QPushButton { background: #2a2a3e; border: 1px solid #3a3a5e; border-radius: 4px;
+                color: #b0b0c0; font-size: 8.5pt; font-weight: bold; padding: 2px 10px; }
+            QPushButton:hover { background: #3a3a5e; color: #e0e0e0; }
         """)
-        self._layout_combo.currentIndexChanged.connect(self._on_layout_changed)
-        self._layout_combo.setFocusPolicy(Qt.StrongFocus)
-        self._layout_combo.installEventFilter(self)
-        toolbar.addWidget(self._layout_combo)
+        self._settings_btn.setAutoDefault(False)
+        self._settings_btn.setDefault(False)
+        self._settings_panel = self._build_settings_panel()
+        self._settings_btn.clicked.connect(self._toggle_settings_panel)
+        toolbar.addWidget(self._settings_btn)
 
         toolbar.addSpacing(6)
 
@@ -11812,160 +12186,8 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         toolbar.addWidget(self._raw_btn)
 
         toolbar.addSpacing(8)
-
-        # Line spacing dropdown
-        spacing_lbl = QLabel("↕")
-        spacing_lbl.setStyleSheet("color: #888; font-size: 11pt;")
-        spacing_lbl.setToolTip("Line spacing")
-        toolbar.addWidget(spacing_lbl)
-
-        self._spacing_combo = QComboBox()
-        self._spacing_combo.setEditable(True)
-        self._spacing_combo.addItems(["1.0", "1.2", "1.4", "1.6", "1.8", "2.0", "2.2", "2.4", "2.6", "2.8", "3.0"])
-        self._spacing_combo.setFixedWidth(66)
-        self._spacing_combo.setCursor(Qt.PointingHandCursor)
-        _spacing_icon_path = (_find_halgakos_icon() or "").replace("\\", "/")
-        self._spacing_combo.setStyleSheet(f"""
-            QComboBox {{
-                background: #2a2a3e; border: 1px solid #3a3a5e; border-radius: 4px;
-                color: #e0e0e0; font-size: 8.5pt; padding: 2px 4px; padding-right: 18px;
-            }}
-            QComboBox:hover {{ border-color: #6c63ff; }}
-            QComboBox::drop-down {{
-                border: none; width: 18px;
-                subcontrol-origin: padding;
-                subcontrol-position: top right;
-            }}
-            QComboBox::down-arrow {{
-                image: url("{_spacing_icon_path}");
-                width: 12px; height: 12px;
-            }}
-            QComboBox QAbstractItemView {{
-                background: #1e1e2e; color: #e0e0e0; selection-background-color: #3a3a5e;
-                border: 1px solid #3a3a5e;
-            }}
-        """)
-        self._spacing_combo.activated.connect(lambda idx: self._on_spacing_changed(self._spacing_combo.itemText(idx)))
-        self._spacing_combo.lineEdit().editingFinished.connect(lambda: self._on_spacing_changed(self._spacing_combo.currentText()))
-        self._spacing_combo.setFocusPolicy(Qt.StrongFocus)
-        self._spacing_combo.installEventFilter(self)
-        toolbar.addWidget(self._spacing_combo)
-
-        toolbar.addSpacing(8)
-
-        # Font family dropdown (system fonts, editable for custom families)
-        font_family_lbl = QLabel("𝑨")
-        font_family_lbl.setStyleSheet("color: #888; font-size: 12pt; padding: 0 2px;")
-        font_family_lbl.setToolTip("Font family")
-        toolbar.addWidget(font_family_lbl)
-
-        self._font_combo = QComboBox()
-        self._font_combo.setEditable(True)
-        self._font_combo.setInsertPolicy(QComboBox.NoInsert)
-        self._font_combo.setFixedWidth(130)
-        self._font_combo.setCursor(Qt.PointingHandCursor)
-        self._font_combo.setToolTip("Text font family")
-        # First item: use the EPUB's own embedded CSS (fonts, layout, etc.)
-        self._font_combo.addItem("Embedded CSS")
-        self._font_combo.insertSeparator(self._font_combo.count())
-        # Populate with smoothly-scalable system font families (same pattern
-        # used in review_dialog.py). Pin common reading fonts to the top.
-        try:
-            from PySide6.QtGui import QFontDatabase
-            families = sorted({
-                f for f in QFontDatabase.families()
-                if QFontDatabase.isSmoothlyScalable(f)
-            })
-        except Exception:
-            families = []
-        _pinned = ["Georgia", "Noto Serif", "Segoe UI", "Cambria", "Times New Roman",
-                   "Garamond", "Palatino Linotype", "Arial", "Verdana", "Tahoma",
-                   "Consolas"]
-        _added: set[str] = set()
-        for fam in _pinned:
-            if not families or fam in families:
-                self._font_combo.addItem(fam)
-                _added.add(fam)
-        if families:
-            self._font_combo.insertSeparator(self._font_combo.count())
-            for fam in families:
-                if fam not in _added:
-                    self._font_combo.addItem(fam)
-        _font_icon_path = (_find_halgakos_icon() or "").replace("\\", "/")
-        self._font_combo.setStyleSheet(f"""
-            QComboBox {{
-                background: #2a2a3e; border: 1px solid #3a3a5e; border-radius: 4px;
-                color: #e0e0e0; font-size: 8.5pt; padding: 2px 4px 2px 6px; padding-right: 20px;
-            }}
-            QComboBox:hover {{ border-color: #6c63ff; }}
-            QComboBox::drop-down {{
-                border: none; background: transparent;
-                subcontrol-origin: padding;
-                subcontrol-position: top right;
-                width: 20px;
-            }}
-            QComboBox::down-arrow {{
-                image: url("{_font_icon_path}");
-                width: 12px; height: 12px;
-            }}
-            QComboBox QLineEdit {{
-                background: transparent; color: #e0e0e0; border: none;
-                padding: 0px; margin: 0px; font-size: 8.5pt;
-            }}
-            QComboBox QAbstractItemView {{
-                background: #1e1e2e; color: #e0e0e0; selection-background-color: #3a3a5e;
-                border: 1px solid #3a3a5e;
-            }}
-        """)
-        self._font_combo.setFixedWidth(140)
-        self._font_combo.activated.connect(
-            lambda idx: self._on_font_family_changed(self._font_combo.itemText(idx)))
-        self._font_combo.lineEdit().editingFinished.connect(
-            lambda: self._on_font_family_changed(self._font_combo.currentText()))
-        self._font_combo.setFocusPolicy(Qt.StrongFocus)
-        self._font_combo.installEventFilter(self)
-        toolbar.addWidget(self._font_combo)
-
-        toolbar.addSpacing(8)
-
-        # Font size controls
-        font_down = self._make_toolbar_btn("A−", "Decrease font size", width=42)
-        font_down.clicked.connect(lambda: self._change_font_size(-1))
-        toolbar.addWidget(font_down)
-
-        self._font_label = QLabel(f"{self._font_size}pt")
-        self._font_label.setStyleSheet("color: #888; font-size: 8.5pt; padding: 0 2px;")
-        toolbar.addWidget(self._font_label)
-
-        font_up = self._make_toolbar_btn("A+", "Increase font size", width=42)
-        font_up.clicked.connect(lambda: self._change_font_size(1))
-        toolbar.addWidget(font_up)
-
+        self._tts_add_toolbar_button(toolbar)  # read aloud (reader_tts_ui)
         toolbar.addSpacing(4)
-
-        # Theme dropdown
-        self._theme_combo = QComboBox()
-        self._theme_combo.addItems([t["name"] for t in _READER_THEMES])
-        self._theme_combo.setCurrentIndex(0)
-        self._theme_combo.setFixedWidth(68)
-        self._theme_combo.setCursor(Qt.PointingHandCursor)
-        self._theme_combo.setStyleSheet("""
-            QComboBox {
-                background: #2a2a3e; border: 1px solid #3a3a5e; border-radius: 4px;
-                color: #e0e0e0; font-size: 8.5pt; padding: 3px 8px;
-            }
-            QComboBox:hover { border-color: #6c63ff; }
-            QComboBox::drop-down { border: none; width: 0px; }
-            QComboBox::down-arrow { width: 0px; height: 0px; }
-            QComboBox QAbstractItemView {
-                background: #1e1e2e; color: #e0e0e0; selection-background-color: #3a3a5e;
-                border: 1px solid #3a3a5e;
-            }
-        """)
-        self._theme_combo.currentIndexChanged.connect(self._on_theme_changed)
-        self._theme_combo.setFocusPolicy(Qt.StrongFocus)
-        self._theme_combo.installEventFilter(self)
-        toolbar.addWidget(self._theme_combo)
 
         self._toolbar_widget = QWidget()
         self._toolbar_widget.setLayout(toolbar)
@@ -12129,6 +12351,7 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         nav_layout.addWidget(self._next_btn)
         self._nav_bar.hide()
         reader_layout.addWidget(self._nav_bar)
+        self._tts_install(reader_layout)  # the read-aloud bar's place (built on first use)
         content_layout.addWidget(self._reader_column, 1)
 
         self._search_detached = bool(
@@ -12234,6 +12457,478 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         # reader closed and reopened. The reader content is styled when the
         # first chapter is rendered.
         self._start_loading(preserve_shell=True)
+
+    # ── Interactive style on the reader's own chrome ────────────────────────
+
+    def _chrome_palette(self):
+        """The colours the reader's chrome takes from the interactive style on the page
+        (``interactive_css_presets.reader_palette``): a forced preset, else the book's own style, like the mobile
+        reader's bars; ``None`` without one (and in the Raw view), and the chrome keeps the reader theme."""
+        if getattr(self, "_show_raw", False):
+            return None
+        try:
+            css = self._get_interactive_css()
+        except Exception:
+            logger.debug("Reading the interactive style for the chrome failed: %s", traceback.format_exc())
+            return None
+        if not css:
+            return None
+        import interactive_css_presets as presets
+
+        return presets.reader_palette(css.replace("\\3C ", "<"))
+
+    def _chrome_widgets(self):
+        """The toolbar's own buttons and the Aa panel's controls: ``(widget, kind)``; kind ``"icon"`` is a
+        ``_make_toolbar_btn`` button, ``"pill"`` a labelled toggle, ``"combo"`` a dropdown, ``"label"`` a label."""
+        out = [(getattr(self, name, None), kind) for name, kind in (
+            ("_toc_btn", "icon"), ("_native_toc_btn", "pill"), ("_translate_btn", "pill"),
+            ("_settings_btn", "pill"), ("_raw_btn", "pill"), ("_tts_btn", "icon"), ("_tts_reason_btn", "icon"),
+            ("_font_down_btn", "icon"), ("_font_up_btn", "icon"), ("_font_label", "label"),
+            ("_layout_combo", "combo"), ("_font_combo", "combo"), ("_spacing_combo", "combo"),
+            ("_style_combo", "combo"), ("_title_lbl", "title"),
+            ("_prev_btn", "nav"), ("_next_btn", "nav"), ("_page_label", "page"),
+            # the read-aloud bar (reader_tts_ui; built on first use, then _refresh_chrome)
+            ("_tts_bar", "tts_bar"), ("_tts_prev", "icon"), ("_tts_play", "icon"), ("_tts_stop", "icon"),
+            ("_tts_next", "icon"), ("_tts_speed", "combo"), ("_tts_auto", "check"), ("_tts_keys_btn", "pill"))]
+        return [(w, kind) for w, kind in out if w is not None]
+
+    def _colour_check_ticks(self, colour):
+        """The ✓ of the styled checkboxes (``_create_styled_checkbox``) in the style's text-on-accent colour."""
+        from PySide6.QtWidgets import QLabel
+        for widget, kind in self._chrome_widgets():
+            tick = widget.findChild(QLabel) if kind == "check" else None
+            if tick is not None:
+                tick.setStyleSheet("QLabel { color: %s; background: transparent; font-weight: bold; font-size: 11px; }"
+                                   % (colour or "white"))
+
+    def _recolour_tts_status(self):
+        """The read-aloud status line already showing takes the new text colour (an error keeps its red)."""
+        status = getattr(self, "_tts_status", None)
+        if status is not None and "#e07070" not in status.styleSheet():
+            status.setStyleSheet("color: %s; font-size: 9pt; background: transparent;"
+                                 % (getattr(self, "_tts_status_colour", None) or "#999"))
+
+    def _refresh_chrome(self):
+        """Colour chrome built after the last restyle (the read-aloud bar) like the rest."""
+        self._chrome_key = "unset"
+        self._apply_chrome_style(self._chrome_palette())
+
+    def _apply_chrome_style(self, palette):
+        """Toolbar, its buttons and the Aa panel in the interactive style's ``palette``; without one they get
+        back the look they were built with."""
+        import interactive_css_presets as presets
+
+        wrap_reader_tooltips(self)   # chrome built since the last call (the read-aloud bar) included
+        key = tuple(sorted(palette.items())) if palette else None
+        if key == getattr(self, "_chrome_key", "unset"):
+            return
+        self._chrome_key = key
+        defaults = self.__dict__.setdefault("_chrome_default_sheets", {})
+        widgets = self._chrome_widgets() + [(self._toolbar_widget, "bar")]
+        for widget, _kind in widgets:
+            defaults.setdefault(widget, widget.styleSheet())
+        panel = getattr(self, "_settings_panel", None)
+        bars = ("bar", "tts_bar")
+        if not palette:
+            for widget, kind in widgets:
+                sheet = defaults[widget]
+                widget.setStyleSheet(with_tooltip_rule(sheet, *READER_CHROME_TOOLTIP) if kind in bars else sheet)
+            if panel is not None:
+                panel.set_colours(None)
+            self._colour_check_ticks(None)
+            self._tts_status_colour = None
+            self._recolour_tts_status()
+            return
+        bg, fg, bar, border = palette["bg"], palette["fg"], palette["bar"], palette["border"]
+        accent, button = palette["accent"], palette["code_bg"]
+        on_accent = presets.contrast(accent)
+        muted = presets.mix(fg, int(presets.contrast(fg) == "#ffffff") * 255, 0.45)
+        font = f"font-family: {palette['font']};" if palette.get("font") else ""
+        sheets = {
+            "icon": (f"QPushButton {{ background: {button}; border-radius: 4px; color: {fg}; font-size: 10pt; "
+                     f"font-weight: bold; border: 1px solid {border}; }}"
+                     f"QPushButton:hover {{ background: {border}; }}"
+                     f"QPushButton:checked {{ background: {accent}; color: {on_accent}; }}"),
+            "pill": (f"QPushButton {{ background: {button}; border: 1px solid {border}; border-radius: 4px; "
+                     f"color: {fg}; font-size: 8.5pt; font-weight: bold; padding: 2px 10px; }}"
+                     f"QPushButton:hover {{ background: {border}; }}"
+                     f"QPushButton:checked {{ background: {accent}; border-color: {accent}; color: {on_accent}; }}"
+                     f"QPushButton:disabled {{ color: {muted}; border-color: {border}; }}"),
+            "combo": reader_combo_style(bg=button, fg=fg, border=border, hover=accent, view_bg=bar,
+                                        selection=border),
+            "nav": (f"QPushButton {{ background: {button}; border: 1px solid {border}; border-radius: 4px; "
+                    f"color: {fg}; font-size: 9pt; padding: 6px 16px; }}"
+                    f"QPushButton:hover {{ background: {border}; }}"
+                    f"QPushButton:disabled {{ color: {muted}; }}"),
+            "page": f"color: {muted}; font-size: 9pt; background: transparent;",
+            "label": f"color: {fg}; font-size: 9pt; background: transparent;",
+            "title": f"font-size: 11pt; font-weight: bold; color: {fg}; background: transparent; {font}",
+            "bar": f"background: {bar}; border-bottom: 1px solid {border};",
+            "tts_bar": f"QWidget#readerTtsBar {{ background: {bar}; border-top: 1px solid {border}; }}",
+            "check": (f"QCheckBox {{ color: {fg}; background: transparent; font-size: 9pt; spacing: 6px; }}"
+                      f"QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {accent}; "
+                      f"border-radius: 2px; background-color: {button}; }}"
+                      f"QCheckBox::indicator:checked {{ background-color: {accent}; border-color: {accent}; }}"
+                      f"QCheckBox::indicator:hover {{ border-color: {fg}; }}"),
+        }
+        self._tts_status_colour = muted  # the read-aloud bar's status line (reader_tts_ui._tts_set_status)
+        self._colour_check_ticks(on_accent)
+        self._recolour_tts_status()
+        for widget, kind in widgets:
+            sheet = with_tooltip_rule(sheets[kind], button, fg, border) if kind in bars else sheets[kind]
+            if widget is getattr(self, "_font_combo", None):
+                sheet += (f"QComboBox QLineEdit {{ background: transparent; color: {fg}; border: none; "
+                          "padding: 0px; margin: 0px; font-size: 8.5pt; }")
+            widget.setStyleSheet(sheet)
+        if panel is not None:
+            panel.set_colours((bar, border, fg))  # labels in the style's own text colour, never dimmed
+
+    # ── Reader settings panel (the toolbar's Aa popup) ───────────────────────
+
+    def _build_settings_panel(self):
+        """The Aa panel under the top bar (like the mobile reader's settings card): page layout, font, size,
+        line spacing, the colour themes and the interactive style. Holds the controls the toolbar used to show
+        in one row; they keep their names (``_layout_combo``, ``_font_combo``, ``_spacing_combo``...)."""
+        panel = _ReaderSettingsPanel(self)
+        grid = QGridLayout(panel)
+        grid.setContentsMargins(14, 12, 14, 12)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        row = 0
+
+        def add_row(label, widget):
+            nonlocal row
+            lbl = QLabel(label)
+            lbl.setProperty("role", "rs-label")
+            grid.addWidget(lbl, row, 0, Qt.AlignLeft | Qt.AlignVCenter)
+            grid.addWidget(widget, row, 1)
+            row += 1
+
+        # Layout mode dropdown
+        self._layout_combo = QComboBox()
+        self._layout_combo.addItems(["📄 Single Page", "📖 Double Page", "📜 Scroll", "📃 Scroll All"])
+        self._layout_combo.setCursor(Qt.PointingHandCursor)
+        self._layout_combo.setStyleSheet(reader_combo_style())
+        self._layout_combo.currentIndexChanged.connect(self._on_layout_changed)
+        self._layout_combo.setFocusPolicy(Qt.StrongFocus)
+        self._layout_combo.installEventFilter(self)
+        add_row("Layout", self._layout_combo)
+
+        # Font family dropdown (system fonts, editable for custom families)
+        self._font_combo = QComboBox()
+        self._font_combo.setEditable(True)
+        self._font_combo.setInsertPolicy(QComboBox.NoInsert)
+        self._font_combo.setCursor(Qt.PointingHandCursor)
+        self._font_combo.setToolTip("Text font family")
+        # First item: Default Font: the interactive style's font when one applies, else the EPUB's own
+        # embedded CSS (fonts, layout, etc.); stored as "Embedded CSS" (_font_choice_value)
+        self._font_combo.addItem(DEFAULT_FONT_LABEL)
+        self._font_combo.insertSeparator(self._font_combo.count())
+        # Populate with smoothly-scalable system font families (same pattern
+        # used in review_dialog.py). Pin common reading fonts to the top.
+        try:
+            from PySide6.QtGui import QFontDatabase
+            families = sorted({
+                f for f in QFontDatabase.families()
+                if QFontDatabase.isSmoothlyScalable(f)
+            })
+        except Exception:
+            families = []
+        _pinned = ["Georgia", "Noto Serif", "Segoe UI", "Cambria", "Times New Roman",
+                   "Garamond", "Palatino Linotype", "Arial", "Verdana", "Tahoma",
+                   "Consolas"]
+        _added: set[str] = set()
+        for fam in _pinned:
+            if not families or fam in families:
+                self._font_combo.addItem(fam)
+                _added.add(fam)
+        if families:
+            self._font_combo.insertSeparator(self._font_combo.count())
+            for fam in families:
+                if fam not in _added:
+                    self._font_combo.addItem(fam)
+        self._font_combo.setStyleSheet(reader_combo_style() + """
+            QComboBox QLineEdit {
+                background: transparent; color: #e0e0e0; border: none;
+                padding: 0px; margin: 0px; font-size: 8.5pt;
+            }
+        """)
+        self._font_combo.activated.connect(
+            lambda idx: self._on_font_family_changed(self._font_combo.itemText(idx)))
+        self._font_combo.lineEdit().editingFinished.connect(
+            lambda: self._on_font_family_changed(self._font_combo.currentText()))
+        self._font_combo.setFocusPolicy(Qt.StrongFocus)
+        self._font_combo.installEventFilter(self)
+        add_row("Font", self._font_combo)
+
+        # Font size controls
+        size_row = QWidget()
+        size_row.setProperty("role", "rs-row")
+        size_row.setAttribute(Qt.WA_TranslucentBackground, True)
+        size_layout = QHBoxLayout(size_row)
+        size_layout.setContentsMargins(0, 0, 0, 0)
+        size_layout.setSpacing(6)
+        self._font_down_btn = self._make_toolbar_btn("A−", "Decrease font size", width=42)
+        self._font_down_btn.clicked.connect(lambda: self._change_font_size(-1))
+        size_layout.addWidget(self._font_down_btn)
+        self._font_label = QLabel(f"{self._font_size}pt")
+        self._font_label.setAlignment(Qt.AlignCenter)
+        self._font_label.setMinimumWidth(40)
+        self._font_label.setStyleSheet("color: #ffffff; font-size: 9pt; background: transparent;")
+        size_layout.addWidget(self._font_label)
+        self._font_up_btn = self._make_toolbar_btn("A+", "Increase font size", width=42)
+        self._font_up_btn.clicked.connect(lambda: self._change_font_size(1))
+        size_layout.addWidget(self._font_up_btn)
+        size_layout.addStretch()
+        add_row("Size", size_row)
+
+        # Line spacing dropdown
+        self._spacing_combo = QComboBox()
+        self._spacing_combo.setEditable(True)
+        self._spacing_combo.addItems(["1.0", "1.2", "1.4", "1.6", "1.8", "2.0", "2.2", "2.4", "2.6", "2.8", "3.0"])
+        self._spacing_combo.setFixedWidth(80)
+        self._spacing_combo.setCursor(Qt.PointingHandCursor)
+        self._spacing_combo.setToolTip("Line spacing")
+        self._spacing_combo.setStyleSheet(reader_combo_style())
+        self._spacing_combo.activated.connect(lambda idx: self._on_spacing_changed(self._spacing_combo.itemText(idx)))
+        self._spacing_combo.lineEdit().editingFinished.connect(lambda: self._on_spacing_changed(self._spacing_combo.currentText()))
+        self._spacing_combo.setFocusPolicy(Qt.StrongFocus)
+        self._spacing_combo.installEventFilter(self)
+        add_row("Line spacing", self._spacing_combo)
+
+        # Colour themes: one circle each, like the mobile card's theme circles (_rebuild_theme_buttons fills it
+        # once the style row exists)
+        self._themes_row = QWidget()
+        self._themes_row.setProperty("role", "rs-row")
+        self._themes_row.setAttribute(Qt.WA_TranslucentBackground, True)
+        # one row that never wraps: every circle, the style's circle and ⋯ (the popup widens to fit them)
+        self._themes_row_layout = QHBoxLayout(self._themes_row)
+        self._themes_row_layout.setContentsMargins(0, 0, 0, 0)
+        self._themes_row_layout.setSpacing(_THEME_CIRCLE_GAP)
+        self._theme_buttons = []
+        add_row("Theme", self._themes_row)
+        # ⋯ opens a theme of your own right here, under the Theme row (and closes it again)
+        self._theme_editor = _CustomThemeEditor(panel)
+        self._theme_editor.hide()
+        self._theme_editor.saved.connect(lambda theme: self._store_custom_theme(theme))
+        self._theme_editor.deleted.connect(lambda: self._store_custom_theme(None))
+        self._theme_editor.cancelled.connect(lambda: self._show_theme_editor(False))
+        grid.addWidget(self._theme_editor, row, 0, 1, 2)
+        row += 1
+
+        # Interactive style: the book's own (Interactive Images) or a preset forced over it
+        self._style_combo = QComboBox()
+        self._style_combo.setCursor(Qt.PointingHandCursor)
+        self._style_combo.setToolTip(
+            "Interactive style (Interactive Images): the book's own style, or a preset\n"
+            "shown over it while you read. The book itself is not changed.")
+        self._style_combo.setStyleSheet(reader_combo_style())
+        self._style_combo.setFocusPolicy(Qt.StrongFocus)
+        self._style_combo.installEventFilter(self)
+        self._fill_style_combo()
+        self._style_combo.activated.connect(
+            lambda idx: self._on_style_preset_changed(self._style_combo.itemData(idx) or ""))
+        add_row("Interactive style", self._style_combo)
+        self._rebuild_theme_buttons()
+
+        grid.setColumnStretch(1, 1)
+        panel.setMinimumWidth(360)
+        return panel
+
+    def _rebuild_theme_buttons(self):
+        """The Theme row: a circle per colour theme (built-in, then the reader's own), the forced interactive
+        style's circle (shown while one is in force, like the mobile card's style circles) and ⋯ (a new theme of
+        your own, or edit the one in use)."""
+        layout = self._themes_row_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
+        self._theme_buttons = []
+        for index, theme in enumerate(self._theme_list):
+            name = str(theme.get("name") or f"Theme {index + 1}")
+            button = QPushButton("A", self._themes_row)
+            button.setCheckable(True)
+            button.setAutoDefault(False)
+            button.setDefault(False)
+            button.setFixedSize(_THEME_CIRCLE, _THEME_CIRCLE)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setToolTip(f"{name} (your own: ⋯ edits it)" if theme.get("custom") else name)
+            button.setStyleSheet(_theme_circle_style(theme.get("bg"), theme.get("fg")))
+            button.clicked.connect(lambda _checked=False, i=index: self._on_theme_picked(i))
+            layout.addWidget(button)
+            self._theme_buttons.append(button)
+        self._style_swatch = QPushButton("A", self._themes_row)
+        self._style_swatch.setCheckable(True)
+        self._style_swatch.setAutoDefault(False)
+        self._style_swatch.setFixedSize(_THEME_CIRCLE, _THEME_CIRCLE)
+        self._style_swatch.clicked.connect(lambda _checked=False: self._sync_style_controls())
+        layout.addWidget(self._style_swatch)
+        self._custom_theme_btn = QPushButton("⋯", self._themes_row)
+        self._custom_theme_btn.setCheckable(True)
+        self._custom_theme_btn.setChecked(not self._theme_editor.isHidden())
+        self._custom_theme_btn.setAutoDefault(False)
+        self._custom_theme_btn.setFixedSize(_THEME_CIRCLE, _THEME_CIRCLE)
+        self._custom_theme_btn.setCursor(Qt.PointingHandCursor)
+        self._custom_theme_btn.setToolTip("A colour theme of your own (edits the one in use when it is yours); "
+                                          "click again to close")
+        self._custom_theme_btn.setStyleSheet(
+            f"QPushButton {{ background: #2a2a3e; color: #e0e0e0; border: 1px solid #55556a; "
+            f"border-radius: {_THEME_CIRCLE // 2}px; font-size: 11pt; font-weight: bold; padding: 0px; }}"
+            "QPushButton:hover { border: 2px solid #8a84ff; } QPushButton:checked { border: 3px solid #6c63ff; }")
+        self._custom_theme_btn.clicked.connect(lambda _checked=False: self._toggle_theme_editor())
+        layout.addWidget(self._custom_theme_btn)
+        layout.addStretch(1)
+        self._sync_style_controls()
+
+    def _toggle_theme_editor(self):
+        """⋯: open the theme editor under the Theme row (the theme in use when it is one of your own, else a new one
+        made from it), or close it when it is open. The Aa panel grows and stays anchored under its button."""
+        self._show_theme_editor(self._theme_editor.isHidden())
+
+    def _show_theme_editor(self, show):
+        import interactive_css_presets as presets
+
+        editor = self._theme_editor
+        if show:
+            current = self._get_theme()
+            editing = bool(current.get("custom"))
+            base = dict(current)
+            if not editing:
+                names = [str(t.get("name") or "") for t in self._theme_list]
+                base["name"] = presets.unique_theme_name(names, "Custom")
+                base.setdefault("dark", presets.colour_is_dark(base.get("bg")))
+            editor.load(base, editing=editing)
+        editor.setVisible(bool(show))
+        button = getattr(self, "_custom_theme_btn", None)
+        if button is not None:
+            button.setChecked(bool(show))
+        self._place_settings_panel()
+
+    def _store_custom_theme(self, theme):
+        """Save the editor's theme (``None``: delete the one being edited) to ``epub_reader_custom_themes`` (the
+        mobile reader's list), put the result in use and close the editor."""
+        import interactive_css_presets as presets
+
+        editing = self._theme_editor.editing
+        custom = presets.stored_custom_themes(self._theme_list)
+        builtin = len(self._theme_list) - len(custom)
+        if editing:
+            position = self._theme_index - builtin
+            if theme is None:
+                del custom[position]
+                index = 0
+            else:
+                custom[position] = theme
+                index = self._theme_index
+        elif theme is None:
+            self._show_theme_editor(False)
+            return
+        else:
+            if len(custom) >= presets.MAX_CUSTOM_THEMES:
+                QMessageBox.information(self, "Themes", f"At most {presets.MAX_CUSTOM_THEMES} themes of your own.")
+                return
+            custom.append(theme)
+            index = builtin + len(custom) - 1
+        self._config[presets.CUSTOM_THEMES_KEY] = custom
+        self._theme_list = presets.theme_list(_READER_THEMES, custom)
+        self._config['epub_reader_theme'] = index
+        _persist_config_via_parent(self)
+        self._theme_editor.hide()
+        self._rebuild_theme_buttons()
+        self._on_theme_picked(index)
+        self._place_settings_panel()
+
+    def _fill_style_combo(self):
+        """``_style_combo``'s rows: Book's own (no preset forced), then the interactive style presets (built-in,
+        then the user's own), each with a dot of its page colour."""
+        import interactive_css_presets as presets
+
+        combo = self._style_combo
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("Book's own", "")
+        for name in presets.preset_names(self._config):
+            colours = presets.page_colours(presets.preset_stylesheet(self._config, name))
+            combo.addItem(_colour_dot_icon(colours[0], colours[1]), name, name)
+        index = combo.findData(self._style_preset)
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.blockSignals(False)
+
+    def _sync_style_controls(self):
+        """The theme circles and the interactive style row show the choice in force. A forced interactive style
+        selects its own circle (its page and text colours, like the mobile card); the book's own style leaves the
+        colour theme selected."""
+        import interactive_css_presets as presets
+
+        forced = self._style_preset if presets.preset_css(self._config, self._style_preset) else ""
+        for index, button in enumerate(getattr(self, "_theme_buttons", None) or []):
+            button.setChecked(not forced and index == self._theme_index)
+        swatch = getattr(self, "_style_swatch", None)
+        if swatch is not None:
+            palette = presets.reader_palette(presets.preset_stylesheet(self._config, forced)) if forced else None
+            swatch.setVisible(bool(forced))
+            swatch.setChecked(bool(forced))
+            if forced:
+                swatch.setToolTip(f"Interactive style: {forced}")
+                swatch.setStyleSheet(_theme_circle_style((palette or {}).get("bg", "#808080"),
+                                                         (palette or {}).get("fg", "#ffffff")))
+        combo = getattr(self, "_style_combo", None)
+        if combo is not None:
+            index = combo.findData(self._style_preset)
+            combo.blockSignals(True)
+            combo.setCurrentIndex(index if index >= 0 else 0)
+            combo.blockSignals(False)
+
+    def _on_theme_picked(self, index):
+        """A theme circle: that colour theme and no forced interactive style (the mobile reader's theme pick)."""
+        if self._style_preset:
+            self._set_style_preset("")
+        self._on_theme_changed(index)
+
+    def _on_style_preset_changed(self, name):
+        """The interactive style row: force preset ``name`` over the book's own ('' = the book's own) and re-render."""
+        name = str(name or "")
+        if name == self._style_preset:
+            return
+        self._set_style_preset(name)
+        self._chapter_page_cache.clear()
+        self._loaded_chapter = -1
+        # Hide content before re-render to prevent flash
+        _hide = "var c = document.getElementById('columns'); if (c) c.style.opacity = '0';"
+        if _HAS_WEBENGINE:
+            self._reader.page().runJavaScript(_hide)
+        self._render_current()
+
+    def _set_style_preset(self, name):
+        self._style_preset = str(name or "")
+        self._config['epub_reader_style_preset'] = self._style_preset
+        _persist_config_via_parent(self)
+        self._sync_style_controls()
+
+    def _toggle_settings_panel(self):
+        """Aa opens the settings panel under the bar, right-aligned with the button; a second click closes it."""
+        panel = self._settings_panel
+        if panel.isVisible() or time.monotonic() - panel.closed_at < 0.3:
+            panel.hide()
+            return
+        self._fill_style_combo()  # presets made in Interactive Images since the panel was built
+        self._sync_style_controls()
+        self._place_settings_panel()
+        panel.show()
+
+    def _place_settings_panel(self):
+        """Size the Aa panel to its rows (the theme editor open or not) and anchor it under the Aa button, right
+        edges aligned."""
+        panel = self._settings_panel
+        # a circle shown or hidden just now (the style's own) must count before the panel takes its size
+        for layout in (self._themes_row_layout, panel.layout()):
+            layout.invalidate()
+            layout.activate()
+        panel.adjustSize()
+        anchor = self._settings_btn.mapToGlobal(QPoint(self._settings_btn.width(), self._settings_btn.height() + 4))
+        panel.move(anchor.x() - panel.width(), anchor.y())
 
     # ── Event filter (block wheel scroll in paginated modes) ──────────────
 
@@ -13107,7 +13802,16 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
     # _get_theme moved verbatim to reader_doc.ReaderDocMixin (inherited).
 
     def _apply_reader_style(self):
-        t = self._get_theme()
+        import interactive_css_presets
+
+        # An interactive style on the page colours the reader's chrome too (TOC, bars, panels), like the mobile
+        # reader's bars; without one the chrome follows the reader theme.
+        palette = self._chrome_palette()
+        t = palette or self._get_theme()
+        self._apply_chrome_style(palette)
+        toc_selected_bg = palette["accent"] if palette else t['border']
+        toc_selected_fg = interactive_css_presets.contrast(palette["accent"]) if palette else t['heading']
+        toc_font = f"font-family: {palette['font']};" if palette and palette.get("font") else ""
         bg = t['bg']
         fg = t['fg']
         border = t['border']
@@ -13142,8 +13846,10 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
                     css + f"QTextBrowser {{ border-right: 1px solid {border}; }}")
             if self._reader_right is not None:
                 self._reader_right.setStyleSheet(css)
-        # Theme all surrounding containers
-        self.setStyleSheet(f"QDialog {{ background: {bg}; }}")
+        # Theme all surrounding containers, and the message boxes / input dialogs the reader opens (a plain QDialog
+        # rule reached them too: the page colour under the app's own text colour, unreadable on a light page)
+        accent = palette["accent"] if palette else t.get('link', border)
+        self.setStyleSheet(reader_dialog_sheet(bg, fg, border, button_bg, button_hover, accent))
         self._reader_stack.setStyleSheet(f"QStackedWidget {{ background: {bg}; border: none; }}")
         self._double_widget.setStyleSheet(f"background: {bg};")
         # Row styling notes:
@@ -13158,7 +13864,7 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         #     divider line.
         self._toc_list.setStyleSheet(f"""
             QListWidget {{ background: {bg}; border: none;
-                color: {fg}; font-size: 9pt; padding: 4px; outline: 0; }}
+                color: {fg}; font-size: 9pt; padding: 4px; outline: 0; {toc_font} }}
             QListWidget::item {{
                 padding: 8px 10px;
                 margin-bottom: 2px;
@@ -13166,7 +13872,7 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
                 border-bottom: 1px solid {border};
                 background-clip: padding-box;
             }}
-            QListWidget::item:selected {{ background: {border}; color: {t['heading']}; }}
+            QListWidget::item:selected {{ background: {toc_selected_bg}; color: {toc_selected_fg}; }}
             QListWidget::item:hover {{ background: {t['code_bg']}; }}
             QScrollBar:vertical {{ width: 8px; background: {bg}; }}
             QScrollBar::handle:vertical {{ background: {border}; border-radius: 4px; min-height: 20px; }}
@@ -13185,7 +13891,8 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         except Exception:
             pass
         self._toc_list.viewport().setStyleSheet(f"background: {bg};")
-        self._nav_bar.setStyleSheet(f"background: {bg}; border-top: 1px solid {border};")
+        nav_bg = palette["bar"] if palette else bg  # a style's bars: the mobile reader's bottom bar colour
+        self._nav_bar.setStyleSheet(f"background: {nav_bg}; border-top: 1px solid {border};")
         self._loading_widget.setStyleSheet(f"background: {bg};")
         self._splitter.setStyleSheet(f"QSplitter::handle {{ background: transparent; width: 0px; }}")
         self._search_bar.setStyleSheet(f"""
@@ -14513,7 +15220,7 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
 
     def _on_font_family_changed(self, family):
         """Update reader font family and re-render."""
-        family = (family or "").strip()
+        family = _font_choice_value(family)
         if not family or family == self._font_family:
             return
         self._font_family = family
@@ -14556,6 +15263,7 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
                 if hasattr(w, 'page'):
                     w.page().setBackgroundColor(bg)
         self._apply_reader_style()
+        self._sync_style_controls()
         self._loaded_chapter = -1  # force re-render for inline styles
         self._render_current()
 
@@ -14786,6 +15494,12 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
             # QTextBrowser installs its document synchronously; WebEngine uses
             # the loadFinished hook below after the replacement page is ready.
             self._apply_pending_scroll_hint()
+        if not _HAS_WEBENGINE:
+            # no loadFinished without WebEngine: read-aloud learns of the new page here
+            try:
+                self._tts_on_page_loaded()
+            except Exception:
+                pass
 
         # Let Chromium begin the current page load before starting background
         # work for the following chapter.
@@ -14869,7 +15583,70 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
             def_action.triggered.connect(
                 lambda: self._open_web_define(selected))
 
+        import auto_redaction
+        raw_btn = getattr(self, "_raw_btn", None)
+        translated_view = (raw_btn is not None and not raw_btn.isHidden()
+                           and not getattr(self, "_show_raw", False))
+        redact_action = menu.addAction("\U0001f58d\ufe0f  " + (
+            auto_redaction.MENU_TEXT_RAW_ONLY if translated_view else auto_redaction.MENU_TEXT))
+        redact_action.setEnabled(not translated_view)
+        redact_action.triggered.connect(
+            lambda: self._redact_line_at(browser, pos))
+
         menu.exec(browser.mapToGlobal(pos))
+
+    def _redact_line_at(self, browser, pos) -> None:
+        """Put the whole line under *pos* (or every selected line) in the Auto Redaction list."""
+        import json
+        import auto_redaction
+        if _HAS_WEBENGINE and hasattr(browser, "page"):
+            zoom = browser.zoomFactor() or 1.0
+            browser.page().runJavaScript(
+                f"(function(){{{auto_redaction.LINES_JS}\n"
+                f"return JSON.stringify(glLinesAt({pos.x() / zoom}, {pos.y() / zoom}));}})()",
+                lambda found: self._add_redaction_lines(json.loads(found or "[]")))
+            return
+        cursor = browser.textCursor()
+        if not cursor.hasSelection():
+            cursor = browser.cursorForPosition(pos)
+        start, end = cursor.selectionStart(), cursor.selectionEnd()
+        block = browser.document().findBlock(start)
+        lines = []
+        while block.isValid() and block.position() <= end:
+            at = block.position()
+            for part in block.text().split("\u2028"):
+                if at <= end and at + len(part) >= start:
+                    lines.append(part)
+                at += len(part) + 1
+            block = block.next()
+        self._add_redaction_lines(lines)
+
+    def _add_redaction_lines(self, lines) -> None:
+        """Save *lines* in the Auto Redaction list and say so next to the mouse."""
+        import auto_redaction
+        from PySide6.QtWidgets import QToolTip
+        owner = self.parent()
+        while owner is not None and not callable(getattr(owner, "save_config", None)):
+            owner = owner.parent()
+        config = getattr(owner, "config", None)
+        if not isinstance(config, dict):
+            config = self._config
+        added, _skipped = auto_redaction.add_lines(config, lines)
+        message = auto_redaction.added_message(lines, added, auto_redaction.load_enabled(config))
+        if added:
+            words = config[auto_redaction.WORDS_KEY]
+            self._config[auto_redaction.WORDS_KEY] = list(words)
+            dialog = getattr(owner, "_auto_redaction_dialog", None)
+            try:
+                if dialog is not None and dialog.isVisible():
+                    # the open management window saves its own list: it gets the new lines too
+                    dialog.patterns[:0] = [w for w in words[:added] if not dialog._is_listed(w)]
+                    dialog._refresh_tree()
+            except RuntimeError:
+                pass  # its window was deleted
+            if not _persist_config_via_parent(self):
+                message = "The redaction list could not be saved"
+        QToolTip.showText(QCursor.pos(), message, self, QRect(), 4000)
 
     def _open_google_translate(self, text: str, target_code: str) -> None:
         """Hand off *text* to translate.google.com via the default browser."""
@@ -14920,6 +15697,10 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         if not self._chapters:
             self._finish_raw_toggle()
             return
+        try:
+            self._tts_on_page_loaded()
+        except Exception:
+            pass
         # Prime phase: the scroll-mode render has just completed. Swap
         # back to the configured paginated mode immediately — this is the
         # event-driven replacement for the previous fixed-delay timer.
@@ -15886,9 +16667,11 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         runs on an orderly quit, and users' library / reader tweaks
         shouldn't hinge on that.
         """
+        self._tts_shutdown()
         self._config['epub_reader_font_size'] = self._font_size
         self._config['epub_reader_line_spacing'] = self._line_spacing
         self._config['epub_reader_theme'] = self._theme_index
+        self._config['epub_reader_style_preset'] = self._style_preset
         if getattr(self, '_priming_initial_render', False):
             self._config['epub_reader_layout'] = getattr(
                 self, '_prime_saved_mode', self._layout_mode)

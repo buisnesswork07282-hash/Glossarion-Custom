@@ -75,6 +75,7 @@ Rules: Python 3.10 compatible; never import PySide6, translator_gui or dpi_setup
 import contextlib
 import json
 import os
+from subtitle_processor import SUBTITLE_EXTENSIONS
 import re
 import sys
 import tempfile
@@ -139,6 +140,12 @@ def _atomic_text_write(filepath, text):
         except OSError:
             pass
         raise
+
+
+def attachment_workspace_name(source_stem):
+    """The ``Attachments/<name>`` folder of an attached file with this stem."""
+    safe_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', str(source_stem or ""))
+    return safe_stem.rstrip(" .")[:120] or "Attachment"
 
 
 class ChatStoreMixin:
@@ -1069,7 +1076,7 @@ class ChatStoreMixin:
         extension = os.path.splitext(str(path or ''))[1].lower()
         return extension in {
             '.txt', '.epub', '.pdf', '.md', '.markdown', '.html', '.htm',
-            '.xhtml', '.xml', '.json', '.csv', '.tsv', '.srt', '.ass', '.lrc', '.vtt', '.log',
+            '.xhtml', '.xml', '.json', '.csv', '.tsv', *SUBTITLE_EXTENSIONS, '.log',
         } or extension in (
             ChatStoreMixin._IMAGE_ATTACHMENT_EXTENSIONS
             | ChatStoreMixin._VISION_ARCHIVE_ATTACHMENT_EXTENSIONS
@@ -2036,13 +2043,10 @@ class ChatStoreMixin:
         """Return the run-style output folder for the current attachment."""
         if not self._run_source_is_attachment or not self._run_source_path:
             return ""
-        import re
-
         source_stem = os.path.splitext(
             os.path.basename(self._run_source_path)
         )[0]
-        safe_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', source_stem)
-        safe_stem = safe_stem.rstrip(" .")[:120] or "Attachment"
+        safe_stem = attachment_workspace_name(source_stem)
         # Keep run-style attachment trees in their own namespace so an
         # attachment can never become the destination for ``Direct Text N``
         # files created by ordinary composer-only messages.
@@ -2186,8 +2190,28 @@ class ChatStoreMixin:
             shutil.copy2(glossary_path, target_path)
         return target_path
 
+    @staticmethod
+    def _video_result_files(root):
+        """The translated subtitles of a video or audio input under ``root`` (its folder, or the one above)."""
+        try:
+            folders = [root, *(entry.path for entry in os.scandir(root) if entry.is_dir())]
+        except (OSError, TypeError):
+            return []
+        folders = [folder for folder in folders if os.path.isfile(os.path.join(folder, "video_job.json"))]
+        if not folders:
+            return []
+        from video_subtitle_job import result_files
+
+        return [path for folder in folders for path in result_files(folder)
+                if path.lower().endswith(SUBTITLE_EXTENSIONS)]
+
     def _discover_generated_output(self):
         """Find the final translated artifact created inside the scoped temp root."""
+        # a video or audio input: the subtitles of the first finished language (the card lists every file)
+        media_files = ChatStoreMixin._video_result_files(self._temp_root)
+        if media_files:
+            self._expected_output = media_files[0]
+            return self._expected_output
         existing_expected = (
             self._expected_output
             if self._expected_output and os.path.isfile(self._expected_output)
@@ -2249,9 +2273,7 @@ class ChatStoreMixin:
             ".epub": {".epub": 140, ".pdf": 100, ".txt": 80, ".html": 60},
             ".cbz": {".epub": 140, ".pdf": 100, ".txt": 90, ".html": 60},
             ".pdf": {".pdf": 140, ".epub": 130, ".txt": 100, ".html": 70},
-            ".srt": {".srt": 160, ".txt": 70},
-            ".ass": {".ass": 160, ".txt": 70},
-            ".lrc": {".lrc": 160, ".txt": 70},
+            **{extension: {extension: 160, ".txt": 70} for extension in SUBTITLE_EXTENSIONS},
         }
         if self._run_output_mode == 'image':
             preferred = dict(generated_image_scores)
@@ -2493,14 +2515,14 @@ class ChatStoreMixin:
             if (
                 attached_extension in {
                     '.txt', '.epub', '.pdf', '.cbz', '.csv', '.json',
-                    '.srt', '.ass', '.lrc',
+                    *SUBTITLE_EXTENSIONS,
                 }
                 or attached_extension in self._IMAGE_ATTACHMENT_EXTENSIONS
                 or attached_extension in self._EXTRA_PASS_THROUGH_EXTENSIONS
             ):
                 self._temp_input = attached_path
             else:
-                # Preserve legacy support for markup/subtitle/log files by
+                # Preserve legacy support for markup/log files by
                 # adapting them to the regular text pipeline internally,
                 # while the composer/history still displays a file card.
                 try:
@@ -2531,7 +2553,7 @@ class ChatStoreMixin:
             self._temp_root,
             stem,
             f"{stem}_translated"
-            f"{self._run_source_extension if self._run_source_extension in {'.srt', '.ass', '.lrc'} else '.txt'}",
+            f"{self._run_source_extension if self._run_source_extension in SUBTITLE_EXTENSIONS else '.txt'}",
         )
         return manual_glossary_path
 

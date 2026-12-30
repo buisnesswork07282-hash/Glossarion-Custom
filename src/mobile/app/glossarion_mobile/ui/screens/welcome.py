@@ -10,7 +10,11 @@
    keyless routes; "Run on this phone (no account needed)": the on-device presets as one-tap buttons
    (size and a RAM hint for this phone from the engine's RAM gate, Light suggested, inline download
    progress; one tap downloads, loads and selects the model through the Model manager's
-   ``OnDeviceFlow``); then the Model field (ModelPicker, like the desktop's model dropdown) above your
+   ``OnDeviceFlow``; from the tap until the load ends the cell says "Loading…" or the NPU's line over a bar,
+   and after a failed NPU files download the row says why with "Try the NPU again") and the Custom cells (a
+   family's menu of sizes and quants, ``CustomModelSheet``); the heading's "🔍 Hugging Face" link opens the
+   Search Hugging Face sheet (``hf_search.HfSearchSheet``; a picked quant becomes its own cell);
+   then the Model field (ModelPicker, like the desktop's model dropdown) above your
    own API key (the desktop main key field, ``api_key``) and a local Ollama / LM Studio host on your PC
    (Settings › Endpoints). Next
    moves on (without a sign-in or a model it counts as skipped).
@@ -41,7 +45,9 @@ from typing import Any, Callable, Optional, Sequence
 
 import flet as ft
 
+from glossarion_mobile.ui import motion
 from glossarion_mobile.ui.components._handlers import call_handler
+from glossarion_mobile.ui.components.content_width import FluidCap
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_ASSET
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.screens.base import Screen
@@ -58,23 +64,49 @@ from glossarion_mobile.ui.screens.welcome_flow import (
     WelcomeFlow,
     welcome_glossary_updates,
 )
-from glossarion_mobile.ui.theme import number_keyboard
+from glossarion_mobile.services import platform_caps
+from glossarion_mobile.ui.theme import number_keyboard, semantic
 
 log = logging.getLogger(__name__)
 
+#: the "Run on this phone" heading's link to the Hugging Face search sheet (short: it shares the heading's line)
+HF_SEARCH_LINK = "🔍 Hugging Face"
+
 #: Step 1 sign-ins, all equal (U11 item 1): (provider, button label).
+#: "google" is the Gemini subscription (authgem/: the Gemini app on the in-app Google sign-in);
+#: "authgem" is the Vertex OAuth sign-in (authgem-vertex/, Google Cloud billing per request).
 SIGN_INS = (("authgpt", "Sign in with ChatGPT"), ("authcd", "Sign in with Claude"),
-            ("authgem", "Sign in with Vertex (Pay as you go)"), ("authgrok", "Sign in with Grok"),
-            ("authnan", "Sign in with NanoGPT"), ("authds", "Sign in with DeepSeek"))
-#: sign-ins whose long label uses smaller type to fit its half row. authgem/ bills Google Cloud
+            ("google", "Sign in with Gemini"), ("authgem", "Sign in with Vertex (Pay as you go)"),
+            ("authgrok", "Sign in with Grok"), ("authnan", "Sign in with NanoGPT"),
+            ("authds", "Sign in with DeepSeek"))
+#: sign-ins whose long label uses smaller type to fit its half row. authgem-vertex/ bills Google Cloud
 #: Vertex AI per request; it is not a Gemini subscription, so it is not labelled "Gemini".
 SMALL_LABELS = frozenset({"authgem"})
+#: grid columns (of 12) of a sign-in cell; the rest take 4 (a third): ChatGPT · Claude · Gemini /
+#: Vertex (Pay as you go) · Grok / NanoGPT · DeepSeek
+SIGN_IN_COLS = {"authgem": 8}
+#: a desktop window: every sign-in and no-account cell the same width, four to a row from a medium window up
+#: (Vertex's long label shortens with ellipsis and the tooltip; no cell spans two)
+DESKTOP_CELL_COLS = {"xs": 4, "md": 3}
+DESKTOP_KEYLESS_COLS = {"xs": 6, "md": 3}
 OTHER_SIGN_INS = SIGN_INS[1:]
 #: Step 1 keyless routes (U13): (provider, button label). Their models are polled before the user picks one.
 #: ocz/ (OpenCode Zen) runs through the desktop OpenCode CLI and cannot run on a phone.
 KEYLESS = (("authchatgpt", "ChatGPT web chat"), ("authnd", "NVIDIA free models"))
 #: the Halgakos logo beside the step-1 title (was 96 dp above it)
 WELCOME_LOGO = 56
+#: the desktop Welcome column (``WelcomeScreen.content_width``): 70 % of the window, never below 880 dp, with no
+#: upper cap (owner, Flet Mini: the old 1240 dp cap kept it under 70 % on a large display, "restricted to a
+#: narrow area"); it sits on the page background, no card (owner: "blend with the background on desktop")
+WELCOME_CARD_MIN, WELCOME_CARD_SHARE, WELCOME_CARD_MAX = 880, 0.7, float("inf")
+#: a desktop page's room on the right for its scrollbar, which stays visible there (``theme``: thumb 8 dp)
+#: and was drawn over the text and the buttons of the last column
+SCROLLBAR_GUTTER = 16
+#: Step 4: shown under a button whose request left the permission off without saying why
+PERMISSION_STILL_OFF = {
+    "notifications": "Notifications are still off. Turn them on for Glossarion in the system settings.",
+    "battery": "Battery optimisation is still on for Glossarion. Turn it off in the system settings.",
+}
 #: output-token slider range (the mobile default is 16,384; the field takes any value)
 TOKEN_SLIDER = (1024, 131072)
 #: batch-size slider range; the field takes any larger value
@@ -82,6 +114,8 @@ BATCH_SLIDER = (1, 50)
 #: desktop defaults when nothing is saved (``translation_temperature`` 0.3; the API call delay of a config
 #: without ``delay`` is the range 3-7 s: ``settings_rules.delay_range_text``)
 DEFAULT_TEMPERATURE = 0.3
+#: seconds after the Permissions page opens before its system dialogs come up (the page slides in first)
+PERMISSIONS_ASK_DELAY = 0.4
 #: the temperature for an on-device model (``setting_writes.ON_DEVICE_TEMPERATURE``)
 from glossarion_mobile.state.setting_writes import ON_DEVICE_TEMPERATURE as ONDEVICE_TEMPERATURE  # noqa: E402
 RATE_LIMIT_WARNING = ("Higher batch sizes send more requests at once and lower delays send them faster: respect your "
@@ -89,7 +123,8 @@ RATE_LIMIT_WARNING = ("Higher batch sizes send more requests at once and lower d
                       "own web chat; keep them at batch size 1 with a delay, or the site may limit or block you.")
 #: ModelSheet search that lists a provider's sign-in models (step 2, after signing in): the default
 #: model stays ``authgpt/gpt-6-luna`` until another model is chosen.
-PROVIDER_MODEL_QUERY = {"authgpt": "authgpt/", "authcd": "authcd/", "authgem": "authgem", "authgrok": "authgrok/",
+PROVIDER_MODEL_QUERY = {"authgpt": "authgpt/", "authcd": "authcd/", "authgem": "authgem-vertex", "google": "authgem/",
+                        "authgrok": "authgrok/",
                         "authnan": "authnan/", "authds": "authds/", "authnd": "authnd/", "authchatgpt": "authchatgpt/"}
 
 #: the on-device preset Welcome suggests (Qwen3.5 2B: quick drafts on most phones)
@@ -100,8 +135,10 @@ ONDEVICE_CELLS = 4
 #: a cell's second line by ``OnDeviceFlow.row_state`` (short: a quarter of a 360 dp row)
 ONDEVICE_LABELS = {"checking": "Checking…", "paused": "Resume", "busy": "Starting…", "error": "Retry",
                    "in_use": "✓ In use", "use": "Tap to use"}
-#: the GPU-friendly (Q4_0) preset cells (owner 2026-10-27: shown on every Android phone, they must fit a
-#: quarter row): a smaller name, "Garbage GPU" for "Garbage · GPU (Q4_0)" (the full name is the tooltip)
+#: room above the "Run on" dropdown on Welcome: its floating label clears the cells above it
+RUN_MODE_GAP = 8
+#: the cells of a chosen quant (they must fit a quarter row): a smaller name, on up to two lines, and "Garbage
+#: GPU" for a former preset "Garbage · GPU (Q4_0)" (the full name is the tooltip)
 ONDEVICE_GPU_NAME_SIZE = 10
 _GPU_NAME_SUFFIX = " · GPU (Q4_0)"
 
@@ -109,6 +146,8 @@ _GPU_NAME_SUFFIX = " · GPU (Q4_0)"
 def ondevice_cell_name(preset: dict) -> str:
     """A preset's name in its Welcome cell: the stock Q4_0 suffix shortened to " GPU"."""
     name = str(preset.get("name") or "")
+    if name.startswith("Qwen 3.5 9B · "):
+        return "Qwen 9B\n" + name.split(" · ", 1)[1]
     return name[:-len(_GPU_NAME_SUFFIX)] + " GPU" if name.endswith(_GPU_NAME_SUFFIX) else name
 
 __all__ = [
@@ -127,6 +166,11 @@ __all__ = [
 
 
 class WelcomeScreen(Screen):
+    #: a centred column on desktop windows instead of a phone column stretched across the window; it grows with
+    #: the window (owner, Flet Mini: the first page "didn't auto fill for my display"): 70 %, from 880 dp up.
+    #: No card: it blends with the page background (owner 2026-12-06)
+    content_width = FluidCap(WELCOME_CARD_MIN, WELCOME_CARD_SHARE, WELCOME_CARD_MAX)
+    content_card = False
     title = "Welcome"
 
     def __init__(
@@ -174,7 +218,12 @@ class WelcomeScreen(Screen):
         #: a button for a permission that is already given (the launch dialog, or an earlier visit)
         self.on_permission_status: Optional[Callable[[], Any]] = None
         self.permission_state: dict = {}
+        #: permission key -> opens the system settings page for it (shown with a "still off" / error note)
+        self.on_open_settings: dict = {}
+        #: permissions asked for on step 4 (a still-off one shows ``PERMISSION_STILL_OFF``)
+        self._permissions_requested: set = set()
         self._permission_check: Any = None
+        self._permissions_asked = False  # the Permissions page asked its dialogs (once per Welcome)
         self.on_try = on_try
         self.is_android = is_android
         self.is_ios = is_ios
@@ -184,6 +233,7 @@ class WelcomeScreen(Screen):
         self.page = page
         self.login_sheet: Any = None
         self.provider_status: dict = {}
+        self.signing_in: set = set()  # providers whose sign-in is under way (their button spins)
         self.catalog = catalog
         self.current_model = current_model
         self.on_set_model = on_set_model
@@ -225,12 +275,24 @@ class WelcomeScreen(Screen):
     def _note(text: str, **kw: Any) -> ft.Control:
         return ft.Text(text, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT, **kw)
 
+    @staticmethod
+    def _scroll_page(controls: list, spacing: float) -> ft.Column:
+        """A page that scrolls. On a desktop the scrollbar stays visible over the page's right edge, so the
+        controls keep ``SCROLLBAR_GUTTER`` free there (inside the scrolling view: the bar sits in that gutter)."""
+        if not platform_caps.is_desktop():
+            return ft.Column(controls, spacing=spacing, scroll=ft.ScrollMode.AUTO)
+        inner = ft.Column(controls, spacing=spacing)
+        return ft.Column([ft.Container(content=inner, padding=ft.Padding.only(right=SCROLLBAR_GUTTER),
+                                       key="welcome-scroll-gutter")],
+                         spacing=0, scroll=ft.ScrollMode.AUTO,
+                         horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+
     def _page_sign_in(self) -> ft.Control:
         """Step 1, one page (owner 2026-10-16: the former step 2 "Other providers" merged in): a compact
         header, the sign-ins two per row, the keyless routes, then your own API key / another model /
         a local host. Small type so it fits a 360-412 dp phone at 100 % text; it scrolls at large text."""
         self._ensure_oauth()
-        return ft.Column(
+        return self._scroll_page(
             [
                 ft.Row([ft.Image(src=HALGAKOS_ASSET, width=WELCOME_LOGO, height=WELCOME_LOGO),
                         ft.Column([ft.Text(STEP_TITLES["sign_in"], theme_style=ft.TextThemeStyle.TITLE_LARGE),
@@ -244,8 +306,7 @@ class WelcomeScreen(Screen):
                 self._section("No account needed"),
                 ft.ResponsiveRow([self._keyless_row(provider, label) for provider, label in KEYLESS],
                                  spacing=8, run_spacing=4, key="welcome-keyless"),
-                self._section("Run on this phone (no account needed)"),
-                self._ondevice_section(),
+                self._ondevice_section(),  # "Run on this phone": its heading, the cells, "🔍 Hugging Face"
                 self._section("Your own API key or a model on your PC"),
                 # the Model field above the key, with the PC's local host beside it (one row: page 1 still
                 # fits a 360 x 800 dp phone)
@@ -257,7 +318,6 @@ class WelcomeScreen(Screen):
                        spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER, key="welcome-api-key"),
             ],
             spacing=6,
-            scroll=ft.ScrollMode.AUTO,
         )
 
     # ---- "Run on this phone": the on-device presets (OnDeviceFlow of the Model manager) ------------------
@@ -273,9 +333,47 @@ class WelcomeScreen(Screen):
             self.ondevice = OnDeviceFlow(service=service, prefs=self.prefs, page=self.page,
                                          use_model=self._use_local_model, current_model=self.current_model,
                                          notify=self._ondevice_note, on_change=self.render_ondevice)
-            self.ondevice.offer_gpu_presets_once()  # Android: the Q4_0 presets show whatever the GPU switch says
-            self._ondevice_unsub = service.downloads.subscribe(lambda state: self.render_ondevice())
+            self.ondevice.custom_used = self._ondevice_used
+            unsubs = [service.downloads.subscribe(lambda state: self.render_ondevice())]
+            subscribe = getattr(service, "subscribe", None)
+            if subscribe is not None:  # the NPU check / files / start, "Run on": only when what they show changes
+                unsubs.append(subscribe(lambda snap: self._npu_changed()))
+            self._ondevice_unsub = lambda: [unsub() for unsub in unsubs]
         return self.ondevice
+
+    @staticmethod
+    def _ondevice_shown(flow: Any) -> tuple:
+        """What an engine notice can change in the on-device row: the NPU progress line (its files' download: the
+        bytes or the retry line), the "Run on" choices and value (the NPU check adds the NPU modes and changes what
+        Auto names), the loading model (a cell's loading state; an indeterminate bar is not rebuilt while only the
+        load runs) and a failed NPU files download's line ("Try the NPU again")."""
+        if flow is None:
+            return None, (), None, None, None
+        modes = flow.run_mode_options()
+        service = flow.service
+        loading = (tuple(sorted(flow.loading_stems)), getattr(service, "loading_model", lambda: None)())
+        return ((flow.npu_progress() or {}).get("text"), tuple((mode, service.run_mode_label(mode)) for mode in modes),
+                service.run_mode_shown() if modes else None, loading, WelcomeScreen._npu_files_note(flow))
+
+    @staticmethod
+    def _npu_files_note(flow: Any) -> tuple:
+        """``(stem, line)`` of the current on-device model while its NPU files download failed (the service's
+        ``npu_files_note``), else ``(stem, None)``; only while the current model is ``local/<stem>`` (a cloud model
+        with a local one still loaded shows nothing: the try-again reload would switch the model)."""
+        model = str(flow.current_model() if flow.current_model else "")
+        stem = model[len("local/"):] if model.lower().startswith("local/") else None
+        note = getattr(flow.service, "npu_files_note", None)
+        try:
+            return stem, (note(stem) if callable(note) and stem else None)
+        except Exception:
+            return stem, None
+
+    def _npu_changed(self) -> None:
+        """An engine notice: re-render the on-device row only when what it shows from the engine changed."""
+        shown = self._ondevice_shown(self.ondevice)
+        if shown != getattr(self, "_npu_shown", None):
+            self._npu_shown = shown
+            self.render_ondevice()
 
     def _ondevice_section(self) -> ft.Control:
         self.ondevice_box.content = self._ondevice_content()
@@ -283,24 +381,46 @@ class WelcomeScreen(Screen):
 
     def _ondevice_content(self) -> ft.Control:
         flow = self.ondevice_flow()
+        heading = self._section(f"Run on {platform_caps.this_device()} (no account needed)")
         if flow is None:
-            return ft.Row([ft.Text("On-device models", theme_style=ft.TextThemeStyle.BODY_SMALL),
-                           ReasonChip(reason="Model manager › On-device")], wrap=True, key="welcome-ondevice")
+            return ft.Column([heading, ft.Row([ft.Text("On-device models", theme_style=ft.TextThemeStyle.BODY_SMALL),
+                                               ReasonChip(reason="Model manager › On-device")],
+                                              wrap=True, key="welcome-ondevice")], spacing=2, tight=True)
         rows = flow.presets()
         suggested = self.suggested_ondevice(rows)
+        from glossarion_mobile.services.local_llm.presets import CUSTOM_FAMILIES
+
         cells = [self._ondevice_cell(flow, index, preset, preset.get("name") == suggested)
                  for index, preset in enumerate(rows)]
-        lines: list[ft.Control] = [ft.ResponsiveRow(cells, spacing=6, run_spacing=4, key="welcome-ondevice")]
-        if flow._gpu_backend():
-            # the Model manager's "Use GPU (experimental)" switch and its Q4_0 presets button; the long
-            # note stays on the engine card (page 1 must still fit a 360 x 800 phone)
-            lines.extend(control for control in flow._gpu_section(key_prefix="welcome")
-                         if control is not flow.gpu_note and control is not flow.gpu_status)
+        cells.extend(self._custom_cell(flow, family) for family in CUSTOM_FAMILIES)
+        run_row = bool(flow.run_mode_options())
+        # "🔍 Hugging Face" shares a row that is a 48 dp tap target already: "Run on" when it shows, else the heading
+        lines: list[ft.Control] = [heading if run_row else self._ondevice_heading(heading),
+                                   ft.ResponsiveRow(cells, spacing=6, run_spacing=4, key="welcome-ondevice")]
+        if run_row:
+            # the Model manager's "Run on" dropdown and its Q4_0 hint; the mode's line, the layer slider and the
+            # GPU fallback line stay in On-device settings to keep Welcome compact.
+            section = flow._run_section(key_prefix="welcome")
+            # the dropdown's floating label sits above its border: room so it clears the cells above
+            lines.extend(ft.Container(content=ft.Row([ft.Container(content=control, expand=True), self._hf_link()],
+                                                     spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                                      padding=ft.Padding.only(top=RUN_MODE_GAP),
+                                      key="welcome-run-mode-box") if control is flow.run_mode else control
+                         for control in section if control is flow.run_mode or control is flow.gpu_swap_box)
+        # what this render shows, read first: ``_npu_changed`` re-renders when a later notice differs from it
+        self._npu_shown = self._ondevice_shown(flow)
+        busy = flow.npu_progress_row("welcome")  # the NPU check / files / start: a bar, never a wait
+        if busy is not None:
+            lines.append(busy)
+        else:
+            retry = self._npu_retry_row(flow, *self._npu_shown[4])
+            if retry is not None:
+                lines.append(retry)
         note = self.model_notes.get("local")
         if note:
             lines.append(ft.Text(note, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                                  key="welcome-model-local", max_lines=2, overflow=ft.TextOverflow.ELLIPSIS))
-        return ft.Column(lines, spacing=2, tight=True) if len(lines) > 1 else lines[0]
+        return ft.Column(lines, spacing=2, tight=True)
 
     def suggested_ondevice(self, rows: Sequence[dict]) -> Optional[str]:
         """Light, unless it is too big for this phone: then the biggest preset that fits."""
@@ -330,24 +450,35 @@ class WelcomeScreen(Screen):
             # tapping a downloading cell offers to cancel it (use_ondevice)
             detail = (f"{download.percent}% · ✕" if download.phase == "downloading"
                       else ONDEVICE_LABELS["checking"])
+        elif state == "loading":
+            detail = status  # "Loading…", or the NPU's own line while its files download or it starts
+        elif state == "use" and lp.is_sigma(preset.get("repo")):
+            detail = "Installed"
         elif state in ONDEVICE_LABELS:
-            detail = ONDEVICE_LABELS[state]
+            detail = platform_caps.desktop_words(ONDEVICE_LABELS[state])
         else:
             detail = " ".join(x for x in (dl.format_bytes(lp.download_size(preset)) if lp.download_size(preset)
                                           else "", mark) if x)
-        gpu = lp.is_gpu_quant(preset.get("file"))
+            if lp.is_sigma(preset.get("repo")) and not lp.download_size(preset):
+                detail = "Quants"
+        gpu = " · " in str(preset.get("name") or "")  # a chosen quant ("Qwen 3.5 2B · Q4_0"), a former GPU preset
         name = ondevice_cell_name(preset) + (" ⭐" if suggested else "")
         color = {"refuse": ft.Colors.ERROR, "confirm": ft.Colors.TERTIARY}.get(verdict) if state == "download" else None
         tooltip = " · ".join(x for x in (str(preset.get("name") or "") if gpu else "", str(preset.get("note") or ""),
                                          words if state == "download" else status) if x)
         lines: list[ft.Control] = [
-            ft.Text(name, theme_style=ft.TextThemeStyle.LABEL_MEDIUM, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
-                    size=ONDEVICE_GPU_NAME_SIZE if gpu else None),
-            ft.Text(detail, theme_style=ft.TextThemeStyle.LABEL_SMALL, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
-                    color=color or ft.Colors.ON_SURFACE_VARIANT),
+            ft.Text(name,
+                    theme_style=ft.TextThemeStyle.LABEL_MEDIUM, max_lines=2 if gpu or lp.is_sigma(preset.get("repo")) else 1,
+                    overflow=ft.TextOverflow.ELLIPSIS, size=ONDEVICE_GPU_NAME_SIZE if gpu else None),
+            ft.Text(detail, theme_style=ft.TextThemeStyle.LABEL_SMALL, max_lines=2 if state == "loading" else 1,
+                    overflow=ft.TextOverflow.ELLIPSIS, color=color or ft.Colors.ON_SURFACE_VARIANT),
         ]
         if state in ("downloading", "paused") and download is not None:
             lines.append(ft.ProgressBar(value=download.fraction, bar_height=3, border_radius=2))
+        elif state == "loading":  # from the tap until the load ends: the NPU files' fraction, else indeterminate
+            from glossarion_mobile.ui.screens.local_models_panel import _loading_bar
+
+            lines.append(_loading_bar(flow.loading_state(stem), f"{self.ondevice_key(preset)}-loading"))
         return ft.Container(
             content=ft.Column(lines, spacing=0, tight=True),
             padding=ft.Padding.symmetric(horizontal=6, vertical=5),
@@ -363,6 +494,70 @@ class WelcomeScreen(Screen):
             col={"xs": 12 // ONDEVICE_CELLS},
         )
 
+    def _custom_cell(self, flow: Any, family: dict) -> ft.Control:
+        """A Custom row as a cell: its family's name over "Custom"; a tap opens its menu of sizes and quants."""
+        return ft.Container(
+            content=ft.Column([
+                ft.Text(family["name"], theme_style=ft.TextThemeStyle.LABEL_MEDIUM, max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS),
+                ft.Text("Custom", theme_style=ft.TextThemeStyle.LABEL_SMALL, max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS, color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=0, tight=True),
+            padding=ft.Padding.symmetric(horizontal=6, vertical=5),
+            border_radius=10,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            tooltip=f"Custom · {family['name']}: choose a size and a quant",
+            on_click=lambda e, f=family["id"]: self._open_custom(f, e),
+            key=f"welcome-ondevice-custom-{family['id']}",
+            col={"xs": 12 // ONDEVICE_CELLS},
+        )
+
+    def _hf_link(self) -> ft.Control:
+        """"🔍 Hugging Face": the search sheet (``OnDeviceFlow.open_hf_search``); a picked quant joins the presets
+        as its own cell and counts like a sign-in. A full 48 dp tap target (the text alone is ~20 dp tall), so it
+        sits in a row that is that tall anyway ("Run on", or the heading's own row): page 1 keeps its height."""
+        from glossarion_mobile.ui.tokens import SIZES
+
+        return ft.Container(
+            content=ft.Text(HF_SEARCH_LINK, theme_style=ft.TextThemeStyle.LABEL_MEDIUM,
+                            color=ft.Colors.PRIMARY, weight=ft.FontWeight.W_600, max_lines=1),
+            height=SIZES["hit_target"], alignment=ft.Alignment.CENTER,
+            padding=ft.Padding.symmetric(horizontal=8), border_radius=8, ink=True,
+            tooltip="Search Hugging Face for a GGUF model to run on this phone",
+            on_click=lambda e: self.open_hf_search(e), key="welcome-ondevice-hf-search")
+
+    def _ondevice_heading(self, heading: ft.Text) -> ft.Control:
+        """"Run on this phone" with "🔍 Hugging Face" at the end of its line (no "Run on" row to share)."""
+        heading.max_lines, heading.overflow = 1, ft.TextOverflow.ELLIPSIS  # one line beside the link at 360 dp
+        return ft.Row([ft.Container(content=heading, expand=True), self._hf_link()], spacing=4,
+                      vertical_alignment=ft.CrossAxisAlignment.CENTER, key="welcome-ondevice-heading")
+
+    def open_hf_search(self, e: Any = None) -> Any:
+        flow = self.ondevice_flow()
+        if flow is None:
+            return None
+        from glossarion_mobile.ui.screens.local_models_panel import tapped_page
+
+        self._find_flow_page(flow)
+        return flow.open_hf_search(page=tapped_page(e))
+
+    def _open_custom(self, family_id: str, e: Any = None) -> Any:
+        flow = self.ondevice_flow()
+        if flow is None:
+            return None
+        from glossarion_mobile.ui.screens.local_models_panel import tapped_page
+
+        self._find_flow_page(flow)
+        return flow.open_custom(family_id, page=tapped_page(e))
+
+    def _find_flow_page(self, flow: Any) -> None:
+        """The big-download / tight-RAM questions need the page (as open_sign_in finds it)."""
+        if flow.page is None:
+            try:
+                flow.page = self.page or (self.body.page if self.body is not None else None)
+            except Exception:
+                flow.page = None
+
     async def use_ondevice(self, index: int) -> Optional[str]:
         """One tap: download (with its image support), load and select the preset's model; the Welcome
         can then go on (it counts like a sign-in)."""
@@ -370,16 +565,14 @@ class WelcomeScreen(Screen):
         if flow is None:
             return None
         self.model_notes.pop("local", None)
-        if flow.page is None:  # the big-download / tight-RAM questions need the page (as open_sign_in finds it)
-            try:
-                flow.page = self.page or (self.body.page if self.body is not None else None)
-            except Exception:
-                flow.page = None
+        self._find_flow_page(flow)
         rows = flow.presets()
         if 0 <= index < len(rows):
             stem = flow.stem_of_preset(rows[index])
             state, _status = flow.row_state(rows[index], stem)
             download = flow.active_download(stem)
+            if state == "loading":
+                return None  # a second tap while it loads starts nothing
             if state == "downloading" and download is not None:
                 # a second tap on a downloading cell is the undo of a mis-tap
                 name = str(rows[index].get("name") or "this model")
@@ -391,12 +584,16 @@ class WelcomeScreen(Screen):
                 return None
         model = await flow.get_preset(index)
         if model:
-            self.flow.signed_in = True
-            self.flow.skipped_sign_in = False
-            self.model_chosen(model)
-            self.model_notes["local"] = f"✓ Using {model} · runs on this phone"
-            self.render()
+            self._ondevice_used(model)
         return model
+
+    def _ondevice_used(self, model: str) -> None:
+        """An on-device model is in use: the Welcome can go on (it counts like a sign-in)."""
+        self.flow.signed_in = True
+        self.flow.skipped_sign_in = False
+        self.model_chosen(model)
+        self.model_notes["local"] = f"✓ Using {model} · runs on {platform_caps.this_device()}"
+        self.render()
 
     def _use_local_model(self, model: str) -> None:
         if self.on_set_model is not None:
@@ -405,6 +602,31 @@ class WelcomeScreen(Screen):
     def _ondevice_note(self, message: str) -> None:
         if not str(message).startswith("Model: "):  # the flow's own "Model: …" line; use_ondevice says it
             self.model_notes["local"] = str(message)
+
+    def _npu_retry_row(self, flow: Any, stem: Optional[str], line: Optional[str]) -> Optional[ft.Control]:
+        """After a failed NPU files download for the current on-device model: why (the service's line) and the Model
+        manager row's "Try the NPU again", right here; None otherwise (and never while that model loads)."""
+        if not stem or not line or flow.loading_state(stem) is not None:
+            return None
+        return ft.Row([
+            ft.Text(line, theme_style=ft.TextThemeStyle.BODY_SMALL, color=semantic("warning"), max_lines=2,
+                    overflow=ft.TextOverflow.ELLIPSIS, expand=True, key="welcome-npu-files-note"),
+            ft.TextButton(content="Try the NPU again", icon=ft.Icons.MEMORY, key="welcome-npu-retry",
+                          on_click=lambda e, s=stem: call_handler(self.retry_npu, s)),
+        ], spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER, key="welcome-npu-files")
+
+    async def retry_npu(self, stem: str) -> bool:
+        """"Try the NPU again" on Welcome (``OnDeviceFlow.retry_npu``: the failed download is forgotten), then the
+        model loads again at once, so the NPU files download right away with the cell's loading state and the NPU
+        progress line (on a phone still offline it loads on the CPU again and the line comes back)."""
+        flow = self.ondevice_flow()
+        if flow is None or flow.loading_state(stem) is not None:
+            return False
+        if not flow.retry_npu(stem):
+            self.render_ondevice()
+            return False
+        self.model_notes.pop("local", None)
+        return bool(await flow._use_other(stem))
 
     def render_ondevice(self) -> None:
         """Re-render only the on-device row (download progress arrives several times a second)."""
@@ -430,50 +652,78 @@ class WelcomeScreen(Screen):
                        ReasonChip(reason="Settings › Endpoints")], wrap=True, key="welcome-local")
 
     def _sign_in_row(self, provider: str, label: str) -> ft.Control:
-        """One sign-in cell: half the row (two per row on a phone); signed in, the whole row."""
-        control = self._sign_in_control(provider, label)
-        return ft.Container(content=control, col={"xs": 12 if provider in self.provider_status else 6})
+        """One sign-in cell, signed in or not: a third of the row (three per row on a phone); Vertex's long
+        "Pay as you go" label takes two thirds. Seven sign-ins stay three rows, so page 1 still fits."""
+        cols = dict(DESKTOP_CELL_COLS) if platform_caps.is_desktop() else {"xs": SIGN_IN_COLS.get(provider, 4)}
+        return ft.Container(content=self._sign_in_control(provider, label), col=cols)
 
     def _sign_in_control(self, provider: str, label: str) -> ft.Control:
+        """The provider's button, in place through the whole sign-in (v9.15.7 hotfix 4, owner: it "stayed silent
+        and disappeared"): it spins while the sign-in is under way, then shows a checkmark and opens the
+        ModelSheet on that provider's models; the model check's line sits under it."""
         short = label.replace("Sign in with ", "")
-        done = self.provider_status.get(provider) if provider in self.provider_status else None
+        small = provider in SMALL_LABELS and not platform_caps.is_desktop()  # a desktop cell is wide enough
         if provider in self.provider_status:
+            done = self.provider_status.get(provider) or {}
             who = done.get("email") or done.get("name") or ""
-            row: list[ft.Control] = [ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.PRIMARY),
-                                     ft.Text(f"{short} signed in" + (f" · {who}" if who else ""))]
-            if self.on_use_provider is not None or self.on_choose_model is not None:
-                row.append(ft.TextButton(content="Change model", key=f"welcome-use-{provider}",
-                                         on_click=lambda e, p=provider: self.use_provider(p)))
+            tip = f"{short} signed in" + (f" · {who}" if who else "") + " · change model"
+            lines: list[ft.Control] = [self._cell_button(short, tip, lambda e, p=provider: self.use_provider(p),
+                                                         f"welcome-use-{provider}", small=small, state="done")]
             note = self.model_notes.get(provider)
-            lines: list[ft.Control] = [ft.Row(row, wrap=True)]
             if note:
                 lines.append(ft.Text(note, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                                      key=f"welcome-model-{provider}"))
             return ft.Column(lines, spacing=2, tight=True, key=f"welcome-signed-{provider}")
+        state = "busy" if provider in self.signing_in else "idle"
+        if provider == "google":  # the Gemini subscription: the in-app Google sign-in (not an OAuth slot)
+            from glossarion_mobile.services import google_signin
+
+            available = google_signin.current() is not None
+            self._google_drawn_available = available
+            if not available:
+                return ft.Row([ft.Text(short, theme_style=ft.TextThemeStyle.BODY_SMALL),
+                               ReasonChip(reason="Needs the in-app sign-in", detail=google_signin.UNAVAILABLE)],
+                              wrap=True, key="welcome-signin-google")
+            return self._cell_button(short, label, lambda e: self.open_gemini_sign_in(), "welcome-signin-google",
+                                     state=state)
         if provider == "authds":  # DeepSeek's own site in the in-app browser (not an OAuth sign-in)
             from glossarion_mobile.services import webview_bridge
 
-            available, reason = webview_bridge.availability()
+            available, reason = webview_bridge.deepseek_availability()
+            self._authds_drawn_available = available
             if not available:
                 return ft.Row([ft.Text(short, theme_style=ft.TextThemeStyle.BODY_SMALL),
-                               ReasonChip(reason="Needs the in-app browser", detail=reason)],
+                               ReasonChip(reason=webview_bridge.needs_chip(), detail=reason)],
                               wrap=True, key="welcome-signin-authds")
-            return self._cell_button(short, label, lambda e: self.open_deepseek_sign_in(), "welcome-signin-authds")
+            return self._cell_button(short, label, lambda e: self.open_deepseek_sign_in(), "welcome-signin-authds",
+                                     state=state)
         if self.oauth is None:
             return ft.Row([ft.Text(short, theme_style=ft.TextThemeStyle.BODY_SMALL),
                            ReasonChip(reason="Sign-in unavailable in this build")], wrap=True)
         return self._cell_button(short, label, lambda e, p=provider: self.open_sign_in(p),
-                                 f"welcome-signin-{provider}", small=provider in SMALL_LABELS)
+                                 f"welcome-signin-{provider}", small=small, state=state)
 
     @staticmethod
     def _cell_button(text: str, tooltip: str, on_click: Callable[[Any], Any], key: str,
-                     small: bool = False) -> ft.Control:
-        """A half-row button: the provider's name only (the section title says what it does).
-        ``small`` uses smaller type for a long name."""
+                     small: bool = False, state: str = "idle") -> ft.Control:
+        """A grid-cell button: the provider's name only (the section title says what it does).
+        ``small`` uses smaller type for a long name. ``state``: "busy" spins (and ignores taps), "done" shows
+        a checkmark; the label cross-fades between them."""
         style = ft.TextThemeStyle.LABEL_SMALL if small else None
-        return ft.Row([ft.OutlinedButton(content=ft.Text(text, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
-                                                         theme_style=style),
-                                         tooltip=tooltip, on_click=on_click, key=key, expand=True,
+        name = ft.Text(text, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, theme_style=style,
+                       expand=True, expand_loose=True)
+        mark: Optional[ft.Control] = None
+        if state == "busy":
+            mark = ft.ProgressRing(width=14, height=14, stroke_width=2)
+        elif state == "done":
+            mark = ft.Icon(ft.Icons.CHECK_CIRCLE, size=16, color=ft.Colors.PRIMARY)
+        label = ft.Row([mark, name] if mark is not None else [name], spacing=6, tight=True,
+                       alignment=ft.MainAxisAlignment.CENTER, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                       key=f"{state}:{key}")
+        content = ft.AnimatedSwitcher(content=label, duration=motion.duration(), reverse_duration=motion.duration(),
+                                      transition=motion.switcher_transition(ft.AnimatedSwitcherTransition.SCALE))
+        return ft.Row([ft.OutlinedButton(content=content, tooltip=tooltip, key=key, expand=True,
+                                         on_click=None if state == "busy" else on_click, disabled=state == "busy",
                                          style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=8)))])
 
     def _keyless_row(self, provider: str, label: str) -> ft.Control:
@@ -486,7 +736,8 @@ class WelcomeScreen(Screen):
         if note:
             lines.append(ft.Text(note, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                                  key=f"welcome-model-{provider}"))
-        return ft.Container(content=ft.Column(lines, spacing=2, tight=True), col={"xs": 6})
+        cols = dict(DESKTOP_KEYLESS_COLS) if platform_caps.is_desktop() else {"xs": 6}
+        return ft.Container(content=ft.Column(lines, spacing=2, tight=True), col=cols)
 
     async def use_keyless(self, provider: str) -> None:
         """A keyless route: poll its models first, then use its recommended model (authchatgpt/: auto; authnd/: the highest
@@ -524,6 +775,15 @@ class WelcomeScreen(Screen):
             return None
         return self.ondevice_flow()
 
+    def apply_welcome_context(self) -> None:
+        """An on-device model with no saved Context starts at ``WELCOME_CONTEXT``, shown or skipped past alike."""
+        ondevice = self.local_context()
+        if ondevice is None or ondevice.service.settings()["n_ctx"]:
+            return
+        from glossarion_mobile.services.local_llm.service import WELCOME_CONTEXT
+
+        ondevice.service.save_context(WELCOME_CONTEXT)
+
     def shown_max_output_tokens(self) -> int:
         """The output-token limit Request size shows: the value set here, else (on-device) half the context or
         the saved one / 16,384; an on-device model's never exceeds its context (owner 2026-10-20)."""
@@ -545,6 +805,7 @@ class WelcomeScreen(Screen):
         With an on-device model: its Context (``ContextControl``, saved at once like Model manager's) above
         the budget, which is then half the context and read-only (jobs on ``local/`` use that; the saved
         budget stays for cloud models)."""
+        self.apply_welcome_context()
         ondevice = self.local_context()
         current = self.shown_max_output_tokens()
         low, high = TOKEN_SLIDER
@@ -571,7 +832,7 @@ class WelcomeScreen(Screen):
                         pass
 
             self.context_control = ContextControl(ondevice.current_context(), on_context, key="welcome-ctx",
-                                                  label="Context (tokens)")
+                                                  label="Context (tokens)", ram_level=ondevice.context_ram_level)
             context_rows = [self.context_control.control,
                             ft.Text("On-device model: the context holds the prompt and the answer, so the output limit "
                                     "can't exceed it (half of it by default); requests go one at a time.",
@@ -615,7 +876,8 @@ class WelcomeScreen(Screen):
             *context_rows,
             ft.Row([slider, field], spacing=8),
             chunk,
-            ft.Text("Lower limits suit phones and free tiers; leave the chunk size blank to let Glossarion choose.",
+            ft.Text(("Lower limits suit free tiers" if platform_caps.is_desktop() else "Lower limits suit phones and free tiers")
+                    + "; leave the chunk size blank to let Glossarion choose.",
                     theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
             self._request_pacing(),
             self._batch_size(),
@@ -653,7 +915,8 @@ class WelcomeScreen(Screen):
         if self.flow.temperature is not None:
             return float(self.flow.temperature)
         model = str(self.current_model() if self.current_model is not None else "") or ""
-        if model.lower().startswith("local/"):
+        from glossarion_mobile.state.setting_writes import uses_on_device_defaults
+        if uses_on_device_defaults(model):
             return ONDEVICE_TEMPERATURE
         try:
             return float(self._saved("translation_temperature", DEFAULT_TEMPERATURE))
@@ -809,7 +1072,7 @@ class WelcomeScreen(Screen):
             on_select=lambda e: self.set_target_language(e.control.value),
             on_text_change=lambda e: self.set_target_language(e.control.text),
         )
-        return ft.Column(
+        return self._scroll_page(
             [
                 ft.Text(STEP_TITLES["language_glossary"], theme_style=ft.TextThemeStyle.HEADLINE_SMALL),
                 ft.Text("Select how glossary extraction runs when you translate", theme_style=ft.TextThemeStyle.BODY_SMALL),
@@ -820,7 +1083,6 @@ class WelcomeScreen(Screen):
                 ft.Text(NOTE, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
             ],
             spacing=10,
-            scroll=ft.ScrollMode.AUTO,
         )
 
     def set_target_language(self, value: Any) -> str:
@@ -845,27 +1107,55 @@ class WelcomeScreen(Screen):
                 self._permission_control("battery", "Battery optimisation is off for Glossarion",
                                          "Disable battery optimisation", self.on_request_battery),
             ]
-        rows.append(
-            ft.Text(
-                "iPhone and iPad: iOS pauses translations about 30 seconds after you leave the app (iOS 26 can "
-                "continue in the background). A paused job resumes from its saved progress.",
-                theme_style=ft.TextThemeStyle.BODY_SMALL,
-                color=ft.Colors.ON_SURFACE_VARIANT,
+        if not platform_caps.is_desktop():  # a desktop keeps running in the background: no iOS note there
+            rows.append(
+                ft.Text(
+                    "iPhone and iPad: iOS pauses translations about 30 seconds after you leave the app (iOS 26 can "
+                    "continue in the background). A paused job resumes from its saved progress.",
+                    theme_style=ft.TextThemeStyle.BODY_SMALL,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                )
             )
-        )
-        if self.on_permission_status is not None and self._permission_check is None:
+        if not self._permissions_asked and (self.on_request_notifications or self.on_request_battery):
+            self._permissions_asked = True
+            self._permission_check = call_handler(self._ask_missing_permissions)
+        elif self.on_permission_status is not None and self._permission_check is None:
             self._permission_check = call_handler(self.refresh_permissions)
-        return ft.Column(rows, spacing=10, scroll=ft.ScrollMode.AUTO)
+        return self._scroll_page(rows, spacing=10)
+
+    async def _ask_missing_permissions(self) -> None:
+        """The Permissions page's first visit asks the dialogs itself, notifications then (Android) the battery
+        exemption, skipping what is already granted (v9.15.7 hotfix 6, owner: they "should also appear on
+        their own existing page in the welcome screen"); its buttons stay for a later try."""
+        await asyncio.sleep(PERMISSIONS_ASK_DELAY)
+        await self.refresh_permissions()
+        for key, handler in (("notifications", self.on_request_notifications),
+                             ("battery", self.on_request_battery if self.is_android else None)):
+            if handler is None or self.permission_state.get(key) or self.flow.step_id != "permissions":
+                continue  # nothing to ask, already granted, or the user moved on
+            await self._ask_permission(handler, key)
 
     def _permission_control(self, key: str, granted_label: str, button_label: str,
                             handler: Optional[Callable[[], Any]]) -> ft.Control:
         if self.permission_state.get(key):
             return ft.Row([ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.PRIMARY), ft.Text(granted_label)],
                           key=f"welcome-granted-{key}")
-        return ft.FilledTonalButton(content=button_label, key=f"welcome-ask-{key}",
-                                    on_click=lambda e: call_handler(self._ask_permission, handler))
+        button = ft.FilledTonalButton(content=button_label, key=f"welcome-ask-{key}",
+                                      on_click=lambda e: call_handler(self._ask_permission, handler, key))
+        error = self.permission_state.get(f"{key}_error")
+        if not error:
+            return button
+        # the request could not be made (Windows: the notification service did not answer) or it left the permission
+        # off: say so, never silence; the system settings are one tap away where the app can open them
+        lines: list[ft.Control] = [button, ft.Text(str(error), theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                                   color=ft.Colors.ERROR, key=f"welcome-error-{key}")]
+        opener = self.on_open_settings.get(key)
+        if opener is not None:
+            lines.append(ft.TextButton(content="Open system settings", key=f"welcome-settings-{key}",
+                                       on_click=lambda e: call_handler(opener)))
+        return ft.Column(lines, spacing=4, tight=True)
 
-    async def _ask_permission(self, handler: Optional[Callable[[], Any]]) -> None:
+    async def _ask_permission(self, handler: Optional[Callable[[], Any]], key: Optional[str] = None) -> None:
         if handler is not None:
             try:
                 result = handler()
@@ -873,12 +1163,26 @@ class WelcomeScreen(Screen):
                     await result
             except Exception:
                 log.exception("permission request failed")
+        if key in PERMISSION_STILL_OFF and handler is not None:
+            self._permissions_requested.add(key)
         await self.refresh_permissions()
+
+    def _with_still_off_notes(self, state: dict) -> dict:
+        """A permission asked for here that is still off, with no reason from the system, gets the "still off"
+        note (Flet Mini: the button looked dead because nothing on the page changed)."""
+        if not state:
+            return state
+        out = dict(state)
+        for key in self._permissions_requested:
+            if not out.get(key) and not out.get(f"{key}_error"):
+                out[f"{key}_error"] = PERMISSION_STILL_OFF[key]
+        return out
 
     async def refresh_permissions(self) -> None:
         """Read the real grants; re-render step 4 only when they changed."""
         try:
             state = dict(await self.on_permission_status() or {}) if self.on_permission_status else {}
+            state = self._with_still_off_notes(state)
         except Exception:
             log.exception("permission status failed")
             state = {}
@@ -962,6 +1266,14 @@ class WelcomeScreen(Screen):
         self.flow.back()
         self.render()
 
+    def handle_back(self) -> bool:
+        """The app bar's arrow and Android back go to the previous Welcome page like the Back button; only on the
+        first page do they leave Welcome."""
+        if self.flow.step > 0:
+            self.back()
+            return True
+        return False
+
     def select_mode(self, mode: str) -> None:
         """Highlight the chosen card in place: rebuilding the page (``render``) scrolled it back to the top
         on every tap (owner 2026-10-18)."""
@@ -977,6 +1289,7 @@ class WelcomeScreen(Screen):
                 pass
 
     def finish(self) -> dict:
+        self.apply_welcome_context()
         self.flow.default_mode_for_model(str(self.current_model() if self.current_model is not None else "") or "")
         # Save what Request size showed even when it was left untouched (owner 2026-10-18: an on-device
         # model shows batch size 1 and half the context, yet Run options kept 5 and 128,000).
@@ -1010,7 +1323,8 @@ class WelcomeScreen(Screen):
         from glossarion_mobile.ui.screens.accounts import LoginSheet
 
         sheet = LoginSheet(self.oauth, provider=provider, account_id=0, copy_text=self.copy_text,
-                           on_done=lambda status, p=provider: self._provider_signed_in(p, status))
+                           on_done=lambda status, p=provider: self._provider_signed_in(p, status),
+                           on_closed=lambda p=provider: self._sign_in_ended(p))
         self.login_sheet = sheet
         page = self.page
         if page is None and self.body is not None:
@@ -1019,8 +1333,59 @@ class WelcomeScreen(Screen):
             except Exception:
                 page = None
         if page is not None:
+            self._sign_in_started(provider)
             sheet.show(page)
         return sheet
+
+    def refresh_availability(self) -> bool:
+        """The app installed the in-app browser after this page was drawn (the Welcome opens before every
+        feature is up, v9.15.7 hotfix 5): draw the DeepSeek button now. True when it re-rendered."""
+        from glossarion_mobile.services import google_signin, webview_bridge
+
+        if self.flow.step_id != "sign_in":
+            return False
+        deepseek_late = not getattr(self, "_authds_drawn_available", True) and webview_bridge.deepseek_availability()[0]
+        gemini_late = not getattr(self, "_google_drawn_available", True) and google_signin.current() is not None
+        if not (deepseek_late or gemini_late):
+            return False
+        self.render()
+        return True
+
+    def open_gemini_sign_in(self) -> Any:
+        """Gemini (the subscription, authgem/): Google's own sign-in page, full screen; used at once when a
+        sign-in is already saved."""
+        call_handler(self._gemini_sign_in)
+        return None
+
+    async def _gemini_sign_in(self) -> None:
+        from glossarion_mobile.services import google_signin
+
+        service = google_signin.current()
+        if service is None or "google" in self.signing_in:
+            return
+        self._sign_in_started("google")
+        if service.has_session():
+            self._provider_signed_in("google", {})
+            return
+        try:
+            signed = await service.sign_in()
+        except Exception as exc:
+            log.info("Gemini sign-in failed: %s", exc)
+            signed = False
+        if signed:
+            self._provider_signed_in("google", {})
+        else:
+            self._sign_in_ended("google")
+
+    def _sign_in_started(self, provider: str) -> None:
+        self.signing_in.add(provider)
+        self.render()
+
+    def _sign_in_ended(self, provider: str) -> None:
+        """The sign-in sheet went away without a sign-in: the button is tappable again."""
+        if provider in self.signing_in:
+            self.signing_in.discard(provider)
+            self.render()
 
     def open_deepseek_sign_in(self) -> Any:
         """DeepSeek: the same in-app browser sheet as Accounts; it closes by itself once signed in."""
@@ -1039,19 +1404,22 @@ class WelcomeScreen(Screen):
 
     async def _deepseek_sign_in(self, page: Any) -> None:
         """Already signed in to DeepSeek (Accounts, an earlier visit): use it at once; else the sign-in sheet,
-        which reports the sign-in when it closes by itself, or when it is closed after signing in."""
-        from glossarion_mobile.ui.screens.accounts import deepseek_session_present, show_deepseek_sign_in
+        which reports the sign-in when it closes by itself, or when it is closed after signing in. The slow
+        check (a hidden DeepSeek page) runs only when a sign-in was seen before; the button spins meanwhile."""
+        from glossarion_mobile.ui.screens.accounts import (deepseek_session_marked, deepseek_session_present,
+                                                           show_deepseek_sign_in)
 
-        self.model_notes["authds"] = "Checking your DeepSeek sign-in…"
-        self.render()
-        if await deepseek_session_present():
+        if "authds" in self.signing_in:
+            return
+        self._sign_in_started("authds")
+        if deepseek_session_marked() and await deepseek_session_present():
             self._provider_signed_in("authds", {})
             return
-        self.model_notes.pop("authds", None)
-        self.render()
-        show_deepseek_sign_in(page, on_signed_in=lambda: self._provider_signed_in("authds", {}))
+        show_deepseek_sign_in(page, on_signed_in=lambda: self._provider_signed_in("authds", {}),
+                              on_closed=lambda: self._sign_in_ended("authds"))
 
     def _provider_signed_in(self, provider: str, status: dict) -> None:
+        self.signing_in.discard(provider)
         self.provider_status[provider] = dict(status or {})
         self.flow.signed_in = True
         self.flow.skipped_sign_in = False

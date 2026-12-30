@@ -18,11 +18,131 @@ EDITOR_STATE_KEYS = (
     "translated_texts",
     "overlay_rects",
     "last_render_positions",
+    "region_styles",
 )
+#: Per-box text style (the manual editor's Format toolbar), stored in a page's editor state as
+#: ``region_styles`` = {"<region index>": style} and carried by an exported region as ``style``.
+REGION_STYLE_KEYS = ("font", "font_size", "bold", "italic", "underline", "align", "color")
+REGION_STYLE_MAX_FONT_SIZE = 512
+#: The font size each box was last drawn with (auto fit or its own size), stored in a page's editor
+#: state as ``region_font_sizes`` = {"<region index>": px} by every render, and carried by a
+#: rendered region (``TextRegion.rendered_font_size``) as ``rendered_font_size``.
+REGION_FONT_SIZES_KEY = "region_font_sizes"
 
 
 class MangaOcrFormatError(ValueError):
     """Raised when a selected file is not a supported manga OCR export."""
+
+
+def normalize_font_size(value: Any) -> Optional[Any]:
+    """A px font size in steps of 0.5 (28, 28.5), capped; None when it is not a positive number.
+
+    Whole sizes come back as ``int`` (as before fractional sizes), the others as ``float``."""
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    try:
+        size = round(float(value) * 2) / 2
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not size > 0:
+        return None
+    size = min(size, REGION_STYLE_MAX_FONT_SIZE)
+    return int(size) if float(size).is_integer() else size
+
+
+def normalize_region_style(style: Any) -> Dict[str, Any]:
+    """A box's text style with only valid, non-default entries ({} = render with Rendering Settings).
+
+    ``font``: a font file path; ``font_size``: px in steps of 0.5 (absent = Auto fit); ``bold`` /
+    ``italic`` / ``underline``: True; ``align``: "left" or "right" (absent = centered); ``color``:
+    [r, g, b].
+    """
+    if not isinstance(style, Mapping):
+        return {}
+    out: Dict[str, Any] = {}
+    font = style.get("font")
+    if isinstance(font, str) and font.strip():
+        out["font"] = font.strip()
+    size = normalize_font_size(style.get("font_size"))
+    if size is not None:
+        out["font_size"] = size
+    for key in ("bold", "italic", "underline"):
+        if style.get(key) is True:
+            out[key] = True
+    align = str(style.get("align") or "").strip().lower()
+    if align in ("left", "right"):
+        out["align"] = align
+    color = style.get("color")
+    if isinstance(color, (list, tuple)) and len(color) >= 3:
+        try:
+            rgb = [int(channel) for channel in color[:3]]
+        except (TypeError, ValueError):
+            rgb = None
+        if rgb is not None and all(0 <= channel <= 255 for channel in rgb):
+            out["color"] = rgb
+    return out
+
+
+def region_styles_from_state(state: Any) -> Dict[int, Dict[str, Any]]:
+    """The page's per-box styles by region index (empty / invalid entries dropped)."""
+    styles: Dict[int, Dict[str, Any]] = {}
+    raw = state.get("region_styles") if isinstance(state, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return styles
+    for key, value in raw.items():
+        try:
+            index = int(key)
+        except (TypeError, ValueError):
+            continue
+        style = normalize_region_style(value)
+        if style and index >= 0:
+            styles[index] = style
+    return styles
+
+
+def region_font_sizes_from_state(state: Any) -> Dict[int, Any]:
+    """The size each box of the page was last rendered at, by region index (``region_font_sizes``)."""
+    sizes: Dict[int, Any] = {}
+    raw = state.get(REGION_FONT_SIZES_KEY) if isinstance(state, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return sizes
+    for key, value in raw.items():
+        try:
+            index = int(key)
+        except (TypeError, ValueError):
+            continue
+        size = normalize_rendered_font_size(value)
+        if size is not None and index >= 0:
+            sizes[index] = size
+    return sizes
+
+
+def normalize_rendered_font_size(value: Any) -> Optional[Any]:
+    """A rendered font size as stored (px, one decimal; whole sizes as ``int``); None if invalid."""
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    try:
+        size = round(float(value), 1)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not 0 < size < float("inf"):
+        return None
+    return int(size) if size.is_integer() else size
+
+
+def set_region_style(state: Dict[str, Any], index: int, style: Any) -> Dict[str, Any]:
+    """Store box ``index``'s style in ``state`` (an empty style removes it); returns the stored style."""
+    styles = {str(key): value for key, value in region_styles_from_state(state).items()}
+    normalized = normalize_region_style(style)
+    if normalized:
+        styles[str(int(index))] = normalized
+    else:
+        styles.pop(str(int(index)), None)
+    if styles:
+        state["region_styles"] = styles
+    else:
+        state.pop("region_styles", None)
+    return normalized
 
 
 def _json_safe(value: Any) -> Any:
@@ -282,6 +402,8 @@ def canonical_regions_from_editor_state(state: Mapping[str, Any]) -> List[Dict[s
         except (TypeError, ValueError):
             continue
 
+    styles = region_styles_from_state(state)
+
     count = max(
         len(bases),
         (max(recognized_by_index) + 1) if recognized_by_index else 0,
@@ -308,6 +430,8 @@ def canonical_regions_from_editor_state(state: Mapping[str, Any]) -> List[Dict[s
 
         if isinstance(translated, dict):
             base["translated_text"] = translated.get("translation")
+        if styles.get(index):
+            base["style"] = styles[index]
         base.setdefault("rect_index", index)
         regions.append(serialize_region(base))
     return regions
@@ -327,8 +451,16 @@ def editor_state_from_page(page: Mapping[str, Any]) -> Dict[str, Any]:
     viewer_rectangles = []
     recognized_texts = []
     translated_texts = []
+    region_styles: Dict[str, Any] = {}
+    region_font_sizes: Dict[str, Any] = {}
     for index, raw_region in enumerate(page.get("regions") or []):
         region = serialize_region(raw_region)
+        style = normalize_region_style(region.get("style"))
+        if style:
+            region_styles[str(index)] = style
+        rendered_size = normalize_rendered_font_size(region.get("rendered_font_size"))
+        if rendered_size is not None:
+            region_font_sizes[str(index)] = rendered_size
         bbox = list(region.get("bounding_box") or region.get("bbox") or [0, 0, 1, 1])
         if len(bbox) < 4:
             bbox = [0, 0, 1, 1]
@@ -384,6 +516,10 @@ def editor_state_from_page(page: Mapping[str, Any]) -> Dict[str, Any]:
     }
     if translated_texts:
         state["translated_texts"] = translated_texts
+    if region_styles:
+        state["region_styles"] = region_styles
+    if region_font_sizes:
+        state[REGION_FONT_SIZES_KEY] = region_font_sizes
 
     if saved_state:
         # Keep the editor's richer geometry/overlay metadata, while treating the
@@ -422,4 +558,122 @@ def region_record_to_text_region(record: Mapping[str, Any], text_region_class: A
     for key in ("bubble_type", "should_inpaint", "shape", "polygon", "rect_index"):
         if normalized.get(key) is not None:
             setattr(region, key, copy.deepcopy(normalized[key]))
+    style = normalize_region_style(normalized.get("style"))
+    if style:
+        region.style = style
     return region
+
+
+# ---------------------------------------------------------------------------
+# Import OCR "merge": the imported regions join the page's own (detected / existing) regions
+# ---------------------------------------------------------------------------
+
+#: An existing region is replaced by an imported one when their boxes overlap by at least this
+#: share of the smaller box's area (the rule that merged the webtoon's SFX-only OCR files into
+#: the detected dialogue: every replaced box was the detector finding the same sound effect).
+MERGE_OVERLAP_OF_SMALLER = 0.5
+
+
+def region_box(region: Any) -> List[float]:
+    """``[x, y, w, h]`` of a region record (``bounding_box`` / ``bbox``) or a TextRegion."""
+    if isinstance(region, Mapping):
+        box = region.get("bounding_box") or region.get("bbox")
+    else:
+        box = getattr(region, "bounding_box", None)
+    try:
+        values = [float(value) for value in list(box or [])[:4]]
+    except (TypeError, ValueError):
+        values = []
+    return values if len(values) == 4 else [0.0, 0.0, 0.0, 0.0]
+
+
+def overlap_of_smaller(a: Iterable[float], b: Iterable[float]) -> float:
+    """Intersection area of two ``[x, y, w, h]`` boxes over the area of the smaller one."""
+    ax, ay, aw, ah = list(a)[:4]
+    bx, by, bw, bh = list(b)[:4]
+    width = max(0.0, min(ax + aw, bx + bw) - max(ax, bx))
+    height = max(0.0, min(ay + ah, by + bh) - max(ay, by))
+    smaller = max(1.0, min(aw * ah, bw * bh))
+    return (width * height) / smaller
+
+
+def merge_regions(
+    existing: Iterable[Any],
+    imported: Iterable[Any],
+    threshold: float = MERGE_OVERLAP_OF_SMALLER,
+):
+    """Merge imported regions into a page's own regions: ``(merged, replaced)``.
+
+    Every imported region is kept. An existing region that overlaps an imported one by
+    ``threshold`` of the smaller box is replaced by it (the imported text is the correction) and
+    listed in ``replaced``; the other existing regions stay. The merged list keeps the existing
+    reading order: an imported region takes the place of the first region it replaces, one that
+    replaces nothing goes before the first kept existing region below its top edge (imported
+    regions keep their own order otherwise). Works on region records and TextRegion objects."""
+    existing = list(existing or [])
+    imported = list(imported or [])
+    imported_boxes = [region_box(region) for region in imported]
+    replaced: List[Any] = []
+    merged: List[Any] = []
+    placed = set()
+    for region in existing:
+        box = region_box(region)
+        hits = [index for index, other in enumerate(imported_boxes)
+                if overlap_of_smaller(box, other) >= threshold]
+        if not hits:
+            merged.append(region)
+            continue
+        replaced.append(region)
+        for index in hits:
+            if index not in placed:
+                placed.add(index)
+                merged.append(imported[index])
+    kept = {id(region) for region in existing} - {id(region) for region in replaced}
+    for index, region in enumerate(imported):
+        if index in placed:
+            continue
+        top = imported_boxes[index][1]
+        position = next((i for i, other in enumerate(merged)
+                         if id(other) in kept and region_box(other)[1] > top), len(merged))
+        merged.insert(position, region)
+    return merged, replaced
+
+
+def merged_import_page(page: Mapping[str, Any], existing_state: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The imported *page* merged with a page's editor state (Import OCR with merge on).
+
+    Its regions are the state's regions (``canonical_regions_from_editor_state``) merged with the
+    page's (``merge_regions``), numbered again in their new order; the imported page's own
+    ``editor_state`` is dropped because its indices no longer match. Without existing regions the
+    page comes back as it is."""
+    existing = canonical_regions_from_editor_state(existing_state) if existing_state else []
+    if not existing:
+        return dict(page)
+    imported = [dict(region) for region in (page.get("regions") or []) if isinstance(region, Mapping)]
+    merged, _replaced = merge_regions(existing, imported)
+    out = {key: value for key, value in page.items() if key != "editor_state"}
+    out["regions"] = [dict(serialize_region(region), rect_index=index) for index, region in enumerate(merged)]
+    return out
+
+
+def editor_state_for_import(
+    page: Mapping[str, Any],
+    existing_state: Optional[Mapping[str, Any]] = None,
+    *,
+    merge: bool = False,
+) -> Dict[str, Any]:
+    """The editor state an Import OCR writes for a matched page: the imported page's own state
+    (replace, the default) or, with ``merge``, the page's existing regions merged with it.
+
+    A merge numbers the boxes again, so every per-box key of the existing state (its rendered
+    overlays and positions, translations, styles, font sizes) is written too: one the merged
+    page has no value for comes back empty instead of leaving the old indices on other boxes."""
+    if not merge:
+        return editor_state_from_page(page)
+    renumbered = bool(existing_state) and bool(canonical_regions_from_editor_state(existing_state))
+    state = editor_state_from_page(merged_import_page(page, existing_state))
+    if renumbered:
+        for key in EDITOR_STATE_KEYS + (REGION_FONT_SIZES_KEY,):
+            if key not in state and key in existing_state:
+                state[key] = {} if isinstance(existing_state.get(key), Mapping) else []
+    return state

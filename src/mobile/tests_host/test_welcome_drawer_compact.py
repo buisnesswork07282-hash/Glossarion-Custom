@@ -66,7 +66,8 @@ def by_key(root) -> dict:
 
 
 def text_width(text: str, size: float) -> float:
-    return sum((0.66 if ch.isupper() else 0.30 if ch == " " else 0.52) * size for ch in str(text))
+    return max((sum((0.66 if ch.isupper() else 0.30 if ch == " " else 0.52) * size for ch in line)
+                for line in str(text).split("\n")), default=0)
 
 
 def style_of(control) -> tokens.TypeStyle:
@@ -76,7 +77,8 @@ def style_of(control) -> tokens.TypeStyle:
 
 def text_height(control, width: float, scale: float = 1.0) -> float:
     style = style_of(control)
-    lines = max(1, math.ceil(text_width(control.value, style.size * scale) / max(1.0, width)))
+    lines = sum(max(1, math.ceil(text_width(line, style.size * scale) / max(1.0, width)))
+                for line in str(control.value).split("\n"))
     if control.max_lines:
         lines = min(lines, control.max_lines)
     return lines * style.line * scale
@@ -181,11 +183,22 @@ def test_page_one_fits_the_phone_without_scrolling(width, with_engine, tmp_path)
     # Skip/Back/Next row 48 and the body column's 2 x 10 spacing
     budget = HEIGHTS[width] - (24 + 56 + 48 + 32 + 8 + 48 + 20)
     height = _page_height(s, content_w)
-    assert height <= budget, (width, height, budget)
-    # the cells are half the row: the longest short label fits its button (8 dp padding each side)
-    cell = (content_w - 8) / 2
+    if with_engine and width < 412:  # 360 x 800: the Custom cells' row needs ~50 dp more than is left: it scrolls
+        assert s.page_area.content.scroll == ft.ScrollMode.AUTO
+    else:
+        assert height <= budget, (width, height, budget)
+    # sign-in cells take their grid columns (a third; Vertex two thirds), the keyless cells half the row: the
+    # short label fits its button (8 dp padding each side)
+    from glossarion_mobile.ui.screens.welcome import SIGN_IN_COLS
+
+    third = (content_w - 2 * 8) / 3
     for provider, label in SIGN_INS + KEYLESS:
         short = label.replace("Sign in with ", "")
+        if provider in dict(KEYLESS):
+            cell = (content_w - 8) / 2
+        else:
+            cols = SIGN_IN_COLS.get(provider, 4)
+            cell = third * cols / 4 + 8 * (cols / 4 - 1)
         size = tokens.TYPE_SCALE["label_small" if provider in SMALL_LABELS else "label_large"].size
         assert text_width(short, size) + 16 + 2 <= cell, (short, cell)
     # the on-device cells are a quarter of the row: name and size line fit (6 dp padding each side)
@@ -202,14 +215,16 @@ def test_page_one_fits_the_phone_without_scrolling(width, with_engine, tmp_path)
     assert s.page_area.content.scroll == ft.ScrollMode.AUTO
 
 
-def test_page_one_signed_in_row_takes_the_whole_width():
+def test_page_one_signed_in_button_keeps_its_half_row():
+    # v9.15.7 hotfix 4 (owner: the button "disappeared" into a full-width row): signed in, it keeps its cell
     s = screen()
     s.provider_status["authgem"] = {"email": "gem@example.com"}
     s.render()
     grid = by_key(s.page_area.content)["welcome-sign-ins"]
     cols = {c.content.key: c.col for c in grid.controls if getattr(c.content, "key", None)}
-    assert cols["welcome-signed-authgem"] == {"xs": 12}
-    assert all(v == {"xs": 6} for k, v in cols.items() if k != "welcome-signed-authgem")
+    # its own cell: two thirds for Vertex (the long "Pay as you go" label), a third for the rest
+    assert cols["welcome-signed-authgem"] == {"xs": 8}
+    assert all(v == {"xs": 4} for k, v in cols.items() if k != "welcome-signed-authgem")
 
 
 # ==========================================================================
@@ -241,10 +256,15 @@ def test_drawer_destinations_never_scroll_and_fit_360_and_412():
 def test_drawer_destination_cells_navigate_and_carry_the_jobs_badge():
     went = []
     state = AppState()
-    drawer = ChatDrawer(state=state, on_navigate=went.append, clock=lambda: 200.0)
+    drawer = ChatDrawer(state=state, on_navigate=went.append, on_settings=lambda e: went.append("settings"),
+                        clock=lambda: 200.0)
     for dest_id, _label, _icon, route in DESTINATIONS:
         drawer.destination_chips[dest_id].on_click(None)
     assert went == [d[3] for d in DESTINATIONS]
+    avatar = drawer.header.content.controls[0]
+    assert avatar.key == "drawer-avatar-settings"
+    avatar.on_click(None)
+    assert went[-1] == "settings"
     state.jobs_badge.value = type(state.jobs_badge.value)(running=3)
     drawer.refresh()
     assert drawer.destination_chips["jobs"].badge is not None
@@ -284,64 +304,75 @@ def test_page_one_lists_the_users_own_on_device_presets(tmp_path):
     s = screen(**kwargs)
     rows = by_key(s.page_area.content)
     cells = rows["welcome-ondevice"].controls
-    assert len(cells) == 5 and all(c.col == {"xs": 3} for c in cells)  # the fifth wraps onto a second row
-    assert cells[-1] is rows["welcome-ondevice-gemma-e2b"]
-    assert cells[-1].content.controls[0].value == "Gemma E2B"
+    # the fifth wraps onto a second row, above the Custom cells
+    assert len(cells) == 9 and all(c.col == {"xs": 3} for c in cells)
+    assert cells[4] is rows["welcome-ondevice-gemma-e2b"]
+    assert cells[4].content.controls[0].value == "Gemma E2B"
     picked = []
     s.use_ondevice = lambda index: picked.append(index)
-    cells[-1].on_click(None)
+    cells[4].on_click(None)
     assert picked == [4] and lp.load_presets(kwargs["prefs"])[4]["name"] == "Gemma E2B"
 
 
-def test_page_one_offers_the_gpu_switch_where_the_build_has_a_gpu_backend(tmp_path):
-    """owner 2026-10-22: "Use GPU (experimental)" on the Welcome page too: the Model manager's switch (same
-    setting), under the on-device cells; switching it on adds the Q4_0 presets (Android; hotfix 3: no extra
-    tap, the button is only the fallback). No backend: none."""
+def test_page_one_offers_run_on_where_the_build_has_a_gpu_backend(tmp_path):
+    """owner 2026-10-22: the Model manager's GPU choice on the Welcome page too, now its "Run on" dropdown (same
+    setting) under the on-device cells, without its line, slider or GPU fallback line. Choosing changes no preset.
+    Only Auto and CPU only (no GPU backend, no NPU): no dropdown."""
     from glossarion_mobile.services.local_llm import presets as lp
     from glossarion_mobile.services.local_llm import service as svc
 
     kwargs, service, _engine = _engine_kwargs(tmp_path / "x86")
     assert service.gpu_backend is None  # the host / emulator: no GPU backend
-    assert "welcome-gpu" not in by_key(screen(**kwargs).page_area.content)
+    assert "welcome-run-mode" not in by_key(screen(**kwargs).page_area.content)
 
     kwargs, service, _engine = _engine_kwargs(tmp_path / "arm64")
     service.gpu_backend = "OpenCL"
     s = screen(**kwargs)
     rows = by_key(s.page_area.content)
-    switch = rows["welcome-gpu"]
-    assert switch.visible and switch.value is False and switch.label == "Use GPU (experimental)"
-    assert "welcome-gpu-note" not in rows and "welcome-gpu-status" not in rows  # page 1 stays compact
-    assert not rows["welcome-gpu-presets"].visible
-    # the K-quant hint (test_local_llm_gpu) lives here too; hidden while no local/ model is in use
+    dropdown = rows["welcome-run-mode"]
+    assert dropdown.visible and dropdown.value == "auto" and dropdown.label == "Run on"
+    assert [o.text for o in dropdown.options] == ["Auto (CPU only)", "CPU + GPU", "GPU only", "CPU only"]
+    assert "welcome-run-mode-note" not in rows and "welcome-gpu-status" not in rows  # page 1 stays compact
+    assert "welcome-gpu-layers" not in rows  # the layer slider belongs in On-device settings
+    assert "welcome-gpu-presets" not in rows  # the Custom cells replace that button
+    # the K-quant hint (test_local_npu_ui) lives here too; hidden while no local/ model is in use
     assert not rows["welcome-gpu-swap"].visible
-    switch.value = True
-    switch.on_change(None)
-    assert kwargs["prefs"].get(svc.GPU_KEY) is True and service.use_gpu()
-    names = [p["name"] for p in lp.load_presets(kwargs["prefs"])]
-    assert names[-len(lp.GPU_PRESETS):] == [p["name"] for p in lp.GPU_PRESETS]
-    # the page re-rendered: the new presets have cells and the switch still shows the saved setting
+    dropdown.value = "cpu_gpu"
+    dropdown.on_select(None)
+    assert kwargs["prefs"].get(svc.RUN_MODE_KEY) == "cpu_gpu" and service.use_gpu()
+    # the choice changes no preset: the same cells, and it still shows the saved setting
+    assert [p["name"] for p in lp.load_presets(kwargs["prefs"])] == [p["name"] for p in lp.DEFAULT_PRESETS]
     rows = by_key(s.page_area.content)
-    assert rows["welcome-gpu"].value is True and len(rows["welcome-ondevice"].controls) == len(names)
-    assert not rows["welcome-gpu-presets"].visible  # nothing missing: the fallback button stays hidden
+    assert rows["welcome-run-mode"].value == "cpu_gpu"
+    assert len(rows["welcome-ondevice"].controls) == len(lp.DEFAULT_PRESETS) + len(lp.CUSTOM_FAMILIES)
 
 
 @pytest.mark.parametrize("width", PHONES)
-def test_page_one_fits_with_the_gpu_friendly_presets(width, tmp_path):
-    """Hotfix 6 (owner 2026-10-27): on Android (OpenCL) the Q4_0 presets show with the GPU off, so page 1 has
-    eight cells; their smaller "Garbage GPU" names fit a quarter row."""
+def test_page_one_fits_with_the_former_gpu_presets(width, tmp_path):
+    """A phone with the four former Q4_0 presets downloaded keeps them: page 1 then has twelve cells, and their
+    smaller "Garbage GPU" names fit a quarter row (three rows: the fit test below covers the first two)."""
     from glossarion_mobile.services.local_llm import presets as lp
     from glossarion_mobile.ui.screens import welcome
 
     kwargs, service, _engine = _engine_kwargs(tmp_path)
     service.gpu_backend = "OpenCL"
+    lp.save_presets(kwargs["prefs"], [*lp.DEFAULT_PRESETS, *lp.GPU_PRESETS])
+    import os
+
+    os.makedirs(service.registry.root, exist_ok=True)
+    for index, row in enumerate(lp.GPU_PRESETS):
+        with open(service.registry.file_path(f"old-{index}"), "wb") as handle:
+            handle.write(b"GGUF")
+        service.registry.add(f"old-{index}", {"repo": row["repo"], "file": row["file"], "revision": "r",
+                                              "sha256": "0" * 64, "size": 4, "downloaded_at": 1})
     s = screen(**kwargs)
     rows = by_key(s.page_area.content)
-    assert rows["welcome-gpu"].value is False
+    assert rows["welcome-run-mode"].value == "auto"
     cells = rows["welcome-ondevice"].controls
-    assert len(cells) == len(lp.DEFAULT_PRESETS) + len(lp.GPU_PRESETS)
+    assert len(cells) == len(lp.DEFAULT_PRESETS) + len(lp.GPU_PRESETS) + len(lp.CUSTOM_FAMILIES)
     names = [cell.content.controls[0] for cell in cells]
-    gpu = names[len(lp.DEFAULT_PRESETS):]
-    assert [n.value for n in gpu] == ["Garbage GPU", "Light GPU", "Medium GPU", "Heavy GPU"]
+    gpu = names[len(lp.DEFAULT_PRESETS):len(lp.DEFAULT_PRESETS) + len(lp.GPU_PRESETS)]
+    assert [n.value for n in gpu] == ["Garbage GPU", "Light GPU", "Medium GPU", "Qwen 9B\nQ4_0"]
     assert all(n.size == welcome.ONDEVICE_GPU_NAME_SIZE for n in gpu) and all(n.size is None for n in names[:4])
     assert cells[len(lp.DEFAULT_PRESETS)].tooltip.startswith("Garbage · GPU (Q4_0)")
     content_w = width - 32
@@ -349,10 +380,28 @@ def test_page_one_fits_with_the_gpu_friendly_presets(width, tmp_path):
     for name in names:
         size = name.size or tokens.TYPE_SCALE["label_medium"].size
         assert text_width(name.value, size) <= quarter, (name.value, quarter)
+    assert s.page_area.content.scroll == ft.ScrollMode.AUTO  # a third row of cells scrolls
+
+
+@pytest.mark.parametrize("width", PHONES)
+def test_page_one_fits_with_the_custom_cells(width, tmp_path):
+    """Owner 2026-10-31: the four Custom cells replace the Q4_0 presets: eight cells with the "Run on" dropdown."""
+    from glossarion_mobile.services.local_llm import presets as lp
+
+    kwargs, service, _engine = _engine_kwargs(tmp_path)
+    service.gpu_backend = "OpenCL"
+    s = screen(**kwargs)
+    cells = by_key(s.page_area.content)["welcome-ondevice"].controls
+    assert len(cells) == len(lp.DEFAULT_PRESETS) + len(lp.CUSTOM_FAMILIES)
+    content_w = width - 32
+    quarter = (content_w - 3 * 6) / 4 - 12
+    for cell in cells:
+        name = cell.content.controls[0]
+        assert text_width(name.value.replace(" ⭐", ""), tokens.TYPE_SCALE["label_medium"].size) <= quarter, name.value
     budget = HEIGHTS[width] - (24 + 56 + 48 + 32 + 8 + 48 + 20)
     if width >= 412:  # the owner's phone class: page 1 still fits
         assert _page_height(s, content_w) <= budget, (width, budget)
-    else:  # 360 x 800: the second row of cells and the GPU switch need ~100 dp more than is left: it scrolls
+    else:  # 360 x 800: the second row of cells and "Run on" need ~100 dp more than is left: it scrolls
         assert s.page_area.content.scroll == ft.ScrollMode.AUTO
 
 
@@ -365,20 +414,20 @@ def test_page_one_on_device_cells_show_size_ram_hint_and_suggest_light(tmp_path)
     assert "Run on this phone (no account needed)" in texts
     assert "authchatgpt/ and authnd/: no sign-in" not in texts
     cells = {k: rows[k] for k in ("welcome-ondevice-garbage", "welcome-ondevice-light", "welcome-ondevice-medium",
-                                  "welcome-ondevice-heavy")}
+                                "welcome-ondevice-sigma")}
     lines = {k: [t.value for t in c.content.controls if isinstance(t, ft.Text)] for k, c in cells.items()}
-    # model + its image support; the engine's RAM gate on a 6 GB phone with 3 GB free
-    assert lines["welcome-ondevice-garbage"] == ["Garbage", "764 MB ✓"]
-    assert lines["welcome-ondevice-light"] == ["Light ⭐", "2.0 GB ✓"]
-    assert lines["welcome-ondevice-medium"] == ["Medium", "3.6 GB ⚠"]
-    assert lines["welcome-ondevice-heavy"] == ["Heavy", "6.6 GB ✕"]
+    # the model alone (image support downloads on the first image); the engine's RAM gate on a 6 GB phone with 3 GB free
+    assert lines["welcome-ondevice-garbage"] == ["Garbage", "529 MB ✓"]
+    assert lines["welcome-ondevice-light"] == ["Light ⭐", "1.3 GB ⚠"]
+    assert lines["welcome-ondevice-medium"] == ["Medium", "2.7 GB ⚠"]
+    assert lines["welcome-ondevice-sigma"] == ["Sigma", "Quants"]
     assert "Android may close Glossarion" in cells["welcome-ondevice-medium"].tooltip
-    assert "Pick a smaller model" in cells["welcome-ondevice-heavy"].tooltip
+    assert "Q8_0 recommended" in cells["welcome-ondevice-sigma"].tooltip
     # a 2 GB phone: Light does not fit, the biggest preset that does is suggested instead
     kwargs, _service, _engine = _engine_kwargs(tmp_path / "small", total=2 * 1024 ** 3, available=1536 * 1024 ** 2)
     small = screen(**kwargs)
     names = [c.content.controls[0].value for c in by_key(small.page_area.content)["welcome-ondevice"].controls]
-    assert names == ["Garbage ⭐", "Light", "Medium", "Heavy"]
+    assert names == ["Garbage", "Light", "Medium", "Sigma", "Qwen 3.5", "Llama", "Gemma", "LFM2"]
 
 
 def test_page_one_on_device_without_an_engine_points_to_the_model_manager():
@@ -388,7 +437,7 @@ def test_page_one_on_device_without_an_engine_points_to_the_model_manager():
 
 
 def test_page_one_on_device_one_tap_downloads_loads_and_selects(tmp_path, monkeypatch):
-    """One tap on a cell: the Model manager's flow downloads the GGUF and its vision projector (inline
+    """One tap on a cell: the Model manager's flow downloads the GGUF (its vision projector waits for the first image; inline
     progress in the cell), loads it and selects local/<stem>; the Welcome then counts as set up."""
     import asyncio
     import hashlib
@@ -425,7 +474,7 @@ def test_page_one_on_device_one_tap_downloads_loads_and_selects(tmp_path, monkey
         assert asked and asked[0][0] == "Download Light?" and asked[0][2] == "Download"  # every download asks first
         assert model == "local/Tiny-Q4_K_M" and chosen == ["local/Tiny-Q4_K_M"]
         assert any(text.endswith("% · ✕") and bar for text, bar in seen), seen  # tap again to cancel
-        assert service.loaded_stem == "Tiny-Q4_K_M" and service.is_vision("Tiny-Q4_K_M")
+        assert service.loaded_stem == "Tiny-Q4_K_M" and not service.is_vision("Tiny-Q4_K_M")
         assert s.flow.signed_in and s.model_notes["local"] == "✓ Using local/Tiny-Q4_K_M · runs on this phone"
         cell = by_key(s.page_area.content)["welcome-ondevice-light"]
         assert cell.content.controls[1].value == "✓ In use"

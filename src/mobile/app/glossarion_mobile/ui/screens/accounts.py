@@ -29,7 +29,7 @@ from typing import Any, Callable, Optional
 
 import flet as ft
 
-from glossarion_mobile.services import webview_bridge
+from glossarion_mobile.services import platform_caps, webview_bridge
 from glossarion_mobile.state import remote_routes
 from glossarion_mobile.services.oauth import PROVIDER_INFO, PROVIDERS, OAuthBridge, SignInState, provider_for_model
 from glossarion_mobile.ui import tokens
@@ -72,6 +72,11 @@ UNAVAILABLE_ACCOUNTS = (
 ANTIGRAVITY_ABOUT = ("Antigravity models (antigravity/…) run through the Antigravity proxy, which a phone cannot "
                      "install or start. Glossarion on your PC runs it and keeps its accounts; the phone sends its "
                      "requests to that proxy over your Wi-Fi.")
+ANTIGRAVITY_DESKTOP_ABOUT = ("Antigravity models (antigravity/…) run through the Antigravity proxy, which the main "
+                             "Glossarion app starts and keeps its accounts in. Point this app at that proxy.")
+ANTIGRAVITY_DESKTOP_STEPS = ("1. In the main Glossarion app, pick an antigravity/ model once so it starts its proxy "
+                             "(port 3000).  2. Enter http://127.0.0.1:3000 here, or the address of the PC that runs it.  "
+                             "Keep that app running while translating.")
 ANTIGRAVITY_STEPS = ("1. On the PC, pick an antigravity/ model once so Glossarion starts its proxy (port 3000).  "
                      "2. Allow it through the PC's firewall on your private network.  "
                      "3. Enter http://<PC address>:3000 here (ipconfig shows the address). Keep the PC on while translating.")
@@ -81,6 +86,12 @@ ZAI_ABOUT = ("Z.AI models (authza/…) run through the GLM proxy, which signs in
              "auto-provisioned API key with Z.AI General API\" on, provisions the General API key. A phone cannot run it: "
              "Glossarion on your PC does, and the phone sends its requests there. With no address set, the phone never "
              "tries to sign in or provision a key.")
+ZAI_DESKTOP_ABOUT = ("Z.AI models (authza/…) run through the GLM proxy, which the main Glossarion app starts: it signs "
+                     "in to Z.AI and, with \"Use auto-provisioned API key with Z.AI General API\" on, provisions the "
+                     "General API key. Point this app at that proxy.")
+ZAI_DESKTOP_STEPS = ("1. In the main Glossarion app, sign in to Z.AI and use an authza/ model once so the proxy starts.  "
+                     "2. Enter http://127.0.0.1:18870 (the default port), or the address of the PC that runs it, and the "
+                     "proxy_api_key from its GLM proxy secrets file.")
 ZAI_STEPS = ("1. On the PC, set GLM_PROXY_LISTEN_HOST=0.0.0.0 before starting Glossarion, sign in to Z.AI (and set the "
              "General API toggle there if you use it), and use an authza/ model once so the proxy starts.  "
              "2. Allow its port through the PC's firewall on your private network.  "
@@ -100,9 +111,9 @@ EXPERIMENTAL_ACCOUNTS = (
      "get its hCaptcha token; the app then sends the request itself. Pick an "
      "authnd/<publisher>/<model> model (Models › Poll providers lists NVIDIA Build's free models)."),
     ("Gemini Free (search/gemini)", "search/gemini",
-     "No sign-in. A hidden in-app browser asks Google Search AI Mode and reads its answer; long "
-     "prompts are split into browser sub-chunks (Settings › Response handling › Gemini Free "
-     "browser chunking). Pick the search/gemini model."),
+     "No sign-in. A hidden in-app browser opens google.com in AI Mode with the prompt and reads "
+     "its answer. One request is one AI Mode question, so keep chunks short (AI Mode answers "
+     "prompts up to about 8,000 characters). Pick the search/gemini model."),
     ("AuthChatGPT (ChatGPT web chat)", "authchatgpt/",
      "No sign-in needed. A hidden in-app browser opens chatgpt.com and sends each request through ChatGPT's own "
      "web chat; logged out it offers authchatgpt/auto and gpt-6-instant with guest limits. Models are named like "
@@ -170,50 +181,6 @@ def _sign_in_title(state: SignInState) -> str:
     info = PROVIDER_INFO.get(state.provider)
     label = info.label if info is not None else str(state.provider)
     return f"{label} #{state.account_id}" if state.account_id else label
-
-
-def gemini_status_sheet(oauth: Any, status: dict, account_id: int) -> InfoSheet:
-    """The 📊 Gemini status sheet (desktop authgem status button): verification, plan, credits, quota."""
-    suffix = f" #{account_id}" if account_id else ""
-    lines: list[str] = []
-    actions: list[ft.Control] = []
-    if status.get("error"):
-        lines.append(f"❌ Gemini{suffix} status: {status['error']}")
-    elif not status.get("verified", True):
-        lines.append(f"⚠️ Gemini{suffix}: {status.get('verification_message') or 'Account verification required'}")
-        url = status.get("verification_url") or ""
-        if url:
-            actions.append(ft.FilledTonalButton(content="Open verification page",
-                                                on_click=lambda e, u=url: oauth.open_url(u)))
-        lines.append("💡 After completing verification, check the status again to confirm.")
-    else:
-        lines.append(f"✅ Gemini{suffix}: Account verified")
-        lines.append(f"📊 {status.get('sub_label', '')} | Credits: {status.get('credit_label', '')}")
-        if status.get("project"):
-            lines.append(f"Project: {status['project']}")
-        quota = list(status.get("quota_lines") or [])
-        if quota:
-            lines.append("⚠️ Daily Quota: EXHAUSTED" if status.get("quota_exhausted") else "📊 Daily Quota:")
-            lines.extend(str(q) for q in quota)
-        else:
-            lines.append("No quota data available")
-    return InfoSheet(title=f"Gemini{suffix} status", body="\n".join(lines), actions=actions or None)
-
-
-async def open_gemini_status(oauth: Any, account_id: int, *, io: Callable[..., Any], page: Any = None,
-                             say: Optional[Callable[[str], Any]] = None) -> Optional[InfoSheet]:
-    """Read ``OAuthBridge.gemini_status`` on a worker and show the status sheet (Accounts › slot ⋯ ›
-    📊 Status and the ModelSheet route row's 📊 chip)."""
-    try:
-        status = await io(oauth.gemini_status, account_id)
-    except Exception as exc:
-        if say is not None:
-            say(f"❌ Gemini status check failed: {exc}")
-        return None
-    sheet = gemini_status_sheet(oauth, dict(status or {}), int(account_id or 0))
-    if page is not None:
-        sheet.show(page)
-    return sheet
 
 
 class LoginPanel(ft.Column):
@@ -286,7 +253,10 @@ class LoginPanel(ft.Column):
                 [ft.Text("Approve this sign-in on the xAI page. If it asks for a code, enter:",
                          theme_style=ft.TextThemeStyle.BODY_SMALL),
                  self.code_text,
-                 ft.Row([self.copy_button, self.verify_button], wrap=True, spacing=4)],
+                 ft.Row([self.copy_button, self.verify_button], wrap=True, spacing=4),
+                 ft.Text("Signed in on xAI but no Approve button? Tap Open verification page.",
+                         theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
+                         key="device-approve-hint")],
                 spacing=6, tight=True,
             ),
         )
@@ -492,9 +462,12 @@ class LoginSheet:
         provider: str = "authgpt",
         account_id: Optional[int] = None,
         copy_text: Optional[Callable[[str], Any]] = None,
+        on_closed: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._page: Any = None
         self._on_done = on_done
+        self._on_closed = on_closed  # once, when the sheet goes away without a sign-in (Welcome's busy button)
+        self._ended = False
         info = PROVIDER_INFO[provider]
         self.panel = LoginPanel(oauth, provider=provider, account_id=account_id, on_done=self._done,
                                 on_cancel=self.close, autostart=autostart, copy_text=copy_text)
@@ -516,8 +489,23 @@ class LoginSheet:
             scrollable=True,
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
         )
+        previous = getattr(self.dialog, "on_dismiss", None)
+
+        def dismissed(e: Any = None) -> None:
+            if callable(previous):
+                previous(e)
+            self._end()
+        self.dialog.on_dismiss = dismissed
+
+    def _end(self) -> None:
+        if self._ended:
+            return
+        self._ended = True
+        if self._on_closed is not None:
+            call_handler(self._on_closed)
 
     def _done(self, status: dict) -> None:
+        self._ended = True  # a sign-in, not a close
         self.close()
         if self._on_done is not None:
             self._on_done(status)
@@ -530,6 +518,7 @@ class LoginSheet:
         # By identity: pop_dialog() would close a newer SnackBar (e.g. "Copied") instead of the sheet.
         if self._page is not None:
             close_dialog(self._page, self.dialog)
+        self._end()
 
 
 class GcpProjectPicker:
@@ -668,7 +657,13 @@ class GcpProjectPicker:
 
 
 async def deepseek_session_present(run_io: Optional[Callable[..., Any]] = None) -> bool:
-    """Whether the in-app browser holds a DeepSeek session (``authds_auth.driver_session_present``)."""
+    """Whether the in-app browser holds a DeepSeek session (``authds_auth.driver_session_present``); on a desktop
+    the PySide app's DeepSeek Login marker (``authds_auth.has_session``) where DeepSeek signs in in a browser
+    profile (``platform_caps.deepseek_signin_route``)."""
+    if platform_caps.deepseek_signin_route() == "desktop":
+        from glossarion_mobile.services import desktop_login
+
+        return desktop_login.deepseek_signed_in()
     try:
         import authds_auth
 
@@ -679,11 +674,41 @@ async def deepseek_session_present(run_io: Optional[Callable[..., Any]] = None) 
         return False
 
 
+def deepseek_session_marked() -> bool:
+    """The instant DeepSeek hint (``authds_auth.has_session``: the ``.signed_in`` marker every check that saw a
+    session writes). Without it there is nothing to check before the sign-in sheet: the full check
+    (``deepseek_session_present``) loads DeepSeek in a hidden page and waits up to 10 s for a session (v9.15.7
+    hotfix 4, owner: the Welcome's DeepSeek tap took 5 s to respond). The sheet's own check still closes it at
+    once when a session exists without the marker."""
+    try:
+        import authds_auth
+
+        return bool(authds_auth.has_session())
+    except Exception:
+        return False
+
+
+#: the DeepSeek sign-in sheet's key (one open at a time: ``show_deepseek_sign_in``)
+DEEPSEEK_SHEET_KEY = "authds-signin-sheet"
+
+
 def show_deepseek_sign_in(page: Any, *, run_io: Optional[Callable[..., Any]] = None,
-                          on_signed_in: Optional[Callable[[], Any]] = None) -> Any:
+                          on_signed_in: Optional[Callable[[], Any]] = None,
+                          on_closed: Optional[Callable[[], Any]] = None) -> Any:
     """chat.deepseek.com in a visible in-app browser (Accounts and the Welcome). The session is checked every
     few seconds while it is open and the sheet closes by itself once DeepSeek is signed in, then calls
-    ``on_signed_in`` (no "I'm signed in" button to mis-tap)."""
+    ``on_signed_in`` (no "I'm signed in" button to mis-tap). ``on_closed`` runs once when it ended without a
+    sign-in (after the closing check)."""
+    # one at a time (v9.15.7 hotfix 3, owner: sign-in "crashes the mobile app"): a second tap before the first
+    # sheet was drawn opened a second sheet with the same key; Flet diffs a keyed pair as frozen, and the
+    # frozen sheet's dismiss raised "Frozen controls cannot be updated", leaving both sheets stuck
+    if platform_caps.deepseek_signin_route() == "desktop":
+        return _show_desktop_deepseek_sign_in(page, run_io, on_signed_in, on_closed)
+    dialogs = getattr(page, "_dialogs", None)
+    for dialog in list(getattr(dialogs, "controls", None) or []):
+        if getattr(dialog, "key", None) == DEEPSEEK_SHEET_KEY and getattr(dialog, "open", False):
+            return dialog
+
     import flet_webview as fwv
 
     from glossarion_mobile.ui.components.sheet import bottom_sheet
@@ -713,6 +738,11 @@ def show_deepseek_sign_in(page: Any, *, run_io: Optional[Callable[..., Any]] = N
         # closed with ✕ or swiped away right after signing in (before the next check): still a sign-in
         if await deepseek_session_present(run_io):
             await signed_in()
+        elif on_closed is not None and not sheet_ref.get("ended"):
+            sheet_ref["ended"] = True
+            result = on_closed()
+            if asyncio.iscoroutine(result):
+                await result
 
     def close(e: Any = None) -> None:
         was_open = sheet_ref.get("open")
@@ -731,7 +761,7 @@ def show_deepseek_sign_in(page: Any, *, run_io: Optional[Callable[..., Any]] = N
                spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
         ft.Container(content=fwv.WebView(url=DEEPSEEK_URL, expand=True), expand=True),
     ], spacing=6), padding=ft.Padding.only(left=8, right=8, bottom=8))
-    sheet = bottom_sheet(content, key="authds-signin-sheet")
+    sheet = bottom_sheet(content, key=DEEPSEEK_SHEET_KEY)
     sheet_ref["sheet"] = sheet
     sheet_ref["open"] = True
     previous = getattr(sheet, "on_dismiss", None)
@@ -747,6 +777,36 @@ def show_deepseek_sign_in(page: Any, *, run_io: Optional[Callable[..., Any]] = N
     page.show_dialog(sheet)
     call_handler(watch)
     return sheet
+
+
+#: desktop: the DeepSeek Login windows under way (one at a time)
+_desktop_deepseek_running: set = set()
+
+
+def _show_desktop_deepseek_sign_in(page: Any, run_io: Optional[Callable[..., Any]],
+                                   on_signed_in: Optional[Callable[[], Any]],
+                                   on_closed: Optional[Callable[[], Any]]) -> Any:
+    """The desktop's DeepSeek sign-in: ``authds_auth.login`` opens DeepSeek in a Chrome / Edge window and returns once
+    the user signed in (the same login as the PySide app's "DeepSeek Login"). ``on_signed_in`` follows a sign-in,
+    ``on_closed`` a window closed or timed out without one. Returns the running task (None when one is open)."""
+    from glossarion_mobile.services import desktop_login
+
+    if "authds" in _desktop_deepseek_running:
+        return None
+    _desktop_deepseek_running.add("authds")
+
+    async def run() -> None:
+        try:
+            signed = await desktop_login.deepseek_sign_in(run_io)
+        finally:
+            _desktop_deepseek_running.discard("authds")
+        callback = on_signed_in if signed else on_closed
+        if callback is not None:
+            result = callback()
+            if asyncio.iscoroutine(result):
+                await result
+
+    return call_handler(run)
 
 
 class AccountsScreen(Screen):
@@ -839,6 +899,7 @@ class AccountsScreen(Screen):
     def build_body(self) -> ft.Control:
         controls: list[ft.Control] = [self._provider_card(provider) for provider in self.providers]
         controls.append(self._deepseek_card())
+        controls.append(self._google_card())
         controls.append(self._antigravity_card())
         controls.append(self._zai_card())
         controls.append(self._experimental_tile())
@@ -849,8 +910,11 @@ class AccountsScreen(Screen):
 
     def _antigravity_card(self) -> ft.Control:
         current = remote_routes.saved_url(self.prefs, "antigravity")
-        self.antigravity_field = ft.TextField(label="Proxy address on your PC", value=current, dense=True,
-                                              hint_text="http://192.168.1.10:3000", expand=True,
+        desktop = platform_caps.is_desktop()
+        self.antigravity_field = ft.TextField(label="Proxy address" if desktop else "Proxy address on your PC",
+                                              value=current, dense=True,
+                                              hint_text="http://127.0.0.1:3000" if desktop else "http://192.168.1.10:3000",
+                                              expand=True,
                                               keyboard_type=ft.KeyboardType.URL, key="account-antigravity-url")
         self.antigravity_status = ft.Text("Not tested" if current else "Not set up",
                                           theme_style=ft.TextThemeStyle.BODY_SMALL,
@@ -858,10 +922,12 @@ class AccountsScreen(Screen):
         return ft.Container(
             content=ft.Column([
                 ft.Row([ft.Icon(ft.Icons.COMPUTER),
-                        ft.Text("Antigravity (antigravity/) via your PC", theme_style=ft.TextThemeStyle.TITLE_SMALL,
-                                expand=True),
-                        ReasonChip(reason=EXPERIMENTAL_CHIP, detail=ANTIGRAVITY_ABOUT)], spacing=8),
-                ft.Text(ANTIGRAVITY_STEPS, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ft.Text("Antigravity (antigravity/)" if desktop else "Antigravity (antigravity/) via your PC",
+                                theme_style=ft.TextThemeStyle.TITLE_SMALL, expand=True),
+                        ReasonChip(reason=EXPERIMENTAL_CHIP,
+                                   detail=ANTIGRAVITY_DESKTOP_ABOUT if desktop else ANTIGRAVITY_ABOUT)], spacing=8),
+                ft.Text(ANTIGRAVITY_DESKTOP_STEPS if desktop else ANTIGRAVITY_STEPS,
+                        theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
                 ft.Row([self.antigravity_field,
                         ft.FilledTonalButton(content="Save & test", key="account-antigravity-test",
                                              on_click=lambda e: call_handler(self.test_antigravity))], spacing=8),
@@ -897,20 +963,27 @@ class AccountsScreen(Screen):
     def _zai_card(self) -> ft.Control:
         current = remote_routes.saved_url(self.prefs, "authza")
         has_key = remote_routes.has_secret(self.prefs, "authza")
-        self.zai_url = ft.TextField(label="GLM proxy address on your PC", value=current, dense=True,
-                                    hint_text="http://192.168.1.10:18870", keyboard_type=ft.KeyboardType.URL,
+        desktop = platform_caps.is_desktop()
+        self.zai_url = ft.TextField(label="GLM proxy address" if desktop else "GLM proxy address on your PC",
+                                    value=current, dense=True,
+                                    hint_text="http://127.0.0.1:18870" if desktop else "http://192.168.1.10:18870",
+                                    keyboard_type=ft.KeyboardType.URL,
                                     key="account-zai-url")
         self.zai_key = ft.TextField(label="Proxy API key", password=True, can_reveal_password=True, dense=True,
-                                    hint_text="A key is saved" if has_key else "proxy_api_key from the PC",
+                                    hint_text="A key is saved" if has_key else
+                                    ("proxy_api_key of the proxy" if desktop else "proxy_api_key from the PC"),
                                     key="account-zai-key")
         self.zai_status = ft.Text("Not tested" if current else "Not set up", key="account-zai-status",
                                   theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT)
         return ft.Container(
             content=ft.Column([
                 ft.Row([ft.Icon(ft.Icons.COMPUTER),
-                        ft.Text("Z.AI (authza/) via your PC", theme_style=ft.TextThemeStyle.TITLE_SMALL, expand=True),
-                        ReasonChip(reason=EXPERIMENTAL_CHIP, detail=ZAI_ABOUT)], spacing=8),
-                ft.Text(ZAI_STEPS, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ft.Text("Z.AI (authza/)" if desktop else "Z.AI (authza/) via your PC",
+                                theme_style=ft.TextThemeStyle.TITLE_SMALL, expand=True),
+                        ReasonChip(reason=EXPERIMENTAL_CHIP, detail=ZAI_DESKTOP_ABOUT if desktop else ZAI_ABOUT)],
+                       spacing=8),
+                ft.Text(ZAI_DESKTOP_STEPS if desktop else ZAI_STEPS, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
                 self.zai_url,
                 self.zai_key,
                 ft.Row([ft.FilledTonalButton(content="Save & test", key="account-zai-test",
@@ -946,6 +1019,105 @@ class AccountsScreen(Screen):
                 pass
         return ok
 
+    # ---- Google (authgem/: the Gemini app; search/gemini shares it) ------------------------------------
+
+    def _google_card(self) -> ft.Control:
+        """Google sign-in for authgem/: Google's own sign-in page in a full-screen in-app page; the Gemini
+        app's requests then run on that session (``services.google_signin``)."""
+        from glossarion_mobile.services import google_signin
+
+        service = google_signin.current()
+        if service is None:
+            return unavailable_tile("Gemini subscription (authgem/)", reason="Needs the in-app sign-in",
+                                    detail=google_signin.UNAVAILABLE, subtitle="authgem/gemini-4-neon · authgem/auto",
+                                    dense=False, key="account-google")
+        signed = service.has_session()
+        self.google_status = ft.Text("✓ Signed in" if signed else "Not signed in",
+                                     theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                     color=ft.Colors.PRIMARY if signed else ft.Colors.ON_SURFACE_VARIANT,
+                                     key="account-google-status")
+        self.google_button = ft.FilledTonalButton(
+            content="Cancel sign-in" if getattr(service, "signing_in", False) else "Sign in again" if signed else "Sign in",
+            icon=ft.Icons.LOGIN, on_click=lambda e: self._spawn(self.google_sign_in()), key="account-google-signin")
+        buttons = [self.google_button]
+        if signed:
+            buttons.append(ft.TextButton(content="Sign out", on_click=lambda e: self._spawn(self.google_sign_out()),
+                                         key="account-google-signout"))
+        return ft.Container(
+            content=ft.Column([
+                ft.Row([ft.Icon(ft.Icons.ACCOUNT_CIRCLE_OUTLINED),
+                        ft.Text("Gemini subscription (authgem/)", theme_style=ft.TextThemeStyle.TITLE_SMALL,
+                                expand=True)],
+                       spacing=8),
+                ft.Text("Your Google account's Gemini app and its subscription limits, no API key (Vertex below "
+                        "is pay as you go). Each request's chat is deleted from your Gemini history afterwards.",
+                        theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
+                self.google_status,
+                ft.Row(buttons, wrap=True, spacing=8),
+            ], spacing=6, tight=True),
+            padding=12, border_radius=tokens.RADII["card"], bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            key="account-google")
+
+    def _set_google_status(self, signed: bool) -> None:
+        status = getattr(self, "google_status", None)
+        if status is None:
+            return
+        status.value = "✓ Signed in" if signed else "Not signed in"
+        status.color = ft.Colors.PRIMARY if signed else ft.Colors.ON_SURFACE_VARIANT
+        try:
+            status.update()
+        except Exception:
+            pass
+
+    def _set_google_button(self, text: str) -> None:
+        button = getattr(self, "google_button", None)
+        if button is None:
+            return
+        button.content = text
+        try:
+            button.update()
+        except Exception:
+            pass
+
+    async def google_sign_in(self) -> bool:
+        from glossarion_mobile.services import google_signin
+
+        service = google_signin.current()
+        if service is None:
+            return False
+        if getattr(service, "signing_in", False):   # chosen again while the sign-in is open: cancel it
+            service.cancel()
+            return False
+        if getattr(service, "desktop", False):
+            service.notify = self._say
+            self._set_google_button("Cancel sign-in")
+        try:
+            signed = await service.sign_in()
+        except Exception as exc:
+            self._say(f"Gemini sign-in: {exc}")
+            return False
+        finally:
+            self._set_google_button("Sign in again" if service.has_session() else "Sign in")
+        self._set_google_status(service.has_session())
+        if not signed:
+            self._say("Gemini sign-in cancelled")
+        return signed
+
+    async def google_sign_out(self) -> None:
+        from glossarion_mobile.services import google_signin
+
+        service = google_signin.current()
+        if service is None:
+            return
+        try:
+            if getattr(service, "desktop", False) and not await service.confirm_sign_out(self._page()):
+                return
+            await service.sign_out()
+        except Exception as exc:
+            self._say(f"Gemini sign-out: {exc}")
+            return
+        self._set_google_status(False)
+
     # ---- DeepSeek web (authds/, U13 item 4) ----------------------------------------------------------
 
     def _deepseek_signed(self) -> bool:
@@ -958,15 +1130,16 @@ class AccountsScreen(Screen):
 
     def _deepseek_card(self) -> ft.Control:
         """DeepSeek web sign-in (``authds/``): DeepSeek's own site in a visible in-app browser; the hidden
-        pages that translate share its storage (the in-app browser of ``services.webview_bridge``)."""
-        available, reason = webview_bridge.availability()
+        pages that translate share its storage (the in-app browser of ``services.webview_bridge``). On a desktop a
+        Chrome / Edge window of the PySide app's DeepSeek Login."""
+        available, reason = webview_bridge.deepseek_availability()
         signed = self._deepseek_signed()
         self.deepseek_status = ft.Text("✓ Signed in" if signed else "Not signed in",
                                        theme_style=ft.TextThemeStyle.BODY_SMALL,
                                        color=ft.Colors.PRIMARY if signed else ft.Colors.ON_SURFACE_VARIANT,
                                        key="account-authds-status")
         if not available:
-            return unavailable_tile("DeepSeek (authds/)", reason=NEEDS_WEBVIEW_CHIP, detail=reason,
+            return unavailable_tile("DeepSeek (authds/)", reason=webview_bridge.needs_chip(), detail=reason,
                                     subtitle="authds/flash · authds/pro", dense=False, key="account-authds")
         return ft.Container(
             content=ft.Column([
@@ -1003,9 +1176,8 @@ class AccountsScreen(Screen):
                 status.update()
             except Exception:
                 pass
-        if self.notify is not None:
-            self.notify("DeepSeek: signed in · use authds/flash or authds/pro" if present
-                        else "DeepSeek: no session found. Sign in on the page, then check again")
+        if self.notify is not None and not present:  # signed in shows on the status line (no pop-up)
+            self.notify("DeepSeek: no session found. Sign in on the page, then check again")
         return present
 
     def _experimental_tile(self) -> ft.Control:
@@ -1020,12 +1192,13 @@ class AccountsScreen(Screen):
                     key=f"experimental-{route}",
                     title=ft.Text(label),
                     subtitle=reason_subtitle(ReasonChip(reason=EXPERIMENTAL_CHIP, detail=webview_bridge.limitations()),
-                                             ft.Text(f"{route} · no sign-in · hidden in-app browser",
+                                             ft.Text(platform_caps.desktop_words(
+                                                         f"{route} · no sign-in · hidden in-app browser"),
                                                      theme_style=ft.TextThemeStyle.BODY_SMALL)),
                     on_click=lambda e, title=label, text=about: self.show_experimental(title, text),
                 ))
             else:
-                rows.append(unavailable_tile(label, reason=NEEDS_WEBVIEW_CHIP, detail=reason, subtitle=route,
+                rows.append(unavailable_tile(label, reason=webview_bridge.needs_chip(), detail=reason, subtitle=route,
                                              dense=False, key=f"experimental-{route}"))
         return ft.ExpansionTile(
             title=f"Experimental ({len(EXPERIMENTAL_ACCOUNTS)})",
@@ -1036,7 +1209,7 @@ class AccountsScreen(Screen):
 
     def show_experimental(self, title: str, about: str) -> InfoSheet:
         """How an Experimental route works and its limitations (InfoSheet)."""
-        sheet = InfoSheet(title=title, body=f"{about}\n\n{webview_bridge.limitations()}")
+        sheet = InfoSheet(title=title, body=platform_caps.desktop_words(f"{about}\n\n{webview_bridge.limitations()}"))
         page = self._page()
         if page is not None:
             sheet.show(page)
@@ -1200,6 +1373,9 @@ class AccountsScreen(Screen):
     # ---- actions ----------------------------------------------------------------------------
 
     def open_login(self, provider: str, account_id: int) -> Optional[LoginSheet]:
+        current = self.sheet
+        if isinstance(current, LoginSheet) and getattr(current.dialog, "open", False):
+            return current  # a second tap before the first sheet was drawn (v9.15.7 hotfix 3)
         sheet = LoginSheet(self.oauth, provider=provider, account_id=account_id, copy_text=self.copy_text,
                            on_done=lambda status, p=provider: self._signed_in(p, status))
         self.sheet = sheet
@@ -1228,9 +1404,6 @@ class AccountsScreen(Screen):
             ActionItem("Re-login", lambda: self.open_login(provider, account_id), icon="LOGIN"),
             ActionItem("Log out", lambda: self.confirm_sign_out(provider, account_id), icon="LOGOUT", destructive=True),
         ]
-        if provider == "authgem":
-            items.insert(1, ActionItem("📊 Status", lambda: self._spawn(self.show_gemini_status(account_id)),
-                                       icon="QUERY_STATS"))
         sheet = ActionSheet(items, title=label, subtitle=slot_status_line(self.statuses.get(provider, {}).get(account_id, {})),
                             tablet=self.tablet)
         self.sheet = sheet
@@ -1283,12 +1456,6 @@ class AccountsScreen(Screen):
             self.on_signed_in_changed(True)
         if provider == "authgem" and self.project_dropdown is not None and not self.projects:
             self._spawn(self.load_projects())
-
-    async def show_gemini_status(self, account_id: int) -> Optional[InfoSheet]:
-        sheet = await open_gemini_status(self.oauth, account_id, io=self._io, page=self._page(), say=self._say)
-        if sheet is not None:
-            self.sheet = sheet
-        return sheet
 
     def _spawn(self, coro: Any) -> Any:
         try:

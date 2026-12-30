@@ -44,14 +44,8 @@ status cheaply.
 from __future__ import annotations
 
 import copy
-import errno
-import hashlib
-import http.client
 import os
-import shutil
-import socket
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -59,11 +53,26 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 import mobile_runtime
+import verified_download as _vd
+from verified_download import (  # moved there so every build can download verified files; names kept here
+    ChecksumMismatch, DownloadCancelled, DownloadProgress, InsufficientSpace, ModelDownloadError, format_size)
+
+_size = _vd.file_size
+_sha256_file = _vd.sha256_file
+_cancelled = _vd.cancelled
+_wait = _vd.wait
+_parse_content_range = _vd.parse_content_range
+_remove = _vd.remove
+_retryable_http = _vd.retryable_http
+_check_space = _vd.check_space
 
 __all__ = [
     "KIND_DETECTOR",
     "KIND_INPAINTER",
     "KIND_OCR",
+    "KIND_SUBTITLE_OCR",
+    "SUBTITLE_OCR_DETECTOR",
+    "subtitle_ocr_spec",
     "RAPIDOCR_MODELS",
     "rapidocr_model_sets",
     "rapidocr_model_keys",
@@ -87,7 +96,21 @@ __all__ = [
     "find_spec",
     "spec_for_detector_variant",
     "spec_for_inpaint_method",
+    "INPAINT_METHOD_API",
+    "CUSTOM_IMAGE_EDIT_INPAINTER",
+    "LOCAL_PIPELINE_INPAINT_METHODS",
+    "normalize_inpaint_method",
+    "effective_inpaint_model",
+    "migrate_inpaint_method",
     "specs_for_ocr_provider",
+    "CROP_OCR_PROVIDERS",
+    "LINE_OCR_PROVIDERS",
+    "LOCAL_MODEL_OCR_PROVIDERS",
+    "QOTA_OCR_PROVIDER",
+    "PPOCRV5_KOREAN_PROVIDER",
+    "PADDLEOCR_VL_PROVIDER",
+    "LLAMA_CPP_BUILD",
+    "current_machine",
     "required_models",
     "missing_models",
     "mobile_models_root",
@@ -128,6 +151,8 @@ KIND_OCR = "ocr"
 #: The English named-entity model the glossary name check (glossary_name_check / ner_names) runs on
 #: translated chapters; not a manga model, so the manga screens (which list per kind) never show it.
 KIND_NER = "ner"
+#: The recognizers and the detector that read picture subtitles (subtitle_ocr); not manga models either.
+KIND_SUBTITLE_OCR = "subtitle_ocr"
 
 HF_ENDPOINT_DEFAULT = "https://huggingface.co"
 USER_AGENT = "Glossarion"
@@ -183,6 +208,10 @@ class ModelSpec:
     phone_default: bool = False
     local_name: str = ""
     companions: tuple = ()
+    # A file that is not on Hugging Face (the llama.cpp build PaddleOCR-VL runs on): its own URL.
+    source_url: str = ""
+    # "<system>-<arch>" (current_machine()) when the file is for one machine only; "" = any.
+    machine: str = ""
 
     @property
     def size_mb(self) -> float:
@@ -190,7 +219,9 @@ class ModelSpec:
 
     def url(self, endpoint: Optional[str] = None) -> str:
         """``{HF_ENDPOINT}/{repo}/resolve/{revision}/{filename}`` (HF_ENDPOINT honoured like
-        bubble_detector.hf_urllib_download)."""
+        bubble_detector.hf_urllib_download), or ``source_url`` when the file has one."""
+        if self.source_url:
+            return self.source_url
         base = endpoint
         if base is None:
             base = os.environ.get("HF_ENDPOINT", "").strip() or HF_ENDPOINT_DEFAULT
@@ -205,7 +236,10 @@ class ModelSpec:
 _RTDETR_REPO = "ogkalu/comic-text-and-bubble-detector"
 _RTDETR_REVISION = "16e8a622f91fabc6b5b65c96d32d1183f8843546"
 _PPOCR_MANGA_REPO = "Kellenok/PP-OCRv6_manga"
-_PPOCR_MANGA_REVISION = "b3b65cbd29cd0240a6b471e49373eb5a80abacee"
+# The repository was rewritten and old revisions are gone. The reader and its characters are the
+# same v0.2 files at a revision that exists; the detector has its own (det/manga_det.onnx there).
+_PPOCR_MANGA_REVISION = "de0e793da4e213f4b13c738204fe2a832f16d57c"
+_PPOCR_MANGA_DET_REVISION = "d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a"
 _PPOCR_KOREAN_REPO = "PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx"
 _PPOCR_KOREAN_REVISION = "5c6f574b8e2230adf4287b33e736d71b9fabd28e"
 _HAYAI_REPO = "bixii/hayai-ocr-v2.5-nova-onnx"
@@ -215,6 +249,30 @@ _NER_REVISION = "8e892123e8b7c2c0c2bd1dcb598b7d244c4e53aa"
 NER_MODEL_KEY = "bert_base_ner_int8"
 #: The OCR provider value (``manga_ocr_provider``) whose models are the KIND_OCR specs below.
 HAYAI_OCR_PROVIDER = "hayai-ocr"
+_QOTA_REPO = "atonlee/Qota-OCR"
+_QOTA_REVISION = "b3e644a61b307b55d82839016576cbee03670d58"
+_PADDLEOCR_VL_REPO = "PaddlePaddle/PaddleOCR-VL-1.8-GGUF"
+_PADDLEOCR_VL_REVISION = "160d75aebaf1c56c6bd3b8b195e14d2a2b9b52a2"
+#: The llama.cpp CPU build whose llama-server runs PaddleOCR-VL (GitHub release assets).
+LLAMA_CPP_BUILD = "b13526"
+_LLAMA_CPP_URL = "https://github.com/ggml-org/llama.cpp/releases/download/" + LLAMA_CPP_BUILD + "/{}"
+
+#: The local OCR models also offered for page-image novels (kpage), as manga OCR providers:
+#: (``manga_ocr_provider`` value, dropdown label). Qota-OCR and PP-OCRv5 Korean are line
+#: recognizers run on RapidOCR's engine behind the PP-OCRv6 manga text detector
+#: (``LINE_OCR_PROVIDERS``); PaddleOCR-VL is a vision-language model served by llama.cpp.
+#: All three read each detected bubble crop, like Hayai OCR.
+QOTA_OCR_PROVIDER = "qota-ocr"
+PPOCRV5_KOREAN_PROVIDER = "ppocrv5-korean"
+PADDLEOCR_VL_PROVIDER = "paddleocr-vl"
+LOCAL_MODEL_OCR_PROVIDERS = (
+    (QOTA_OCR_PROVIDER, "Qota-OCR (Korean + CJK, about 27 MB)"),
+    (PPOCRV5_KOREAN_PROVIDER, "PP-OCRv5 Korean (about 13 MB)"),
+    (PADDLEOCR_VL_PROVIDER, "PaddleOCR-VL 1.8 (most capable, about 1.8 GB, slow without a GPU)"),
+)
+#: OCR providers that read a bubble crop each (the run and the editor crop RT-DETR regions for them).
+CROP_OCR_PROVIDERS = ("manga-ocr", HAYAI_OCR_PROVIDER, QOTA_OCR_PROVIDER, PPOCRV5_KOREAN_PROVIDER,
+                      PADDLEOCR_VL_PROVIDER)
 
 # Sizes and sha256 are the Hugging Face LFS metadata (api/models/<repo>/tree/<revision>)
 # of the pinned revisions (the small non-LFS dict / yml files: sha256 of the file at that
@@ -308,14 +366,14 @@ _SPECS = (
         kind=KIND_OCR,
         title="Manga text detector (PP-OCRv6)",
         repo_id=_PPOCR_MANGA_REPO,
-        filename="det/manga_det_v0.2.onnx",
-        revision=_PPOCR_MANGA_REVISION,
-        sha256="d132078c46e292b226fb5a2ca52a7612ad319262dfdf493e7d8e3be435295978",
-        size=1816954,
+        filename="det/manga_det.onnx",
+        revision=_PPOCR_MANGA_DET_REVISION,
+        sha256="97c434ae8deaad83513fb132b605d5085a3af8ffac2cb15e2aa096815c206172",
+        size=1816958,
         cache_env="ONNX_CACHE_DIR",
         selector="rapidocr",
         description="Finds the text lines for RapidOCR's Japanese, Chinese and Korean readers.",
-        local_name="rapidocr/PP-OCRv6_manga/det/manga_det_v0.2.onnx",
+        local_name="rapidocr/PP-OCRv6_manga/det/manga_det.onnx",
     ),
     ModelSpec(
         key="ppocr_manga_rec",
@@ -416,6 +474,92 @@ _SPECS = (
         selector=HAYAI_OCR_PROVIDER,
         description="Hayai OCR (Japanese, Chinese, Korean, English bubble text): tokenizer.",
     ),
+    # Qota-OCR (the 'qota-ocr' OCR provider): a PP-OCRv6_small_rec line recognizer with Korean
+    # added (Korean, Japanese, Chinese, English; Korean vertical text too), read behind the
+    # PP-OCRv6 manga detector. Its characters are preprocessor_config.json's character_list.
+    ModelSpec(
+        key="qota_ocr_rec",
+        kind=KIND_OCR,
+        title="Qota-OCR reader",
+        repo_id=_QOTA_REPO,
+        filename="onnx/model.onnx",
+        revision=_QOTA_REVISION,
+        sha256="27ccd15d20a753652273a49e36b75530477687738dd503edce5f4e2b819a4d36",
+        size=26743431,
+        cache_env="ONNX_CACHE_DIR",
+        selector=QOTA_OCR_PROVIDER,
+        description="Qota-OCR text recognition: Korean mixed with Japanese, Chinese and English.",
+        local_name="rapidocr/Qota-OCR/model.onnx",
+        companions=("qota_ocr_characters",),
+    ),
+    ModelSpec(
+        key="qota_ocr_characters",
+        kind=KIND_OCR,
+        title="Qota-OCR characters",
+        repo_id=_QOTA_REPO,
+        filename="preprocessor_config.json",
+        revision=_QOTA_REVISION,
+        sha256="fffcd60e1d556f2529efeb026797bbea269951c0f633812852c2aa33aa42e460",
+        size=333099,
+        cache_env="ONNX_CACHE_DIR",
+        selector=QOTA_OCR_PROVIDER,
+        local_name="rapidocr/Qota-OCR/preprocessor_config.json",
+    ),
+    # PaddleOCR-VL 1.8 (the 'paddleocr-vl' OCR provider, paddleocr_vl.py): the 0.9B model and
+    # its vision projector as GGUF, run by llama.cpp's llama-server (CPU build, one per machine).
+    ModelSpec(
+        key="paddleocr_vl_model",
+        kind=KIND_OCR,
+        title="PaddleOCR-VL 1.8 · model",
+        repo_id=_PADDLEOCR_VL_REPO,
+        filename="PaddleOCR-VL-1.8-GGUF.gguf",
+        revision=_PADDLEOCR_VL_REVISION,
+        sha256="01583c92c074f87c87b6b79f40097848fdc79c752eb312dd77dfed4af61414ac",
+        size=935768736,
+        cache_env="ONNX_CACHE_DIR",
+        selector=PADDLEOCR_VL_PROVIDER,
+        description="PaddleOCR-VL 1.8 vision-language OCR model (GGUF).",
+        local_name="paddleocr-vl/PaddleOCR-VL-1.8-GGUF.gguf",
+    ),
+    ModelSpec(
+        key="paddleocr_vl_mmproj",
+        kind=KIND_OCR,
+        title="PaddleOCR-VL 1.8 · vision projector",
+        repo_id=_PADDLEOCR_VL_REPO,
+        filename="PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
+        revision=_PADDLEOCR_VL_REVISION,
+        sha256="7562bdda11508e21e988791409a01b2e65a7e7dd97d8ecd5baec475ec76ab567",
+        size=881770560,
+        cache_env="ONNX_CACHE_DIR",
+        selector=PADDLEOCR_VL_PROVIDER,
+        description="PaddleOCR-VL 1.8 vision projector (GGUF mmproj).",
+        local_name="paddleocr-vl/PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
+    ),
+    *(ModelSpec(
+        key=f"llama_cpp_{machine.lower().replace('-', '_')}",
+        kind=KIND_OCR,
+        title=f"llama.cpp {LLAMA_CPP_BUILD} (runs PaddleOCR-VL)",
+        repo_id="ggml-org/llama.cpp",
+        filename=name,
+        revision=LLAMA_CPP_BUILD,
+        sha256=sha256,
+        size=size,
+        cache_env="ONNX_CACHE_DIR",
+        selector=PADDLEOCR_VL_PROVIDER,
+        description="llama.cpp's llama-server (CPU build), which serves PaddleOCR-VL.",
+        local_name=f"paddleocr-vl/{name}",
+        source_url=_LLAMA_CPP_URL.format(name),
+        machine=machine,
+    ) for machine, name, size, sha256 in (
+        ("Windows-x64", "llama-b13526-bin-win-cpu-x64.zip", 27726376,
+         "143ba3c139075cff930f65b2a8a042e4fdfbb1494df7d594e785d2d8a5477be2"),
+        ("Darwin-arm64", "llama-b13526-bin-macos-arm64.tar.gz", 17859127,
+         "4e5908c1dcbea76e7465485be630e2799a56dab5015f1fbed447546a7f7c40d5"),
+        ("Linux-x64", "llama-b13526-bin-ubuntu-x64.tar.gz", 24795142,
+         "517848f4ca9a4cee721bbfda48c410cc899716a2832d7dfb4edb7f57fdddde96"),
+        ("Linux-arm64", "llama-b13526-bin-ubuntu-arm64.tar.gz", 20202897,
+         "1c2bbfd50c50816ebc8e88f0639c0c8e45bf71399c29a9ffbb97a41476ef0bbb"),
+    )),
     ModelSpec(
         key=NER_MODEL_KEY,
         kind=KIND_NER,
@@ -459,6 +603,90 @@ _SPECS = (
     ),
 )
 
+# Picture subtitles (subtitle_ocr): the models of the owner's ocrrr project (ocrrr-models/registry.rs).
+_MONKT = ("monkt/paddleocr-onnx", "7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65")
+_OPTICSWOLF = ("opticsWolf/rapidocr-ppocrv5-onnx", "d19f569c677b3b883276a901a2cefe1aaf0e36a6")
+_QOTA = ("atonlee/Qota-OCR", "b3e644a61b307b55d82839016576cbee03670d58")
+_JAPAN_V4 = ("cycloneboy/japan_PP-OCRv4_rec_infer", "8b74c9c49566cda5dee25c719bb85890363f1d49")
+#: (video_ocr_model value, title, repo, recognizer (file, sha256, size), characters (file, sha256, size))
+_SUBTITLE_OCR_ROWS = (
+    ("qota", "Qota-OCR: Korean + Chinese/Japanese/English", _QOTA,
+     ("onnx/model.onnx", "27ccd15d20a753652273a49e36b75530477687738dd503edce5f4e2b819a4d36", 26743431),
+     ("preprocessor_config.json", "fffcd60e1d556f2529efeb026797bbea269951c0f633812852c2aa33aa42e460", 333099)),
+    ("ppocrv5-korean", "PP-OCRv5 Korean", _MONKT,
+     ("languages/korean/rec.onnx", "322f140154c820fcb83c3d24cfe42c9ec70dd1a1834163306a7338136e4f1eaa", 13401252),
+     ("languages/korean/dict.txt", "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7", 47451)),
+    ("ppocrv5-chinese", "PP-OCRv5 Chinese + Japanese + English", _MONKT,
+     ("languages/chinese/rec.onnx", "26fa4f47060f58e25962b9af6beaee05c8182b90e026c4ecc6db165d9dfdc38a", 84468836),
+     ("languages/chinese/dict.txt", "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b", 74012)),
+    ("ppocrv5-chinese-mobile", "PP-OCRv5 mobile Chinese + Japanese + English", _OPTICSWOLF,
+     ("ppocrv5_rec_infer.onnx", "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092", 16534782),
+     ("ppocrv5_dict.txt", "1ea29636956177e400af712d9782e7693f3fb25f98617bed10479d2965a836fd", 92395)),
+    ("ppocrv4-japan", "PP-OCRv4 Japanese", _JAPAN_V4,
+     ("model.onnx", "bb0f23444c059d27a615c1a426414240bbd02d3658900d0455e007dc47d3e4a4", 9735983),
+     ("japan_dict.txt", "2a0842e81ef31d6a99d811a36fc12c33e37aa9406667ef1bd9b468f9108a66bf", 21731)),
+    ("ppocrv5-english", "PP-OCRv5 English", _MONKT,
+     ("languages/english/rec.onnx", "4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7", 7830888),
+     ("languages/english/dict.txt", "e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6", 1416)),
+    ("ppocrv5-latin", "PP-OCRv5 Latin: French, German, Spanish...", _MONKT,
+     ("languages/latin/rec.onnx", "614ffc2d6d3902d360fad7f1b0dd455ee45e877069d14c4e51a99dc4ef144409", 7862832),
+     ("languages/latin/dict.txt", "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff", 1634)),
+    ("ppocrv5-cyrillic", "PP-OCRv5 Cyrillic: Russian, Ukrainian...", _MONKT,
+     ("languages/eslav/rec.onnx", "dc6bf0e855247decce214ba6dae5bc135fa0ad725a5918a7fcfb59fad6c9cdee", 7870092),
+     ("languages/eslav/dict.txt", "3e95f1581557162870cacdba5af91a4c6be2890710d395b0c3c7578e7ee5e6eb", 1663)),
+    ("ppocrv5-arabic", "PP-OCRv5 Arabic", _MONKT,
+     ("languages/arabic/rec.onnx", "7982d371612785238fd99080cff36354deaec84fdc6ff7da9c82af4243fa0c9a", 8978664),
+     ("languages/arabic/dict.txt", "637c27c88512c22089bef927b34ada08f748dc132ac70facd68d8202384c2726", 405)),
+    ("ppocrv5-greek", "PP-OCRv5 Greek", _MONKT,
+     ("languages/greek/rec.onnx", "13373f736dbb229e96945fc41c2573403d91503b0775c7b7294839e0c5f3a7a3", 7791200),
+     ("languages/greek/dict.txt", "31defc62c0c3ad3674a82da6192226a2ba98ef4ff014a7045cb88d59f9c3de31", 1103)),
+    ("ppocrv5-thai", "PP-OCRv5 Thai", _MONKT,
+     ("languages/thai/rec.onnx", "2b6e56b1872200349e227574c25aeb0e0f9af9b8356e9ff5f75ac543a535669a", 7873480),
+     ("languages/thai/dict.txt", "57f5406f94bb6688fb7077f7be65f08bbd71cecf48c01ea26c522cb5c4836b7a", 1767)),
+    ("ppocrv5-devanagari", "PP-OCRv5 Devanagari: Hindi, Marathi...", _MONKT,
+     ("languages/hindi/rec.onnx", "43df175fa3c877fbf7bcc4e5bd1e203e24ec450cd3ea96c9e802c86e39a4d4cf", 8980224),
+     ("languages/hindi/dict.txt", "b5f1be6d8bbff1a19fb96c5d4ca96a423380234bb7d2ce0e07b5838adb4d18ea", 508)),
+    ("ppocrv5-tamil", "PP-OCRv5 Tamil", _MONKT,
+     ("languages/tamil/rec.onnx", "fba9a00af746c8f3ef4f091cf966880222cd7245a60f6a953670593630c0ca4f", 8970084),
+     ("languages/tamil/dict.txt", "e93e694814afd9ff1e918b6f4bb4267fb4c65a9344ee5d7464f9135b90c0a270", 352)),
+    ("ppocrv5-telugu", "PP-OCRv5 Telugu", _MONKT,
+     ("languages/telugu/rec.onnx", "669946d9ad4de93e8d1b13f7e72c59cc2cc2de91bb24e22aad7503a6cc5757ee", 8976064),
+     ("languages/telugu/dict.txt", "ee9946a60d7701977474e89883694a4ca20eaa3868a23334bf7940dcd008f0f9", 429)),
+)
+#: The text detector they share: PP-OCRv5's small one. ocrrr's default is the 88 MB server detector, which is made for
+#: whole pages; on subtitle pictures the small one reads better and faster.
+SUBTITLE_OCR_DETECTOR = "subocr_detector"
+
+
+def _subtitle_ocr_specs():
+    def spec(key, title, repo, file, local_name, selector, companions=()):
+        return ModelSpec(key=key, kind=KIND_SUBTITLE_OCR, title=title, repo_id=repo[0], revision=repo[1],
+                         filename=file[0], sha256=file[1], size=file[2], cache_env="ONNX_CACHE_DIR",
+                         selector=selector, local_name=local_name, companions=companions,
+                         description="Reads picture subtitles (Settings > Subtitles).")
+
+    out = [spec(SUBTITLE_OCR_DETECTOR, "PP-OCRv5 text detector for subtitles", _OPTICSWOLF,
+                ("ppocrv5_det_infer.onnx", "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d", 4826518),
+                "subtitle_ocr/ppocrv5_mobile_det.onnx", "detector")]
+    for value, title, repo, model, characters in _SUBTITLE_OCR_ROWS:
+        folder = "rapidocr/Qota-OCR" if value == "qota" else f"subtitle_ocr/{value}"
+        name = "model.onnx" if value == "qota" else "rec.onnx"
+        text = characters[0] if value == "qota" else "dict.txt"
+        out.append(spec(f"subocr_{value}", title, repo, model, f"{folder}/{name}", value,
+                        (f"subocr_{value}_characters",)))
+        out.append(spec(f"subocr_{value}_characters", f"{title} · characters", repo, characters, f"{folder}/{text}",
+                        value))
+    return tuple(out)
+
+
+_SPECS += _subtitle_ocr_specs()
+
+
+def subtitle_ocr_spec(value: str) -> Optional[ModelSpec]:
+    """The recognizer a ``video_ocr_model`` value names (``ppocrv5-korean``), or None."""
+    return REGISTRY.get(f"subocr_{value}") if value != "detector" else None
+
+
 REGISTRY: Dict[str, ModelSpec] = {spec.key: spec for spec in _SPECS}
 _COMPANION_KEYS = frozenset(key for spec in _SPECS for key in spec.companions)
 
@@ -467,8 +695,11 @@ _COMPANION_KEYS = frozenset(key for spec in _SPECS for key in spec.companions)
 RAPIDOCR_MODELS: Dict[str, tuple] = {
     "manga": ("ppocr_manga_det", "ppocr_manga_rec"),
     "korean": ("ppocr_manga_det", "ppocr_korean_rec"),
+    "qota": ("ppocr_manga_det", "qota_ocr_rec"),
 }
 RAPIDOCR_BUILTIN = "builtin"
+#: The line-recognizer OCR providers -> their RAPIDOCR_MODELS set (detector, recognizer).
+LINE_OCR_PROVIDERS: Dict[str, str] = {QOTA_OCR_PROVIDER: "qota", PPOCRV5_KOREAN_PROVIDER: "korean"}
 
 MOBILE_DETECTOR_KEY = "rtdetr_v4_s_int8"
 MOBILE_INPAINTER_KEY = "aot_onnx"
@@ -564,8 +795,11 @@ def get_spec(model: ModelRef) -> ModelSpec:
 
 def specs(kind: Optional[str] = None) -> List[ModelSpec]:
     """Registered models in display order, optionally only one kind (companion files are
-    part of the model that lists them)."""
-    return [spec for spec in _SPECS if (kind is None or spec.kind == kind) and spec.key not in _COMPANION_KEYS]
+    part of the model that lists them; a file for another machine, ``ModelSpec.machine``, is not
+    listed)."""
+    machine = current_machine()
+    return [spec for spec in _SPECS if (kind is None or spec.kind == kind) and spec.key not in _COMPANION_KEYS
+            and spec.machine in ("", machine)]
 
 
 def find_spec(repo_id: str, filename: str) -> Optional[ModelSpec]:
@@ -620,6 +854,68 @@ def rapidocr_model_keys(config: Optional[Dict[str, Any]]) -> List[str]:
     return keys
 
 
+# =========================================================================== inpaint method
+#: ``manga_inpaint_method`` (and ``manga_settings.inpainting.method``) values: 'cloud' (Replicate),
+#: 'local' (a local inpainting model, ``manga_local_inpaint_model``), 'api' (the custom image edit
+#: endpoint) and 'hybrid'. Before 'api' existed the image edit endpoint was the 'local' method with
+#: the local model 'custom-image-edit'; such a config reads as 'api' (``normalize_inpaint_method``)
+#: and ``migrate_inpaint_method`` rewrites it. An 'api' config stores 'custom-image-edit' as its
+#: local model, so the run path (LocalInpainter) loads the image edit inpainter for both methods.
+INPAINT_METHOD_API = "api"
+CUSTOM_IMAGE_EDIT_INPAINTER = "custom-image-edit"
+#: The methods that run through LocalInpainter (the local model, or the image edit endpoint).
+LOCAL_PIPELINE_INPAINT_METHODS = ("local", INPAINT_METHOD_API)
+_IMAGE_EDIT_LOCAL_MODELS = (CUSTOM_IMAGE_EDIT_INPAINTER, "qwen_image_edit")
+
+
+def normalize_inpaint_method(method: Any, local_model: Any = None, default: str = "local") -> str:
+    """The inpainting method a config means: 'api' for 'api' and for the old 'local' +
+    'custom-image-edit' (or 'qwen_image_edit') pair, else the stored method ('local' when unset)."""
+    name = str(method or "").strip().lower() or default
+    if name == "local" and str(local_model or "").strip().lower() in _IMAGE_EDIT_LOCAL_MODELS:
+        return INPAINT_METHOD_API
+    return name
+
+
+def effective_inpaint_model(method: Any, local_model: Any, default: str = "anime_onnx") -> str:
+    """The model LocalInpainter loads for ``method``: 'custom-image-edit' for the API method,
+    else the stored local model (``default`` when unset)."""
+    if normalize_inpaint_method(method, local_model) == INPAINT_METHOD_API:
+        return CUSTOM_IMAGE_EDIT_INPAINTER
+    return str(local_model or "").strip() or default
+
+
+def migrate_inpaint_method(config: Any) -> bool:
+    """Move an old 'local' + 'custom-image-edit' config to the 'api' method (in place, top-level and
+    nested copies); an 'api' config gets 'custom-image-edit' as its local model. A real local model,
+    'cloud' and 'hybrid' are left alone. Returns whether anything changed."""
+    if not isinstance(config, dict):
+        return False
+    manga = config.get("manga_settings")
+    inpainting = manga.get("inpainting") if isinstance(manga, dict) else None
+    if not isinstance(inpainting, dict):
+        inpainting = None
+    method = config.get("manga_inpaint_method")
+    if _unset(method) and inpainting is not None:
+        method = inpainting.get("method")
+    model = config.get("manga_local_inpaint_model")
+    if _unset(model) and inpainting is not None:
+        model = inpainting.get("local_method")
+    if normalize_inpaint_method(method, model) != INPAINT_METHOD_API:
+        return False
+    changed = False
+    slots = [(config, "manga_inpaint_method", INPAINT_METHOD_API),
+             (config, "manga_local_inpaint_model", CUSTOM_IMAGE_EDIT_INPAINTER)]
+    if inpainting is not None:
+        slots += [(inpainting, "method", INPAINT_METHOD_API),
+                  (inpainting, "local_method", CUSTOM_IMAGE_EDIT_INPAINTER)]
+    for holder, key, value in slots:
+        if holder.get(key) != value:
+            holder[key] = value
+            changed = True
+    return changed
+
+
 def spec_for_inpaint_method(method: str) -> Optional[ModelSpec]:
     """The inpainter for a local inpainting method (aot_onnx / anime_onnx / lama_onnx), or None
     (torch JIT methods, custom-image-edit, ... have no downloadable ONNX file here)."""
@@ -637,7 +933,19 @@ def specs_for_ocr_provider(provider: str) -> List[ModelSpec]:
     name = str(provider or "").strip().lower()
     if name == "rapidocr":
         return []
+    if name in LINE_OCR_PROVIDERS:  # the manga detector and the provider's recognizer
+        return [get_spec(key) for key in RAPIDOCR_MODELS[LINE_OCR_PROVIDERS[name]]]
     return [spec for spec in specs(KIND_OCR) if spec.selector == name]
+
+
+def current_machine() -> str:
+    """This machine as a ModelSpec.machine value: "<platform.system()>-<x64|arm64|...>"."""
+    import platform
+    arch = platform.machine().lower()
+    arch = "arm64" if arch in ("arm64", "aarch64") else "x64" if arch in ("amd64", "x86_64") else arch
+    if mobile_runtime.is_mobile():  # Android reports "Linux": no desktop build runs there
+        return f"Mobile-{arch}"
+    return f"{platform.system()}-{arch}"
 
 
 # =========================================================================== phone defaults
@@ -974,13 +1282,6 @@ def partial_path(model: ModelRef, dest_dir: Optional[str] = None) -> str:
     return model_path(model, dest_dir) + PARTIAL_SUFFIX
 
 
-def _size(path: str) -> int:
-    try:
-        return os.path.getsize(path)
-    except OSError:
-        return 0
-
-
 def is_installed(model: ModelRef, dest_dir: Optional[str] = None, *, verify_hash: bool = False) -> bool:
     """True when the model file (and its companions) exists with the expected size (and sha256
     when ``verify_hash``)."""
@@ -993,19 +1294,6 @@ def is_installed(model: ModelRef, dest_dir: Optional[str] = None, *, verify_hash
 def _file_installed(spec: ModelSpec, dest_dir: Optional[str] = None) -> bool:
     path = model_path(spec, dest_dir)
     return os.path.isfile(path) and _size(path) == spec.size
-
-
-def _sha256_file(path: str, cancel: Any = None, chunk_size: int = 1024 * 1024) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            if _cancelled(cancel):
-                raise DownloadCancelled("verification cancelled")
-            chunk = fh.read(chunk_size)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def verify(model: ModelRef, dest_dir: Optional[str] = None) -> bool:
@@ -1021,26 +1309,6 @@ def verify(model: ModelRef, dest_dir: Optional[str] = None) -> bool:
 
 
 # =========================================================================== status
-@dataclass(frozen=True)
-class DownloadProgress:
-    """A progress report. ``phase`` is 'download', 'verify' or 'done'."""
-
-    key: str
-    downloaded: int
-    total: int
-    bytes_per_sec: float = 0.0
-    resumed_from: int = 0
-    phase: str = "download"
-
-    @property
-    def fraction(self) -> float:
-        return min(1.0, self.downloaded / self.total) if self.total > 0 else 0.0
-
-    @property
-    def percent(self) -> int:
-        return int(self.fraction * 100)
-
-
 @dataclass(frozen=True)
 class ModelStatus:
     key: str
@@ -1123,84 +1391,7 @@ def statuses(kind: Optional[str] = None) -> List[ModelStatus]:
     return [status(spec) for spec in specs(kind)]
 
 
-def format_size(num_bytes: int) -> str:
-    """'11 MB', '206 MB', '1.2 GB', '512 KB'."""
-    value = float(max(0, int(num_bytes or 0)))
-    for unit, step in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
-        if value >= step:
-            scaled = value / step
-            return f"{scaled:.1f} {unit}" if scaled < 10 else f"{scaled:.0f} {unit}"
-    return f"{int(value)} B"
-
-
 # =========================================================================== download
-class ModelDownloadError(Exception):
-    """A model could not be downloaded (network, HTTP status, disk)."""
-
-
-class ChecksumMismatch(ModelDownloadError):
-    """The downloaded bytes are not the pinned file (size or sha256); nothing is kept."""
-
-
-class DownloadCancelled(ModelDownloadError):
-    """The download was cancelled; the partial file is kept for resuming."""
-
-
-class InsufficientSpace(ModelDownloadError):
-    """Not enough free storage for the remaining bytes."""
-
-
-class _IncompleteDownload(OSError):
-    """The connection ended before the whole file arrived (retried with Range)."""
-
-
-class _RangeMismatch(Exception):
-    """The server answered a Range request with another range (restart from zero)."""
-
-
-def _cancelled(cancel: Any) -> bool:
-    if cancel is None:
-        return False
-    try:
-        if hasattr(cancel, "is_set"):
-            return bool(cancel.is_set())
-        return bool(cancel())
-    except Exception:
-        return False
-
-
-def _wait(cancel: Any, seconds: float) -> None:
-    deadline = time.monotonic() + max(0.0, seconds)
-    while time.monotonic() < deadline:
-        if _cancelled(cancel):
-            raise DownloadCancelled("download cancelled")
-        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
-
-
-def _parse_content_range(value: Optional[str]):
-    """'bytes 100-199/1000' -> (100, 199, 1000); total None for '*'."""
-    text = str(value or "").strip()
-    if not text.lower().startswith("bytes "):
-        return None
-    try:
-        span, _, total = text[6:].partition("/")
-        start, _, end = span.partition("-")
-        return int(start), int(end), (None if total.strip() == "*" else int(total))
-    except ValueError:
-        return None
-
-
-def _remove(path: str) -> None:
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
-
-
-def _retryable_http(code: int) -> bool:
-    return code in (408, 425, 429) or code >= 500
-
-
 def _report(progress: Optional[Callable[[DownloadProgress], Any]], report: DownloadProgress) -> None:
     _set_active(report.key, report)
     if progress is None:
@@ -1211,81 +1402,11 @@ def _report(progress: Optional[Callable[[DownloadProgress], Any]], report: Downl
         pass
 
 
-def _check_space(directory: str, needed: int, margin: int = 32 * 1024 * 1024) -> None:
-    try:
-        free = shutil.disk_usage(directory).free
-    except OSError:
-        return
-    if free < needed + margin:
-        raise InsufficientSpace(
-            f"Not enough free storage: {format_size(needed)} needed, {format_size(free)} free"
-        )
-
-
 def _fetch(spec: ModelSpec, partial: str, url: str, progress, cancel, timeout: float,
            chunk_size: int, throttle: float) -> None:
     """One HTTP attempt: resume ``partial`` with Range when it has bytes, else start over."""
-    offset = _size(partial) if os.path.isfile(partial) else 0
-    if offset > spec.size:
-        _remove(partial)
-        offset = 0
-    if offset == spec.size:
-        return  # complete on disk; the caller verifies it
-    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
-    if offset:
-        headers["Range"] = f"bytes={offset}-"
-    request = urllib.request.Request(url, headers=headers)
-    try:
-        response = urllib.request.urlopen(request, timeout=timeout)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 416 and offset:
-            raise _RangeMismatch(f"HTTP 416 for bytes={offset}-") from exc
-        raise
-    with response:
-        status_code = getattr(response, "status", None) or response.getcode()
-        mode = "wb"
-        if offset and status_code == 206:
-            parsed = _parse_content_range(response.headers.get("Content-Range"))
-            if parsed is None or parsed[0] != offset:
-                raise _RangeMismatch(f"Content-Range {response.headers.get('Content-Range')!r} for bytes={offset}-")
-            if parsed[2] is not None and parsed[2] != spec.size:
-                _remove(partial)
-                raise ChecksumMismatch(
-                    f"{spec.filename}: the server has {parsed[2]} bytes, expected {spec.size} (file changed upstream?)"
-                )
-            mode = "ab"
-        else:
-            offset = 0  # 200: the server sent the whole file (Range ignored)
-        length = (response.headers.get("Content-Length") or "").strip()
-        if length.isdigit() and offset + int(length) != spec.size:
-            _remove(partial)
-            raise ChecksumMismatch(
-                f"{spec.filename}: the server has {offset + int(length)} bytes, expected {spec.size}"
-            )
-        downloaded = offset
-        started = time.monotonic()
-        last = 0.0
-        _report(progress, DownloadProgress(spec.key, downloaded, spec.size, 0.0, offset))
-        with open(partial, mode) as fh:
-            while True:
-                if _cancelled(cancel):
-                    raise DownloadCancelled(f"{spec.filename}: download cancelled at {downloaded} bytes")
-                chunk = response.read(chunk_size)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                downloaded += len(chunk)
-                if downloaded > spec.size:
-                    fh.close()
-                    _remove(partial)
-                    raise ChecksumMismatch(f"{spec.filename}: received more than {spec.size} bytes")
-                now = time.monotonic()
-                if now - last >= throttle or downloaded == spec.size:
-                    last = now
-                    speed = (downloaded - offset) / max(now - started, 1e-6)
-                    _report(progress, DownloadProgress(spec.key, downloaded, spec.size, speed, offset))
-        if downloaded < spec.size:
-            raise _IncompleteDownload(f"{spec.filename}: connection closed at {downloaded} of {spec.size} bytes")
+    _vd.fetch(spec.filename, spec.key, spec.size, partial, url, lambda report: _report(progress, report),
+              cancel, timeout, chunk_size, throttle)
 
 
 def download(
@@ -1348,54 +1469,9 @@ def download(
 def _download_locked(spec: ModelSpec, target: str, partial: str, source: str, progress, cancel,
                      timeout: float, retries: int, chunk_size: int, throttle: float, backoff: float) -> str:
     """download() body; the caller holds the path lock."""
-    directory = os.path.dirname(target) or "."
-    os.makedirs(directory, exist_ok=True)
-    if _cancelled(cancel):
-        raise DownloadCancelled(f"{spec.filename}: download cancelled")
-    _check_space(directory, max(0, spec.size - (_size(partial) if os.path.isfile(partial) else 0)))
-    failures = 0
-    restarted = False
-    while True:
-        before = _size(partial) if os.path.isfile(partial) else 0
-        try:
-            _fetch(spec, partial, source, progress, cancel, timeout, chunk_size, throttle)
-            break
-        except (DownloadCancelled, ChecksumMismatch):
-            raise
-        except _RangeMismatch:
-            _remove(partial)  # the partial does not match what the server serves now
-            if restarted:
-                raise ModelDownloadError(f"{spec.filename}: the server does not resume consistently")
-            restarted = True
-        except urllib.error.HTTPError as exc:
-            if not _retryable_http(exc.code):
-                raise ModelDownloadError(f"{spec.filename}: HTTP {exc.code} {exc.reason}") from exc
-            failures += 1
-            if failures > retries:
-                raise ModelDownloadError(f"{spec.filename}: HTTP {exc.code} {exc.reason}") from exc
-            _wait(cancel, backoff * failures)
-        except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError) as exc:
-            if getattr(exc, "errno", None) == errno.ENOSPC:
-                raise InsufficientSpace(f"{spec.filename}: storage is full") from exc
-            if (_size(partial) if os.path.isfile(partial) else 0) > before:
-                failures = 0  # the attempt made progress: only consecutive stalls count
-            failures += 1
-            if failures > retries:
-                reason = getattr(exc, "reason", None) or exc
-                raise ModelDownloadError(f"{spec.filename}: download failed: {reason}") from exc
-            _wait(cancel, backoff * failures)
-    _report(progress, DownloadProgress(spec.key, spec.size, spec.size, 0.0, 0, "verify"))
-    received = _size(partial)
-    if received != spec.size:
-        _remove(partial)
-        raise ChecksumMismatch(f"{spec.filename}: size {received} != {spec.size}")
-    digest = _sha256_file(partial, cancel)
-    if digest != spec.sha256:
-        _remove(partial)
-        raise ChecksumMismatch(f"{spec.filename}: sha256 {digest} != {spec.sha256}")
-    os.replace(partial, target)
-    _report(progress, DownloadProgress(spec.key, spec.size, spec.size, 0.0, 0, "done"))
-    return target
+    return _vd.download_file(spec.filename, spec.key, spec.size, spec.sha256, target, source,
+                             report=lambda report: _report(progress, report), cancel=cancel, timeout=timeout,
+                             retries=retries, chunk_size=chunk_size, throttle=throttle, backoff=backoff)
 
 
 def cancel(model: ModelRef) -> bool:

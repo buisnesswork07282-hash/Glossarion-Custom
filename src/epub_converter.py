@@ -6,6 +6,7 @@ Supports extraction of translated titles from chapter content
 
 from safe_image import open_image
 import os
+from urllib.parse import unquote
 import sys
 import io
 import json
@@ -33,6 +34,7 @@ from epub_package import (
     find_epub_opf_member,
     find_opf_path as find_workspace_opf_path,
 )
+from epub_image_html import RAW_HTML_DIR, list_chapter_html, migrate_legacy_image_html
 from epub_metadata_utils import (
     extract_epub_metadata_file,
     merge_source_epub_metadata,
@@ -81,14 +83,12 @@ configure_utf8_output()
 _global_log_callback = None
 _stop_flag = False
 
-# Historical refinement data is never a valid EPUB source.  Keep this rule at
-# the converter boundary as well as in the translation pipeline so a recursive
-# fallback cannot accidentally discover a chapter under the backup directory.
-_EPUB_FORBIDDEN_SOURCE_DIRS = frozenset({"unrefined_backup", ".cache"})
+# Recursive chapter discovery stays within the selected HTML source.
+_EPUB_FORBIDDEN_SOURCE_DIRS = frozenset({"unrefined_backup", ".cache", RAW_HTML_DIR.casefold()})
 
 
 def _is_forbidden_epub_source_path(path: str, output_dir: str) -> bool:
-    """Return True when *path* is outside the workspace or inside a backup."""
+    """Return True when *path* falls outside the selected chapter source."""
     try:
         root = os.path.realpath(os.path.abspath(output_dir))
         candidate = os.path.realpath(os.path.abspath(path))
@@ -105,6 +105,15 @@ def _is_forbidden_epub_source_path(path: str, output_dir: str) -> bool:
         for part in relative.replace("\\", "/").split("/")
         if part not in ("", ".")
     )
+
+
+def _is_interactive_image_src(src: str) -> bool:
+    """Whether an image src names an Interactive Images file (interactive_images_core)."""
+    try:
+        from interactive_images_core import is_interactive_image_src
+        return is_interactive_image_src(src)
+    except Exception:
+        return False
 
 
 def _norm_abs_path(path: str) -> str:
@@ -313,6 +322,57 @@ def _organized_library_replacement_target(output_dir: str) -> Optional[str]:
         existing = [p for p in pair_matches if os.path.isfile(p)]
         return (existing or pair_matches)[0]
     return None
+
+
+class _EpubWriteStopped(Exception):
+    """Stop was pressed while the EPUB was being written (not an OSError: ebooklib swallows those)."""
+
+
+class _StopCheckedFile:
+    """A file whose every write first checks the stop flag; ebooklib writes the EPUB file by file through it."""
+
+    def __init__(self, handle, is_stopped):
+        self._handle = handle
+        self._is_stopped = is_stopped
+
+    def write(self, data):
+        if self._is_stopped():
+            raise _EpubWriteStopped()
+        return self._handle.write(data)
+
+    def __getattr__(self, name):
+        return getattr(self._handle, name)
+
+
+def _write_epub_stoppable(out_path, book, options, is_stopped):
+    """``epub.write_epub`` that Stop can end between any two files of the book. It writes a temporary file beside
+    ``out_path`` and puts it in place only when complete, so a stopped write never leaves a broken EPUB behind."""
+    import tempfile
+    folder = os.path.dirname(os.path.abspath(out_path))
+    fd, temporary = tempfile.mkstemp(prefix='.epub-writing-', suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(fd, 'w+b') as handle:
+            writer = epub.EpubWriter(_StopCheckedFile(handle, is_stopped), book, options)
+            writer.process()
+            if is_stopped():
+                raise _EpubWriteStopped()
+            try:
+                writer.write()
+            except _EpubWriteStopped:
+                if getattr(writer, 'out', None) is not None:
+                    writer.out.fp = None   # the unfinished zip must not try to finish itself later
+                raise
+        try:
+            os.replace(temporary, out_path)
+        except PermissionError:
+            # Windows refuses to rename over a file another program has open (a reader, Explorer's preview,
+            # antivirus) but still lets it be overwritten, which is what the writer always did before.
+            import shutil
+            with open(temporary, 'rb') as finished, open(out_path, 'wb') as target:
+                shutil.copyfileobj(finished, target, 1024 * 1024)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def _replace_organized_library_epub(out_path: str, output_dir: str,
@@ -1701,11 +1761,16 @@ class EPUBCompiler:
         log_callback: Optional[Callable] = None,
         stop_callback: Optional[Callable] = None,
         api_client: Any = None,
+        *,
+        image_passthrough: bool = False,
+        raw_epub_html: bool = False,
     ):
         self.base_dir = os.path.abspath(base_dir)
         self.log_callback = log_callback
         self.stop_callback = stop_callback
         self.output_dir = self.base_dir
+        self.raw_epub_html = raw_epub_html
+        self.image_passthrough = image_passthrough or raw_epub_html
         self.last_epub_output_path: Optional[str] = None
         self.images_dir = os.path.join(self.output_dir, "images")
         self.css_dir = os.path.join(self.output_dir, "css")
@@ -1901,9 +1966,18 @@ class EPUBCompiler:
 
         return result
 
+    @property
+    def _chapter_html_dir(self):
+        if getattr(self, "raw_epub_html", False):
+            return os.path.join(self.output_dir, RAW_HTML_DIR)
+        return self.output_dir
+
+    def _is_image_passthrough(self):
+        return getattr(self, "image_passthrough", False) or os.getenv("IMAGE_MODE_EPUB_PASSTHROUGH") == "1"
+
     def _html_image_references(self, filename: str) -> List[str]:
         """Return file references from HTML ``img`` and SVG ``image`` elements."""
-        path = os.path.join(self.output_dir, filename)
+        path = os.path.join(self._chapter_html_dir, filename)
         try:
             with open(path, "r", encoding="utf-8") as f:
                 markup = _unescape_valid_html_tag_entities(f.read())
@@ -1925,7 +1999,7 @@ class EPUBCompiler:
 
     def _html_declares_cover_semantics(self, filename: str) -> bool:
         """Return whether markup explicitly identifies itself as a cover page."""
-        path = os.path.join(self.output_dir, filename)
+        path = os.path.join(self._chapter_html_dir, filename)
         try:
             with open(path, "r", encoding="utf-8") as f:
                 markup = _unescape_valid_html_tag_entities(f.read())
@@ -2216,14 +2290,24 @@ class EPUBCompiler:
                                             source_epub_path, self.log
                                         )
                                         
-                                        # Build numbered headers from spine for comparison
-                                        from translate_headers_standalone import get_basename_without_ext
-                                        all_source_headers = {}
-                                        for idx, src_file in enumerate(spine_order, 1):
-                                            src_basename = get_basename_without_ext(os.path.basename(src_file))
-                                            if src_basename in source_mapping:
-                                                all_source_headers[idx] = source_mapping[src_basename]
-                                        
+                                        # This run's numbers (the ones the HTML update uses): the file's
+                                        # entries move to them by output file first, so a chapter added
+                                        # or removed in the source never shifts the others' titles
+                                        from translate_headers_standalone import (
+                                            load_translations_from_file,
+                                            numbered_source_headers,
+                                            rekey_header_cache,
+                                            write_header_cache,
+                                        )
+                                        numbered = numbered_source_headers(source_mapping, spine_order)
+                                        all_source_headers = {n: t for n, (_b, t) in numbered.items()}
+                                        loaded = load_translations_from_file(translations_file, lambda _m: None)
+                                        rekeyed = rekey_header_cache(*loaded, numbered)
+                                        if rekeyed != loaded:
+                                            write_header_cache(translations_file, *rekeyed)
+                                            self.log("🔗 Renumbered translated_headers.txt to the source EPUB's chapters")
+                                        chapters_info, translated_headers = rekeyed[0], dict(rekeyed[1])
+
                                         existing_nums = set(chapters_info.keys()) if chapters_info else set()
                                         current_nums = set(all_source_headers.keys())
                                         new_nums = current_nums - existing_nums
@@ -2885,7 +2969,7 @@ class EPUBCompiler:
 
             # Translate metadata if configured (skip in image output passthrough mode —
             # content is not translated, only images are edited)
-            _image_passthrough = os.environ.get('IMAGE_MODE_EPUB_PASSTHROUGH', '0') == '1'
+            _image_passthrough = self._is_image_passthrough()
             if hasattr(self, 'metadata_translator') and self.metadata_translator and not _image_passthrough:
                 if any(configured_metadata_fields.values()):
                     self.log("🌐 Translating metadata fields...")
@@ -2945,6 +3029,13 @@ class EPUBCompiler:
                                         key=phase['key'],
                                     )
                             metadata_progress_manager.save()
+                            try:
+                                # The in-progress rows show the model of the request being sent.
+                                self.metadata_translator.before_send_callback = (
+                                    metadata_progress_manager.publish_metadata_request_model
+                                )
+                            except AttributeError:
+                                pass
 
                         if not fields_to_translate:
                             self.log(
@@ -3083,7 +3174,9 @@ class EPUBCompiler:
             
             # Add CSS
             css_items = self._add_css_files(book)
-            
+            # Interactive styles (Interactive_Images/glossarion_interactive.css): linked after every other sheet
+            self._add_interactive_stylesheet(book, css_items)
+
             # Check stop flag
             if self.is_stopped():
                 self.log("🛑 EPUB converter stopped by user")
@@ -3206,6 +3299,10 @@ class EPUBCompiler:
                 cover_file_for_generated_page,
                 protected_cover_file=cover_file,
             )
+            # Interactive Images (Interactive_Images/Glossarion_*): their own folder, never renamed
+            self._add_interactive_images(book)
+            # Enable TTS narration (Interactive_Images/audio/*.mp3): manifest items; the chapters carry the <audio>
+            self._add_interactive_audio(book)
 
             # A reused page or disabled synthetic-page setting must not discard
             # the OPF cover-image metadata used by reader/library thumbnails.
@@ -3521,14 +3618,7 @@ class EPUBCompiler:
 
     def _has_standard_files(self) -> bool:
         """Check if directory contains standard response_ files"""
-        if not os.path.exists(self.base_dir):
-            return False
-        
-        html_exts = ('.html', '.xhtml', '.htm')
-        html_files = [f for f in os.listdir(self.base_dir) if f.lower().endswith(html_exts)]
-        response_files = [f for f in html_files if f.startswith('response_')]
-        
-        return len(response_files) > 0
+        return any(f.startswith('response_') for f in list_chapter_html(self._chapter_html_dir))
 
     def _preflight_check_strict(self) -> bool:
         """Original strict pre-flight check - for standard files"""
@@ -3541,7 +3631,7 @@ class EPUBCompiler:
             issues.append(f"Directory does not exist: {self.base_dir}")
             return False
         
-        html_files = [f for f in os.listdir(self.base_dir) if f.endswith('.html')]
+        html_files = list_chapter_html(self._chapter_html_dir)
         response_files = [f for f in html_files if f.startswith('response_')]
         
         if not html_files:
@@ -3586,8 +3676,7 @@ class EPUBCompiler:
         # Phase 2: Try relaxed mode (any HTML files)
         self.log("\n[Phase 2] Checking for any HTML files...")
         
-        html_exts = ('.html', '.xhtml', '.htm')
-        html_files = [f for f in os.listdir(self.base_dir) if f.lower().endswith(html_exts)]
+        html_files = list_chapter_html(self._chapter_html_dir)
         
         if html_files:
             self.log(f"✅ Found {len(html_files)} HTML files:")
@@ -3756,7 +3845,7 @@ class EPUBCompiler:
         def analyze_single_file(idx_filename):
             """Worker function to analyze a single file"""
             idx, filename = idx_filename
-            file_path = os.path.join(self.output_dir, filename)
+            file_path = os.path.join(self._chapter_html_dir, filename)
             
             try:
                 # Read and process file
@@ -3865,7 +3954,7 @@ class EPUBCompiler:
         def process_chapter_content(data):
             """Worker function to process chapter content with FULL DEBUGGING"""
             chapter_num, filename = data
-            path = os.path.join(self.output_dir, filename)
+            path = os.path.join(self._chapter_html_dir, filename)
             
             # Debug tracking for problem chapters
             is_problem_chapter = 49 <= chapter_num <= 56
@@ -4106,11 +4195,15 @@ class EPUBCompiler:
                         file_name=chapter_file_name,
                         lang=metadata.get("language", "en")
                     )
-                    chapter.content = FileUtils.ensure_bytes(chapter_data['content'])
+                    chapter.content = FileUtils.ensure_bytes(
+                        self._with_book_wrapper(chapter_data['content'], css_items))
                     
                     if self.attach_css_to_chapters:
                         self._attach_css_items_to_document(chapter, css_items)
-                    
+                    else:
+                        # the interactive styles are linked whenever the book has them
+                        self._attach_css_items_to_document(chapter, self._interactive_css_items(css_items))
+
                     # Add to book
                     book.add_item(chapter)
                     spine.append(chapter)
@@ -4249,7 +4342,7 @@ class EPUBCompiler:
             manifest = {}
             for item in root.findall('.//opf:manifest/opf:item', ns):
                 item_id = item.get('id')
-                href = item.get('href')
+                href = unquote(item.get('href') or '')
                 media_type = item.get('media-type', '')
                 
                 # Only include HTML/XHTML files
@@ -4336,11 +4429,7 @@ class EPUBCompiler:
         candidates = list(html_files or [])
         if not candidates:
             try:
-                candidates = [
-                    name
-                    for name in os.listdir(self.output_dir)
-                    if name.lower().endswith((".html", ".htm", ".xhtml"))
-                ]
+                candidates = list_chapter_html(self._chapter_html_dir)
             except OSError:
                 return None
 
@@ -4444,16 +4533,14 @@ class EPUBCompiler:
 
     def _find_html_files(self) -> List[str]:
         """Find HTML files using OPF-based ordering when available"""
-        self.log(f"\n[DEBUG] Scanning directory: {self.output_dir}")
+        self.log(f"\n[DEBUG] Scanning directory: {self._chapter_html_dir}")
 
         backup_dir = os.path.join(self.output_dir, "unrefined_backup")
         if os.path.isdir(backup_dir):
             self.log("[INFO] Ignoring unrefined_backup/ (historical data is never an EPUB source)")
         
         # Get all HTML files in directory
-        all_files = os.listdir(self.output_dir)
-        html_extensions = ('.html', '.htm', '.xhtml')
-        html_files = [f for f in all_files if f.lower().endswith(html_extensions)]
+        html_files = list_chapter_html(self._chapter_html_dir)
         
         if not html_files:
             self.log("[ERROR] No HTML files found!")
@@ -4611,7 +4698,7 @@ class EPUBCompiler:
                     # If special files override is enabled, or passthrough mode,
                     # do NOT treat special files as auxiliary
                     translate_special = os.environ.get('TRANSLATE_SPECIAL_FILES', '0') == '1'
-                    image_passthrough = os.environ.get('IMAGE_MODE_EPUB_PASSTHROUGH', '0') == '1'
+                    image_passthrough = self._is_image_passthrough()
                     if translate_special or image_passthrough:
                         # Don't exclude any special files when override is enabled
                         aux = set()
@@ -4643,7 +4730,7 @@ class EPUBCompiler:
                 # If special files override is enabled or passthrough mode,
                 # don't mark special files as auxiliary
                 translate_special = os.environ.get('TRANSLATE_SPECIAL_FILES', '0') == '1'
-                image_passthrough = os.environ.get('IMAGE_MODE_EPUB_PASSTHROUGH', '0') == '1'
+                image_passthrough = self._is_image_passthrough()
                 if translate_special or image_passthrough:
                     # Don't exclude any files when override is enabled
                     aux_set = set()
@@ -4709,7 +4796,7 @@ class EPUBCompiler:
                                css_items: List[epub.EpubItem], processed_images: Dict[str, str],
                                spine: List, toc: List, metadata: dict) -> bool:
         """Process a single chapter with COMPREHENSIVE debugging"""
-        path = os.path.join(self.output_dir, filename)
+        path = os.path.join(self._chapter_html_dir, filename)
         
         # Flag for extra debugging on problem chapters
         is_problem_chapter = 49 <= num <= 56
@@ -4891,7 +4978,10 @@ class EPUBCompiler:
                 self._attach_css_items_to_document(chapter, css_items)
                 if is_problem_chapter:
                     self.log(f"[DEBUG] Attached {len(css_items)} CSS files")
-            
+            else:
+                # the interactive styles are linked whenever the book has them
+                self._attach_css_items_to_document(chapter, self._interactive_css_items(css_items))
+
             # Add to book
             book.add_item(chapter)
             spine.append(chapter)
@@ -5318,7 +5408,9 @@ class EPUBCompiler:
             entries = name_check.load_entries(glossary_path, **name_check.settings_from_env()) if glossary_path else None
             if not entries:
                 return None
-            ner = name_check.resolve_ner(name_check.use_ner_from_env(), self.log)
+            ner = name_check.resolve_ner(self.log)
+            if ner is None:
+                return None  # NER only: resolve_ner logged why no names are checked
             return name_check, entries, name_check.auto_fix_from_env(), ner
         except Exception as e:
             self.log(f"⚠️ Glossary name check failed: {e}")
@@ -5599,9 +5691,14 @@ img {
         # Check for explicit CSS override from GUI
         # Skip CSS override in image mode passthrough — use original source CSS
         override_path = os.getenv('EPUB_CSS_OVERRIDE_PATH', '').strip()
-        image_passthrough = os.environ.get('IMAGE_MODE_EPUB_PASSTHROUGH', '0') == '1'
+        image_passthrough = self._is_image_passthrough()
         if image_passthrough:
             override_path = ''  # Force skip CSS override in passthrough mode
+        if override_path and not self.attach_css_to_chapters:
+            # the loaded stylesheet belongs to "Attach CSS to Chapters": off (also while interactive styles are
+            # on), it is not applied at all
+            self.log("[INFO] Attach CSS to Chapters is off: the loaded CSS is not used")
+            override_path = ''
         if override_path:
             try:
                 if os.path.isfile(override_path):
@@ -5694,7 +5791,151 @@ img {
                 self.log(f"[WARNING] Failed to add CSS {css_file}: {e}")
         
         return css_items
-    
+
+    def _add_interactive_stylesheet(self, book: epub.EpubBook, css_items: List[epub.EpubItem]) -> None:
+        """Add the book's interactive stylesheet (Interactive_Images/glossarion_interactive.css) as its own
+        item, last in ``css_items`` so chapters link it after the user's CSS. It lives outside ``css/``, so
+        the override sync above and Load CSS / Clear never delete it."""
+        try:
+            from interactive_css_presets import book_stylesheet_path, STYLESHEET_FILENAME
+            path = book_stylesheet_path(self.output_dir)
+            if self._is_image_passthrough() or not os.path.isfile(path):
+                return
+            with open(path, 'r', encoding='utf-8') as f:
+                css_content = f.read()
+            item = epub.EpubItem(
+                uid="css_glossarion_interactive",
+                file_name=f"css/{STYLESHEET_FILENAME}",
+                media_type="text/css",
+                content=FileUtils.ensure_bytes(css_content)
+            )
+            book.add_item(item)
+            css_items.append(item)
+            self.log(f"✅ Added interactive styles: {STYLESHEET_FILENAME}")
+        except Exception as e:
+            self.log(f"[WARNING] Failed to add the interactive stylesheet: {e}")
+
+    def _with_book_wrapper(self, content, css_items):
+        """A chapter the Interactive Images step left unmarked gets the ``glx-book`` wrapper while the book carries
+        the interactive stylesheet, so the style reaches every chapter, not only the page colours."""
+        if not self._interactive_css_items(css_items) or not isinstance(content, (str, bytes)):
+            return content
+        try:
+            from interactive_images_core import wrap_book_body
+            if isinstance(content, bytes):
+                return wrap_book_body(content.decode('utf-8')).encode('utf-8')
+            return wrap_book_body(content)
+        except Exception:
+            return content
+
+    @staticmethod
+    def _interactive_css_items(css_items: List[epub.EpubItem]) -> List[epub.EpubItem]:
+        """The interactive stylesheet item of ``css_items`` (``[]`` when the book has none)."""
+        return [item for item in css_items if getattr(item, 'id', None) == "css_glossarion_interactive"]
+
+    def _interactive_image_files(self) -> List[str]:
+        """Glossarion_* images of Interactive_Images/ that some chapter file references."""
+        try:
+            from interactive_images_core import GENERATED_IMAGE_RE, interactive_dir
+            folder = interactive_dir(self.output_dir)
+            if not os.path.isdir(folder):
+                return []
+            names = [n for n in os.listdir(folder)
+                     if GENERATED_IMAGE_RE.match(n) and os.path.isfile(os.path.join(folder, n))]
+            if not names:
+                return []
+            referenced = set()
+            for fname in os.listdir(self.output_dir):
+                if not fname.lower().endswith(('.html', '.xhtml', '.htm')):
+                    continue
+                try:
+                    with open(os.path.join(self.output_dir, fname), 'r', encoding='utf-8', errors='ignore') as f:
+                        text = f.read()
+                except OSError:
+                    continue
+                if 'Glossarion_' in text:
+                    referenced.update(n for n in names if n in text)
+            return sorted(referenced)
+        except Exception as e:
+            self.log(f"[WARNING] Could not list interactive images: {e}")
+            return []
+
+    def _add_interactive_images(self, book: epub.EpubBook) -> None:
+        """Add the referenced Interactive_Images/Glossarion_* files under their own folder (no rename map)."""
+        from interactive_images_core import INTERACTIVE_FOLDER, interactive_dir
+        names = self._interactive_image_files()
+        if not names:
+            return
+        folder = interactive_dir(self.output_dir)
+        added = 0
+        for name in names:
+            try:
+                ctype, _ = mimetypes.guess_type(name)
+                with open(os.path.join(folder, name), 'rb') as f:
+                    content = f.read()
+                book.add_item(epub.EpubItem(
+                    uid=f"glx_{os.path.splitext(name)[0]}",
+                    file_name=f"{INTERACTIVE_FOLDER}/{name}",
+                    media_type=ctype or "image/png",
+                    content=content
+                ))
+                added += 1
+            except Exception as e:
+                self.log(f"[WARNING] Failed to add interactive image {name}: {e}")
+        self.log(f"🖼 Added {added} interactive image(s)")
+
+    def _interactive_audio_files(self) -> List[str]:
+        """Narration files of Interactive_Images/audio/ that some chapter file references."""
+        try:
+            from interactive_images_core import AUDIO_MEDIA_TYPES, audio_dir
+            folder = audio_dir(self.output_dir)
+            if not os.path.isdir(folder):
+                return []
+            names = [n for n in os.listdir(folder)
+                     if os.path.splitext(n)[1].lower() in AUDIO_MEDIA_TYPES
+                     and os.path.isfile(os.path.join(folder, n))]
+            if not names:
+                return []
+            referenced = set()
+            for fname in os.listdir(self.output_dir):
+                if not fname.lower().endswith(('.html', '.xhtml', '.htm')):
+                    continue
+                try:
+                    with open(os.path.join(self.output_dir, fname), 'r', encoding='utf-8', errors='ignore') as f:
+                        text = f.read()
+                except OSError:
+                    continue
+                if '<audio' in text:
+                    referenced.update(n for n in names if n in text)
+            return sorted(referenced)
+        except Exception as e:
+            self.log(f"[WARNING] Could not list interactive audio: {e}")
+            return []
+
+    def _add_interactive_audio(self, book: epub.EpubBook) -> None:
+        """Add the referenced narration files under Interactive_Images/audio (EPUB3 allows audio/mpeg)"""
+        from interactive_images_core import AUDIO_MEDIA_TYPES, AUDIO_SUBFOLDER, INTERACTIVE_FOLDER, audio_dir
+        names = self._interactive_audio_files()
+        if not names:
+            return
+        folder = audio_dir(self.output_dir)
+        added = 0
+        for name in names:
+            try:
+                ext = os.path.splitext(name)[1].lower()
+                with open(os.path.join(folder, name), 'rb') as f:
+                    content = f.read()
+                book.add_item(epub.EpubItem(
+                    uid=f"glx_audio_{os.path.splitext(name)[0]}",
+                    file_name=f"{INTERACTIVE_FOLDER}/{AUDIO_SUBFOLDER}/{name}",
+                    media_type=AUDIO_MEDIA_TYPES.get(ext, "audio/mpeg"),
+                    content=content
+                ))
+                added += 1
+            except Exception as e:
+                self.log(f"[WARNING] Failed to add interactive audio {name}: {e}")
+        self.log(f"🔊 Added {added} narration file(s)")
+
     def _font_basename_from_css_url(self, url_val: str) -> str:
         """Return a normalized font filename from a CSS url(...) value."""
         try:
@@ -6461,6 +6702,20 @@ img {
             found_images = 0
             missing_images = []
             
+            # 0) Enable TTS narration: <audio src> keeps its own folder like the interactive images do
+            for media_tag in soup.find_all(['audio', 'source']):
+                media_src = media_tag.get('src', '')
+                try:
+                    from interactive_images_core import AUDIO_SUBFOLDER, INTERACTIVE_FOLDER, is_interactive_audio_src
+                except Exception:
+                    break
+                if media_src and is_interactive_audio_src(media_src):
+                    audio_prefix = "../" if getattr(self, 'legacy_epub_structure', False) else ""
+                    new_audio_src = f"{audio_prefix}{INTERACTIVE_FOLDER}/{AUDIO_SUBFOLDER}/{os.path.basename(media_src.split('?')[0])}"
+                    if media_src != new_audio_src:
+                        media_tag['src'] = new_audio_src
+                        changed = True
+
             # 1) Handle <img> tags that reference files
             for img in soup.find_all('img'):
                 src = img.get('src', '')
@@ -6469,12 +6724,26 @@ img {
                     continue
                 
                 total_images += 1
-                
+
                 # Get the base filename - handle various path formats
                 # Remove query parameters first
                 clean_src = src.split('?')[0]
                 basename = os.path.basename(clean_src)
-                
+
+                # Interactive Images keep their own folder: never the rename map or a stem match
+                if _is_interactive_image_src(clean_src):
+                    from interactive_images_core import INTERACTIVE_FOLDER
+                    glx_prefix = "../" if getattr(self, 'legacy_epub_structure', False) else ""
+                    new_src = f"{glx_prefix}{INTERACTIVE_FOLDER}/{basename}"
+                    if src != new_src:
+                        img['src'] = new_src
+                        changed = True
+                    found_images += 1
+                    if not img.get('alt'):
+                        img['alt'] = ''
+                        changed = True
+                    continue
+
                 # Look up the safe name
                 if basename in processed_images:
                     safe_name = processed_images[basename]
@@ -6704,17 +6973,13 @@ img {
         from urllib.parse import unquote
 
         reference_keys = set()
-        html_exts = (".html", ".htm", ".xhtml")
         try:
-            filenames = [
-                f for f in os.listdir(self.output_dir)
-                if f.lower().endswith(html_exts) and os.path.isfile(os.path.join(self.output_dir, f))
-            ]
-        except Exception:
+            filenames = list_chapter_html(self._chapter_html_dir)
+        except OSError:
             return reference_keys
 
         for filename in filenames:
-            path = os.path.join(self.output_dir, filename)
+            path = os.path.join(self._chapter_html_dir, filename)
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     content = f.read()
@@ -7045,7 +7310,7 @@ img {
             xpath = './/opf:manifest/opf:item' if ns else \
                     './/{http://www.idpf.org/2007/opf}manifest/{http://www.idpf.org/2007/opf}item'
             for item in root.findall(xpath, ns if ns else None):
-                href = item.get('href', '')
+                href = unquote(item.get('href', ''))
                 media = item.get('media-type', '')
                 if not href:
                     continue
@@ -8329,21 +8594,21 @@ img {
 
                 # Direct path check
                 for cand in expanded:
-                    direct = os.path.normpath(os.path.join(self.output_dir, cand))
+                    direct = os.path.normpath(os.path.join(self._chapter_html_dir, cand))
                     if (
-                        not _is_forbidden_epub_source_path(direct, self.output_dir)
+                        not _is_forbidden_epub_source_path(direct, self._chapter_html_dir)
                         and os.path.exists(direct)
                     ):
                         return True
                 # Dynamically discover likely roots by locating any HTML/XHTML files
                 roots = set()
                 try:
-                    for root_dir, dirnames, files in os.walk(self.output_dir):
+                    for root_dir, dirnames, files in os.walk(self._chapter_html_dir):
                         dirnames[:] = [
                             dirname for dirname in dirnames
                             if dirname.casefold() not in _EPUB_FORBIDDEN_SOURCE_DIRS
                         ]
-                        if _is_forbidden_epub_source_path(root_dir, self.output_dir):
+                        if _is_forbidden_epub_source_path(root_dir, self._chapter_html_dir):
                             continue
                         if any(f.lower().endswith(('.html', '.htm', '.xhtml')) for f in files):
                             roots.add(root_dir)
@@ -8355,7 +8620,7 @@ img {
                     for cand in expanded:
                         candidate = os.path.normpath(os.path.join(root_dir, cand))
                         if (
-                            not _is_forbidden_epub_source_path(candidate, self.output_dir)
+                            not _is_forbidden_epub_source_path(candidate, self._chapter_html_dir)
                             and os.path.exists(candidate)
                         ):
                             return True
@@ -8378,10 +8643,9 @@ img {
                 target_core = _core_of(os.path.basename(rel_path))
                 if target_core:
                     try:
-                        for f in os.listdir(self.output_dir):
-                            if f.lower().endswith(('.html', '.htm', '.xhtml')) and os.path.isfile(os.path.join(self.output_dir, f)):
-                                if _core_of(f) == target_core:
-                                    return True
+                        for f in list_chapter_html(self._chapter_html_dir):
+                            if _core_of(f) == target_core:
+                                return True
                     except Exception:
                         pass
 
@@ -8747,7 +9011,7 @@ img {
                 # Check stop flag during write
                 if self.is_stopped():
                     elapsed = time.time() - start_time
-                    self.log(f"⏳ Still writing... ({elapsed:.0f}s elapsed) - Stop requested, will finish current write operation")
+                    self.log(f"⏳ Still writing... ({elapsed:.0f}s elapsed) - Stop requested, stopping at the next file")
                 else:
                     elapsed = time.time() - start_time
                     self.log(f"⏳ Still writing... ({elapsed:.0f}s elapsed)")
@@ -8760,24 +9024,22 @@ img {
         try:
             legacy = getattr(self, 'legacy_epub_structure', False)
             opts = {'epub3': (not legacy)}
-            epub.write_epub(out_path, book, opts)
+            try:
+                _write_epub_stoppable(out_path, book, opts, self.is_stopped)
+            except _EpubWriteStopped:
+                write_completed.set()
+                logger_thread.join(timeout=1)
+                self.log(f"🛑 EPUB writing stopped after {time.time() - start_time:.0f}s - "
+                         "the previous EPUB file (if any) was left as it was")
+                return
             write_completed.set()  # Signal completion
             logger_thread.join(timeout=1)  # Wait for logger to finish
-            
-            # Check if stop was requested during write
-            if self.is_stopped():
-                elapsed = time.time() - start_time
-                if legacy:
-                    self.log(f"[SUCCESS] Written as EPUB2 (took {elapsed:.1f}s) - Write completed before stop")
-                else:
-                    self.log(f"[SUCCESS] Written as EPUB 3.3 (took {elapsed:.1f}s) - Write completed before stop")
-                self.log("🛑 Note: Stop was requested but write operation finished normally")
+
+            elapsed = time.time() - start_time
+            if legacy:
+                self.log(f"[SUCCESS] Written as EPUB2 (took {elapsed:.1f}s)")
             else:
-                elapsed = time.time() - start_time
-                if legacy:
-                    self.log(f"[SUCCESS] Written as EPUB2 (took {elapsed:.1f}s)")
-                else:
-                    self.log(f"[SUCCESS] Written as EPUB 3.3 (took {elapsed:.1f}s)")
+                self.log(f"[SUCCESS] Written as EPUB 3.3 (took {elapsed:.1f}s)")
             self.last_epub_output_path = out_path
             replacement_path = _replace_organized_library_epub(
                 out_path, self.output_dir, self.log
@@ -8788,7 +9050,9 @@ img {
         except Exception as e:
             self.log(f"[ERROR] Write failed: {e}")
             raise
-        
+        finally:
+            write_completed.set()   # a failed write must not leave "Still writing..." running
+
         # Verify the final file. Organized library replacements remove
         # out_path after copying it into Library/Translated.
         final_path = self.last_epub_output_path or out_path
@@ -9216,7 +9480,15 @@ img {
                         # Also index without extension for flexible matching
                         base = os.path.splitext(fname)[0]
                         images_by_name[base] = (fpath, ctype)
-        
+        # Interactive Images (Interactive_Images/Glossarion_*): unique names, looked up like the rest
+        for fname in self._interactive_image_files():
+            fpath = os.path.join(self.output_dir, 'Interactive_Images', fname)
+            ctype, _ = mimetypes.guess_type(fpath)
+            ctype = ctype or _mime_fallback.get(os.path.splitext(fname)[1].lower())
+            if ctype:
+                images_by_name[fname] = (fpath, ctype)
+                images_by_name[os.path.splitext(fname)[0]] = (fpath, ctype)
+
         def _read_image_as_pdf_compatible(fpath, ctype):
             """Read image bytes, converting webp to JPEG/PNG since WeasyPrint does not support webp.
             When ENABLE_IMAGE_COMPRESSION is off, converts to lossless PNG to avoid quality loss.
@@ -9402,7 +9674,16 @@ img {
                             styles += f.read() + "\n"
                     except Exception:
                         pass
-        
+        # Interactive styles after the book's own CSS (Interactive_Images/glossarion_interactive.css)
+        try:
+            from interactive_css_presets import book_stylesheet_path
+            _glx_css = book_stylesheet_path(self.output_dir)
+            if os.path.isfile(_glx_css):
+                with open(_glx_css, 'r', encoding='utf-8') as f:
+                    styles += f.read() + "\n"
+        except Exception:
+            pass
+
         # Override any @page rules from EPUB CSS that may set margin: 0 (which clips page number footers)
         styles += " @page { margin: 15mm; } "
 
@@ -9538,7 +9819,7 @@ img {
                 self.log("🛑 PDF generation stopped by user")
                 return
             
-            file_path = os.path.join(self.output_dir, html_file)
+            file_path = os.path.join(self._chapter_html_dir, html_file)
             if not os.path.exists(file_path):
                 continue
             
@@ -9765,14 +10046,31 @@ def compile_epub(
     base_dir: str,
     log_callback: Optional[Callable] = None,
     api_client: Any = None,
+    *,
+    image_passthrough: bool = False,
+    raw_epub_html: bool = False,
 ):
-    """Compile translated HTML files into EPUB"""
+    """Compile the requested chapter source into an EPUB."""
     # This is a new operation. Reset every stop source used by the compiler's
     # local work and its metadata/header/TOC API requests before constructing
     # the compiler (which may construct a new UnifiedClient).
     reset_stop_state_for_new_compilation(api_client)
     
-    compiler = EPUBCompiler(base_dir, log_callback, api_client=api_client)
+    source = _read_compile_source_reference(base_dir)
+    if source.lower().endswith(".epub"):
+        try:
+            with open(os.path.join(base_dir, "translation_progress.json"), encoding="utf-8") as f:
+                progress = json.load(f)
+        except (OSError, ValueError):
+            progress = {}
+        migrate_legacy_image_html(source, base_dir, progress)
+
+    image_options = {}
+    if raw_epub_html:
+        image_options["raw_epub_html"] = True
+    elif image_passthrough:
+        image_options["image_passthrough"] = True
+    compiler = EPUBCompiler(base_dir, log_callback, api_client=api_client, **image_options)
     with _ACTIVE_COMPILERS_LOCK:
         _ACTIVE_COMPILERS.add(compiler)
     try:

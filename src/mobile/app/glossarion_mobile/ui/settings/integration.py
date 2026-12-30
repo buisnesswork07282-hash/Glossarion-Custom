@@ -45,6 +45,27 @@ IMPLEMENTED_ROUTES = frozenset(SCREEN_ROUTES + ("settings.logs", "settings.accou
 _RUNNING_JOB_STATES = ("running", "finishing", "stopping")
 
 
+def custom_route_listener(store: Any) -> Callable[..., bool]:
+    """``custom_endpoint_discovery`` listener: a custom prefix whose URL a 404 search corrected goes into
+    the settings store too (its next save would otherwise write the old route back)."""
+
+    def listener(prefix: str, old_url: str, new_url: str, endpoint_type: Optional[str] = None,
+                 old_endpoint_type: Optional[str] = None) -> bool:
+        import copy
+
+        from custom_endpoint_discovery import PREVIOUS_ENDPOINT_TYPE_KEY, PREVIOUS_ROUTING_KEY, apply_route_to_config
+
+        scratch = {key: copy.deepcopy(store.get(key)) for key in ("custom_prefix_routes", PREVIOUS_ROUTING_KEY, PREVIOUS_ENDPOINT_TYPE_KEY)
+                   if store.get(key) is not None}
+        if not apply_route_to_config(scratch, prefix, old_url, new_url, endpoint_type, old_endpoint_type):
+            return False
+        for key, value in scratch.items():
+            store.set(key, value)
+        return True
+
+    return listener
+
+
 class SettingsFeature:
     def __init__(
         self,
@@ -81,6 +102,7 @@ class SettingsFeature:
             prefs=prefs,
             file_picker_factory=self._picker,
             extras={"import_dir": os.path.join(data_dir, "imports") if data_dir else None},
+            copy_text=copy_handler,
         )
         self.app: Any = None
         self._fallback_factory: Optional[Callable[[RouteMatch], Any]] = None
@@ -117,9 +139,31 @@ class SettingsFeature:
         """Create, load and hook the feature into a running ``GlossarionApp``."""
         feature = cls.for_app(app)
         await feature.load()
+        try:
+            from custom_endpoint_discovery import register_route_listener
+
+            register_route_listener(custom_route_listener(feature.store))
+        except Exception:
+            log.exception("registering the custom prefix endpoint listener failed")
         from glossarion_mobile.state import remote_routes
 
-        remote_routes.apply_all(feature.prefs)  # U13: antigravity/ and ollamapull/ use the user's PC
+        remote_routes.apply_all(feature.prefs)  # U13: antigravity/, ollamapull/ and koboldpull/ use the user's PC
+        try:  # koboldpull/ asks here (Yes / No, each file and its size) before downloading KoboldCpp or a model
+            from glossarion_mobile.services import kobold_confirm
+
+            kobold_confirm.install(lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None),
+                                   store=feature.store)
+        except Exception:
+            log.exception("registering the KoboldCpp download question failed")
+        try:  # a run with videos asks here what to translate and into which languages
+            from glossarion_mobile.services import video_questions
+
+            navigate = getattr(app, "navigate_to", None)
+            video_questions.install(
+                lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None), store=feature.store, ctx=feature.ctx,
+                open_keys=(lambda: navigate("settings.keys.pool", {"pool": "transcription"})) if navigate else None)
+        except Exception:
+            log.exception("registering the video questions failed")
         feature.attach(app)
         return feature
 
@@ -135,6 +179,25 @@ class SettingsFeature:
                 self.store.load()
             except Exception:
                 log.exception("loading config.json failed")
+            try:
+                # the Relations Tracker toggles the config does not hold (both of a fresh config: no
+                # config.json at all) follow the model: on, off for on-device models
+                from glossarion_mobile.state.setting_writes import (apply_fresh_entry_types,
+                                                                    apply_relations_fresh_defaults)
+
+                fresh = bool(getattr(self.store, "loaded", False)) and not self.store.exists \
+                    and not getattr(self.store, "load_error", None)
+                apply_relations_fresh_defaults(self.store, fresh=fresh)
+                if fresh:  # the Surnames entry type starts off (an existing config is not touched)
+                    apply_fresh_entry_types(self.store)
+            except Exception:
+                log.exception("applying the fresh-config relations defaults failed")
+            try:  # the desktop's glossary name check upgrade (no "Use NER" key; Review first once)
+                from glossarion_mobile.state.setting_writes import apply_glossary_name_check_migration
+
+                apply_glossary_name_check_migration(self.store)
+            except Exception:
+                log.exception("migrating the glossary name check settings failed")
             if self.prefs is not None:
                 try:
                     self.prefs.load()

@@ -76,6 +76,7 @@ from glossarion_mobile.ui.chat.output_modes import OUTPUT_MODES
 from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components.dialogs import close_dialog
 from glossarion_mobile.ui.components.sheet import bottom_sheet, scroll_column, sheet_frame
+from glossarion_mobile.ui.components.switch_row import switch_row
 from glossarion_mobile.ui.screens.profiles import (
     SPECIALISED_GROUP,
     ProfileService,
@@ -84,7 +85,7 @@ from glossarion_mobile.ui.screens.profiles import (
     grouped_profile_names,
     profile_prompt_card,
 )
-from glossarion_mobile.ui.theme import HIT_TARGET, mono_family
+from glossarion_mobile.ui.theme import HIT_TARGET, mono_family, toggle
 
 __all__ = [
     "CHAT_SETTING_KEYS",
@@ -413,20 +414,13 @@ class ChatSettingsSheet:
                         color=ft.Colors.ON_SURFACE_VARIANT)]
 
     def _switch(self, field_name: str, label: str) -> ft.Control:
-        switch = ft.Switch(value=bool(self.value_of(field_name)),
+        switch = toggle(value=bool(self.value_of(field_name)),
                            on_change=lambda e, f=field_name: self.set_value(f, bool(e.control.value)))
-
-        def toggle(e: Any, f: str = field_name) -> None:
-            switch.value = not bool(switch.value)
-            self.set_value(f, bool(switch.value))
-
-        # the label is its own Text so it wraps: a Switch label stays on one line and ran under the
+        # the label wraps (switch_row): a Switch label stays on one line and ran under the
         # "Inherited from: ..." badge on a phone (owner 2026-10-19)
-        text = ft.Container(content=ft.Text(label), expand=True, on_click=toggle)
         return ft.Column(
             [
-                ft.Row([switch, text, *self._badge(field_name)], spacing=8,
-                       vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                switch_row(switch, label, trailing=self._badge(field_name)),
                 ft.Text(DESCRIPTIONS.get(field_name, ""), theme_style=ft.TextThemeStyle.BODY_SMALL,
                         color=ft.Colors.ON_SURFACE_VARIANT),
             ],
@@ -576,6 +570,7 @@ class ChatSettingsSheet:
     def edit_prompt(self, name: Optional[str] = None) -> Any:
         """Edit prompt: the shared profile's text in ``PromptEditorSheet`` (placeholder chips, token count;
         Reset to default for a built-in). Saving changes the profile itself."""
+        from glossarion_mobile.services.prompt_placeholders import translation_links
         from glossarion_mobile.ui.screens.prompt_editor import PromptEditorSheet
 
         name = str(name or self.value_of("profile") or "")
@@ -589,6 +584,8 @@ class ChatSettingsSheet:
             value=str(listing.texts.get(name, "") or ""), default=listing.defaults.get(name),
             model=lambda: str(self.value_of("model") or ""),
             on_save=lambda text, n=name: self.save_prompt(n, text),
+            # {target_lang} is this chat's target language (its own when the chat overrides it)
+            links=translation_links(self.config, target_lang=lambda: self.value_of("target_language")),
         )
         editor.on_saved = lambda _value: self._profiles_changed()  # once the editor has closed
         self.prompt_editor = editor
@@ -800,7 +797,7 @@ class ChatSettingsSheet:
         role_button = ft.SegmentedButton(
             segments=[ft.Segment(value=value, label=label) for label, value in ATTACHMENT_PROMPT_ROLES],
             selected=[str(self.value_of("attachment_prompt_role"))],
-            on_change=lambda e: self.set_value("attachment_prompt_role", (list(e.control.selected) or ["user"])[0]),
+            on_change=lambda e: self.set_value("attachment_prompt_role", (list(e.control.selected) or ["system"])[0]),
         )
         text_scale = float(self.chats.meta(self.cid).get("text_scale") or 1.0)
         self.sections = {

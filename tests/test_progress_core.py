@@ -61,7 +61,9 @@ def _module_source(name):
 
 
 def _legacy_source():
-    return "\n".join(pl.legacy_source_lines())
+    from parity.approved_changes import shared_subtitle_lists
+
+    return shared_subtitle_lists("\n".join(pl.legacy_source_lines()))
 
 
 def _segments(source, *, cls=None):
@@ -143,6 +145,11 @@ CORE_MODULE_NAMES = (
 
 #: Documented edits of moved bodies (DISCREPANCIES.md, U5).
 CORE_MODULE_EDITS = {
+    # 2026-12-03 image-only ZIP books: the total counts image rows
+    "_progress_total_label": [
+        ('def _progress_total_label(total, chunks):\n',
+         'def _progress_total_label(total, chunks, images=0):\n    if images:\n        parts = [f"{total - chunks - images} chapters"]\n        if chunks:\n            parts.append(f"{chunks} chunks")\n        parts.append(f"{images} images")\n        return f"Total: {total} ({\' + \'.join(parts)})"\n'),
+    ],
     "_persist_progress_manager_source_link": [
         ("def _persist_progress_manager_source_link(file_path, output_dir):",
          "def _persist_progress_manager_source_link(file_path, output_dir, registry_cb=None):"),
@@ -152,6 +159,16 @@ CORE_MODULE_EDITS = {
          "        else:\n            from epub_library import record_library_raw_input\n"
          "            record_library_raw_input(source_path)\n"),
     ],
+    # 2026-12-17 Ignore QA failure: Remove QA Failed Mark also drops the ignore flag,
+    # and a display row asking for an ignored QA failure picks the ignored entry.
+    "_QA_MARK_FIELDS": [
+        ('"error_message",\n)', '"error_message", QA_IGNORED_FIELD,\n)'),
+    ],
+    "_select_progress_entry_for_display": [
+        ("        elif desired in ('failed', 'qa_failed'):\n            if status == desired:",
+         "        elif desired in ('failed', 'qa_failed', 'qa_ignored'):\n"
+         "            if status == desired or (desired == 'qa_ignored' and progress_entry_is_qa_ignored(entry)):"),
+    ],
 }
 
 #: RetranslationMixin line ranges (frozen RG) whose methods moved to ProgressViewMixin.
@@ -159,6 +176,26 @@ MIXIN_RANGES = ((16579, 16580), (17931, 18645), (19069, 19889), (19891, 20013),
                 (31719, 33044), (33066, 33338))
 
 MIXIN_EDITS = {
+    "_progress_entry_is_skipped_special": [
+        ("def _progress_entry_is_skipped_special(self, ch):",
+         "def _progress_entry_is_skipped_special(self, ch, data=None):"),
+        ("    if not isinstance(ch, dict):\n        return False\n",
+         "    if not isinstance(ch, dict):\n        return False\n"
+         "    if self._progress_epub_cover_status(ch, data) is not None:\n        return False\n"),
+    ],
+    "_progress_entry_needs_special_visibility": [
+        ("def _progress_entry_needs_special_visibility(self, info):",
+         "def _progress_entry_needs_special_visibility(self, info, data=None):"),
+        ("return self._progress_entry_is_skipped_special(info)",
+         "return self._progress_entry_is_skipped_special(info, data)"),
+    ],
+    "_progress_display_status": [(
+        '    # Skipped special files (the rows the "Show skipped files" toggle',
+        "    cover_status = self._progress_epub_cover_status(info, data)\n"
+        "    if cover_status is not None:\n        return cover_status\n"
+        "    if self._progress_epub_no_images(info, data):\n        return 'skipped'\n"
+        '    # Skipped special files (the rows the "Show skipped files" toggle',
+    )],
     "_rematch_spine_chapters": [(
         "            with open(data['progress_file'], 'w', encoding='utf-8') as f:\n"
         "                json.dump(prog, f, ensure_ascii=False, indent=2)\n",
@@ -174,8 +211,77 @@ MIXIN_EDITS = {
         "config.get('skip_pdf_title_translation', True)",
     )],
 }
-#: Moved methods rewritten as a split (checked as blocks below).
-SPLIT_METHODS = {"_progress_list_display_text"}
+#: 2026-12-03 image-only ZIP books: one row per image (by original filename) instead of
+#: chunk rows, with its own status (chapter translation state, else OCR state).
+_IMAGE_ZIP_ROW_EDITS = {
+    '_append_chunk_progress_display_info': [
+        ('    chapters = prog.get("chapters", {})\n    if not isinstance(chapter_chunks, dict) or not chapter_chunks:\n        return\n',
+         '    chapters = prog.get("chapters", {})\n    # An EPUB built from an image-only ZIP lists its images (by original\n    # filename) under each chapter instead of the chapter\'s text chunks.\n    image_pages = self._image_archive_pages_for_view(data)\n    if (not isinstance(chapter_chunks, dict) or not chapter_chunks) and not image_pages:\n        return\n    if not isinstance(chapter_chunks, dict):\n        chapter_chunks = {}\n'),
+        ('            or parent.get("pdf_ocr")\n',
+         '            or parent.get("pdf_ocr")\n            or parent.get("is_image_page")\n'),
+        ('        ):\n            continue\n',
+         '        ):\n            continue\n        parent_images = image_pages.get(\n            _normalize_progress_match_name(parent.get("original_filename") or "")\n        ) if image_pages else None\n'),
+        ('        chunk_entry = chapter_chunks.get(chunk_key)\n',
+         '        chunk_entry = chapter_chunks.get(chunk_key)\n        if parent_images:\n            if is_multi_chunk_entry(chunk_entry):\n                ensure_chunk_entry_schema(chunk_entry)\n                parent["status"] = effective_parent_status(\n                    parent.get("status"),\n                    chunk_entry,\n                )\n            self._append_image_archive_page_rows(\n                data, parent, parent_key, parent_entry, parent_images, expanded\n            )\n            continue\n'),
+    ],
+    '_progress_display_status': [
+        ('    """Derive the status shown in Progress Manager for post-processing modes."""\n',
+         '    """Derive the status shown in Progress Manager for post-processing modes."""\n    # Image rows of an image-only ZIP book carry their own status\n    # (chapter translation state, else whether the image is OCR\'d).\n    if isinstance(info, dict) and info.get(\'is_image_page\'):\n        return str(info.get(\'status\') or \'pending\')\n'),
+    ],
+    '_update_chapter_status_info': [
+        ("    for info in data['chapter_display_info']:\n",
+         '    for info in data[\'chapter_display_info\']:\n        if info.get("is_image_page"):\n            # Rebuilt with their chapter (_append_chunk_progress_display_info).\n            continue\n'),
+    ],
+    '_progress_list_item_key': [
+        ('        )\n',
+         '        )\n    if info.get("is_image_page"):\n        return str(info.get(\'key\'))\n'),
+    ],
+}
+for _name, _edits in _IMAGE_ZIP_ROW_EDITS.items():
+    MIXIN_EDITS[_name] = MIXIN_EDITS.get(_name, []) + _edits
+#: 2026-12-17 Ignore QA failure: a QA-failed entry marked ``qa_ignored`` shows as
+#: ``qa_ignored`` (pink, counts as completed, keeps its QA message).
+MIXIN_EDITS['_progress_display_status'] = MIXIN_EDITS['_progress_display_status'] + [
+    ("        if status in ('completed_empty', 'completed_image_only'):\n            return 'completed'\n        return status\n",
+     "        if status in ('completed_empty', 'completed_image_only'):\n            return 'completed'\n"
+     "        if status == 'qa_failed' and progress_entry_is_qa_ignored(\n"
+     "            info.get('progress_entry') or info.get('info') or {}\n"
+     "        ):\n            return 'qa_ignored'\n        return status\n"),
+    ("    if status in ('failed', 'qa_failed', 'in_progress', 'pending', 'merged', 'not_translated'):\n",
+     "    if status == 'qa_failed' and progress_entry_is_qa_ignored(entry):\n        return 'qa_ignored'\n"
+     "    if status in ('failed', 'qa_failed', 'in_progress', 'pending', 'merged', 'not_translated'):\n"),
+]
+#: 2026-12-22 RPG Maker games: Actors.json, System.json ... follow no book rules, and the row shows
+#: the game file's name instead of a chapter number.
+MIXIN_EDITS['_progress_entry_is_skipped_special'] = MIXIN_EDITS['_progress_entry_is_skipped_special'] + [
+    ("    if self._progress_epub_cover_status(ch, data) is not None:\n",
+     "    # Actors.json, System.json ... are translated like the maps: the book rules do not apply\n"
+     "    if rpgmaker_file_of(ch):\n        return False\n"
+     "    if self._progress_epub_cover_status(ch, data) is not None:\n"),
+]
+
+
+def _game_file_row(indent):
+    """A row built from a game's file list keeps which file it is (2026-12-22)."""
+    row = ("    'progress_key': spine_ch.get('progress_key')\n}\n",
+           "chapter_display_info.append(display_info)\n")
+    keep = "if spine_ch.get('rpgmaker_file'):\n    display_info['rpgmaker_file'] = spine_ch['rpgmaker_file']\n"
+
+    def pad(text):
+        return "".join(" " * indent + line for line in text.splitlines(True))
+
+    return pad("".join(row)), pad(row[0] + keep + row[1])
+
+
+MIXIN_EDITS['_rematch_spine_chapters'] = MIXIN_EDITS['_rematch_spine_chapters'] + [_game_file_row(8)]
+MIXIN_EDITS['_current_progress_output_mode'] = MIXIN_EDITS.get('_current_progress_output_mode', []) + [
+    ("    candidates = []\n",
+     "    if rpgmaker_file_of(entry) or _is_rpgmaker_view(data):\n"
+     "        return 'text'  # a game's text has no refinement or audio stage\n"
+     "    candidates = []\n"),
+]
+#: Methods covered by behavior tests after the original extraction.
+SPLIT_METHODS = {"_progress_list_display_text", "_append_image_gen_display_info"}
 
 
 def test_moved_module_helpers_are_verbatim():
@@ -215,7 +321,7 @@ def test_moved_mixin_methods_are_verbatim():
 
 
 def _legacy_block(start, end, *, strip, add, edits=()):
-    lines = pl.legacy_source_lines()[start - 1:end]
+    lines = _legacy_source().split("\n")[start - 1:end]
     out = []
     for line in lines:
         if line.strip():
@@ -251,16 +357,30 @@ def _view_write_edits(text_block):
 def test_split_build_method_holds_the_frozen_blocks():
     source = _module_source("progress_core")
     _assert_block_in(source, 20801, 20807, strip=8, add=8)
-    _assert_block_in(source, 20809, 20826, strip=8, add=8)
+    # 2026-12-22: an RPG Maker game's progress lives in its own folder
+    _assert_block_in(source, 20809, 20826, strip=8, add=8, edits=[
+        ("        if resolved_output_dir:\n",
+         "        # An RPG Maker game keeps its progress in its own folder, whatever the output folder is\n"
+         "        resolved_output_dir = resolved_output_dir or rpgmaker_progress_dir(file_path)\n"
+         "        if resolved_output_dir:\n")])
     _assert_block_in(source, 20828, 20842, strip=8, add=8, edits=[
         ("                return None", "                return False")])
-    _assert_block_in(source, 21041, 21146, strip=8, add=8)
+    # 2026-11-02: an OPF href is a URL, decoded when read
+    _assert_block_in(source, 21041, 21146, strip=8, add=8, edits=[
+        ("href = item.get('href')", "href = unquote(item.get('href') or '')")])
     _assert_block_in(source, 20844, 20863, strip=8, add=8, edits=[(
         "        _persist_progress_manager_source_link(file_path, output_dir)\n",
-        "        _persist_progress_manager_source_link(\n"
-        "            file_path, output_dir, registry_cb=self._progress_raw_input_recorder()\n"
-        "        )\n")])
+        "        if rpgmaker_progress_dir(file_path):  # a game is not a Library book\n"
+        "            from rpgmaker_job import adopt_game_progress\n"
+        "            adopt_game_progress(file_path)\n"
+        "        else:\n"
+        "            _persist_progress_manager_source_link(\n"
+        "                file_path, output_dir, registry_cb=self._progress_raw_input_recorder()\n"
+        "            )\n")])
     block = _legacy_block(20864, 21031, strip=8, add=8, edits=[
+        ("        # Snapshot the output directory once.",
+         "        migrate_legacy_image_html(file_path, output_dir, prog)\n\n"
+         "        # Snapshot the output directory once."),
         ("                _write_progress_snapshot_atomic(progress_file, prog)\n",
          "                _view_baseline = _commit_view_progress(progress_file, _view_baseline, prog)\n"),
         ("        ProgressManager = _get_progress_manager_nonblocking()\n"
@@ -273,18 +393,75 @@ def test_split_build_method_holds_the_frozen_blocks():
          "            cleanup_missing_files(prog, output_dir)\n"),
     ])
     assert _view_write_edits(block) in source
-    assert _view_write_edits(_legacy_block(21148, 21779, strip=8, add=8)) in source
+    assert _view_write_edits(_legacy_block(21148, 21779, strip=8, add=8, edits=[_game_file_row(16)])) in source
 
 
 def test_split_refresh_and_stats_hold_the_frozen_blocks():
     source = _module_source("progress_core")
-    _assert_block_in(source, 31335, 31371, strip=12, add=8)
+    _assert_block_in(source, 31335, 31371, strip=12, add=8, edits=[
+        # 2026-12-22 RPG Maker games
+        ("expected_output_dir = os.path.join(override_dir, epub_base) if override_dir else epub_base\n",
+         "expected_output_dir = rpgmaker_progress_dir(file_path) or (\n"
+         "                    os.path.join(override_dir, epub_base) if override_dir else epub_base\n"
+         "                )\n")])
     _assert_block_in(source, 31373, 31421, strip=12, add=8)
     _assert_block_in(source, 31440, 31529, strip=12, add=8)
-    _assert_block_in(source, 33728, 33767, strip=12, add=8)
-    _assert_block_in(source, 27600, 27621, strip=8, add=8)
-    _assert_block_in(source, 33158, 33193, strip=8, add=8)
-    _assert_block_in(source, 33195, 33338, strip=8, add=8)
+    _assert_block_in(source, 33728, 33767, strip=12, add=8, edits=[
+        ("if self._progress_entry_is_skipped_special(info):",
+         "if self._progress_entry_is_skipped_special(info, data) or self._progress_epub_no_images(info, data):"),
+        # 2026-12-17 Ignore QA failure: an ignored QA failure counts as completed
+        ("if status == 'completed')", "if status in STATUS_GROUPS['completed'])"),
+    ])
+    _assert_block_in(source, 27600, 27621, strip=8, add=8, edits=[
+        ("_stats_data = {'prog': prog}", "_stats_data = data if data is not None else {'prog': prog}"),
+        ("if self._progress_entry_is_skipped_special(ch):",
+         "if self._progress_entry_is_skipped_special(ch, _stats_data) or self._progress_epub_no_images(ch, _stats_data):"),
+        ("if _st == 'completed':", "if _st in STATUS_GROUPS['completed']:"),
+    ])
+    _assert_block_in(source, 33158, 33193, strip=8, add=8, edits=[
+        ("        status = self._progress_display_status(info, data)\n",
+         "        status = self._progress_display_status(info, data)\n"
+         "        no_images = status == 'skipped' and self._progress_epub_no_images(info, data)\n"),
+        ("and _progress_status_hides_model_for_display(status)",
+         "and (no_images or _progress_status_hides_model_for_display(status))"),
+        ("        status_label = status_labels.get(status, status)\n        if (",
+         "        status_label = status_labels.get(status, status)\n"
+         "        if no_images:\n"
+         "            status_label = 'No Images'\n        elif ("),
+        ("and _progress_entry_is_completed_image_only_for_display(info)",
+         "and _progress_entry_is_completed_image_only_for_display(info)\n"
+         "            and self._progress_epub_cover_status(info, data) is None"),
+    ])
+    _assert_block_in(source, 33195, 33338, strip=8, add=8, edits=[
+        ("        elif info.get('pdf_ocr'):",
+         "        elif info.get('image_gen'):\n"
+         "            display = f\"{output_file} | {icon} {status_label}\"\n"
+         "        elif info.get('pdf_ocr'):"),
+        # 2026-12-03 image-only ZIP books: an image row shows its index, original filename and status
+        ('        if info.get("is_chunk_progress"):\n',
+         '        if info.get("is_image_page"):\n'
+         '            display = (\n'
+         '                f"   ↳ [{int(info.get(\'image_index\') or 0):03d}] "\n'
+         '                f"{info.get(\'image_name\') or info.get(\'original_filename\', \'\')} | "\n'
+         '                f"{icon} {status_label}"\n'
+         '            )\n'
+         '        elif info.get("is_chunk_progress"):\n'),
+        # 2026-12-17 Ignore QA failure: an ignored row still shows its QA message
+        ("        if status == 'qa_failed':\n",
+         "        if status in ('qa_failed', 'qa_ignored'):\n"),
+        # 2026-12-22 RPG Maker games: a row is named by its file
+        ("                        else f\"Section {chapter_num}\"\n                    )\n",
+         "                        else f\"Section {chapter_num}\"\n                    )\n"
+         "                elif rpgmaker_file_of(info):\n"
+         "                    chapter_label = info.get('original_filename')\n"),
+        ("        elif 'opf_position' in info:\n",
+         "        elif rpgmaker_file_of(info) and 'opf_position' in info:\n"
+         "            display = (\n"
+         "                f\"[{info['opf_position'] + 1:03d}] {icon} {status_label:11s} | \"\n"
+         "                f\"{info.get('original_filename', ''):<{max_original_len}}{arrow_column_suffix}\"\n"
+         "            )\n"
+         "        elif 'opf_position' in info:\n"),
+    ])
 
 
 def test_cleanup_missing_files_is_the_transate_method():
@@ -630,8 +807,14 @@ def test_image_folder_view_matches_frozen_desktop(tmp_path, monkeypatch):
                     rows.append([listbox.item(i).text() for i in range(listbox.count())])
                 widget.hide()
         results.append((rows, pl.tree_snapshot(work, workspace=work)))
-    assert results[0] == results[1]
-    assert results[0][0] == [["📄 Image 001 | a | ✅ Completed", "🖼️ Cover | cover.png | ⏭️ Skipped (cover)"]]
+    # 2026-11-06: the view also lists the folder's untranslated images (b.png), like the text
+    # view's untranslated chapters; everything else is the frozen dialog's
+    legacy, current = results
+    assert current[0] == [["📄 Image 001 | a | ✅ Completed", "🖼️ b.png | ⬜ Not Translated",
+                           "🖼️ Cover | cover.png | ⏭️ Skipped (cover)"]]
+    assert [[t for t in rows if "Not Translated" not in t] for rows in current[0]] == legacy[0]
+    assert current[1] == legacy[1]
+    assert legacy[0] == [["📄 Image 001 | a | ✅ Completed", "🖼️ Cover | cover.png | ⏭️ Skipped (cover)"]]
 
 
 def test_build_matches_frozen_block_oracle(fixture_roots, tmp_path):
@@ -978,7 +1161,8 @@ def test_status_vocabulary_is_the_desktop_one():
     rg = pl.legacy_rg()
     owner = rg.RetranslationMixin()
     for status, (icon, label, colour) in pc.STATUS_VOCAB.items():
-        if status == "file_missing":
+        # pending_translation: image ZIP rows only; qa_ignored: added 2026-12-17 (Ignore QA failure)
+        if status in ("file_missing", "pending_translation", "qa_ignored"):
             continue
         info = {"num": 1, "output_file": "a.html", "status": status, "info": {},
                 "opf_position": 0, "original_filename": "a.xhtml"}
@@ -1091,3 +1275,465 @@ def test_build_book_progress_creates_and_links_a_workspace(tmp_path, monkeypatch
     assert book.rows[0].kind == "metadata" and book.rows[0].status == "pending"
     assert book.rows[-1].title == "Ch.001 · chapter0001.xhtml"
     assert book.rows[-1].status == "not_translated"
+
+
+def test_percent_encoded_opf_hrefs_match_their_chapters(tmp_path):
+    """OPF hrefs are URLs: ``part%20001.xhtml`` is the file ``part 001.xhtml``, chapter 1."""
+    import zipfile
+
+    source = tmp_path / "book.epub"
+    with zipfile.ZipFile(source, "w") as zf:
+        zf.writestr("META-INF/container.xml", (
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+            '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+            '</rootfiles></container>'))
+        zf.writestr("OEBPS/content.opf", (
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><manifest>'
+            '<item id="a" href="Text/part%20001.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="b" href="Text/part%20002.xhtml" media-type="application/xhtml+xml"/>'
+            '</manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>'))
+        zf.writestr("OEBPS/Text/part 001.xhtml", "<html><body><p>one</p></body></html>")
+        zf.writestr("OEBPS/Text/part 002.xhtml", "<html><body><p>two</p></body></html>")
+
+    out = tmp_path / "out" / "book"
+    out.mkdir(parents=True)
+    (out / "response_part 001.html").write_text("<html><body><p>one</p></body></html>", encoding="utf-8")
+    (out / "translation_progress.json").write_text(json.dumps({"version": "2.1", "chapter_chunks": {}, "chapters": {
+        "1": {"actual_num": 1, "status": "completed", "original_basename": "part 001.xhtml",
+              "output_file": "response_part 001.html"},
+    }}), encoding="utf-8")
+
+    book = pc.build_book_progress(str(source), {"output_directory": str(tmp_path / "out")})
+
+    chapters = [row for row in book.rows if "part" in row.title]
+    assert [(row.title, row.status) for row in chapters] == [
+        ("Ch.001 · part 001.xhtml", "completed"),
+        ("Ch.002 · part 002.xhtml", "not_translated"),
+    ]
+    assert book.stats.completed == 1
+
+
+# ===========================================================================
+# Image Progress Manager: what the image runner (image_job) actually writes
+# ===========================================================================
+
+
+def _image_runner_output(tmp_path, *, generated=True):
+    """One image translated the way ``image_job._process_image_file`` leaves it: output folder
+    ``<app>/<stem>`` holding ``response_001_<stem>.png`` (a generated image) or ``.html`` (+ the
+    source copy), and a nested progress file whose ``output_file`` is relative to the WORKING
+    DIRECTORY the run had (``<stem>\\response_001_<stem>.png``), not to the output folder."""
+    source_dir = tmp_path / "assets"
+    source_dir.mkdir()
+    source = source_dir / "Chikuwa.png"
+    source.write_bytes(b"\x89PNG source")
+    app = tmp_path / "app"
+    out = app / "Chikuwa"
+    out.mkdir(parents=True)
+    name = "response_001_Chikuwa.png" if generated else "response_001_Chikuwa.html"
+    (out / name).write_bytes(b"\x89PNG generated" if generated else b"<html><body>t</body></html>")
+    if not generated:
+        (out / "Chikuwa.png").write_bytes(b"\x89PNG source")  # the runner's reference copy
+    progress = {
+        "images": {"h1": {"name": "Chikuwa.png", "path": str(source).replace("\\", "/"),
+                          "content_hash": "h1", "status": "completed", "last_updated": 1.0,
+                          "output_file": "Chikuwa\\" + name}},
+        "content_hashes": {"h1": {"original_name": "Chikuwa.png", "output_file": "Chikuwa\\" + name}},
+        "version": "1.0",
+    }
+    (out / "translation_progress.json").write_text(json.dumps(progress, indent=2), encoding="utf-8")
+    return source, app, out, name
+
+
+@pytest.mark.parametrize("generated", (True, False))
+def test_image_view_lists_outputs_recorded_relative_to_the_working_directory(generated, tmp_path, monkeypatch):
+    source, app, out, name = _image_runner_output(tmp_path, generated=generated)
+    monkeypatch.chdir(tmp_path)  # the view's working directory is not the run's
+    data, problem = pc.build_image_folder_progress(str(source), {"output_directory": ""}, script_dir=str(app))
+    assert problem is None
+    stem_text = "🖼️ Image 001 | Chikuwa" if generated else "📄 Image 001 | Chikuwa"
+    assert data["rows"] == [f"{stem_text} | ✅ Completed"]  # the source copy is not an output
+    info = data["file_info"][0]
+    assert (info["type"], info["file"], info["hash_key"]) == ("translated", name, "h1")
+    assert os.path.isfile(info["path"])
+
+    # Delete Selected removes the output and its progress entry; the image is then untranslated
+    assert pc.delete_image_folder_items(data["progress_file"], data["progress_data"], data["file_info"], [0]) == 1
+    assert not (out / name).exists() and source.exists()
+    assert json.loads((out / "translation_progress.json").read_text(encoding="utf-8"))["images"] == {}
+    data, problem = pc.build_image_folder_progress(str(source), {"output_directory": ""}, script_dir=str(app))
+    assert problem is None and data["rows"] == ["🖼️ Chikuwa.png | ⬜ Not Translated"]
+    pending = data["file_info"][0]
+    assert (pending["type"], pending["path"], pending["source"]) == ("pending", "", str(source))
+
+    # Delete Selected never touches an untranslated row's source image
+    assert pc.delete_image_folder_items(data["progress_file"], data["progress_data"], data["file_info"], [0]) == 0
+    assert source.read_bytes() == b"\x89PNG source"
+
+    # Mark as Skipped copies the source into images/ (image_job skips images found there)
+    result = pc.mark_image_folder_items_skipped(str(source), data["output_dir"], data["progress_file"],
+                                                data["progress_data"], [(0, pending)], data["file_info"])
+    assert result["moved"] == 1 and result["failed"] == 0
+    assert (out / "images" / "Chikuwa.png").read_bytes() == b"\x89PNG source" and source.exists()
+    data, _ = pc.build_image_folder_progress(str(source), {"output_directory": ""}, script_dir=str(app))
+    assert data["rows"] == ["🖼️ Cover | Chikuwa.png | ⏭️ Skipped (cover)"]
+
+
+def test_image_view_mark_skipped_finds_a_generated_images_source_through_progress(tmp_path, monkeypatch):
+    source, app, out, name = _image_runner_output(tmp_path)
+    monkeypatch.chdir(app)  # the run's working directory
+    data, _ = pc.build_image_folder_progress(str(source), {"output_directory": ""}, script_dir=str(app))
+    result = pc.mark_image_folder_items_skipped(str(source), data["output_dir"], data["progress_file"],
+                                                data["progress_data"], [(0, data["file_info"][0])],
+                                                data["file_info"])
+    assert result["moved"] == 1 and result["displays"] == {0: "🖼️ Skipped | Chikuwa | ⏭️ Moved to images folder"}
+    assert not (out / name).exists() and (out / "images" / "Chikuwa.png").read_bytes() == b"\x89PNG source"
+    assert json.loads((out / "translation_progress.json").read_text(encoding="utf-8"))["images"] == {}
+
+
+def test_image_folder_view_lists_translated_and_untranslated_images(tmp_path, monkeypatch):
+    """A multi-image run: combined output folder ``<cwd>/<folder name>``, outputs recorded
+    relative to the working directory; failed / unstarted images are listed like the text view."""
+    pics = tmp_path / "src" / "Pics"
+    pics.mkdir(parents=True)
+    for name in ("a.png", "b.jpg", "c.png", "d.png", "notes.txt"):
+        (pics / name).write_bytes(b"\x89PNG " + name.encode())
+    app = tmp_path / "app"
+    out = app / "Pics"
+    (out / "images").mkdir(parents=True)
+    (out / "response_001_a.html").write_text("<p>a</p>", encoding="utf-8")
+    (out / "response_002_b.png").write_bytes(b"\x89PNG generated b")
+    images = {
+        "ha": {"name": "a.png", "path": str(pics / "a.png"), "status": "completed",
+               "output_file": "Pics\\response_001_a.html"},
+        "hb": {"name": "b.jpg", "path": str(pics / "b.jpg"), "status": "completed",
+               "output_file": "Pics/response_002_b.png"},
+        "hc": {"name": "c.png", "path": str(pics / "c.png"), "status": "error", "error": "boom"},
+    }
+    (out / "translation_progress.json").write_text(
+        json.dumps({"images": images, "content_hashes": {}, "version": "1.0"}), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    data, problem = pc.build_image_folder_progress(str(pics), {"output_directory": ""}, script_dir=str(app))
+    assert problem is None
+    assert data["rows"] == [
+        "📄 Image 001 | a | ✅ Completed",
+        "🖼️ Image 002 | b | ✅ Completed",
+        "🖼️ c.png | ❌ Failed",
+        "🖼️ d.png | ⬜ Not Translated",
+    ]
+    assert [i["hash_key"] for i in data["file_info"]] == ["ha", "hb", "hc", None]
+    assert [i["status"] for i in data["file_info"]] == ["completed", "completed", "failed", "not_translated"]
+    assert pc.image_folder_delete_confirmation(data["file_info"], [1, 2]) == (
+        "This will delete 1 translated image(s) and the progress of 1 untranslated image(s).\n\nContinue?")
+    # Delete Selected: b's generated image goes, c's failed entry is reset, no source is touched
+    assert pc.delete_image_folder_items(data["progress_file"], data["progress_data"], data["file_info"], [1, 2]) == 1
+    assert sorted(json.loads((out / "translation_progress.json").read_text(encoding="utf-8"))["images"]) == ["ha"]
+    assert sorted(p.name for p in pics.iterdir()) == ["a.png", "b.jpg", "c.png", "d.png", "notes.txt"]
+    data, _ = pc.build_image_folder_progress(str(pics), {"output_directory": ""}, script_dir=str(app))
+    assert data["rows"] == ["📄 Image 001 | a | ✅ Completed", "🖼️ b.jpg | ⬜ Not Translated",
+                            "🖼️ c.png | ⬜ Not Translated", "🖼️ d.png | ⬜ Not Translated"]
+
+
+def test_image_view_same_stem_sources_and_a_generated_image_whose_source_moved(tmp_path, monkeypatch):
+    """a.png's translation does not hide a.jpg (matched through the progress entry's name, not
+    the stem); Mark as Skipped on ``b_generated.png`` whose recorded source path is gone finds
+    ``b.png`` in the selected folder, like an HTML translation's source."""
+    pics = tmp_path / "Pics"
+    pics.mkdir()
+    for name in ("a.png", "a.jpg", "b.png"):
+        (pics / name).write_bytes(b"\x89PNG " + name.encode())
+    app = tmp_path / "app"
+    out = app / "Pics"
+    out.mkdir(parents=True)
+    (out / "response_001_a.html").write_text("<p>a</p>", encoding="utf-8")
+    (out / "b_generated.png").write_bytes(b"\x89PNG generated b")
+    images = {
+        "ha": {"name": "a.png", "path": str(pics / "a.png"), "status": "completed",
+               "output_file": "Pics\\response_001_a.html"},
+        "hb": {"name": "b.png", "path": str(tmp_path / "moved" / "b.png"), "status": "completed",
+               "output_file": "Pics\\b_generated.png"},
+    }
+    (out / "translation_progress.json").write_text(json.dumps({"images": images}), encoding="utf-8")
+    monkeypatch.chdir(app)
+    data, problem = pc.build_image_folder_progress(str(pics), {"output_directory": ""}, script_dir=str(app))
+    assert problem is None
+    assert data["rows"] == ["🖼️ b_generated | ✅ Completed", "📄 Image 001 | a | ✅ Completed",
+                            "🖼️ a.jpg | ⬜ Not Translated"]
+    result = pc.mark_image_folder_items_skipped(str(pics), data["output_dir"], data["progress_file"],
+                                                data["progress_data"], [(0, data["file_info"][0])],
+                                                data["file_info"])
+    assert result["displays"] == {0: "🖼️ Skipped | b | ⏭️ Moved to images folder"}
+    assert (out / "images" / "b.png").read_bytes() == b"\x89PNG b.png"
+    assert not (out / "b_generated.png").exists()
+    assert sorted(json.loads((out / "translation_progress.json").read_text(encoding="utf-8"))["images"]) == ["ha"]
+
+
+def test_image_progress_manager_dialog_lists_the_runner_output(tmp_path, monkeypatch):
+    """The desktop "Progress Manager - Images" dialog on a single translated image (owner
+    2026-11-06: the list was empty; the refresh that runs at open dropped the output)."""
+    from PySide6.QtWidgets import QListWidget, QPushButton
+
+    source, app, out, name = _image_runner_output(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    module = pl.current_rg()
+    monkeypatch.setattr(module, "_get_app_dir", lambda: str(app))
+    host = pl.make_host(module, {"output_directory": ""})
+    messages = []
+    host._styled_msgbox = lambda *args, **kwargs: messages.append(args)
+    host._force_retranslation_images_folder(str(source))
+    dialog = host._image_retranslation_dialog_cache[os.path.abspath(str(source))]
+    try:
+        listbox = dialog.findChild(QListWidget)
+        refresh = dialog._refresh_button
+        pl.pump(20, until=lambda: not refresh.isEnabled(), timeout=2.0)
+        pl.pump(20, until=refresh.isEnabled, timeout=5.0)
+        rows = [listbox.item(i).text() for i in range(listbox.count())]
+        assert rows == ["🖼️ Image 001 | Chikuwa | ✅ Completed"], rows
+        button = next(b for b in dialog.findChildren(QPushButton) if b.text().strip() == "Select Translated")
+        button.click()
+        assert [listbox.row(item) for item in listbox.selectedItems()] == [0]
+        assert messages == []
+    finally:
+        dialog.hide()
+        host._image_retranslation_dialog_cache.clear()
+
+
+@pytest.fixture
+def image_mode_workspace(tmp_path, monkeypatch):
+    from ebooklib import epub
+
+    source = tmp_path / "Book.epub"
+    out = tmp_path / "output" / source.stem
+    out.mkdir(parents=True)
+    book = epub.EpubBook()
+    book.set_identifier("image-mode-test")
+    book.set_title("Image Mode Test")
+    book.set_language("ja")
+    pages = []
+    for number in (1, 2):
+        page = epub.EpubHtml(title=f"Chapter {number}", file_name=f"Text/chapter{number:04d}.xhtml")
+        page.content = f'<h1>第{number}章</h1><p>日本語の本文 {number}</p>'
+        if number == 1:
+            page.content += '<img src="../Images/old.png"/>'
+        book.add_item(page)
+        pages.append(page)
+    book.spine = pages
+    book.toc = tuple(pages)
+    book.add_item(epub.EpubNcx())
+    epub.write_epub(str(source), book)
+    (out / "source_epub.txt").write_text(str(source), encoding="utf-8")
+    (out / "metadata.json").write_text(json.dumps({"title": "Image Mode Test", "language": "ja"}), encoding="utf-8")
+    monkeypatch.setenv("GLOSSARION_LIBRARY_DIR", str(tmp_path / "library"))
+    monkeypatch.setenv("EPUB_PATH", str(source))
+    monkeypatch.setenv("DISABLE_EPUB_GALLERY", "1")
+    monkeypatch.setenv("ENABLE_PDF_OUTPUT", "0")
+    monkeypatch.delenv("IMAGE_MODE_EPUB_PASSTHROUGH", raising=False)
+    members = [f"EPUB/{page.file_name}" for page in pages]
+    return source, out, members
+
+
+def chapter_statuses(book):
+    return {row.title.split(" · ")[-1]: row.status for row in book.rows if row.kind == "chapter"}
+
+
+def test_epub_image_mode_counts_no_images_as_skipped(image_mode_workspace):
+    source, out, _ = image_mode_workspace
+    book = pc.build_book_progress(
+        str(source), {"output_mode": "image"}, fixed_output_dir=str(out), show_model_info=True
+    )
+    rows = [row for row in book.rows if row.kind == "chapter"]
+    assert [(row.status, row.icon, row.label) for row in rows] == [
+        ("not_translated", "⬜", "Not Translated"),
+        ("skipped", "⏭️", "No Images"),
+    ]
+    assert "⏭️ No Images" in rows[1].text
+    assert not rows[1].model and " -> " not in rows[1].text
+    assert not rows[1].hidden
+    assert (book.stats.missing, book.stats.skipped) == (1, 1)
+    initial = book.owner._progress_initial_statistics(
+        book.data["prog"], book.data["chapter_display_info"], book.data["spine_chapters"], data=book.data
+    )
+    assert (initial[6], initial[8]) == (1, 1)
+
+    book.owner.config["output_mode"] = "text"
+    text_book = pc.refresh_book_progress(book)
+    assert text_book.signature == book.signature
+    assert chapter_statuses(text_book) == {
+        "chapter0001.xhtml": "not_translated", "chapter0002.xhtml": "not_translated"
+    }
+    assert (text_book.stats.missing, text_book.stats.skipped) == (2, 0)
+
+
+def test_open_desktop_progress_refreshes_rows_and_legend_on_mode_change(image_mode_workspace):
+    from other_settings import _set_output_mode
+
+    source, out, _ = image_mode_workspace
+    host = pl.make_host(pl.current_rg(), {"output_mode": "text"})
+    data = pl.open_progress_manager(host, source, resolved_output_dir=str(out))
+    try:
+        legend = data["_stats_labels"]["skipped"]
+        assert legend.isHidden()
+        _set_output_mode(host, "image")
+        pl.pump(until=lambda: "Skipped: 1" in legend.text(), timeout=3.0)
+        assert not legend.isHidden()
+        assert any("No Images" in data["listbox"].item(i).text() for i in range(data["listbox"].count()))
+        _set_output_mode(host, "text")
+        pl.pump(until=legend.isHidden, timeout=3.0)
+        assert legend.isHidden()
+        assert all("No Images" not in data["listbox"].item(i).text() for i in range(data["listbox"].count()))
+    finally:
+        data["dialog"].close()
+        host.close()
+
+
+def test_epub_image_cover_uses_edited_asset_instead_of_text_completion(tmp_path):
+    from ebooklib import epub
+
+    source = tmp_path / "Cover.epub"
+    out = tmp_path / "output"
+    out.mkdir()
+    book = epub.EpubBook()
+    book.set_identifier("cover-test")
+    book.set_title("Cover test")
+    book.set_language("ja")
+    book.set_cover("art.png", b"source cover", create_page=False)
+    cover = epub.EpubHtml(title="Cover", file_name="cover.xhtml")
+    cover.content = '<img src="art.png"/>'
+    book.add_item(cover)
+    book.add_item(epub.EpubNcx())
+    book.spine = [cover]
+    epub.write_epub(str(source), book)
+    (out / "cover.xhtml").write_text('<html><body><img src="art.png"/></body></html>', encoding="utf-8")
+    (out / "image_rename_map.json").write_text('{"art.png": "cover_img_1.png"}', encoding="utf-8")
+    (out / "RAW").mkdir()
+    (out / "RAW" / "cover.xhtml").write_text('<html><body><img src="art.png"/></body></html>', encoding="utf-8")
+    progress_path = out / "translation_progress.json"
+    progress_path.write_text(json.dumps({"chapters": {
+        "0_cover": {"actual_num": 0, "status": "completed_image_only", "output_file": "cover.xhtml",
+                    "original_basename": "cover.xhtml"},
+    }}), encoding="utf-8")
+
+    view = pc.build_book_progress(str(source), {"output_mode": "image"}, fixed_output_dir=str(out))
+    row = next(row for row in view.rows if row.kind == "chapter")
+    assert (row.status, row.hidden) == ("pending", False)
+    assert not any(row.kind == "image_gen" for row in view.rows)
+    assert view.stats.skipped == 0
+
+    progress = json.loads(progress_path.read_text(encoding="utf-8"))
+    progress["image_gen"] = {"total": 1, "done": 1, "status": "failed", "images": {
+        "1": {"image_file": "cover_img_1.png", "status": "failed"},
+    }}
+    progress_path.write_text(json.dumps(progress), encoding="utf-8")
+    view = pc.refresh_book_progress(view, force=True)
+    assert next(row for row in view.rows if row.kind == "chapter").status == "failed"
+    summary = next(row for row in view.rows if row.kind == "image_gen")
+    assert "Image Generation" in summary.text and "1 source HTML files in RAW/" in summary.text
+
+    (out / "images_generated").mkdir()
+    (out / "images_generated" / "cover_img_1.png").write_bytes(b"edited cover")
+    view = pc.refresh_book_progress(view, force=True)
+    assert next(row for row in view.rows if row.kind == "chapter").status == "completed"
+
+    text = pc.build_book_progress(
+        str(source), {"output_mode": "text", "translate_special_files": True}, fixed_output_dir=str(out)
+    )
+    assert next(row for row in text.rows if row.kind == "chapter").status == "completed"
+    assert json.loads(progress_path.read_text(encoding="utf-8"))["chapters"]["0_cover"]["status"] == "completed_image_only"
+
+
+def epub_html(path):
+    from zipfile import ZipFile
+
+    with ZipFile(path) as archive:
+        return "\n".join(
+            archive.read(name).decode("utf-8")
+            for name in archive.namelist() if name.endswith((".xhtml", ".html"))
+        )
+
+
+def test_raw_epub_html_compiles_in_image_mode_and_text_progress_stays_separate(image_mode_workspace):
+    from epub_converter import compile_epub
+    from epub_image_html import write_epub_image_html
+    from html_output_utils import write_utf8_html_file
+    from text_jobs import TextJobsMixin
+
+    source, out, members = image_mode_workspace
+    chapters = [{"filename": member} for member in members]
+    assert write_epub_image_html(source, out, chapters, lambda: False) == 2
+    assert not list(out.glob("*.html"))
+    assert sorted(p.name for p in (out / "RAW").iterdir()) == ["chapter0001.xhtml", "chapter0002.xhtml"]
+
+    image_book = pc.build_book_progress(str(source), {"output_mode": "image"}, fixed_output_dir=str(out))
+    assert not any(row.kind == "image_gen" for row in image_book.rows)
+    text_book = pc.build_book_progress(str(source), {"output_mode": "text"}, fixed_output_dir=str(out))
+    assert chapter_statuses(text_book) == {
+        "chapter0001.xhtml": "not_translated", "chapter0002.xhtml": "not_translated"
+    }
+
+    image_epub = compile_epub(str(out), log_callback=lambda _: None, raw_epub_html=True)
+    assert image_epub and "日本語の本文 1" in epub_html(image_epub)
+    class CompileOwner(TextJobsMixin):
+        stop_requested = False
+
+        def _get_output_mode(self):
+            return self.mode
+
+        def _build_epub_compile_env(self, folder):
+            pass
+
+        def _backend_entry(self, name):
+            return compile_epub
+
+        def _notify_compile_result(self, *args, **kwargs):
+            pass
+
+        def append_log(self, message):
+            pass
+
+    owner = CompileOwner()
+    owner.mode = "text"
+    result = owner._run_epub_compile(str(out))
+    assert result.path is None and "No translated chapters" in result.error
+
+    write_utf8_html_file(out / "response_chapter0001.html", "<html><body><p>English chapter.</p></body></html>")
+    text_epub = owner._run_epub_compile(str(out)).path
+    assert text_epub and "English chapter." in epub_html(text_epub)
+    assert "日本語の本文" not in epub_html(text_epub)
+    owner.mode = "image"
+    image_epub = owner._run_epub_compile(str(out)).path
+    assert image_epub and "日本語の本文 1" in epub_html(image_epub)
+    assert "English chapter." not in epub_html(image_epub)
+
+
+def test_detect_repairs_legacy_raw_progress_and_preserves_translated_chapter(image_mode_workspace):
+    from zipfile import ZipFile
+
+    from epub_image_html import prepare_source_html
+    from html_output_utils import write_utf8_html_file
+
+    source, out, members = image_mode_workspace
+    rename_map = {"old.png": "chapter0001_img_1.png"}
+    (out / "image_rename_map.json").write_text(json.dumps(rename_map), encoding="utf-8")
+    raw_output = out / "response_chapter0001.html"
+    translated_output = out / "response_chapter0002.html"
+    with ZipFile(source) as archive:
+        write_utf8_html_file(raw_output, prepare_source_html(archive.read(members[0]).decode(), rename_map))
+    write_utf8_html_file(translated_output, "<html><body><p>Keep this translation.</p></body></html>")
+    progress_file = out / "translation_progress.json"
+    progress_file.write_text(json.dumps({
+        "output_mode": "image",
+        "chapters": {
+            str(i): {"actual_num": i, "status": "completed",
+                     "original_basename": f"chapter{i:04d}.xhtml",
+                     "output_file": f"response_chapter{i:04d}.html"}
+            for i in (1, 2)
+        },
+        "chapter_chunks": {},
+    }), encoding="utf-8")
+
+    book = pc.build_book_progress(str(source), {"output_mode": "text"}, fixed_output_dir=str(out))
+
+    assert chapter_statuses(book) == {"chapter0001.xhtml": "not_translated", "chapter0002.xhtml": "completed"}
+    assert not raw_output.exists()
+    assert "chapter0001_img_1.png" in (out / "RAW" / "chapter0001.xhtml").read_text(encoding="utf-8")
+    assert "Keep this translation." in translated_output.read_text(encoding="utf-8")

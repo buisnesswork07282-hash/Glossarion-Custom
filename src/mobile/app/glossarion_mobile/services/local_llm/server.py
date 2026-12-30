@@ -66,6 +66,19 @@ class LocalLLMError(Exception):
                                      "param": None}}).encode("utf-8")
 
 
+def wants_thinking(body: Any) -> bool:
+    """Whether a request asks the model to think: ``chat_template_kwargs.enable_thinking`` when it says,
+    else an OpenAI ``reasoning_effort`` other than none (hotfix 8, owner 2026-10-30: "Pass thinking to
+    unknown routes" sends ``reasoning_effort``, which the engine used to ignore - Qwen3.5 never thought)."""
+    if not isinstance(body, dict):
+        return False
+    kwargs = body.get("chat_template_kwargs")
+    if isinstance(kwargs, dict) and "enable_thinking" in kwargs:
+        return bool(kwargs.get("enable_thinking"))
+    effort = str(body.get("reasoning_effort") or "").strip().lower()
+    return bool(effort) and effort not in ("none", "off", "disabled", "false", "0")
+
+
 class ChatRun:
     """One admitted generation: iterate ``deltas`` (text), then read ``usage`` / ``finish_reason``;
     ``close()`` (always) gives the engine back to the next request."""
@@ -315,13 +328,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(500, LocalLLMError(500, "engine_error", f"The on-device engine failed: {exc}",
                                           "server_error").body())
             return
-        created = int(time.time())
-        rid = "chatcmpl-" + uuid.uuid4().hex[:24]
-        model_id = f"local/{run.stem}"
-        thinking = bool((body.get("chat_template_kwargs") or {}).get("enable_thinking")) \
-            if isinstance(body.get("chat_template_kwargs"), dict) else False
-        strip = None if thinking else ThinkStripper()
-        with run:
+        with run:  # from here on every path gives the engine back
+            created = int(time.time())
+            rid = "chatcmpl-" + uuid.uuid4().hex[:24]
+            model_id = f"local/{run.stem}"
+            thinking = wants_thinking(body)
+            strip = None if thinking else ThinkStripper()
             if not stream:
                 parts: list = []
                 try:
@@ -337,12 +349,16 @@ class _Handler(BaseHTTPRequestHandler):
                     text = (strip.feed(text) + strip.flush())
                 if gone[0]:
                     return
-                self._json(200, {
+                response = {
                     "id": rid, "object": "chat.completion", "created": created, "model": model_id,
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
                                  "finish_reason": run.finish_reason, "logprobs": None}],
                     "usage": _usage(run.usage),
-                })
+                }
+                # Snapshot metadata, then return the inference slot before the client
+                # observes completion (or a slow socket delays slot cleanup).
+                run.close()
+                self._json(200, response)
                 return
             self.close_connection = True
             try:
@@ -364,6 +380,7 @@ class _Handler(BaseHTTPRequestHandler):
                     self._event(_chunk(rid, created, model_id, {"content": tail}))
                 final = _chunk(rid, created, model_id, {}, run.finish_reason)
                 final["usage"] = _usage(run.usage)
+                run.close()
                 self._event(final)
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()

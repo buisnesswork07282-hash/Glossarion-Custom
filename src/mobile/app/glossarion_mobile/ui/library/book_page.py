@@ -3,8 +3,9 @@
 Layout: the shell's app bar (title = book name, ⋯ menu), a sticky summary strip
 (title · ``ProgressBar`` completed/total excluding skipped · "Mode: Text" · while a
 job for this book runs "⏳ Translating · 12/48" with Stop) and ``Tabs``
-**Overview · Chapters · Glossary · Output** (``?tab=`` deep links; ``?filter=`` a
-Chapters status group).
+**Overview · Chapters · Glossary · Images · + Update EPUB · Output** (``?tab=`` deep links; ``?filter=`` a
+Chapters status group). "+ Update EPUB" (``update_tab``, the desktop Progress Manager's Update EPUB tab) is there
+for EPUB books only.
 
 Data (all on the io pool): book details from ``library_core.load_book_details``
 (phase ``preview`` first, then ``full``), Chapters from ``progress_core``, Glossary
@@ -38,6 +39,8 @@ from typing import Any, Mapping, Optional
 
 import flet as ft
 
+from glossarion_mobile.ui.responsive import is_wide
+
 from glossarion_mobile.services.library import CoreMissing, Poller, book_identity
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components import surface
@@ -46,6 +49,7 @@ from glossarion_mobile.ui.components.empty_state import EmptyState
 from glossarion_mobile.ui.components.master_detail import MASTER_WIDTH
 from glossarion_mobile.ui.library import progress_model as pm
 from glossarion_mobile.ui.library.common import LibraryContext, icon_button, mode_badge
+from glossarion_mobile.ui.library.update_epub import TAB_TITLE as UPDATE_TAB_TITLE, update_epub_flow
 from glossarion_mobile.ui.screens.base import Screen
 
 __all__ = ["BOOK_TABS", "BookPageScreen", "GLOSSARY_RUN_KINDS", "TRANSLATION_RUN_KINDS", "job_for_book",
@@ -53,10 +57,17 @@ __all__ = ["BOOK_TABS", "BookPageScreen", "GLOSSARY_RUN_KINDS", "TRANSLATION_RUN
 
 log = logging.getLogger("glossarion.library.ui")
 
-BOOK_TABS = ("overview", "chapters", "glossary", "output")
+#: "images" (Interactive Images) is appended, so the earlier indices and ``?tab=`` links keep working
+#: tabs are addressed by name (route ``tab=``, ``tab_index``), so the order is free: Images before Output (owner,
+#: 2026-12-05), the steps in the order they run
+#: "update" (+ Update EPUB, EPUB books only) follows Images: the 4th of the Progress Manager's tabs, as on the desktop
+BOOK_TABS = ("overview", "chapters", "glossary", "images", "update", "output")
 #: Tabs beside the Overview pane on wide screens (master-detail).
 WIDE_TABS = BOOK_TABS[1:]
-_TAB_LABELS = {"overview": "Overview", "chapters": "Chapters", "glossary": "Glossary", "output": "Output"}
+_TAB_LABELS = {"overview": "Overview", "chapters": "Chapters", "glossary": "Glossary", "output": "Output",
+               "images": "Images", "update": UPDATE_TAB_TITLE}
+#: the Halgakos beside "+ Update EPUB" (the desktop tab's halgakos.ico)
+UPDATE_TAB_ICON = 18
 
 #: Hotfix 1 issue 7: the translation runs and the glossary runs (job kinds) that Chapters › Run translation and
 #: Run QA scan wait for - while one of them runs (any book: jobs run one at a time) or is queued for this book.
@@ -91,8 +102,10 @@ def jobs_for_book(view: Any, bid: str, book: Mapping[str, Any], *, include_queue
     folder = folder or book.get("output_folder")
     folder = _norm(folder) if folder else None
     raw = _norm(book.get("raw_source_path")) if book.get("raw_source_path") else None
-    candidates = ([view.active] if getattr(view, "active", None) is not None else []) + (
-        list(getattr(view, "queue", ()) or ()) if include_queued else [])
+    from glossarion_mobile.ui.screens.jobs import running_jobs
+
+    # every instance's running job (a book of a multi-instance translation may run in instance 2)
+    candidates = list(running_jobs(view)) + (list(getattr(view, "queue", ()) or ()) if include_queued else [])
     out = []
     for snap in candidates:
         spec = getattr(snap, "spec", None)
@@ -114,9 +127,10 @@ def job_for_book(view: Any, bid: str, book: Mapping[str, Any], *, include_queued
 
 def run_wait_reason(view: Any, bid: str, book: Mapping[str, Any], *, folder: Optional[str] = None) -> Optional[str]:
     """Why Chapters › Run translation / Run QA scan wait (None: they can start), hotfix 1 issue 7: a translation
-    or glossary run is going (``view.active``, also while it waits at its glossary gate) or one is queued for this
-    book."""
-    active = getattr(view, "active", None) if view is not None else None
+    or glossary run is going (instance 1's job, which a new run would queue behind, also while it waits at its
+    glossary gate) or one is queued for this book."""
+    instance_job = getattr(view, "instance_job", None) if view is not None else None
+    active = instance_job(1) if callable(instance_job) else (getattr(view, "active", None) if view is not None else None)
     if active is not None and not getattr(active, "is_terminal", False):
         kind = job_kind_of(active)
         if kind in GLOSSARY_RUN_KINDS:
@@ -133,6 +147,7 @@ def run_wait_reason(view: Any, bid: str, book: Mapping[str, Any], *, folder: Opt
 
 
 class BookPageScreen(Screen):
+    content_width = "full"  # master-detail on desktop windows (Overview | tabs)
     def __init__(self, match: Any, ctx: LibraryContext) -> None:
         super().__init__(match)
         self.ctx = ctx
@@ -147,10 +162,14 @@ class BookPageScreen(Screen):
         self.details_phase = ""
         self.progress: Optional[pm.ProgressView] = None
         self.glossary: Optional[pm.GlossaryView] = None
+        self.images: Optional[pm.ImagesView] = None  # Interactive Images (loaded when its tab opens)
         self.job: Any = None
         self.job_view: Any = None
         self._signature: Any = None
         self._gp_signature: Any = None
+        self._ix_signature: Any = None
+        self._loading_images = False
+        self._images_lock = None  # asyncio.Lock, created on the loop
         self._unsubs: list = []
         self._loading_progress = False
         self._loading_glossary = False
@@ -169,14 +188,22 @@ class BookPageScreen(Screen):
                              foreground=self.ctx.foreground, spawn=self.ctx.spawn, name="book")
         from glossarion_mobile.ui.library.chapters_tab import ChaptersTab, take_range_request
         from glossarion_mobile.ui.library.glossary_tab import GlossaryTab
+        from glossarion_mobile.ui.library.images_tab import ImagesTab
         from glossarion_mobile.ui.library.output_tab import OutputTab
         from glossarion_mobile.ui.library.overview_tab import OverviewTab
+        from glossarion_mobile.ui.library.update_tab import UpdateEpubTab
 
         self.overview = OverviewTab(self)
+        from glossarion_mobile.services.workspace_sync import is_video_folder
+
+        if is_video_folder(pm.book_workspace(self.service, self.book)):
+            from glossarion_mobile.ui.library.video_tab import VideoTab as ChaptersTab  # a video's stages
         self.chapters = ChaptersTab(self, initial_filter=self.initial_filter,
                                     initial_range=take_range_request(self.bid))  # U9 /retranslate <range>
         self.glossary_tab = GlossaryTab(self)
         self.output = OutputTab(self)
+        self.images_tab = ImagesTab(self)
+        self.update_tab = UpdateEpubTab(self)
 
     # ---- app bar ---------------------------------------------------------------------------------
 
@@ -207,11 +234,15 @@ class BookPageScreen(Screen):
             item("Translate Metadata", lambda: self.ctx.spawn(self.translate_metadata()), ft.Icons.LABEL,
                  self.metadata_reason() is not None),
             item("QA scan", lambda: self.ctx.go("tools.qa", None, {"out": self.bid}), ft.Icons.FACT_CHECK),
+            item("Check glossary names in existing output…", lambda: self.ctx.spawn(self.open_glossary_name_check()),
+                 ft.Icons.FIND_IN_PAGE, not has_workspace),
             item("Edit metadata.json", lambda: self.ctx.go("library.book.metadata", {"bid": self.bid}),
                  ft.Icons.DATA_OBJECT, not has_workspace),
             item("Files", self.open_files, ft.Icons.FOLDER_OPEN, not has_workspace),
             # the Library card ⋯ › ↗ Share (a card tap opens this page, it no longer shares)
             item("↗ Share", lambda: self.ctx.spawn(self.share()), ft.Icons.IOS_SHARE),
+            item("🖥 Migrate Job to PC", lambda: self.ctx.spawn(self.output.migrate_job()),
+                 ft.Icons.DESKTOP_WINDOWS, not has_workspace),
             # U9 (UI_SPEC §3.12): reload every tab from disk (the Chapters ⋯ and the Glossary tab have it too)
             item("⟳ Refresh", lambda: self.ctx.spawn(self.full_refresh()), ft.Icons.REFRESH),
             item("Clear saved raw link", lambda: self.ctx.spawn(self.clear_raw_link()), ft.Icons.LINK_OFF),
@@ -270,7 +301,10 @@ class BookPageScreen(Screen):
         )
         self.overview.columns = self._overview_columns(surface.size_class(self.ctx.page))
         self.tab_bodies = {"overview": self.overview.build(), "chapters": self.chapters.build(),
-                           "glossary": self.glossary_tab.build(), "output": self.output.build()}
+                           "glossary": self.glossary_tab.build(), "output": self.output.build(),
+                           "images": self.images_tab.build()}
+        if self.update_tab.offered:
+            self.tab_bodies["update"] = self.update_tab.build()
         self.layout_slot = ft.Container(expand=True, key="book-layout")
         self._arrange(surface.is_wide(self.ctx.page), self.initial_tab)
         return ft.Column([self.strip, self.layout_slot], spacing=0, expand=True)
@@ -279,7 +313,7 @@ class BookPageScreen(Screen):
         """Tabs over the whole width (phone, tablet) or the Overview pane + the other tabs (wide)."""
         self.wide = bool(wide)
         self.layout_builds += 1
-        self.tab_names = WIDE_TABS if self.wide else BOOK_TABS
+        self.tab_names = tuple(name for name in (WIDE_TABS if self.wide else BOOK_TABS) if name in self.tab_bodies)
         if tab not in self.tab_names:
             tab = self.tab_names[0]
         # The first build keeps the U5 keys; a re-arrangement gets fresh ones (Flet freezes a subtree
@@ -292,7 +326,7 @@ class BookPageScreen(Screen):
             on_change=self._on_tab,
             expand=True,
             content=ft.Column([
-                ft.TabBar(tabs=[ft.Tab(label=_TAB_LABELS[name]) for name in self.tab_names],
+                ft.TabBar(tabs=[self._tab(name) for name in self.tab_names],
                           scrollable=self.ctx.text_scale >= tokens.COMPACT_TEXT_SCALE, key=f"book-tabbar{suffix}"),
                 ft.TabBarView(controls=[self.tab_bodies[name] for name in self.tab_names], expand=True,
                               key=f"book-tabview{suffix}"),
@@ -307,6 +341,19 @@ class BookPageScreen(Screen):
         else:
             self.layout_slot.content = self.tabs
 
+    @staticmethod
+    def _tab(name: str) -> ft.Tab:
+        if name == "update":
+            from glossarion_mobile.ui.components.empty_state import HALGAKOS_AVATAR
+
+            # the Halgakos beside the title (an ``icon`` would stack above it and make the bar taller)
+            return ft.Tab(key="book-tab-update", label=ft.Row([
+                ft.Image(src=HALGAKOS_AVATAR, width=UPDATE_TAB_ICON, height=UPDATE_TAB_ICON, semantics_label="Halgakos",
+                         gapless_playback=True),
+                ft.Text(_TAB_LABELS[name]),
+            ], spacing=6, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+        return ft.Tab(label=_TAB_LABELS[name])
+
     def _overview_columns(self, size_class: Any) -> bool:
         from glossarion_mobile.ui.library.overview_tab import two_columns
 
@@ -318,7 +365,8 @@ class BookPageScreen(Screen):
         leaving the wide layout from it). The Overview uses two columns on a large phone in landscape."""
         if getattr(self, "layout_slot", None) is not None:
             self.overview.apply_layout(size_class)
-        wide = getattr(size_class, "value", size_class) == "wide"
+            self.update_tab.apply_layout(size_class)
+        wide = is_wide(size_class)
         if getattr(self, "layout_slot", None) is None or wide == self.wide:
             return
         self._arrange(wide, self.current_tab)
@@ -350,6 +398,10 @@ class BookPageScreen(Screen):
             self.ctx.spawn(self.reload_glossary())
         if tab == "output":
             self.ctx.spawn(self.output.reload())
+        if tab == "images" and self.images is None:
+            self.ctx.spawn(self.reload_images())
+        if tab == "update":
+            self.update_tab.enter()
 
     # ---- lifecycle ---------------------------------------------------------------------------------------
 
@@ -358,6 +410,11 @@ class BookPageScreen(Screen):
             return
         if not self._unsubs:
             self._unsubs.append(self.service.subscribe(self._on_library))
+            observe = getattr(getattr(self.service, "config", None), "observe", None)
+            if callable(observe):
+                self._unsubs.append(observe("output_mode", self._on_output_mode_changed))
+                for key in pm.GLOSSARY_SPECIAL_FILE_KEYS:
+                    self._unsubs.append(observe(key, self._on_special_files_changed))
             jobs = self.ctx.jobs
             subscribe = getattr(jobs, "subscribe", None) if jobs is not None else None
             if callable(subscribe):
@@ -375,7 +432,7 @@ class BookPageScreen(Screen):
 
     def handle_back(self) -> bool:
         """Android back leaves the Chapters / Glossary selection mode first (UI_SPEC §1.6 rule 2)."""
-        for tab in (self.chapters, self.glossary_tab):
+        for tab in (self.chapters, self.glossary_tab, getattr(self, "images_tab", None)):
             if getattr(tab, "selecting", False):
                 tab.exit_selection()
                 return True
@@ -390,6 +447,8 @@ class BookPageScreen(Screen):
                 pass
         self._unsubs = []
         self.chapters.dispose()
+        if getattr(self, "update_tab", None) is not None:
+            self.update_tab.dispose()
 
     async def load(self) -> None:
         await self.reload_details("preview")
@@ -400,6 +459,10 @@ class BookPageScreen(Screen):
             await self.reload_glossary()
         if self.initial_tab == "output":
             await self.output.reload()
+        if self.initial_tab == "images":
+            await self.reload_images()
+        if self.initial_tab == "update" and "update" in self.tab_index:
+            await self.update_tab.load()
 
     async def _tick(self) -> None:
         """2 s poll: a changed workspace signature refreshes the rows (read-only); the details (EPUB
@@ -417,6 +480,34 @@ class BookPageScreen(Screen):
                                              self.progress)
             if gp_signature != self._gp_signature:
                 await self.reload_glossary()
+        if getattr(self, "images", None) is not None:
+            ix_signature = await self.ctx.io(pm.images_signature, self.service, self.book)
+            if ix_signature != self._ix_signature:
+                await self.reload_images()
+
+    def _on_output_mode_changed(self, _key: str, _value: Any) -> None:
+        def refresh():
+            if self._unsubs:
+                self.ctx.spawn(self.reload_progress(wait=True))
+
+        dispatcher = self.ctx.dispatcher
+        if dispatcher is not None and getattr(dispatcher, "bound", False):
+            dispatcher.post(refresh)
+        else:
+            refresh()
+
+    def _on_special_files_changed(self, _key: str, _value: Any) -> None:
+        """Settings › Translate special files, the keyword / exact lists or the in-between rule changed: the
+        Glossary list re-reads them (``pm.load_glossary_view``), so it shows what the next extraction sends."""
+        def refresh():
+            if self._unsubs and self.glossary is not None:
+                self.ctx.spawn(self.reload_glossary(force=True))
+
+        dispatcher = self.ctx.dispatcher
+        if dispatcher is not None and getattr(dispatcher, "bound", False):
+            dispatcher.post(refresh)
+        else:
+            refresh()
 
     async def full_refresh(self) -> None:
         """⟳ Refresh / pull-to-refresh: full reconcile (``read_only=False``) + a Library rescan.
@@ -431,6 +522,10 @@ class BookPageScreen(Screen):
             await self.reload_details("full")
             if self.glossary is not None:
                 await self.reload_glossary()
+            if getattr(self, "images", None) is not None:
+                await self.reload_images(force=True)
+            if getattr(self, "update_tab", None) is not None:
+                self.update_tab.refresh()
             await self.service.refresh(reason="book page")
         finally:
             self._full_refreshing = False
@@ -453,13 +548,14 @@ class BookPageScreen(Screen):
         self.overview.render()
         return self.details
 
-    async def reload_progress(self, *, full: bool = False, force: bool = False) -> Optional[pm.ProgressView]:
+    async def reload_progress(self, *, full: bool = False, force: bool = False,
+                              wait: bool = False) -> Optional[pm.ProgressView]:
         """Open the book's Progress Manager view, or refresh it (``full`` = read-write reconcile).
 
         Loads are serialised (one ``BookProgress`` is refreshed in place by the shared code): a
         poll tick that finds a load running is skipped; a forced reload waits for it.
         """
-        if self._loading_progress and not (full or force):
+        if self._loading_progress and not (full or force or wait):
             return self.progress
         if self._progress_lock is None:
             self._progress_lock = asyncio.Lock()
@@ -502,6 +598,25 @@ class BookPageScreen(Screen):
         self.overview.render()
         return view
 
+    async def reload_images(self, *, force: bool = False) -> Optional[pm.ImagesView]:
+        """Reload the Interactive Images view (the Glossary tab's rule: a poll tick that finds a load running
+        is skipped; ``force`` waits for it and reads again)."""
+        if self._loading_images and not force:
+            return self.images
+        if self._images_lock is None:
+            self._images_lock = asyncio.Lock()
+        async with self._images_lock:
+            self._loading_images = True
+            try:
+                previous = self.images
+                view = await self.ctx.io(lambda: pm.load_images_view(self.service, self.book, previous=previous))
+            finally:
+                self._loading_images = False
+        self.images = view
+        self._ix_signature = view.signature
+        self.images_tab.apply(view)
+        return view
+
     def details_model(self) -> Any:
         """``library_core.BookDetailsModel`` over the loaded details (cached per payload)."""
         key = (id(self.details), bool(self.chapters.show_special), id(self.book))
@@ -526,13 +641,10 @@ class BookPageScreen(Screen):
         self.strip_mode.content.value = pm.mode_label(view.mode if view is not None else "text")
         job = self.job
         if job is not None:
-            from glossarion_mobile.services.jobs import kind_verb
+            from glossarion_mobile.services.jobs import position_line
 
-            progress = getattr(job, "progress", None)
-            line = kind_verb(job.kind)
-            if progress is not None and getattr(progress, "total", None):
-                line += f" · {progress.completed}/{progress.total}"
-            elif getattr(job, "state", None) is not None and str(getattr(job.state, "value", "")) == "QUEUED":
+            line = position_line(job)  # "Translating • [17/182] Ch. 13 (1/2)"
+            if getattr(job, "state", None) is not None and str(getattr(job.state, "value", "")) == "QUEUED":
                 line += " · queued"
             from glossarion_mobile.ui.chat.cards import glossary_question
 
@@ -553,11 +665,17 @@ class BookPageScreen(Screen):
         self.job = job
         self._render_strip()
         self.chapters.sync_run_buttons(view)  # issue 7: Run translation / Run QA scan follow every job event
+        self.glossary_tab.sync_extract_button(view)
+        images_tab = getattr(self, "images_tab", None)
+        if images_tab is not None:
+            images_tab.sync_build_button(view)
         self._maybe_review(job)
         if finished:
             self.ctx.spawn(self.reload_progress())
             if self.glossary is not None:  # a glossary extraction may have written its progress
                 self.ctx.spawn(self.reload_glossary())
+            if getattr(self, "images", None) is not None:  # an Interactive Images run, or a retranslation (stale rows)
+                self.ctx.spawn(self.reload_images())
 
     # ---- U9: the Library glossary review gate (UI_SPEC §3.10, Appendix C) -------------------------------
 
@@ -598,10 +716,8 @@ class BookPageScreen(Screen):
 
         def answer(accepted: bool) -> None:
             self.review_sheet = None
-            if jobs is not None:
+            if jobs is not None:  # a refusal stops the run: the strip shows it end (no pop-up, owner 2026-11-18)
                 jobs.answer(question_id, bool(accepted))
-            if not accepted:
-                self.ctx.say("Translation stopped: the glossary was not accepted")
 
         def edit(file_path: str) -> None:
             # ✏️ Edit: the Glossary editor on the generated file; the job keeps waiting and the sheet
@@ -672,9 +788,22 @@ class BookPageScreen(Screen):
     # ---- actions shared by the tabs ---------------------------------------------------------------------
 
     async def open_translate(self) -> Any:
+        game = getattr(self.service, "game_folder", None)
+        if callable(game) and game(self.book):
+            return await self.translate_game()
         from glossarion_mobile.ui.library.translate_sheet import open_translate_sheet
 
-        return await open_translate_sheet(self.ctx, [self.book])
+        return await open_translate_sheet(self.ctx, [await self.ctx.io(pm.run_row, self.service, self.book)])
+
+    async def translate_game(self) -> Optional[str]:
+        """An RPG Maker game's page: the ``rpgmaker`` job continues with what is missing, failed or reset."""
+        if self.service.jobs is None or not self.service.has_job_kind("rpgmaker"):
+            self.ctx.say("RPG Maker jobs are not available in this build")
+            return None
+        job_id = await self.service.submit(self.service.translate_game_spec(self.book))
+        if job_id:
+            self.ctx.haptic("medium_impact")
+        return job_id
 
     async def compile(self, kind: str) -> Optional[str]:
         service = self.service
@@ -713,9 +842,28 @@ class BookPageScreen(Screen):
             return "Metadata translation is not available in this session"
         return None
 
+    async def source_updated(self, _result: Any = None) -> None:
+        """After Update EPUB: this page's views are rebuilt from the new file (a fresh Progress Manager view, not a
+        refresh of the old one's spine) and the Library rescans."""
+        self.progress = None
+        await self.full_refresh()
+
+    async def update_epub(self) -> Any:
+        """Update EPUB in one go (``update_epub_flow``: picker, summary, apply), then ``source_updated``. The
+        "+ Update EPUB" tab is the page's entry point; this is the same flow without the panels."""
+        return await update_epub_flow(self.ctx, self.book, output_dir=self.workspace or None,
+                                      on_updated=self.source_updated)
+
     async def share(self) -> bool:
         """⋯ › ↗ Share: the book's file to another app (``LibraryContext.share_books``, as the card ⋯)."""
         return bool(await self.ctx.share_books([self.book]))
+
+    async def open_glossary_name_check(self) -> Optional[str]:
+        from glossarion_mobile.ui.tools.qa_glossary_names import start_name_check
+
+        folder = self.workspace
+        return await start_name_check(self.ctx, [folder], title=self.book.get("name") or "",
+                                      bid=self.bid) if folder else None
 
     def open_files(self) -> None:
         folder = self.workspace

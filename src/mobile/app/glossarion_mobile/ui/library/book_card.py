@@ -24,6 +24,7 @@ from typing import Any, Callable, Mapping, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.context_menu import context_menu
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_ASSET
 from glossarion_mobile.ui.library.colors import pill_colors, ribbon_colors, type_badge, warning_colors
 from glossarion_mobile.ui.library.common import tinted
@@ -208,9 +209,10 @@ class BookCard(_CardBase):
             stack.append(ft.ProgressBar(value=max(0.0, min(1.0, model.progress)), bar_height=3, left=0, right=0,
                                         bottom=0, color=resolve_color("#6c63ff"), bgcolor=tinted("#000000", 0.25),
                                         semantics_label="Translation progress", key="bar"))
-        if model.has_continue and self.show_continue:
+        if (model.can_read or model.has_continue) and self.show_continue:
+            tooltip = "Continue reading" if model.has_continue else "Start reading"
             stack.append(ft.Container(
-                content=ft.FilledIconButton(icon=ft.Icons.PLAY_ARROW, icon_size=16, tooltip="Continue reading",
+                content=ft.FilledIconButton(icon=ft.Icons.PLAY_ARROW, icon_size=16, tooltip=tooltip,
                                             on_click=self._continue, width=28, height=28,
                                             style=ft.ButtonStyle(padding=0)),
                 right=0, bottom=4, width=tokens.SIZES["hit_target"], height=tokens.SIZES["hit_target"],
@@ -232,8 +234,9 @@ class BookCard(_CardBase):
         pill_row = _pill_row(model, self.dark)
         if pill_row is not None:
             rows.append(pill_row)
-        self.control.content = ft.Semantics(content=ft.Column(rows, spacing=3, expand=True),
-                                            label=model.semantics, selected=model.selected, button=True)
+        self.control.content = context_menu(ft.Semantics(content=ft.Column(rows, spacing=3, expand=True),
+                                                         label=model.semantics, selected=model.selected, button=True),
+                                            self._long)
         self.control.bgcolor = (ft.Colors.SECONDARY_CONTAINER if model.selected else ft.Colors.SURFACE_CONTAINER_LOW)
         self.control.border = ft.Border.all(2, ft.Colors.PRIMARY) if model.selected else None
 
@@ -289,9 +292,9 @@ class BookListRow(_CardBase):
         if self.show_more:
             row.append(ft.IconButton(icon=ft.Icons.MORE_VERT, tooltip="Book actions", on_click=self._more,
                                      size_constraints=HIT_TARGET, key="more"))
-        self.control.content = ft.Semantics(
+        self.control.content = context_menu(ft.Semantics(
             content=ft.Row(row, spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            label=model.semantics, selected=model.selected, button=True)
+            label=model.semantics, selected=model.selected, button=True), self._long)
         self.control.bgcolor = ft.Colors.SECONDARY_CONTAINER if model.selected else None
 
 

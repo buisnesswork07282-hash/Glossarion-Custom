@@ -49,6 +49,8 @@ from prompt_defaults import (
     sanitize_prompt_profiles,
 )
 from refinement_prompts import (
+    DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT,
+    DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX,
     DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT,
     DEFAULT_REFINEMENT_FAILED_USER_PROMPT,
     DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER,
@@ -143,6 +145,7 @@ class ConfigStateMixin:
             "NanoBanana_Image",
             "SDLXLIFF Editing v2",
             "Subtitle Translation",
+            "Transcription",
             "On-device_BeautifulSoup",
             "On-device_html2text",
         }
@@ -208,6 +211,15 @@ class ConfigStateMixin:
             self.manual_glossary_map = mgm if isinstance(mgm, dict) else {}
         except Exception:
             self.manual_glossary_map = {}
+
+        # A fresh config (no config.json at all, or one Reset Settings to Defaults wrote) starts with the
+        # Relations Tracker toggles on; an existing config (or a restored / set-aside one) is never touched.
+        import relations_tracking
+        fresh_config = (not self.config and not getattr(self, '_config_recovery_notice', None)
+                        and not os.path.exists(self.config_file_path))
+        if fresh_config:
+            self.config[relations_tracking.FRESH_DEFAULTS_KEY] = list(relations_tracking.FRESH_DEFAULT_KEYS)
+        relations_tracking.apply_fresh_defaults(self.config)
 
         # Ensure default values exist
         if 'auto_update_check' not in self.config:
@@ -310,6 +322,8 @@ class ConfigStateMixin:
         self.enable_thoughts_var = self.config.get('enable_thoughts', True)
         self.gemini_service_tier_var = str(self.config.get('gemini_service_tier', 'off') or 'off')
         os.environ['GEMINI_SERVICE_TIER'] = self.gemini_service_tier_var
+        self.gemini_long_decode_var = str(self.config.get('gemini_long_decode', 'auto') or 'auto').lower()
+        os.environ['GEMINI_LONG_DECODE'] = self.gemini_long_decode_var
         self.force_service_tier_unknown_routes_var = bool(
             self.config.get('force_service_tier_unknown_routes', False)
         )
@@ -387,6 +401,7 @@ class ConfigStateMixin:
         self.use_truncation_retry_keys_var = self.config.get('use_truncation_retry_keys', False)
         self.use_inpainter_keys_var = self.config.get('use_inpainter_keys', False)
         self.use_tts_keys_var = self.config.get('use_tts_keys', False)
+        self.use_transcription_keys_var = self.config.get('use_transcription_keys', False)
         self.multipass_mode_var = self.config.get('multipass_mode', False)
         self.multipass_refinement_mode_var = str(self.config.get('multipass_refinement_mode', 'full') or 'full').strip().lower()
         if self.multipass_refinement_mode_var not in MULTIPASS_REFINEMENT_MODES:
@@ -414,6 +429,9 @@ class ConfigStateMixin:
         self.glossary_skip_gender_tracking_var = self.config.get('glossary_skip_gender_tracking', False)
         self.glossary_gender_noise_threshold_var = self.config.get('glossary_gender_noise_threshold', 10)
         self.glossary_gender_tracking_bias_var = self.config.get('glossary_gender_tracking_bias', 'none')
+        self.glossary_enable_relations_tracker_var = self.config.get('glossary_enable_relations_tracker', False)
+        self.glossary_relations_history_mode_var = self.config.get('glossary_relations_history_mode', 'previous')
+        self.glossary_minimal_include_relations_var = self.config.get('glossary_minimal_include_relations', False)
         self.glossary_partial_ratio_gender_only_var = self.config.get('glossary_partial_ratio_gender_only', False)
         self.glossary_alias_aware_name_matching_var = self.config.get('glossary_alias_aware_name_matching', False)
         self.glossary_alias_aware_gender_only_var = self.config.get('glossary_alias_aware_gender_only', True)
@@ -498,6 +516,7 @@ class ConfigStateMixin:
         self.image_chunk_min_overlap_pixels_var = str(_min_overlap_px)
         self.vision_ocr_fuzzy_chunk_dedupe_var = self.config.get('vision_ocr_fuzzy_chunk_dedupe', False)
         self.image_smart_chunking_var = self.config.get('image_smart_chunking', True)
+        self.gtool_translate_plugin_code_var = self.config.get('gtool_translate_plugin_code', True)
 
         # Glossary-related variables (existing)
         self.append_glossary_var = self.config.get('append_glossary', False)
@@ -574,6 +593,13 @@ class ConfigStateMixin:
             'locations': {'enabled': True, 'has_gender': False},
             'nicknames': {'enabled': True, 'has_gender': True}
         })
+        if fresh_config and 'custom_entry_types' not in self.config:
+            # A fresh config starts with the Surnames entry type off (owner 2026-12-13: "for new users remove
+            # the surname active entry type"); an existing config without custom_entry_types keeps it on.
+            from extract_glossary_from_epub import fresh_custom_entry_types
+            self.custom_entry_types = fresh_custom_entry_types()
+            # in the config too: Entry Type Configuration reloads config['custom_entry_types'] before a save
+            self.config['custom_entry_types'] = self.custom_entry_types
         
         # Initialize default prompts BEFORE using them
         self._init_default_prompts()
@@ -638,6 +664,7 @@ Text to analyze:
         
         # Initialize custom API endpoint variables
         self.openai_base_url_var = self.config.get('openai_base_url', '')
+        self.openai_endpoint_type_var = self.config.get('openai_endpoint_type', '/chat/completions')
         self.custom_image_edit_endpoint_var = self.config.get('custom_image_edit_endpoint', '')
         self.custom_image_edit_system_prompt_var = self.config.get(
             'custom_image_edit_system_prompt',
@@ -801,6 +828,7 @@ Text to analyze:
         )
         self.fix_empty_attr_tags_bs_var = self.fix_empty_attr_tags_extract_var
         self.config['fix_empty_attr_tags_extract'] = self.fix_empty_attr_tags_extract_var
+        self.fix_missing_tag_bracket_var = self.config.get('fix_missing_tag_bracket', True)
         self.fix_stray_p_gt_epub_var = self.config.get('fix_stray_p_gt_epub', False)
         self.fix_stray_p_gt_bs_var = self.config.get('fix_stray_p_gt_bs', False)
         self.output_sdlxliff_var = self.config.get('output_sdlxliff', True)
@@ -814,6 +842,7 @@ Text to analyze:
         os.environ['FIX_EMPTY_ATTR_TAGS_EPUB'] = '1' if self.fix_empty_attr_tags_epub_var else '0'
         os.environ['FIX_EMPTY_ATTR_TAGS_EXTRACT'] = '1' if self.fix_empty_attr_tags_extract_var else '0'
         os.environ['FIX_EMPTY_ATTR_TAGS_BS'] = '1' if self.fix_empty_attr_tags_extract_var else '0'
+        os.environ['FIX_MISSING_TAG_BRACKET'] = '1' if self.fix_missing_tag_bracket_var else '0'
         os.environ['FIX_STRAY_P_GT_EPUB'] = '1' if self.fix_stray_p_gt_epub_var else '0'
         os.environ['FIX_STRAY_P_GT_BS'] = '1' if self.fix_stray_p_gt_bs_var else '0'
         os.environ['OUTPUT_SDLXLIFF'] = '1' if self.output_sdlxliff_var else '0'
@@ -863,6 +892,12 @@ Text to analyze:
         self.logit_bias_strength_var = self.config.get('logit_bias_strength', 1.0)
         self.bias_common_words_var = self.config.get('bias_common_words', False)
         self.bias_repetitive_phrases_var = self.config.get('bias_repetitive_phrases', False)
+        self.block_other_scripts_var = self.config.get('block_other_scripts', False)
+        self.script_ban_allow_kaomoji_var = self.config.get('script_ban_allow_kaomoji', False)
+        self.script_ban_whitelist_source_var = self.config.get('script_ban_whitelist_source', False)
+        self.forced_truncation_enabled_var = self.config.get('forced_truncation_enabled', False)
+        self.forced_truncation_seconds_var = self.config.get('forced_truncation_seconds', 3)
+        self.mark_glossary_forced_truncation_complete_var = self.config.get('mark_glossary_forced_truncation_complete', False)
 
         
         self.max_output_tokens = self.config.get('max_output_tokens', self.max_output_tokens)
@@ -985,6 +1020,7 @@ Text to analyze:
         self.default_vision_ocr_combined_context_prompt = DEFAULT_VISION_OCR_COMBINED_CONTEXT_PROMPT
         self.default_vision_ocr_translation_user_prompt = DEFAULT_VISION_OCR_TRANSLATION_USER_PROMPT
         from subtitle_processor import DEFAULT_SUBTITLE_TRANSLATION_PROMPT
+        from transcription_core import DEFAULT_PROMPT as DEFAULT_TRANSCRIPTION_PROMPT
 
         self.default_prompts = {
             "Universal": (
@@ -1144,8 +1180,10 @@ Text to analyze:
                 "- If a character looks angry, use appropriately intense language.\n"
                 "- If a character looks shy or embarrassed, reflect that in the translation.\n"
                 "- Keep speech patterns consistent with the character's appearance and demeanor.\n"
-                "- Retain honorifics and onomatopoeia in Romaji.\n"
-                "- Keep original Korean quotation marks (\" \", ' ', 「」, 『』) as-is without converting to English quotes.\\n\\n"
+                "- Retain Korean honorifics and respectful speech markers in romanized form, including but not limited to: -nim, -ssi, -yang, -gun, -isiyeo, -hasoseo. For archaic/classical Korean honorific forms (like 이시여/isiyeo, 하소서/hasoseo), preserve them as-is rather than converting to modern equivalents.\n"
+                "- Retain Korean familial address terms in romanized form rather than translating them (examples: oppa, eonni, hyung, noona, omma, appa, halabeoji, halmeoni), preserving their nuance and relationship context instead of converting them to English equivalents like brother, sister, mom, or dad.\n"
+                "- Retain onomatopoeia in Romaji.\n"
+                "- Keep original Korean quotation marks (\" \", ' ', 「」, 『』) as-is without converting to English quotes.\n\n"
 
                 "IMPORTANT: Use both the visual context and text to create the most accurate and natural-sounding translation.\n"
             ), 
@@ -1248,6 +1286,7 @@ Text to analyze:
                 "- Preserve variables, formatting markers, accelerator keys, punctuation that functions as markup, and line breaks where meaningful.\n"
             ),
             "Subtitle Translation": DEFAULT_SUBTITLE_TRANSLATION_PROMPT,
+            "Transcription": DEFAULT_TRANSCRIPTION_PROMPT,
             "On-device_BeautifulSoup": "You must only output {target_lang} translations while retaining the html tags of the following text.",
             "On-device_html2text": "You must only output {target_lang} translations with markdown.",
         }
@@ -1293,6 +1332,8 @@ Text to analyze:
         self.default_refinement_full_with_raw_user_prompt = DEFAULT_REFINEMENT_FULL_WITH_RAW_USER_PROMPT
         self.default_refinement_full_with_raw_raw_header = DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_HEADER
         self.default_refinement_full_with_raw_raw_footer = DEFAULT_REFINEMENT_FULL_WITH_RAW_RAW_FOOTER
+        self.default_refinement_enhanced_system_prompt = DEFAULT_REFINEMENT_ENHANCED_SYSTEM_PROMPT
+        self.default_refinement_enhanced_user_prefix = DEFAULT_REFINEMENT_ENHANCED_USER_PREFIX
         self.default_refinement_failed_system_prompt = DEFAULT_REFINEMENT_FAILED_SYSTEM_PROMPT
         self.default_refinement_failed_user_prompt = DEFAULT_REFINEMENT_FAILED_USER_PROMPT
         self.default_refinement_partial_system_prompt = DEFAULT_REFINEMENT_PARTIAL_SYSTEM_PROMPT
@@ -1365,6 +1406,14 @@ Text to analyze:
             self.refinement_full_with_raw_raw_footer = getattr(
                 self, 'default_refinement_full_with_raw_raw_footer', ''
             )
+        if 'refinement_enhanced_system_prompt' in self.config:
+            self.refinement_enhanced_system_prompt = str(self.config.get('refinement_enhanced_system_prompt', '') or '')
+        else:
+            self.refinement_enhanced_system_prompt = getattr(self, 'default_refinement_enhanced_system_prompt', '')
+        if 'refinement_enhanced_user_prefix' in self.config:
+            self.refinement_enhanced_user_prefix = str(self.config.get('refinement_enhanced_user_prefix', '') or '')
+        else:
+            self.refinement_enhanced_user_prefix = getattr(self, 'default_refinement_enhanced_user_prefix', '')
         self.refinement_failed_system_prompt = self.config.get(
             'refinement_failed_system_prompt',
             getattr(self, 'default_refinement_failed_system_prompt', self.refinement_system_prompt)
@@ -1496,6 +1545,13 @@ Text to analyze:
         if 'max_images_per_chapter_v2' not in self.config:
             self.config['max_images_per_chapter_v2'] = '-1'
         self.config.pop('max_images_per_chapter', None)
+        # Glossary name check (owner 2026-12-21): the "Use NER" setting is gone (NER only) and Review first
+        # is the default mode; a saved Auto-fix becomes Review first once (recorded, so a later pick stays)
+        try:
+            import glossary_name_check
+            glossary_name_check.migrate_config(self.config)
+        except Exception:
+            pass
         # Legacy header-derived output filenames are intentionally disabled.
         self.config['use_header_as_output'] = False
         
@@ -1602,6 +1658,7 @@ Text to analyze:
             "NanoBanana_Image",
             "SDLXLIFF Editing v2",
             "Subtitle Translation",
+            "Transcription",
             "On-device_BeautifulSoup",
             "On-device_html2text",
         ]

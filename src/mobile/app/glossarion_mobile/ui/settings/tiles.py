@@ -35,23 +35,31 @@ from glossarion_mobile.state.setting_writes import (
     EXTRACTION_KEY,
     MOBILE_STREAMING_DEFAULT,
     PROFILE_KEY,
+    RELATIONS_FRESH_DEFAULT_KEYS,
+    RELATIONS_MOBILE_DEFAULT_TEXT,
+    RELATIONS_TRACKER_KEY,
     RULE_KEYS,
     STREAMING_KEY,
     STREAMING_KEYS,
     STREAMING_WRITES,
     context_mode_of,
     effective_streaming_values,
+    relations_follows_model,
+    reset_relations_toggle,
     reset_streaming,
+    restore_relations_toggle,
     streaming_states,
     streaming_summary,
     with_mobile_streaming_defaults,
     write_setting,
 )
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.context_menu import context_menu
 from glossarion_mobile.ui.components.field_commit import commit_on_blur
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.components.scroll_anchor import anchored_column
+from glossarion_mobile.ui.responsive import current_density
 from glossarion_mobile.ui.settings.editors import (
     EntryTypePickerEditor,
     EntryTypesEditor,
@@ -59,10 +67,12 @@ from glossarion_mobile.ui.settings.editors import (
     ListEditor,
     MultiplierEditor,
     PathEditor,
+    SECRET_STORAGE_NOTE,
     PromptEditor,
-    SecretEditor,
+    PromptPairEditor,
 )
 from glossarion_mobile.ui.settings.model import (
+    ANTI_DUPLICATE_OFF,
     choice_options,
     config_path,
     env_names,
@@ -75,19 +85,24 @@ from glossarion_mobile.ui.settings.model import (
     summarize,
     tile_kind,
 )
-from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard, semantic
+from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard, semantic, toggle
 
 __all__ = [
+    "CountRangeTile",
     "DelayRangeTile",
     "DropdownTile",
     "EffectiveConfig",
+    "GlossaryNamesTile",
     "IMPLIED_WRITES",
     "JsonTile",
     "ListSettingTile",
     "MIRRORS",
+    "MOBILE_DEFAULT_TEXTS",
     "MOBILE_MINIMUMS",
     "MOBILE_READONLY_REASONS",
+    "MODEL_KEY",
     "listed_setting",
+    "ModelTile",
     "MultiplierGridTile",
     "NumberTile",
     "PathTile",
@@ -109,6 +124,9 @@ log = logging.getLogger("glossarion.settings")
 HIGHLIGHT = ft.Colors.with_opacity(0.14, ft.Colors.PRIMARY)
 
 
+
+#: The global model (Model & API): a searchable ModelPicker, written through ``setting_writes`` like the model menu.
+MODEL_KEY = "model"
 
 #: The −/+ step of token budgets (owner 2026-10-20: steps of 1 were useless for output limits); other
 #: whole numbers step by 1, decimals by 0.1.
@@ -161,7 +179,8 @@ _POOL_SLUGS: dict = {}
 
 #: Number settings whose schema has no minimum (the desktop control is a free text field) but whose mobile
 #: tiles never go below one (owner: a batch of 0 requests is no batch): the stepper, a typed value, apply.
-MOBILE_MINIMUMS: dict = {"batch_size": 1}
+#: Max previous descriptions: the desktop spin box's own minimum (-1 = all).
+MOBILE_MINIMUMS: dict = {"batch_size": 1, "glossary_description_tracker_max": -1}
 
 #: Keys the desktop writes together with another one (other_settings ``_on_use_toc_ncx_toggle``:
 #: translate_toc_ncx always mirrors use_toc_ncx; ``_on_skip_title_tag_toggle`` keeps the inverse
@@ -184,6 +203,20 @@ def _tts_endpoint_follows(value: Any) -> dict:
 IMPLIED_WRITES: dict = {
     "openai_base_url": _tts_endpoint_follows,
 }
+
+#: The Video output mode's two settings, shared with Interactive Images' GIF mode: a pick in the Video mode tiles
+#: counts as chosen for GIFs too (desktop Other Settings calls ``mark_video_chosen`` the same way).
+VIDEO_CHOSEN_KEY = "interactive_images_video_chosen"
+VIDEO_SHARED_KEYS = ("nanogpt_video_duration", "nanogpt_video_resolution")
+
+
+def _video_chosen_follows(key: str, store: Any) -> dict:
+    try:
+        chosen = store.get((VIDEO_CHOSEN_KEY,), [])
+    except Exception:
+        chosen = []
+    chosen = [chosen] if isinstance(chosen, str) else list(chosen or ())
+    return {} if key in chosen else {VIDEO_CHOSEN_KEY: chosen + [key]}
 
 
 def pool_slug_for(key: str) -> Optional[str]:
@@ -213,6 +246,11 @@ def pool_slug_for(key: str) -> Optional[str]:
 #: ``save_profiles`` and could drop built-ins the desktop start-up does not re-add (Manga_*, Original, ...).
 MOBILE_READONLY_REASONS = {"prompt_profiles": "Edited in Settings › Profiles & prompts"}
 
+#: Settings whose mobile default differs from the desktop's and depends on the selected model: key -> (the
+#: desktop tooltip's default sentence, left out of the info sheet; the info sheet's "Default:" text). The
+#: Relations Tracker toggles: on, off while an on-device model is selected (``relations_default_for_model``).
+MOBILE_DEFAULT_TEXTS = {key: ("Default OFF.", RELATIONS_MOBILE_DEFAULT_TEXT) for key in RELATIONS_FRESH_DEFAULT_KEYS}
+
 
 def listed_setting(ctx: Any, spec: Any) -> bool:
     """A setting the Settings pages and search list: available on mobile and something the user can
@@ -229,15 +267,24 @@ def listed_setting(ctx: Any, spec: Any) -> bool:
 
 class SettingTile:
     kind = "text"
+    #: desktop windows (the desktop density): the editor sits right-aligned on the title's row (a compact
+    #: number field, a dropdown), as in the owner's compact reference, instead of on its own row below
+    inline_capable = False
 
-    def __init__(self, spec: Any, ctx: Any, *, config: Optional[Mapping] = None) -> None:
+    def __init__(self, spec: Any, ctx: Any, *, config: Optional[Mapping] = None,
+                 include_dependencies: bool = True) -> None:
         self.spec = spec
         self.ctx = ctx
         self.key = str(spec_attr(spec, "key", ""))
         self.path = config_path(spec)  # nested settings live inside their parent object
         self.label = label_for(spec)
         self.help = help_line(spec)
+        if "this computer" in self.help:  # "this device" on a phone
+            import transcription_core
+
+            self.help = transcription_core.here(self.help)
         self.config = config if config is not None else EffectiveConfig(ctx.store)
+        self.include_dependencies = include_dependencies
         self.available, self.unavailable_reason = ctx.schema.availability(self.key)
         partial = getattr(ctx.schema, "partial_reason", None)
         self.partial_reason: Optional[str] = partial(self.key) if callable(partial) else None
@@ -283,6 +330,12 @@ class SettingTile:
     def editable(self) -> bool:
         return self.available and self.lock_reason is None and self.readonly_reason is None
 
+    def follows_mobile_default(self) -> bool:
+        """A Relations Tracker toggle the user never set, or Custom Fields as that toggle left them: the stored
+        value is the mobile default of the selected model (``setting_writes.relations_follows_model``), shown as
+        "· default", nothing to reset."""
+        return relations_follows_model(self.store, self.path)
+
     def default_note(self) -> Optional[str]:
         note = getattr(self.ctx.schema, "default_note", None)
         return note(self.key) if note is not None else None
@@ -306,6 +359,9 @@ class SettingTile:
         return None
 
     def _build(self) -> None:
+        dens = current_density()
+        self.inline_editor = bool(self.inline_capable and dens.name == "desktop")
+        self.inline_hint = ""  # an editor's min / max hint, shown after the help line when the editor is inline
         self.title_text = ft.Text(self.label, theme_style=ft.TextThemeStyle.BODY_MEDIUM, weight=ft.FontWeight.W_500)
         self.modified_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor=ft.Colors.PRIMARY, visible=False,
                                          tooltip="Modified")
@@ -319,35 +375,48 @@ class SettingTile:
                                          on_click=self.open_help, size_constraints=HIT_TARGET, icon_size=18)
         self.inline = self.build_control()
         self.editor_row = self.build_editor_row()
-        trailing = [c for c in (self.inline, self.info_button) if c is not None]
+        if self.inline_hint:
+            self.help_text.value = " · ".join(p for p in (self.help, self.inline_hint) if p)
+            self.help_text.visible = True
+        inline_editor = self.editor_row if self.inline_editor else None
+        trailing = [c for c in (self.inline, inline_editor, self.info_button) if c is not None]
         self.list_tile = ft.ListTile(
-            title=ft.Row([ft.Container(content=self.title_text, expand=True), self.modified_dot], spacing=6,
-                         vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            title=context_menu(ft.Row([ft.Container(content=self.title_text, expand=True), self.modified_dot],
+                                      spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER), self._on_long_press),
             subtitle=ft.Column([self.help_text, self.value_text, self.badges], spacing=2, tight=True),
             trailing=ft.Row(trailing, spacing=0, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             on_click=self._on_tap,
             on_long_press=self._on_long_press,
-            min_height=tokens.SIZES["hit_target"],
-            content_padding=ft.Padding.only(left=12, right=4),
+            min_height=max(tokens.SIZES["hit_target"], dens.row_min),
+            content_padding=ft.Padding.only(left=dens.row_h, right=4),
         )
         body: list[ft.Control] = [self.list_tile]
-        if self.editor_row is not None:
-            body.append(ft.Container(content=self.editor_row, padding=ft.Padding.only(left=12, right=12, bottom=8)))
-        body.append(ft.Container(content=self.error_text, padding=ft.Padding.only(left=12, right=12)))
+        if self.editor_row is not None and not self.inline_editor:
+            body.append(ft.Container(content=self.editor_row,
+                                     padding=ft.Padding.only(left=dens.row_h, right=dens.row_h, bottom=8)))
+        body.append(ft.Container(content=self.error_text, padding=ft.Padding.only(left=dens.row_h, right=dens.row_h)))
         # the ScrollKey (search's scroll_to target) sits on a marker, not on the tile: Flet 1.0.3 re-keys a
         # ScrollKey'd widget on every build, which remounted the tile and closed the keyboard of its field
+        # the tile has no surface of its own: it is a row of a bordered SectionCard (thin dividers between rows)
         self.control = ft.Container(
             content=anchored_column(self.key, body, horizontal_alignment=ft.CrossAxisAlignment.START),
             border_radius=tokens.RADII["tile"],
-            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
         )
 
     # ---- state ---------------------------------------------------------------------------
 
     def _evaluate_rules(self) -> None:
         try:
-            self.lock_reason = self.ctx.schema.lock_reason(self.spec, self.config)
+            self.lock_reason = self.ctx.schema.lock_reason(
+                self.spec, self.config, include_dependencies=self.include_dependencies
+            )
             self.hidden_reason = self.ctx.schema.hidden_reason(self.spec, self.config)
+            if not self.lock_reason and self.key.startswith("qa_scanner_settings.sdlxliff_"):
+                from glossarion_mobile.state.config_store import QA_SDLXLIFF_CHECK
+                from glossarion_mobile.ui.settings.qa_layout import SDLXLIFF_TAG_FIELDS
+
+                if self.key in SDLXLIFF_TAG_FIELDS and not self.store.effective(QA_SDLXLIFF_CHECK):
+                    self.lock_reason = "Turn on SDLXLIFF tag checks first"
         except Exception:
             log.debug("rule evaluation failed for %s", self.key, exc_info=True)
             self.lock_reason = self.hidden_reason = None
@@ -358,7 +427,7 @@ class SettingTile:
             out.append(ReasonChip(reason=self.unavailable_reason or "Not available on mobile",
                                   detail=f"{self.label}: {self.unavailable_reason or 'not available on mobile'}. "
                                          "Its config.json value is kept untouched."))
-        if self.lock_reason:
+        if self.lock_reason and self.lock_reason != ANTI_DUPLICATE_OFF:
             color = semantic("locked", False)
             out.append(
                 ft.Container(
@@ -395,11 +464,12 @@ class SettingTile:
         self._evaluate_rules()
         editable = self.editable
         text = self.summary()
-        stored = self.stored
+        following = self.follows_mobile_default()
+        stored = self.stored and not following  # a value that follows the model is the default, not a choice
         noted = not stored and self.value() is None and bool(self.default_note())
         self.value_text.value = text if (stored or noted) else f"{text} · default"
-        self.value_text.color = ft.Colors.PRIMARY if stored else ft.Colors.ON_SURFACE_VARIANT
-        self.modified_dot.visible = self.store.is_modified(self.path)
+        self.value_text.color = ft.Colors.PRIMARY if stored and editable else ft.Colors.ON_SURFACE_VARIANT
+        self.modified_dot.visible = not following and self.store.is_modified(self.path)
         self.title_text.color = ft.Colors.ON_SURFACE if editable else ft.Colors.ON_SURFACE_VARIANT
         self.badges.controls = self._badge_controls()
         self.badges.visible = bool(self.badges.controls)
@@ -418,7 +488,7 @@ class SettingTile:
 
     def set_highlight(self, on: bool) -> None:
         self.highlighted = on
-        self.control.bgcolor = HIGHLIGHT if on else ft.Colors.SURFACE_CONTAINER_LOW
+        self.control.bgcolor = HIGHLIGHT if on else None
         self.ctx.push(self.control)
 
     # ---- editing ---------------------------------------------------------------------------
@@ -443,10 +513,13 @@ class SettingTile:
             extra = self.implied_writes(value)
             if extra:  # keys the desktop control writes together with this one, in one store write
                 self.store.set_many({self.path: value, **extra})
-            elif len(self.path) == 1 and (self.key in RULE_KEYS or self.key in (PROFILE_KEY, EXTRACTION_KEY)):
+            elif len(self.path) == 1 and (self.key in RULE_KEYS or self.key in (
+                    PROFILE_KEY, EXTRACTION_KEY, MODEL_KEY, *RELATIONS_FRESH_DEFAULT_KEYS)):
                 # the desktop control's side effects (output-mode flags, glossary-mode toggles,
                 # thoughts lock, target-language fan-out, profile extraction method, the On-device
-                # translation profile of the extraction method)
+                # translation profile of the extraction method, the Relations Tracker's custom field;
+                # a Relations Tracker toggle set by hand stops following the model; the global model's
+                # On-device profiles and batch size, as the model menu sets it)
                 write_setting(self.store, self.key, value)
             else:
                 self.store.set(self.path, value)
@@ -464,7 +537,10 @@ class SettingTile:
     def implied_writes(self, value: Any) -> dict:
         """Other config keys this tile's control writes with ``value`` (``IMPLIED_WRITES``; none by default)."""
         rule = IMPLIED_WRITES.get(self.key) if len(self.path) == 1 else None
-        return dict(rule(value) or {}) if rule is not None else {}
+        extra = dict(rule(value) or {}) if rule is not None else {}
+        if len(self.path) == 1 and self.key in VIDEO_SHARED_KEYS:
+            extra.update(_video_chosen_follows(self.key, self.store))
+        return extra
 
     def save_from_editor(self, value: Any) -> Optional[str]:
         return None if self.apply(value) else (self.error or "Invalid value")
@@ -472,6 +548,14 @@ class SettingTile:
     def reset(self) -> bool:
         if not self.editable or not self.stored:
             return False
+        if len(self.path) == 1 and self.key in RELATIONS_FRESH_DEFAULT_KEYS:
+            # the mobile default follows the selected model (setting_writes.relations_default_for_model)
+            before = reset_relations_toggle(self.store, self.key)
+            self.refresh()
+            if before:
+                self.ctx.say(f"{self.label} reset to default", "Undo",
+                             lambda: (restore_relations_toggle(self.store, before), self.refresh()))
+            return True
         old = self.store.get(self.path, MISSING)
         self.store.unset(self.path)
         self.refresh()
@@ -497,6 +581,9 @@ class SettingTile:
     def help_body(self) -> str:
         lines: list[str] = []
         tooltip = plain_text(spec_attr(self.spec, "tooltip", ""))
+        mobile_default = MOBILE_DEFAULT_TEXTS.get(self.key) if len(self.path) == 1 else None
+        if mobile_default:  # the desktop tooltip's own "Default OFF." is the desktop's default, not this one
+            tooltip = tooltip.replace(mobile_default[0], "").rstrip()
         if tooltip:
             lines.append(tooltip)
         lines.append("Config key: " + (" › ".join(self.path) if len(self.path) > 1 else self.key))
@@ -504,7 +591,9 @@ class SettingTile:
         if names:
             lines.append("Environment: " + ", ".join(names))
         default = self.default()
-        if self.kind != "secret" and default is not None:
+        if mobile_default:
+            lines.append("Default: " + mobile_default[1])
+        elif self.kind != "secret" and default is not None:
             lines.append("Default: " + summarize(default, self.kind, self.spec))
         elif default is None and self.default_note():
             lines.append(f"Default: {self.default_note()}.")
@@ -522,7 +611,7 @@ class SettingTile:
 
     def open_help(self, e: Any = None) -> InfoSheet:
         actions: list[ft.Control] = []
-        if self.stored and self.editable:
+        if self.stored and self.editable and not self.follows_mobile_default():
             actions.append(ft.TextButton(content="Reset to default", icon=ft.Icons.RESTART_ALT,
                                          on_click=lambda ev: (sheet.close(), self.reset())))
         sheet = InfoSheet(title=self.label, body=self.help_body(), actions=actions)
@@ -535,7 +624,7 @@ class SwitchTile(SettingTile):
     kind = "switch"
 
     def build_control(self) -> Optional[ft.Control]:
-        self.switch = ft.Switch(value=False, on_change=self._on_switch)
+        self.switch = toggle(value=False, on_change=self._on_switch)
         return self.switch
 
     def refresh_value(self) -> None:
@@ -551,6 +640,7 @@ class SwitchTile(SettingTile):
 
 class NumberTile(SettingTile):
     kind = "number"
+    inline_capable = True
 
     @property
     def number_kind(self) -> str:
@@ -574,14 +664,17 @@ class NumberTile(SettingTile):
                                       f"max {summarize(high, 'number')}" if high is not None else "") if p)
         self.field = commit_on_blur(ft.TextField(
             color=ft.Colors.ON_SURFACE,
-            value="", dense=True, width=150, keyboard_type=number_keyboard(),
-            border_radius=tokens.RADII["field"],
+            value="", dense=True, width=110 if self.inline_editor else 150, keyboard_type=number_keyboard(),
+            border_radius=tokens.RADII["field"], **({"text_align": ft.TextAlign.RIGHT} if self.inline_editor else {}),
         ), lambda _text: self._on_submit())
         self.minus = ft.IconButton(icon=ft.Icons.REMOVE, tooltip="Decrease", on_click=lambda e: self.step(-1),
                                    size_constraints=HIT_TARGET)
         self.plus = ft.IconButton(icon=ft.Icons.ADD, tooltip="Increase", on_click=lambda e: self.step(1),
                                   size_constraints=HIT_TARGET)
         controls: list[ft.Control] = [self.minus, self.field, self.plus]
+        if self.inline_editor:  # on the title's row: the hint goes after the help line
+            self.inline_hint = hint
+            return ft.Row(controls, spacing=0, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         if hint:
             controls.append(ft.Text(hint, theme_style=ft.TextThemeStyle.LABEL_SMALL, color=ft.Colors.ON_SURFACE_VARIANT))
         return ft.Row(controls, spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True)
@@ -664,7 +757,7 @@ class DelayRangeTile(NumberTile):
         return dict(parent) if isinstance(parent, dict) else {}
 
     def build_editor_row(self) -> Optional[ft.Control]:
-        hint = "-1 = global · or 5-7" if self.inherit is not None else "or a range like 5-7"
+        hint = self.editor_hint()
         self.field = commit_on_blur(ft.TextField(
             color=ft.Colors.ON_SURFACE,
             value="", dense=True, width=150, keyboard_type=number_keyboard(),
@@ -695,6 +788,12 @@ class DelayRangeTile(NumberTile):
 
     def refresh_value(self) -> None:
         self.field.value = self.shown_text = self.field_text()
+
+    #: the grey text after the field
+    hint = ""
+
+    def editor_hint(self) -> str:
+        return self.hint or ("-1 = global · or 5-7" if self.inherit is not None else "or a range like 5-7")
 
     def parse(self, raw: Any) -> Any:
         rules = _delay_rules()
@@ -754,12 +853,75 @@ class DelayRangeTile(NumberTile):
         return True
 
 
+#: Range fields of whole numbers that share the delay field (the same input forms, min + ``_max`` storage and
+#: normalising: ``settings_rules.parse_delay_range(integers=True)``); blank is a value of its own.
+SKIP_RANGE_KEY = "interactive_images_skip_range"
+GIF_SKIP_RANGE_KEY = "interactive_images_gif_skip_range"
+COUNT_RANGE_KEYS: tuple = (SKIP_RANGE_KEY, GIF_SKIP_RANGE_KEY)
+
+
+def _images_core() -> Any:
+    try:
+        import interactive_images_core
+    except Exception:
+        log.debug("interactive_images_core unavailable", exc_info=True)
+        return None
+    return interactive_images_core
+
+
+class CountRangeTile(DelayRangeTile):
+    """Interactive Images' skip range: blank (every chapter), '3' (every 3rd chapter) or '3-7' (a random gap);
+    the text, the values and the message are ``interactive_images_core``'s (shared with the desktop field)."""
+
+    hint = "blank = every chapter · 3 · or 3-7"
+
+    @property
+    def inherit(self) -> Optional[float]:
+        return None
+
+    def field_text(self) -> str:
+        core = _images_core()
+        if core is None:
+            value = self.value()
+            return "" if value in (None, "") else str(value)
+        return core.skip_range_text(self._parent_config(), self.key)
+
+    def summary(self) -> str:
+        text = self.field_text()
+        if self.key == GIF_SKIP_RANGE_KEY and not text:
+            return "Every chapter with GIFs, none with Mixed"
+        if not text or text in ("0", "1"):
+            return "Every chapter"
+        if "-" in text[1:]:
+            return f"A random gap of {text} chapters"
+        return f"Every {text} chapters"
+
+    def parse(self, raw: Any) -> Any:
+        core = _images_core()
+        if core is None:
+            raise ValueError("Interactive Images is unavailable")
+        values = core.skip_range_values(raw, self.key)
+        if values is None:
+            raise ValueError(core.SKIP_RANGE_INVALID)
+        return values
+
+
 class SliderTile(NumberTile):
     kind = "slider"
+
+    def value(self) -> Any:
+        value = super().value()
+        if self.key == "logit_bias_strength":
+            try:
+                return abs(float(value))  # desktop accepts both signs in older profiles
+            except (TypeError, ValueError):
+                pass
+        return value
 
     def build_editor_row(self) -> Optional[ft.Control]:
         low, high, divisions = slider_params(self.spec) or (0.0, 1.0, 10)
         self.slider = ft.Slider(min=low, max=high, divisions=divisions, value=low, label="{value}",
+                                round=0 if self.number_kind == "int" else 2,
                                 on_change=self._on_slide, on_change_end=self._on_slide_end, expand=True)
         self.slider_value = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_MEDIUM, width=56,
                                     text_align=ft.TextAlign.END)
@@ -774,6 +936,7 @@ class SliderTile(NumberTile):
             number = low
         self.slider.value = min(high, max(low, number))
         self.slider_value.value = summarize(value, "number") if value is not None else ""
+        self.slider_value.color = ft.Colors.ON_SURFACE if self.editable else ft.Colors.ON_SURFACE_VARIANT
 
     def _slider_number(self, raw: Any) -> Any:
         number = float(raw)
@@ -853,14 +1016,16 @@ class SegmentedTile(_ChoiceTile):
 
 class DropdownTile(_ChoiceTile):
     kind = "dropdown"
+    inline_capable = True
 
     def build_editor_row(self) -> Optional[ft.Control]:
         self.dropdown = ft.Dropdown(
             color=ft.Colors.ON_SURFACE,
-            options=[], value=None, dense=True, expand=True, enable_filter=True, editable=False,
+            options=[], value=None, dense=True, expand=not self.inline_editor, enable_filter=True, editable=False,
+            width=240 if self.inline_editor else None,
             border_radius=tokens.RADII["field"], on_select=self._on_dropdown,
         )
-        return ft.Row([self.dropdown])
+        return ft.Row([self.dropdown], tight=self.inline_editor)
 
     def refresh_value(self) -> None:
         self.dropdown.options = [ft.DropdownOption(key=str(i), text=label) for i, (_v, label) in enumerate(self.options())]
@@ -871,6 +1036,182 @@ class DropdownTile(_ChoiceTile):
         value = getattr(getattr(e, "control", None), "value", None) or self.dropdown.value
         if value is not None:
             self.choose(int(value))
+
+
+class VideoLanguageTile(DropdownTile):
+    """Subtitles › Video language: the list of the run's questions."""
+
+    def options(self) -> list[tuple[Any, str]]:
+        from subtitle_settings import audio_languages
+
+        return list(audio_languages())
+
+    def summary(self) -> str:
+        return dict(self.options()).get(self.value()) or super().summary()
+
+
+class VideoContainerTile(DropdownTile):
+    """Subtitles › Output container: "Same as input" says what an MP4 or WebM does to the style."""
+
+    def _badge_controls(self) -> list[ft.Control]:
+        import video_media
+
+        out = super()._badge_controls()
+        if self.value() == "same" and self.store.effective(("video_output_mode",)) != "files":
+            color = semantic("warning", False)
+            out.append(ft.Text("⚠️ " + video_media.STYLE_WARNING, theme_style=ft.TextThemeStyle.BODY_SMALL, color=color,
+                               key="container-style-warning"))
+        return out
+
+
+class SubtitleOcrModelTile(DropdownTile):
+    """Subtitles › Read with: the models of ``subtitle_ocr``; its last row asks for one from Hugging Face."""
+
+    inline_capable = False
+    CUSTOM = "custom"
+
+    def options(self) -> list[tuple[Any, str]]:
+        import subtitle_ocr
+
+        return subtitle_ocr.model_choices(self.config) + [(self.CUSTOM, subtitle_ocr.CUSTOM_LABEL)]
+
+    def summary(self) -> str:
+        return dict(self.options()).get(self.value() or "auto") or super().summary()
+
+    def build_editor_row(self) -> Optional[ft.Control]:
+        import subtitle_ocr
+
+        row = super().build_editor_row()
+        self.custom_field = commit_on_blur(
+            ft.TextField(color=ft.Colors.ON_SURFACE, value="", dense=True, visible=False, key="video-ocr-custom",
+                         hint_text=subtitle_ocr.CUSTOM_HINT, border_radius=tokens.RADII["field"]),
+            lambda _text: self.use_custom())
+        return ft.Column([row, self.custom_field], spacing=6, tight=True)
+
+    def refresh_value(self) -> None:
+        super().refresh_value()
+        self.custom_field.visible = False
+
+    def choose(self, index: int) -> bool:
+        import subtitle_ocr
+
+        options = self.options()
+        if not 0 <= index < len(options) or options[index][0] != self.CUSTOM:
+            return super().choose(index)
+        value, prefix = str(self.value() or ""), subtitle_ocr.CUSTOM_PREFIX
+        self.custom_field.value = value[len(prefix):] if value.startswith(prefix) else ""
+        self.custom_field.visible = True
+        self.ctx.push(self.control)
+        return False
+
+    def use_custom(self) -> bool:
+        import subtitle_ocr
+
+        text = str(self.custom_field.value or "").strip()
+        if not self.custom_field.visible:
+            return False
+        if not text:   # nothing typed: the choice of before
+            self.refresh()
+            return False
+        try:
+            return self.apply(subtitle_ocr.custom_choice(text))
+        except subtitle_ocr.OcrError as exc:
+            self.set_error(str(exc))
+            self.ctx.push(self.control)
+            return False
+
+
+class VideoLanguagesTile(SettingTile):
+    """Subtitles › Translate into: the languages to tick and drag into order, as in the "Video translation" question."""
+
+    kind = "list"
+
+    def summary(self) -> str:
+        from subtitle_settings import languages_summary
+
+        return languages_summary(self.config)
+
+    def activate(self) -> Any:
+        import subtitle_settings as ss
+        from glossarion_mobile.ui.settings.subtitle_style_editor import VideoLanguagesEditor
+
+        self.editor = VideoLanguagesEditor(
+            self.ctx, title=self.label, languages=ss.language_choices(ss.load(self.config).languages),
+            on_save=lambda ticked: self.save_from_editor(ss.kept_languages(self.config, ticked))).show()
+        return self.editor
+
+
+class SubtitleStyleTile(SettingTile):
+    """Subtitles › Style: opens the style editor, which writes the four style settings together."""
+
+    def values(self) -> dict:
+        import subtitle_settings as ss
+
+        return ss.style_values(ss.load(self.config))
+
+    def summary(self) -> str:
+        from subtitle_settings import style_summary
+
+        return style_summary(self.values())
+
+    @property
+    def stored(self) -> bool:
+        return any(self.store.has((key,)) for key in self.values())
+
+    def activate(self) -> Any:
+        from glossarion_mobile.ui.settings.subtitle_style_editor import SubtitleStyleEditor
+
+        self.editor = SubtitleStyleEditor(
+            self.ctx, values=self.values(), output_format=str(self.config.get("video_subtitle_output_format") or "same"),
+            on_save=self.save_values).show()
+        return self.editor
+
+    def save_values(self, values: dict) -> None:
+        self.store.set_many(values)
+        self.refresh()
+
+    def reset(self) -> bool:
+        if not self.editable or not self.stored:
+            return False
+        old = {key: value for key, value in self.values().items() if self.store.has((key,))}
+        for key in old:
+            self.store.unset((key,))
+        self.refresh()
+        self.ctx.say(f"{self.label} reset to default", "Undo", lambda: self.save_values(old))
+        return True
+
+
+class SubtitleOcrPromptsTile(SubtitleStyleTile):
+    """Subtitles › OCR prompts: one editor with the system and the user prompt of a vision model."""
+
+    kind = "prompt"
+
+    def values(self) -> dict:
+        import subtitle_ocr
+
+        settings = subtitle_ocr.load(self.config)
+        return {"video_ocr_system_prompt": settings.system_prompt, "video_ocr_user_prompt": settings.user_prompt}
+
+    def summary(self) -> str:
+        return "Changed" if self.values() != self.defaults() else "Built-in"
+
+    @staticmethod
+    def defaults() -> dict:
+        import subtitle_ocr
+
+        return {"video_ocr_system_prompt": subtitle_ocr.DEFAULT_SYSTEM_PROMPT,
+                "video_ocr_user_prompt": subtitle_ocr.DEFAULT_USER_PROMPT}
+
+    def activate(self) -> PromptPairEditor:
+        import subtitle_ocr
+
+        (system, user), (system_default, user_default) = self.values().values(), self.defaults().values()
+        self.editor = PromptPairEditor(
+            self.ctx, title=self.label, about=subtitle_ocr.PROMPTS_TIP, label=subtitle_ocr.SYSTEM_PROMPT_LABEL.rstrip(":"),
+            value=system, default=system_default,
+            second=(subtitle_ocr.USER_PROMPT_LABEL.rstrip(":"), user, user_default),
+            on_save=lambda texts: self.save_values(dict(zip(self.defaults(), texts)))).show()
+        return self.editor
 
 
 class ContextModeTile(DropdownTile):
@@ -1102,6 +1443,66 @@ class StreamingTile(SwitchTile):
         return "\n\n".join(line.strip() for line in lines if line.strip())
 
 
+#: the glossary name check switches: QA Scanner Settings › "Check glossary names with NER" (nested under
+#: qa_scanner_settings) and Other Settings' "Glossary Name Check with NER After Translation"
+GLOSSARY_NAMES_KEY = "qa_scanner_settings.check_glossary_names"
+GLOSSARY_NAME_CHECK_KEY = "glossary_name_check"
+GLOSSARY_NAME_SWITCH_KEYS = (GLOSSARY_NAMES_KEY, GLOSSARY_NAME_CHECK_KEY)
+
+
+class GlossaryNamesTile(SwitchTile):
+    """A glossary name check switch (owner 2026-12-21: NER only, no "Use NER" switch): the desktop's label
+    (``glossary_name_check.QA_TOGGLE_LABEL`` / ``TRANSLATION_TOGGLE_LABEL``) with the NER status line under it
+    ("NER installed" / "NER model not installed" / ...: ``NER_STATUS_TEXTS``, the PySide6 and Rust words);
+    switching it on without NER offers the install (``qa_glossary_names.offer_ner_install``: the model with
+    progress and Cancel, or ONNX Runtime through Packages on a computer build without it; never PyTorch)."""
+
+    ner_state = ""
+
+    def refresh(self, push: bool = True) -> None:
+        try:
+            import glossary_name_check as name_check
+
+            self.label = (name_check.QA_TOGGLE_LABEL if self.key == GLOSSARY_NAMES_KEY
+                          else name_check.TRANSLATION_TOGGLE_LABEL)
+            self.ner_state = name_check.ner_status()
+        except Exception:
+            log.debug("NER status for the glossary name check failed", exc_info=True)
+        self.title_text.value = self.label
+        super().refresh(push=push)
+
+    def _badge_controls(self) -> list:
+        out = super()._badge_controls()
+        try:
+            import glossary_name_check as name_check
+
+            text = name_check.NER_STATUS_TEXTS[self.ner_state]
+        except Exception:
+            return out
+        ready = self.ner_state == "ready"
+        color = semantic("success" if ready else "warning", False)
+        out.insert(0, ft.Row([ft.Icon(ft.Icons.CHECK_CIRCLE if ready else ft.Icons.INFO_OUTLINE, size=14, color=color),
+                              ft.Text(text, theme_style=ft.TextThemeStyle.LABEL_SMALL, color=color,
+                                      key=f"gn-ner-status-{self.key}")], spacing=4, tight=True))
+        return out
+
+    def apply(self, raw: Any) -> bool:
+        turned_on = bool(raw) and not bool(self.value())
+        applied = super().apply(raw)
+        if applied and turned_on and self.ner_state in ("no_model", "no_runtime"):
+            from glossarion_mobile.ui.tools.qa_glossary_names import offer_ner_install
+
+            self.ctx.spawn(self._offer_install(offer_ner_install))
+        return applied
+
+    async def _offer_install(self, offer: Any) -> None:
+        try:
+            await offer(self.ctx)
+        except Exception:
+            log.exception("the NER install question failed")
+        self.refresh()
+
+
 def _foreign_value_reason(tile: "SettingTile") -> Optional[str]:
     """A text / prompt tile over a stored value that is not text (a dict the profile bar wrote, a
     number a spin box stored): writing the field back would replace it with a string."""
@@ -1144,23 +1545,100 @@ class PromptTile(SettingTile):
         return super().readonly() or _foreign_value_reason(self)
 
     def activate(self) -> PromptEditor:
+        from glossarion_mobile.services.prompt_placeholders import links_for_setting
+
         default = self.default()
         self.editor = PromptEditor(
             self.ctx, title=self.label, subtitle=self.key, value=self.value() or "",
             default=None if default is None else str(default), on_save=self.save_from_editor,
+            links=links_for_setting(self.key, self.store),  # the placeholders its request replaces, marked
         ).show()
         return self.editor
 
 
 class SecretTile(SettingTile):
+    """A key edited in place (owner 2026-11-18: no pop-up editor): the shared ``KeyField`` under the tile
+    (masked, eye, the animated Save button with "Saved" / "Not saved: …" under it, Copy), writing the key
+    as it is typed like the model menu's key field; an emptied field removes the key. The main API key's
+    Test sends the selected model with it (the model menu's Test)."""
+
     kind = "secret"
 
-    def activate(self) -> SecretEditor:
+    def build_editor_row(self) -> Optional[ft.Control]:
+        from glossarion_mobile.ui.screens.key_editor import KeyField, store_saver
+
+        on_test = None
+        if self.key == "api_key":
+            from glossarion_mobile.ui.sheets.model_sheet import sheet_env
+
+            test_key = sheet_env().test_key
+            if test_key is not None:
+                on_test = lambda value: test_key(value, str(self.store.effective("model") or ""))  # noqa: E731
         current = self.store.get(self.path, "")
-        self.editor = SecretEditor(self.ctx, title=self.label, subtitle=self.key,
-                                   value="" if str(current or "").startswith("ENC:") else (current or ""),
-                                   on_save=self.save_from_editor).show()
-        return self.editor
+        self.key_field = KeyField(value="" if current is None else str(current), label=self.label,
+                                  on_change=self.save_key, on_save=store_saver(self.save_key, self.store),
+                                  on_test=on_test, copy_text=getattr(self.ctx, "copy_text", None))
+        self.storage_note = ft.Text(SECRET_STORAGE_NOTE, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                    color=ft.Colors.ON_SURFACE_VARIANT)
+        return ft.Column([self.key_field, self.storage_note], spacing=4, tight=True)
+
+    def save_key(self, value: str) -> Optional[str]:
+        """Store the typed key (``apply``: the same store write as every setting, encrypted when the
+        file is written); an empty field removes it. Returns why it was not stored, else None."""
+        value = str(value or "").strip()
+        if value:
+            if not self.apply(value):
+                return str(self.error or "this setting cannot be changed")
+        elif self.store.has(self.path):
+            if not self.editable:
+                return "this setting cannot be changed"
+            self.store.unset(self.path)
+            self.refresh()
+        return None
+
+    def refresh_value(self) -> None:
+        """The stored key into the field when it changed elsewhere (reset, Discard, another screen); the
+        field the user is typing in already holds it, and a key this device cannot decrypt stays empty."""
+        field = getattr(self, "key_field", None)
+        if field is None:
+            return
+        current = self.store.get(self.path, "") if self.store.has(self.path) else ""
+        text = "" if current is None else str(current)
+        if text.startswith("ENC:") or text == field.value:
+            return
+        field.set_value(text, notify=False)
+
+
+class ModelTile(SettingTile):
+    """The global model (``model``): the model menu's searchable picker (``ModelPicker``: the ModelSheet in
+    field mode, any listed model or a typed id) instead of a bare text field. A pick is stored like the
+    model menu's (``setting_writes.write_setting``: the On-device profiles and batch size follow)."""
+
+    kind = "text"
+
+    def build_editor_row(self) -> Optional[ft.Control]:
+        from glossarion_mobile.ui.sheets.model_sheet import ModelPicker, sheet_env
+
+        value = self.value()
+        self.picker = ModelPicker(value="" if value is None else str(value), label=self.label, env=sheet_env(),
+                                  page=getattr(self.ctx, "page", None), on_change=self._on_pick)
+        return self.picker
+
+    def refresh_value(self) -> None:
+        value = self.value()
+        text = "" if value is None else str(value)
+        if self.picker.value != text:
+            self.picker.value = self.picker.field.value = text
+            self.picker.refresh_reason()
+
+    def _on_pick(self, value: Any) -> None:
+        text = str(value or "").strip()
+        if text and text != str(self.value() or ""):
+            self.apply(text)
+
+    def activate(self) -> Any:
+        """Tapping the row opens the picker too."""
+        return self.picker.open()
 
 
 def _google_credentials_problem(path: str) -> Optional[str]:
@@ -1209,16 +1687,57 @@ class ListSettingTile(SettingTile):
 class CustomFieldsTile(ListSettingTile):
     """Glossary › Custom Fields (``custom_glossary_fields``): removing "description" sets
     ``custom_field_description_removed`` and adding it back clears it (the desktop Add / Remove
-    buttons, ``glossary_document.description_removed_flag``), in the same store write."""
+    buttons, ``glossary_document.description_removed_flag``), in the same store write.
+
+    While the Relations Tracker is on, its column is the editor's locked row (amber, no Remove; renaming
+    it writes ``glossary_relations_field_name`` with the list, GlossaryManager_GUI
+    ``_on_custom_field_item_changed``)."""
+
+    def relations_field(self) -> Optional[str]:
+        """The relations column's name while the tracker is on, else None."""
+        from glossarion_mobile.state.setting_writes import RELATIONS_TRACKER_KEY, relations_field_name
+
+        if not self.store.get(RELATIONS_TRACKER_KEY):
+            return None
+        return relations_field_name(self.store)
+
+    def activate(self) -> ListEditor:
+        value = self.value()
+        self.editor = ListEditor(self.ctx, title=self.label, subtitle=self.key,
+                                 value=list(value) if isinstance(value, (list, tuple)) else [],
+                                 on_save=self.save_from_editor, locked=self.relations_field(),
+                                 locked_tooltip="Relations Tracker column: it is never saved in the glossary. "
+                                                "Rename it here; turn the tracker off to remove it.",
+                                 locked_check=self.relations_name_problem).show()
+        return self.editor
+
+    @staticmethod
+    def relations_name_problem(name: str, others: list) -> str:
+        """Why the relations column cannot take ``name`` (``relations_tracking.field_name_problem``)."""
+        try:
+            import relations_tracking
+        except Exception:
+            log.debug("relations_tracking unavailable", exc_info=True)
+            from glossarion_mobile.state.setting_writes import RELATIONS_RESERVED_FIELDS
+
+            folded = str(name or "").strip().casefold()
+            return f"'{name}' is a built-in glossary column." if folded in RELATIONS_RESERVED_FIELDS else ""
+        return relations_tracking.field_name_problem(name, others)
 
     def implied_writes(self, value: Any) -> dict:
+        extra: dict = {}
         try:
             import glossary_document
 
-            return dict(glossary_document.custom_fields_flag_updates(self.value() or [], value or []))
+            extra.update(glossary_document.custom_fields_flag_updates(self.value() or [], value or []))
         except Exception:
             log.debug("custom fields flag rule unavailable", exc_info=True)
-            return {}
+        renamed = getattr(getattr(self, "editor", None), "locked_value", None)
+        if renamed and self.relations_field() is not None and renamed != self.relations_field():
+            from glossarion_mobile.state.setting_writes import RELATIONS_FIELD_KEY
+
+            extra[RELATIONS_FIELD_KEY] = renamed
+        return extra
 
 
 def configured_entry_type_names(store: Any) -> list:
@@ -1269,7 +1788,10 @@ class EntryTypePickerTile(ListSettingTile):
 #: Settings with a dedicated editor (picked by key in ``make_tile``).
 ENTRY_TYPES_KEY = "custom_entry_types"
 ENTRY_TYPE_PICKER_KEYS = frozenset({"glossary_refinement_selected_types", "emergency_glossary_compliance_custom_types",
-                                    "compress_glossary_strict_matching_custom_types"})
+                                    "compress_glossary_strict_matching_custom_types",
+                                    "interactive_images_reference_custom_types",
+                                    "interactive_images_auto_expand_custom_types",
+                                    "glossary_description_tracker_custom_types"})
 CUSTOM_FIELDS_KEY = "custom_glossary_fields"
 
 
@@ -1385,7 +1907,14 @@ TILE_CLASSES: dict[str, type] = {
 }
 
 
-def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None) -> SettingTile:
+#: Subtitles: the settings with a tile of their own
+VIDEO_TILES = {"video_subtitle_source_language": VideoLanguageTile, "video_output_container": VideoContainerTile,
+               "video_output_languages": VideoLanguagesTile, "video_subtitle_style": SubtitleStyleTile,
+               "video_ocr_model": SubtitleOcrModelTile, "video_ocr_system_prompt": SubtitleOcrPromptsTile}
+
+
+def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None,
+              include_dependencies: bool = True) -> SettingTile:
     key = str(spec_attr(spec, "key", ""))
     if key in MULTIPLIER_KEYS:
         cls: type = MultiplierGridTile
@@ -1403,10 +1932,18 @@ def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None) -> Setti
         cls = ContextModeTile
     elif key == STREAMING_KEY and getattr(spec, "virtual", "") == "streaming":
         cls = StreamingTile
+    elif key in GLOSSARY_NAME_SWITCH_KEYS:
+        cls = GlossaryNamesTile
     elif key == PROFILE_KEY and len(config_path(spec)) == 1:
         cls = ProfileTile
     elif key in DELAY_RANGE_KEYS:  # '5' or a range '5-7'
         cls = DelayRangeTile
+    elif key in COUNT_RANGE_KEYS:  # blank, '3' or a range '3-7' (the delay field's rules, whole numbers)
+        cls = CountRangeTile
+    elif key == MODEL_KEY and len(config_path(spec)) == 1:
+        cls = ModelTile
+    elif key in VIDEO_TILES:
+        cls = VIDEO_TILES[key]
     else:
         cls = TILE_CLASSES.get(tile_kind(spec, ctx.store.get(config_path(spec))), TextTile)
-    return cls(spec, ctx, config=config)
+    return cls(spec, ctx, config=config, include_dependencies=include_dependencies)

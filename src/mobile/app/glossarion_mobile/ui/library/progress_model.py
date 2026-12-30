@@ -57,8 +57,19 @@ __all__ = [
     "GP_GROUPS",
     "GlossaryRowVM",
     "GlossaryView",
+    "IMAGES_KIND",
     "ImageFolderView",
     "ImageItemVM",
+    "ImagesRowVM",
+    "ImagesView",
+    "TtsRowVM",
+    "run_tts_action",
+    "tts_spec",
+    "images_action_reason",
+    "images_signature",
+    "images_spec",
+    "load_images_view",
+    "run_images_action",
     "NO_WORKSPACE",
     "PM_GROUP_ORDER",
     "ProgressView",
@@ -86,25 +97,35 @@ __all__ = [
     "run_glossary_action",
     "set_manual_editing",
     "spine_rows",
+    "WRITE_ACTIONS",
+    "jobs_running",
     "workspace_row",
+    "write_refusal",
 ]
 
 #: The Chapters / At a glance text when a book has neither an output workspace nor a raw source to open one.
 NO_WORKSPACE = "This book has no output workspace yet"
 
-PM_GROUP_ORDER = ("completed", "merged", "in_progress", "pending", "missing", "failed", "skipped")
+PM_GROUP_ORDER = ("completed", "merged", "in_progress", "pending", "missing", "failed", "qa_ignored", "skipped")
 #: Chips shown even at 0 (UI_SPEC §3.7: Completed and the missing/failed groups).
 _PINNED_GROUPS = ("completed", "missing", "failed")
 _DEFAULT_GROUPS = {
-    "completed": ("completed",), "merged": ("merged",), "in_progress": ("in_progress",), "pending": ("pending",),
+    "completed": ("completed", "qa_ignored"), "merged": ("merged",), "in_progress": ("in_progress",),
+    "pending": ("pending",),
     "missing": ("not_translated", "not_refined", "no_tts"), "failed": ("failed", "qa_failed", "refine_failed"),
+    "qa_ignored": ("qa_ignored",),  # also inside "completed"; its own pink chip (hidden at 0)
     "skipped": ("skipped",),
 }
+
+#: The mark of a special file a run skips, in both lists (owner 2026-11-16: special files are always listed on
+#: mobile): Chapters relabels the Progress Manager's "Skipped" special rows, the Glossary list's special rows
+#: (``glossary_progress_core.GLOSSARY_SPECIAL_SKIPPED_LABEL``, status ``skipped_special``) carry the same words.
+SPECIAL_SKIPPED_LABEL = "Special file (Skipped)"
 
 #: Glossary chip groups (``glossary_progress_core.GLOSSARY_STATUS_GROUPS`` wins).
 GP_GROUPS = {
     "completed": ("completed",),
-    "skipped": ("skipped", "skipped_empty", "skipped_image_only", "skipped_title_header_only"),
+    "skipped": ("skipped", "skipped_empty", "skipped_image_only", "skipped_title_header_only", "skipped_special"),
     "in_progress": ("in_progress", "partially_in_progress"),
     "failed": ("failed", "qa_failed"),
     "merged": ("merged",),
@@ -128,7 +149,7 @@ _GP_CHIP = {
 _GP_LABELS = {
     "completed": "Completed", "skipped": "Skipped", "skipped_empty": "Empty (Skipped)",
     "skipped_image_only": "Image Only (Skipped)", "skipped_title_header_only": "Title/Header Only (Skipped)",
-    "failed": "Failed", "qa_failed": "Qa Failed", "merged": "Merged", "in_progress": "In Progress",
+    "skipped_special": SPECIAL_SKIPPED_LABEL, "failed": "Failed", "qa_failed": "Qa Failed", "merged": "Merged", "in_progress": "In Progress",
     "partially_in_progress": "In Progress", "not_completed": "Not Completed", "not_refined": "Not Refined",
     "refine_failed": "Refine Failed",
 }
@@ -139,6 +160,8 @@ _MODES = {"text": "Text", "vision": "Vision", "image": "Image", "video": "Video"
 #: Chapters actions: id -> label (desktop context-menu wording).
 ACTION_LABELS: dict = {
     "remove_qa": "\U0001f9f9 Remove QA Failed Mark",
+    "ignore_qa": "\U0001f648 Ignore QA failure",
+    "unignore_qa": "\U0001f441️ Unignore",
     "remove_pending": "\U0001f9fd Remove Pending Mark",
     "remove_refinement": "⭐ Remove refinement status",
     "restore_in_progress": "Restore In Progress Status",
@@ -150,7 +173,8 @@ ACTION_LABELS: dict = {
 }
 #: ``progress_actions.row_actions`` ids -> our action ids.
 _ROW_ACTION_IDS = {
-    "remove_qa": "remove_qa", "remove_pending": "remove_pending", "remove_refinement": "remove_refinement",
+    "remove_qa": "remove_qa", "ignore_qa": "ignore_qa", "unignore_qa": "unignore_qa",
+    "remove_pending": "remove_pending", "remove_refinement": "remove_refinement",
     "restore_in_progress": "restore_in_progress", "delete_audio": "delete_audio", "resolve_qa": "resolve_qa",
     "insert_missing_image": "insert_image", "do_not_skip": "do_not_skip", "open_file": "open_file",
     "open_audio": "open_audio", "copy_qa": "copy_qa", "open_reader": "open_reader", "retranslate": "retranslate",
@@ -362,22 +386,74 @@ def spine_rows(model: Any, *, show_raw_title: bool = False) -> tuple:
 
 
 def _source_for(service: Any, book: Mapping[str, Any]) -> str:
-    """The raw source, else a path named like the workspace (never created, never linked)."""
-    source = service.raw_source(book)
+    """The raw source, else a path named like the workspace (never created, never linked; a run's workspace
+    that does not exist yet, in its glossary stage, still names the book). An RPG Maker game's workspace has the
+    game's folder, whose data files are its rows."""
+    game = getattr(service, "game_folder", None)
+    source = (game(book) if callable(game) else "") or service.raw_source(book)
     if source:
         return source
-    folder = book_workspace(service, book)
+    folder = book_workspace(service, book) or str(book.get("output_folder") or "")
     kind = str(book.get("workspace_kind") or "epub").lower()
     ext = {"txt": ".txt", "pdf": ".pdf", "html": ".html"}.get(kind, ".epub")
     return os.path.join(folder, os.path.basename(os.path.normpath(folder)) + ext) if folder else ""
 
 
 def make_owner(service: Any) -> Any:
-    """A ``ProgressOwner`` over the config snapshot; its config writes are saved back sparsely."""
+    """A ``ProgressOwner`` over the config snapshot; its config writes are saved back sparsely. Its
+    ``job_running`` is the job service's state (``jobs_running``), so the shared actions refuse their progress
+    writes while a job runs (``progress_core.progress_write_refusal``, the desktop Stop buttons' rule)."""
     progress_core = service.core.module("progress_core")
     if progress_core is None or not hasattr(progress_core, "ProgressOwner"):
         raise CoreMissing("progress_core.ProgressOwner")
-    return progress_core.ProgressOwner(service.config_snapshot(), save_config=service.save_owner_config)
+    owner = progress_core.ProgressOwner(service.config_snapshot(), save_config=service.save_owner_config)
+    owner.job_running = lambda: jobs_running(service)
+    return owner
+
+
+def jobs_running(service: Any) -> bool:
+    """A job of any instance runs (the job service's ``any_busy``; a service without it: ``busy``)."""
+    jobs = getattr(service, "jobs", None)
+    if jobs is None:
+        return False
+    for name in ("any_busy", "busy"):
+        value = getattr(jobs, name, None)
+        if value is None:
+            continue
+        try:
+            return bool(value() if callable(value) else value)
+        except Exception:
+            log.debug("reading the job state failed", exc_info=True)
+            return False
+    return False
+
+
+class _JobsOwner:
+    """The job state alone, for the shared refusal where no ``ProgressOwner`` is at hand."""
+
+    def __init__(self, service: Any) -> None:
+        self._service = service
+
+    def _is_any_process_running(self) -> bool:
+        return jobs_running(self._service)
+
+
+def write_refusal(service: Any) -> Optional[tuple]:
+    """``(kind, title, message)`` while a job runs: the shared refusal of every Progress Manager action that
+    writes a progress file (``progress_core.progress_write_refusal``; owner 2026-12-13: a running job keeps its
+    own copy of the progress and would undo the change). None when idle or in a core without it."""
+    core = getattr(service, "core", None)
+    lookup = getattr(core, "fn", None)
+    fn = lookup("progress_core", "progress_write_refusal") if callable(lookup) else None
+    if not callable(fn):
+        return None
+    refusal = fn(_JobsOwner(service))
+    return tuple(refusal) if refusal else None
+
+
+#: ``plan_action`` actions that write the progress file (Do not skip writes the config only).
+WRITE_ACTIONS = frozenset({"remove_qa", "ignore_qa", "unignore_qa", "remove_pending", "remove_refinement",
+                           "restore_in_progress", "reset_tts", "delete_audio", "resolve_qa", "insert_image"})
 
 
 def _row_vm(pres: Any) -> RowVM:
@@ -397,12 +473,15 @@ def _row_vm(pres: Any) -> RowVM:
     except (TypeError, ValueError):
         opf_position = None
     is_special = bool(getattr(pres, "is_special", False))
+    hidden = bool(getattr(pres, "hidden", False))
+    # a special file the run skips (the rows desktop's "Show special files" reveals): always listed on mobile
+    skipped_special = status == "skipped" and (is_special or hidden)
     return RowVM(
         key=str(getattr(pres, "row_id", "") or f"row:{getattr(pres, 'progress_key', '') or filename}"),
         kind=str(getattr(pres, "kind", "chapter") or "chapter"),
         status=status,
         icon=str(getattr(pres, "icon", "") or "❓"),
-        label=str(getattr(pres, "label", status) or status),
+        label=SPECIAL_SKIPPED_LABEL if skipped_special else str(getattr(pres, "label", status) or status),
         title=str(getattr(pres, "title", "") or filename),
         subtitle=str(getattr(pres, "subtitle", "") or ""),
         badges=tuple(str(b) for b in (getattr(pres, "badges", ()) or ()) if b),
@@ -413,8 +492,8 @@ def _row_vm(pres: Any) -> RowVM:
         output_file=str(getattr(pres, "output_file", "") or ""),
         filename=filename,
         is_special=is_special,
-        skipped_special=status == "skipped" and is_special,
-        hidden_unless_special=bool(getattr(pres, "hidden", False)),
+        skipped_special=skipped_special,
+        hidden_unless_special=hidden,
         search_text=" ".join(s for s in search if s),
         model=str(getattr(pres, "model", "") or ""),
         opf_position=opf_position,
@@ -463,10 +542,21 @@ def _chips(stats: Any, groups: Mapping[str, tuple]) -> tuple:
         "missing": (missing_emoji, missing_text, count("missing"),
                     {"refinement": "not_refined", "audio": "no_tts"}.get(mode, "not_translated")),
         "failed": (failed_icon, failed_label, count("failed"), "refine_failed" if mode == "refinement" else "failed"),
+        "qa_ignored": ("\U0001f648", "QA ignored", count("qa_ignored"), "qa_ignored"),
         "skipped": ("⏭️", "Skipped", count("skipped"), "skipped"),
     }
     return tuple(StatChip(group, *spec[group], pinned=group in _PINNED_GROUPS)
                  for group in PM_GROUP_ORDER if group in spec and (group in groups or group in _DEFAULT_GROUPS))
+
+
+def _total_label(total: int, chunks: int) -> str:
+    """"Total: N" / "Total: N (N-k chapters + k chunks)": ``progress_core._progress_total_label`` (the desktop
+    statistics label), here over the countable rows."""
+    try:
+        from progress_core import _progress_total_label
+    except Exception:  # the pure app modules import without the backend
+        return f"Total: {total}"
+    return _progress_total_label(total, chunks)
 
 
 def _view(book_progress: Any, *, groups: Mapping[str, tuple], show_special: bool, show_model: bool,
@@ -478,7 +568,8 @@ def _view(book_progress: Any, *, groups: Mapping[str, tuple], show_special: bool
     return ProgressView(
         rows=rows,
         chips=_chips(stats, groups),
-        total_text=str(getattr(stats, "total_label", "") or f"Total: {total}"),
+        # the skipped rows (special files, which mobile always lists) are not counted (owner 2026-11-16)
+        total_text=_total_label(max(0, total - skipped), int(getattr(stats, "chunks", 0) or 0)),
         completed=int(getattr(stats, "completed", 0) or 0),
         total=max(0, total - skipped),
         mode=str(getattr(stats, "mode", "text") or "text"),
@@ -494,6 +585,52 @@ def _view(book_progress: Any, *, groups: Mapping[str, tuple], show_special: bool
     )
 
 
+def _same_folder(a: str, b: str) -> bool:
+    from glossarion_mobile.services.workspace_sync import same_dir
+
+    return same_dir(a, b)
+
+
+_STAGE_ICONS = {"completed": "\u2705", "in_progress": "\U0001f504", "failed": "\u274c", "pending": "\u23f3"}
+
+
+def run_row(service: Any, book: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The row a run of ``book`` is for: the video's when ``book`` is one of its languages, else ``book``."""
+    import video_subtitle_job
+
+    folder = video_subtitle_job.video_folder(str(book.get("output_folder") or "") or book_workspace(service, book))
+    if not folder:
+        return book
+    name = os.path.basename(folder)
+    return {"name": name, "folder_name": name, "path": folder, "output_folder": folder, "type": "in_progress",
+            "is_in_progress": True, "in_library": False, "raw_source_path": video_subtitle_job.raw_of(folder)}
+
+
+def load_video_view(folder: str) -> ProgressView:
+    """Blocking: a video's stages (``video_subtitle_job.stage_rows``) as rows; ``raw`` of a language row is what its
+    own page opens (``language_views``), ``progress_key`` the part number or language tag of the actions."""
+    import video_subtitle_job as job
+
+    record = job.load_record(folder)
+    if record is None:
+        return ProgressView(output_dir=folder, error="Progress file could not be read", unreadable=True)
+    views = {os.path.basename(view[2]): view for view in job.language_views(folder, record) if os.path.isdir(view[2])}
+    rows = []
+    for row in job.stage_rows(folder, record):
+        status = {"pending": "pending", "failed": "failed", "in progress": "in_progress"}.get(row["status"], "completed")
+        rows.append(RowVM(
+            key=f"{row['kind']}:{row['key']}", kind=row["kind"], status=status, icon=_STAGE_ICONS[status],
+            label=row["text"], title=row["label"], subtitle=row["detail"], progress_key=str(row["key"]),
+            output_file=job.row_file(folder, record, row), raw=views.get(row["key"])))
+    languages = [row for row in rows if row.kind == "language"]
+    done = sum(row.status == "completed" for row in languages)
+    path = job.record_path(folder)
+    stat = os.stat(path)
+    return ProgressView(rows=tuple(rows), total_text=f"{done} of {len(languages)} languages finished", completed=done,
+                        total=len(languages), output_dir=folder, progress_file=path,
+                        signature=(stat.st_mtime_ns, stat.st_size))
+
+
 def load_progress_view(service: Any, book: Mapping[str, Any], *, show_special: bool = False,
                        show_model_info: bool = True, full: bool = False,
                        previous: Optional[ProgressView] = None) -> ProgressView:
@@ -506,9 +643,19 @@ def load_progress_view(service: Any, book: Mapping[str, Any], *, show_special: b
     # The resolved workspace is the fixed output folder: an organized book opens the workspace it came
     # from, never a new Output/<raw stem> (``build_book_progress`` derives and creates one without it).
     output_dir = book_workspace(service, book)
+    from glossarion_mobile.services.workspace_sync import is_video_folder
+
+    if is_video_folder(output_dir):
+        return load_video_view(output_dir)
     previous_state = previous.state if previous is not None else None
+    if previous_state is not None and output_dir and previous.output_dir and not _same_folder(previous.output_dir,
+                                                                                              output_dir):
+        # the book's workspace moved (into the Library's output folder, a joined spelling): a fresh view of the
+        # folder the next run uses, never a refresh of the old one (Retranslate would edit a folder nobody reads)
+        previous, previous_state = None, None
     try:
         if previous_state is not None and hasattr(progress_core, "refresh_book_progress"):
+            previous_state.owner.config = service.config_snapshot()
             toggles = (previous.show_special != show_special) or (previous.show_model_info != show_model_info)
             if toggles and hasattr(progress_core, "set_view_toggles"):
                 progress_core.set_view_toggles(previous_state, show_special_files=show_special,
@@ -571,7 +718,20 @@ def row_action_ids(service: Any, view: ProgressView, row: RowVM, selected: Seque
         ids = fn(state.owner, state.data, row.info, [r.info for r in selected] or None)
     except Exception:
         return None
-    return {_ROW_ACTION_IDS.get(i, i) for i in ids}
+    actions = {_ROW_ACTION_IDS.get(i, i) for i in ids}
+    if _has_glossary_name_issue(row.info):
+        actions.add("resolve_qa")
+    return actions
+
+
+def _has_glossary_name_issue(info: Mapping[str, Any]) -> bool:
+    entry = info.get("info")
+    if not isinstance(entry, Mapping):
+        return False
+    issues = entry.get("qa_issues_found") or ()
+    if isinstance(issues, str):
+        issues = (issues,)
+    return any(str(issue).startswith(("glossary_name_mismatch", "glossary_name_variant")) for issue in issues)
 
 
 @dataclass
@@ -610,10 +770,21 @@ def plan_action(service: Any, view: ProgressView, action: str, rows: Sequence[Ro
     prog = state.data.get("prog") or {}
     if not infos:
         return ActionPlan(action, refusal="Please select at least one chapter.")
+    if action in WRITE_ACTIONS:
+        refusal = write_refusal(service)
+        if refusal is not None:
+            return ActionPlan(action, refusal=str(refusal[2]), extra={"refusal_title": str(refusal[1])})
     if action == "remove_qa":
         targets = pa.plan_remove_qa_marks(prog, infos)
         if not targets:
             return ActionPlan(action, refusal="None of the selected chapters have 'qa_failed' or 'failed' status.")
+        return ActionPlan(action, targets, len(targets))
+    if action in ("ignore_qa", "unignore_qa"):
+        ignore = action == "ignore_qa"
+        targets = pa.plan_qa_ignore(prog, infos, ignore)
+        if not targets:
+            return ActionPlan(action, refusal="None of the selected chapters are QA failed." if ignore
+                              else "None of the selected chapters have an ignored QA failure.")
         return ActionPlan(action, targets, len(targets))
     if action == "remove_refinement":
         keys = pa.refinement_status_keys(prog, infos)
@@ -639,6 +810,13 @@ def plan_action(service: Any, view: ProgressView, action: str, rows: Sequence[Ro
         # (``_start_single_progress_qa_resolution``).
         info = infos[0]
         entry = info.get("info") if isinstance(info.get("info"), dict) else {}
+        output_dir = state.data.get("output_dir") or ""
+        if _has_glossary_name_issue(info):
+            path = exact_output_path(output_dir, info)
+            if path:
+                return ActionPlan(action, [info], 1, extra={"glossary_name_file": os.path.basename(path),
+                                  "output_dir": output_dir, "progress_path": state.data.get("progress_file")})
+            return ActionPlan(action, refusal="The chapter's translated output file is missing.")
         has_llm_token = service.core.fn("progress_core", "_progress_entry_has_llm_token_qa")
         if has_llm_token is not None and has_llm_token(entry):
             return ActionPlan(action, [info], 1,
@@ -667,19 +845,27 @@ def apply_action(service: Any, view: ProgressView, plan: ActionPlan, *, restore_
     action = plan.action
     try:
         if action == "remove_qa":
-            result = pa.remove_qa_marks(progress_file, output_dir, plan.targets)
-            return f"Removed failed mark from {int((result or {}).get('cleared', 0))} chapters."
+            cleared = int((pa.remove_qa_marks(progress_file, output_dir, plan.targets) or {}).get("cleared", 0))
+            return _result(f"Removed failed mark from {cleared} chapters.", cleared)
+        if action in ("ignore_qa", "unignore_qa"):
+            ignore = action == "ignore_qa"
+            result = pa.set_qa_ignored(progress_file, plan.targets, ignore)
+            return _result(pa.qa_ignore_message(result, ignore), (result or {}).get("changed"))
         if action == "remove_pending":
-            return pa.remove_pending_message(pa.remove_pending_marks(progress_file, output_dir, plan.targets))
+            result = pa.remove_pending_marks(progress_file, output_dir, plan.targets)
+            # skipped selections stay Pending with no reason on screen: then the text is said
+            return _result(pa.remove_pending_message(result), result.get("recovered") and not result.get("skipped"))
         if action == "remove_refinement":
-            cleared = pa.remove_refinement_status(progress_file, plan.targets)
-            return f"Removed refinement status from {int(cleared or 0)} chapter(s)."
+            cleared = int(pa.remove_refinement_status(progress_file, plan.targets) or 0)
+            return _result(f"Removed refinement status from {cleared} chapter(s).", cleared)
         if action == "restore_in_progress":
-            return pa.restore_in_progress_message(pa.restore_in_progress(progress_file, output_dir, plan.targets))
+            result = pa.restore_in_progress(progress_file, output_dir, plan.targets)
+            return _result(pa.restore_in_progress_message(result),
+                           any(result.get(k) for k in ("restored", "deleted", "failed")))
         if action == "reset_tts":
-            message = pa.reset_tts_message(pa.reset_tts(state.owner, progress_file, output_dir, plan.targets))
+            result = pa.reset_tts(state.owner, progress_file, output_dir, plan.targets)
             data["skip_cleanup"] = True  # desktop: no cleanup pass on the refreshes after a TTS reset
-            return message
+            return _result(pa.reset_tts_message(result), result.get("deleted") or result.get("status_reset"))
         if action == "delete_audio":
             pa.delete_row_audio(state.owner, data, plan.targets[0], plan.extra.get("audio_path"))
             return f"Deleted {os.path.basename(str(plan.extra.get('audio_path') or 'the audio file'))}."
@@ -705,16 +891,23 @@ def apply_action(service: Any, view: ProgressView, plan: ActionPlan, *, restore_
         if action == "do_not_skip":
             changed = pa.remove_special_keyword(state.owner, plan.extra["keyword"])
             if changed is False:
-                return "Nothing changed"
+                return TitledResult("Nothing changed")
             return f"⏭️ Do not skip: removed keyword '{plan.extra['keyword']}'"
     finally:
         service.mark_dirty()
     raise ValueError(action)
 
 
+def _result(text: str, changed: Any) -> str:
+    """A plain result when the action changed rows (the reloaded rows show it: no message), else a
+    :class:`TitledResult` the Chapters tab says ("nothing was changed" is not on screen)."""
+    return str(text) if changed else TitledResult(text)
+
+
 class TitledResult(str):
-    """An action's result text with the title of the desktop result box that shows it (``box_title``; '' when
-    the action's box has no title of its own, ``chapters_tab.ACTION_RESULT_TITLES`` then)."""
+    """An action's result text the Chapters tab shows because the reloaded rows do not (a QA repair, an image
+    insert, nothing changed), with the title of the desktop result box (``box_title``; '' when the action's box
+    has no title of its own, ``chapters_tab.ACTION_RESULT_TITLES`` then). A plain ``str`` result is not said."""
 
     box_title: str = ""
 
@@ -928,8 +1121,8 @@ IMAGE_DELETED = "Deleted {count} file(s).\n\nThey will be retranslated on the ne
 @dataclass(frozen=True)
 class ImageItemVM:
     key: str
-    kind: str  # "translated" | "cover" (``file_info`` row type)
-    status: str  # palette key: completed / skipped
+    kind: str  # "translated" | "pending" | "cover" (``file_info`` row type)
+    status: str  # palette key: completed / skipped / not_translated / in_progress / failed
     title: str
     label: str
     path: str = ""
@@ -952,9 +1145,11 @@ def _image_item_vm(index: int, info: Mapping[str, Any], text: str) -> ImageItemV
     title = " | ".join(parts[:-1]) if len(parts) > 1 else str(text or info.get("file") or "")
     label = parts[-1] if len(parts) > 1 else ""
     kind = str(info.get("type") or "translated")
-    return ImageItemVM(key=f"img:{index}:{info.get('file') or ''}", kind=kind,
-                       status="skipped" if kind == "cover" else "completed", title=title, label=label,
-                       path=str(info.get("path") or ""), index=index, raw=info)
+    # the shared row's status (an untranslated "pending" row: not_translated / in_progress / failed)
+    status = str(info.get("status") or ("skipped" if kind == "cover" else "completed"))
+    # an untranslated row has no output: its thumbnail is the source image
+    return ImageItemVM(key=f"img:{index}:{info.get('file') or ''}", kind=kind, status=status, title=title,
+                       label=label, path=str(info.get("path") or info.get("source") or ""), index=index, raw=info)
 
 
 def load_image_folder_view(service: Any, folder: str) -> ImageFolderView:
@@ -996,6 +1191,9 @@ def image_folder_action(service: Any, view: ImageFolderView, action: str, items:
     data = view.state if isinstance(view.state, dict) else None
     if data is None:
         raise ValueError("The image-folder progress could not be read")
+    refusal = write_refusal(service)
+    if refusal is not None:  # a running job would undo the change (owner 2026-12-13)
+        return str(refusal[1]), str(refusal[2])
     try:
         if action == "mark_skipped":
             mark = service.core.require("progress_core", "mark_image_folder_items_skipped")
@@ -1079,7 +1277,7 @@ def workspace_root_owner(service: Any, book: Mapping[str, Any]) -> Any:
     beside its workspace instead: ``<run root>/Glossary/<book>/`` while the run is live, and
     ``Attachments/<book>/Glossary/`` once the run finished (``workspace_sync.stash_run_glossary``), so the
     workspace's own parent is searched as the last root."""
-    folder = book_workspace(service, book)
+    folder = book_workspace(service, book) or str(book.get("output_folder") or "")
     if not folder:
         return None
     parent = os.path.dirname(os.path.abspath(folder))
@@ -1168,6 +1366,26 @@ def parallel_context_for(source: Any) -> Optional[dict]:
     return PARALLEL_CONTEXTS.get(_norm_path(source)) if source else None
 
 
+#: The config keys ``glossary_special_files`` reads (the Book page reloads the Glossary list when one changes).
+GLOSSARY_SPECIAL_FILE_KEYS = ("translate_special_files", "special_file_keywords", "special_file_exact",
+                              "never_consider_in_between_files_as_special")
+
+
+def glossary_special_files(service: Any) -> Optional[dict]:
+    """Blocking: the glossary extractor's special-file settings for the user's config
+    (``epub_special_files.glossary_special_file_settings_for_owner`` over a ``ProgressOwner``, seeded like the
+    desktop start-up and a job's owner): Translate special files, the keyword / exact lists and "Never consider
+    in-between files as special". Never this process's environment, which the app does not set. None when the
+    backend is missing (the rows then stay the core's own)."""
+    try:
+        from epub_special_files import glossary_special_file_settings_for_owner
+
+        return glossary_special_file_settings_for_owner(make_owner(service))
+    except Exception:
+        log.debug("glossary special-file settings unavailable", exc_info=True)
+        return None
+
+
 def load_glossary_view(service: Any, book: Mapping[str, Any], *, previous: Optional[GlossaryView] = None,
                        progress: Optional[ProgressView] = None) -> GlossaryView:
     """Blocking: the Glossary tab model (``glossary_progress_core``)."""
@@ -1188,28 +1406,50 @@ def load_glossary_view(service: Any, book: Mapping[str, Any], *, previous: Optio
             return GlossaryView(path=previous.path, book_title=previous.book_title or title, rows=previous.rows,
                                 chips=previous.chips, total_text=previous.total_text, deleted=True,
                                 glossary_file=previous.glossary_file, groups=groups, state=model)
+        # Settings › Translate special files / the keyword lists / the in-between rule changed since the model
+        # was built: the rows follow the settings the next extraction will use (request 3)
+        if hasattr(gpc, "glossary_special_files_changed"):
+            special = glossary_special_files(service)
+            if special is not None and gpc.glossary_special_files_changed(model, special):
+                gpc.apply_glossary_special_files(model, special)
         data = gpc.reload_glossary_progress(model)
     else:
         prog = getattr(state, "data", {}).get("prog") if state is not None else None
         pair = parallel_context_for(source)
+        special = None
         if pair is not None:  # Parallel EPUB pair: the working EPUB's progress, the mapped raw chapters
             model = gpc.open_glossary_progress(owner, source, output_dir=output_dir, prog=prog,
                                                source_override=pair.get("generated_path") or None,
                                                source_filenames=list(pair.get("raw_filenames") or []) or None)
         else:
-            model = gpc.open_glossary_progress(owner, source, output_dir=output_dir, prog=prog)
+            # the rows follow the extractor's own special-file decision from the user's settings (request 3)
+            special = glossary_special_files(service)
+            model = gpc.open_glossary_progress(owner, source, output_dir=output_dir, prog=prog, special_files=special)
             if model is None:
                 # a chat book: its glossary progress sits beside the workspace (``workspace_root_owner``)
                 beside = workspace_root_owner(service, book)
                 if beside is not None:
-                    model = gpc.open_glossary_progress(beside, source, output_dir=output_dir, prog=prog)
+                    model = gpc.open_glossary_progress(beside, source, output_dir=output_dir, prog=prog,
+                                                       special_files=special)
         if model is None:
-            return GlossaryView(book_title=title, empty=True, groups=groups)
+            # no glossary progress file yet: the files the first extraction will skip are listed already, at
+            # their spine position with the Skipped special mark, under the empty state (requests 2 and 3c)
+            special_rows: tuple = ()
+            if pair is None and special is not None and hasattr(gpc, "glossary_special_preview_rows"):
+                try:
+                    special_rows = tuple(_gp_row_vm(row, i) for i, row in enumerate(
+                        gpc.glossary_special_preview_rows(owner, source, special)))
+                except Exception:
+                    log.debug("listing the special files before extraction failed", exc_info=True)
+            return GlossaryView(book_title=title, empty=True, groups=groups, rows=special_rows)
         path = model._find_gp_for_file(model.fp) or getattr(model, "gp_path", None)
         data = None
     rows = [_gp_row_vm(row, i) for i, row in enumerate(gpc.glossary_rows(model, data))]
     pinned = [r for r in rows if r.pinned]
-    stats = gpc.glossary_stats(model, data) or {}
+    stats = dict(gpc.glossary_stats(model, data) or {})
+    special = sum(1 for r in rows if r.kind == "special")
+    if special:  # the Skipped chip counts the listed special files; Total stays the extractor's chapters
+        stats["skipped"] = int(stats.get("skipped", 0) or 0) + special
     glossary_file = None
     try:
         glossary_file = gpc.find_glossary_file(model)
@@ -1238,6 +1478,10 @@ def run_glossary_action(service: Any, view: GlossaryView, action: str, rows: Seq
     if model is None:
         raise ValueError("No glossary progress file")
     targets = [r.raw for r in rows]
+    if action in ("mark_completed", "remove"):
+        refusal = write_refusal(service)
+        if refusal is not None:  # a running job would undo the change (owner 2026-12-13)
+            return {"changed": False, "refusal": refusal}
     if action == "mark_completed":
         result = gpc.mark_glossary_completed(model, targets)
         service.mark_dirty()
@@ -1258,3 +1502,286 @@ def filter_rows(rows: Iterable[Any], status_filter: Optional[str], groups: Mappi
         return list(rows)
     members = tuple(groups.get(status_filter, (status_filter,)))
     return [r for r in rows if r.status in members]
+
+
+# ---------------------------------------------------------------------------
+# Interactive Images (the Progress Manager's third tab; interactive_images_progress_core)
+# ---------------------------------------------------------------------------
+
+#: interactive_images_progress_core statuses -> the app's status palette keys (``tokens.STATUS_PALETTE``).
+IMAGES_PALETTE_KEY = {
+    "completed": "completed", "css_only": "merged", "partial": "in_progress", "failed": "failed",
+    "rejected": "failed", "skipped": "skipped", "in_progress": "in_progress", "pending": "pending",
+    "stale": "in_progress", "not_built": "not_translated", "waiting": "queued",
+}
+IMAGES_KIND = "interactive_images"
+IMAGES_NO_WORKSPACE = "This book has no output workspace yet; translate it first"
+IMAGES_EMPTY = "No translated chapters yet. Interactive Images works on a book's translated chapters."
+
+
+@dataclass(frozen=True)
+class ImagesRowVM:
+    key: str
+    status: str
+    icon: str
+    label: str
+    title: str
+    subtitle: str = ""
+    images: int = 0
+    stale: bool = False
+    error: str = ""
+    palette: str = "pending"
+    raw: Any = None  # interactive_images_progress_core.ImagesRow
+    media: str = ""  # "image" | "gif" | "" (skipped: nothing planned)
+    gifs: int = 0  # how many of ``images`` are GIFs
+
+
+@dataclass(frozen=True)
+class ImagesView:
+    output_dir: str = ""
+    rows: tuple = ()
+    chips: tuple = ()
+    total_text: str = ""
+    tab_count: str = ""
+    signature: Any = None
+    error: Optional[str] = None
+    empty: bool = False
+    groups: Mapping[str, tuple] = field(default_factory=dict)
+    state: Any = None  # interactive_images_progress_core.ImagesModel
+    gifs: int = 0  # GIFs built in this book (the Export actions show once there is one)
+    tts_rows: tuple = ()  # the TTS tab's rows (TtsRowVM)
+    tts_text: str = ""  # its totals line
+
+
+#: the TTS tab's status -> palette (the Audio output mode's vocabulary: done / failed / pending / skipped)
+TTS_PALETTE_KEY = {"tts_completed": "completed", "failed": "failed", "in_progress": "in_progress",
+                   "pending": "pending", "skipped": "skipped", "no_tts": "skipped", "waiting": "queued"}
+
+
+@dataclass(frozen=True)
+class TtsRowVM:
+    key: str
+    status: str
+    icon: str
+    label: str
+    title: str
+    subtitle: str = ""
+    palette: str = "pending"
+    file: str = ""
+    raw: Any = None  # interactive_images_progress_core.TtsRow
+
+
+def _tts_row_vm(ipc: Any, row: Any) -> TtsRowVM:
+    label = ipc.TTS_STATUS_LABELS.get(row.status, row.status)
+    return TtsRowVM(key=row.key, status=row.status, icon=row.icon, label=label, title=os.path.splitext(row.key)[0],
+                    subtitle=str(row.error or ""), palette=TTS_PALETTE_KEY.get(row.status, "pending"),
+                    file=str(row.file or ""), raw=row)
+
+
+def tts_total_text(stats: Mapping[str, Any]) -> str:
+    return (f"Total: {stats.get('total', 0)} · ✅ Done: {stats.get('done', 0)} · ❌ Failed: {stats.get('failed', 0)}"
+            f" · ⬜ Not built: {stats.get('pending', 0)} · ⏭ Skipped: {stats.get('skipped', 0)}"
+            + (f" · 📝 Waiting: {stats['waiting']}" if stats.get("waiting") else ""))
+
+
+def _images_core(service: Any) -> Any:
+    ipc = service.core.module("interactive_images_progress_core")
+    if ipc is None or not hasattr(ipc, "open_progress"):
+        raise CoreMissing("interactive_images_progress_core")
+    return ipc
+
+
+def _images_row_vm(ipc: Any, row: Any) -> ImagesRowVM:
+    label = ipc.STATUS_LABELS.get(row.status, row.status)
+    media = str(getattr(row, "media", "") or "")
+    count = f"{row.images} image{'s' if row.images != 1 else ''}" if row.images else "no images"
+    if media:   # the type label of the row: the shared text ("2 GIFs", "no GIFs") with its icon
+        count = f"{ipc.MEDIA_ICONS[media]} {ipc.media_text(media, row.images)}"
+    title = os.path.splitext(row.key)[0]
+    subtitle = " · ".join(part for part in (count, row.error) if part)
+    return ImagesRowVM(key=row.key, status=row.status, icon=row.icon, label=label, title=title, subtitle=subtitle,
+                       images=int(row.images or 0), stale=bool(row.stale), error=str(row.error or ""),
+                       palette=IMAGES_PALETTE_KEY.get(row.status, "pending"), raw=row, media=media,
+                       gifs=int(getattr(row, "gifs", 0) or 0))
+
+
+def images_total_text(stats: Mapping[str, Any]) -> str:
+    """The Images tab's totals line. Images only (the default) keeps ``Total: n · Images: m``; with GIFs in the book
+    or planned it counts stills and GIFs apart and says how many chapters are each type."""
+    total = f"Total: {stats.get('total', 0)} · Images: "
+    if not (stats.get("gifs") or stats.get("gif_chapters")):
+        return total + str(stats.get("images", 0))
+    return (f"{total}{stats.get('still_images', 0)} · GIFs: {stats.get('gifs', 0)} · "
+            f"Chapters: {stats.get('image_chapters', 0)} image, {stats.get('gif_chapters', 0)} GIF")
+
+
+def _images_chips(ipc: Any, stats: Mapping[str, Any]) -> tuple:
+    chips = []
+    for group, text, _colour in ipc.STAT_CHIPS:
+        emoji, _sep, label = text.partition(" ")
+        members = ipc.STATUS_GROUPS.get(group, (group,))
+        chips.append(StatChip(group, emoji, label, int(stats.get(group, 0) or 0),
+                              IMAGES_PALETTE_KEY.get(members[0], "pending"),
+                              pinned=group in ("built", "not_built")))
+    return tuple(chips)
+
+
+def images_signature(service: Any, book: Mapping[str, Any]) -> Any:
+    """Blocking (the Book page's 2 s poll): the images progress file + the translation progress file
+    (``interactive_images_progress_core.book_signature``); None without a workspace."""
+    folder = book_workspace(service, book)
+    if not folder:
+        return None
+    try:
+        return _images_core(service).book_signature(folder)
+    except CoreMissing:
+        return None
+
+
+def images_skip_rules(service: Any, ipc: Any) -> dict:
+    """The glossary's skip rules for the Images / TTS lists, read exactly as the Interactive Images job reads them
+    (``glossary_skip_rules(config, owner)`` over a ``ProgressOwner``: the special-file settings the Glossary tab
+    and the glossary run use), so the list and the runner's choice of chapters agree."""
+    config = service.config_snapshot()
+    try:
+        owner = make_owner(service)
+    except Exception:   # no progress core, or a service without owner config writes: the config keys alone
+        log.debug("images skip rules without a ProgressOwner", exc_info=True)
+        owner = None
+    return ipc.glossary_skip_rules(config, owner)
+
+
+def load_images_view(service: Any, book: Mapping[str, Any], *, previous: Optional[ImagesView] = None) -> ImagesView:
+    """Blocking: the Images tab model (rows, stats, staleness) over ``interactive_images_progress_core``."""
+    try:
+        ipc = _images_core(service)
+    except CoreMissing:
+        return ImagesView(error="Interactive Images is not available in this build", empty=True)
+    groups = {str(k): tuple(v) for k, v in ipc.STATUS_GROUPS.items()}
+    folder = book_workspace(service, book)
+    if not folder or not os.path.isdir(folder):
+        return ImagesView(error=IMAGES_NO_WORKSPACE, empty=True, groups=groups)
+    model = previous.state if previous is not None and previous.state is not None \
+        and _same_folder(previous.output_dir, folder) else None
+    rules = images_skip_rules(service, ipc)
+    if model is None:
+        model = ipc.open_progress(folder, rules)
+    else:
+        # the settings may have changed since (special files, the in-between rule, the skip range, the Media mode)
+        model.rules = rules
+        ipc.reload_progress(model)
+    rows = ipc.image_rows(model)
+    stats = ipc.image_stats(model, rows)
+    tts_rows = ipc.tts_rows(model)
+    return ImagesView(
+        output_dir=folder,
+        rows=tuple(_images_row_vm(ipc, row) for row in rows),
+        chips=_images_chips(ipc, stats),
+        total_text=images_total_text(stats),
+        tab_count=ipc.tab_count_text(stats),
+        signature=ipc.book_signature(folder),
+        empty=not rows,
+        groups=groups,
+        state=model,
+        gifs=int(stats.get("gifs", 0) or 0),
+        tts_rows=tuple(_tts_row_vm(ipc, row) for row in tts_rows),
+        tts_text=tts_total_text(ipc.tts_stats(model, tts_rows)),
+    )
+
+
+def images_action_reason(service: Any, view: Optional[ImagesView], action: str, rows: Sequence[ImagesRowVM], *,
+                         running: bool = False) -> Optional[str]:
+    """Why an Images tab action cannot run (the shared ``action_reason`` rules + this app's state)."""
+    if view is None or not view.output_dir:
+        return view.error if view is not None and view.error else IMAGES_NO_WORKSPACE
+    try:
+        ipc = _images_core(service)
+    except CoreMissing:
+        return "Interactive Images is not available in this build"
+    if action in ("build", "retry") and not service.has_job_kind(IMAGES_KIND):
+        return "The job service is not running"
+    if action in EXPORT_ACTIONS:
+        return None if export_paths(view, action, rows) else EXPORT_ACTIONS[action][1]
+    return ipc.action_reason(action, [r.raw for r in rows], running=running)
+
+
+#: Flet-only row actions (the desktop has no share sheet): id -> (label, reason when there is nothing to export)
+EXPORT_ACTIONS = {
+    "export_videos": ("🎬 Export videos", "No video clips kept for the selected chapters"),
+    "export_gifs": ("🎞 Export GIFs", "No GIFs for the selected chapters"),
+}
+
+
+def export_paths(view: Optional[ImagesView], action: str, rows: Sequence[ImagesRowVM]) -> list:
+    """The files an Export action hands to the share sheet: the kept clips (``videos/``, the originals before the
+    GIF conversion; ``videos_for_rows``) or the GIFs of ``rows``. [] without any (the action is then disabled)."""
+    if view is None or not view.output_dir:
+        return []
+    try:
+        import interactive_images_progress_core as ipc
+    except ImportError:
+        return []
+    raws = [r.raw for r in rows if r is not None and r.raw is not None]
+    if action == "export_videos":
+        return ipc.videos_for_rows(view.output_dir, raws)
+    if action == "export_gifs":
+        seen: dict = {}
+        for row in raws:
+            for path in ipc.open_targets(view.output_dir, row)["images"]:
+                if path.lower().endswith(".gif"):
+                    seen[path] = None
+        return list(seen)
+    return []
+
+
+def run_images_action(service: Any, view: ImagesView, action: str, rows: Sequence[ImagesRowVM]) -> Any:
+    """Blocking: Mark for rebuild / Delete images (writes), Show plan / Open (reads). ``build`` / ``retry`` are
+    jobs (``images_spec``)."""
+    ipc = _images_core(service)
+    targets = ipc.action_targets(action, [r.raw for r in rows])
+    folder = view.output_dir
+    if action == "mark":
+        return ipc.mark_for_rerun(ipc.core.progress_path(folder), targets)
+    if action == "delete":
+        return ipc.delete_entries(folder, targets)
+    if action == "show_plan":
+        return "\n\n".join(f"── {row.key} ──\n{ipc.plan_text(row)}" for row in targets)
+    if action in ("open_images", "open_chapter", "open_folder"):
+        if action == "open_folder":
+            return ipc.core.interactive_dir(folder)
+        return [ipc.open_targets(folder, row) for row in targets]
+    raise ValueError(action)
+
+
+def tts_spec(service: Any, book: Mapping[str, Any], keys: Optional[Sequence[str]] = None) -> Any:
+    """The narration-only ``interactive_images`` job (the TTS tab's Generate / Redo)."""
+    return images_spec(service, book, keys, tts_only=True)
+
+
+def run_tts_action(service: Any, view: ImagesView, action: str, rows: Sequence[TtsRowVM]) -> Any:
+    """Blocking: ``reset`` (Reset TTS Selected: forget the records, delete the audio, drop the player) and the
+    reset half of ``redo`` (the tab then submits ``tts_spec``); ``open_folder`` gives the audio folder."""
+    ipc = _images_core(service)
+    keys = [r.key for r in rows if r.status != "skipped"]
+    if action in ("reset", "redo"):
+        return ipc.reset_tts(view.output_dir, keys)
+    if action == "open_folder":
+        return ipc.core.audio_dir(view.output_dir)
+    raise ValueError(action)
+
+
+def images_spec(service: Any, book: Mapping[str, Any], keys: Optional[Sequence[str]] = None, *,
+                tts_only: bool = False) -> Any:
+    """The ``interactive_images`` job for a book (``keys``: output file names; None = every chapter that needs
+    a build, like the desktop "Build pending"). ``tts_only``: just the narration pass (the TTS tab)."""
+    from glossarion_mobile.services.jobs import JobSpec
+
+    folder = book_workspace(service, book)
+    params: dict = {}
+    if keys is not None:
+        params["keys"] = [str(k) for k in keys]
+    if tts_only:
+        params["tts_only"] = True
+    title = str(book.get("name") or os.path.basename(os.path.normpath(folder)) or "Book")
+    return JobSpec(kind=IMAGES_KIND, title=title, inputs=(folder,), params=params,
+                   origin=service.origin_for(book) if hasattr(service, "origin_for") else {})

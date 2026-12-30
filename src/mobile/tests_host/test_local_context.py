@@ -47,17 +47,19 @@ def _event(value):
     return type("E", (), {"control": type("C", (), {"value": value})()})()
 
 
-def test_context_control_slider_steps_and_the_field_goes_past_16384():
+def test_context_control_slider_steps_and_the_field():
     from glossarion_mobile.ui.screens.local_models_panel import ContextControl
 
     seen = []
     control = ContextControl(8192, seen.append)
-    assert (control.slider.min, control.slider.max, control.slider.divisions) == (2048, 16384, 14)
+    assert (control.slider.min, control.slider.max, control.slider.divisions) == (2048, 262144, 254)
     assert control.slider.value == 8192 and control.field.value == "8192"
     control._from_slider(_event(12100.0))  # snaps to 1,024 steps
     assert seen[-1] == 12288 and control.field.value == "12288"
-    control._from_field(_event("32768"))  # the field goes beyond the slider, which stays at its end
-    assert seen[-1] == 32768 and control.slider.value == 16384
+    control._from_slider(_event(262144.0))  # the slider's end, what the models support (owner 2026-10-31)
+    assert seen[-1] == 262144 and control.field.value == "262144"
+    control._from_field(_event("65537"))  # the field takes exact values
+    assert seen[-1] == 65537 and control.slider.value == 65537
     count = len(seen)
     for bad in ("", "abc", "100", "999999"):  # not a number, below 512, above presets.MAX_CTX
         control._from_field(_event(bad))
@@ -66,7 +68,9 @@ def test_context_control_slider_steps_and_the_field_goes_past_16384():
     assert control.slider.value == 4096 and control.field.value == "4096" and control.value == 4096
 
 
-def test_choosing_heavy_resets_the_context_and_the_slider_shows_2048(tmp_path):
+def test_choosing_a_model_keeps_the_saved_context(tmp_path):
+    """Mobile hotfix 2 (owner: "my setting ... 16384 is not applying"): Use no longer resets the saved
+    Context to the model's own; with none saved the model's own still applies (2,048 for Heavy)."""
     from glossarion_mobile.ui.screens.local_models_panel import LocalModelsPanel
 
     service, engine = _service(tmp_path)
@@ -74,17 +78,19 @@ def test_choosing_heavy_resets_the_context_and_the_slider_shows_2048(tmp_path):
     panel = LocalModelsPanel(service=service, prefs=service.prefs, use_model=lambda m: model.update(id=m),
                              current_model=lambda: model["id"])
     panel.build()
-    assert panel.context.value == 4096  # Light's own context (a file under 4 GB)
+    assert panel.context.value == 24576  # shared default
     assert panel.save_context(16384) is None and service.settings()["n_ctx"] == 16384
     assert service.context_for(LIGHT) == 16384
 
     assert asyncio.run(panel.activate(HEAVY, "Heavy"))
-    assert model["id"] == f"local/{HEAVY}" and service.settings()["n_ctx"] == 0  # back to the model's own
-    assert panel.context.value == 2048 and panel.context.slider.value == 2048 and panel.ctx_field.value == "2048"
-    assert engine.loads[-1][1] == 2048
-
+    assert model["id"] == f"local/{HEAVY}" and service.settings()["n_ctx"] == 16384  # kept
+    assert panel.context.value == 16384 and panel.ctx_field.value == "16384" and engine.loads[-1][1] == 16384
     assert asyncio.run(panel.activate(LIGHT, "Light"))
-    assert panel.context.value == 4096 and engine.loads[-1][1] == 4096
+    assert panel.context.value == 16384 and engine.loads[-1][1] == 16384
+
+    assert panel.save_context(0) is None  # nothing saved: each model's own
+    assert asyncio.run(panel.activate(HEAVY, "Heavy"))
+    assert panel.context.value == 24576 and panel.context.slider.value == 24576 and engine.loads[-1][1] == 24576
     panel.dispose()
 
 
@@ -92,10 +98,10 @@ def test_a_changed_context_reloads_the_loaded_model(tmp_path):
     service, engine = _service(tmp_path)
     service.load_blocking(LIGHT)
     service.load_blocking(LIGHT)
-    assert [load[1] for load in engine.loads] == [4096]  # same context: no reload
+    assert [load[1] for load in engine.loads] == [24576]  # same context: no reload
     service.save_context(12288)
     service.load_blocking(LIGHT)
-    assert [load[1] for load in engine.loads] == [4096, 12288]
+    assert [load[1] for load in engine.loads] == [24576, 12288]
 
 
 def test_local_jobs_use_batch_size_1_and_the_saved_output_up_to_the_context(tmp_path):
@@ -105,7 +111,7 @@ def test_local_jobs_use_batch_size_1_and_the_saved_output_up_to_the_context(tmp_
     svc.set_default_service(service)
     try:
         config = sw.with_mobile_streaming_defaults({"model": f"local/{LIGHT}"})
-        assert config["batch_size"] == 1 and config["max_output_tokens"] == 2048
+        assert config["batch_size"] == 1 and config["max_output_tokens"] == 12288
         service.save_context(20000)
         config = sw.with_mobile_streaming_defaults({"model": f"local/{LIGHT}", "max_output_tokens": 16384,
                                                     "batch_size": 3})
@@ -114,7 +120,7 @@ def test_local_jobs_use_batch_size_1_and_the_saved_output_up_to_the_context(tmp_
         config = sw.with_mobile_streaming_defaults({"model": f"local/{LIGHT}", "max_output_tokens": 50000})
         assert config["max_output_tokens"] == 20000  # never more than the context
         service.save_context(0)
-        assert sw.with_mobile_streaming_defaults({"model": f"local/{HEAVY}"})["max_output_tokens"] == 1024
+        assert sw.with_mobile_streaming_defaults({"model": f"local/{HEAVY}"})["max_output_tokens"] == 12288
         # a cloud model keeps the saved budget
         assert sw.with_mobile_streaming_defaults({"model": "gpt-6", "max_output_tokens": 16384})["max_output_tokens"] == 16384
     finally:
@@ -136,7 +142,7 @@ def test_a_job_exports_each_on_device_models_context_for_the_glossary_chunk_budg
         assert svc.CONTEXT_ENV not in os.environ
     svc.set_default_service(service)
     try:
-        assert sw.local_context_env() == f"local/{LIGHT}=4096;local/{HEAVY}=2048"
+        assert sw.local_context_env() == f"local/{LIGHT}=24576;local/{HEAVY}=24576"
         service.save_context(12288)
         with jobs.local_context_scope():
             assert os.environ[svc.CONTEXT_ENV] == f"local/{LIGHT}=12288;local/{HEAVY}=12288"
@@ -176,9 +182,11 @@ def test_welcome_request_size_shows_the_context_for_an_on_device_model(tmp_path)
     service, _engine = _service(tmp_path)
     s = _welcome(service, f"local/{HEAVY}")
     rows = _by_key(s._run_budget())
-    assert rows["welcome-ctx"].value == "2048" and rows["welcome-ctx-slider"].value == 2048
+    # owner 2026-10-31: Welcome starts every on-device model at 16,384 when no Context is saved
+    assert rows["welcome-ctx"].value == "24576" and rows["welcome-ctx-slider"].value == 24576
+    assert service.settings()["n_ctx"] == 24576
     # owner 2026-10-20: both editable; the output starts at half the context and never exceeds it
-    assert rows["welcome-max-tokens"].value == "1024" and not rows["welcome-max-tokens"].disabled
+    assert rows["welcome-max-tokens"].value == "12288" and not rows["welcome-max-tokens"].disabled
     assert not rows["welcome-max-tokens-slider"].disabled
     assert s.default_batch_size() == 1
     s.context_control._from_slider(_event(10240.0))
@@ -202,7 +210,7 @@ def test_welcome_finish_saves_the_request_size_it_showed(tmp_path):
     service, _engine = _service(tmp_path)
     s = _welcome(service, f"local/{HEAVY}")
     updates = s.finish()
-    assert updates["batch_size"] == 1 and updates["max_output_tokens"] == 1024  # Heavy: 2,048 context
+    assert updates["batch_size"] == 1 and updates["max_output_tokens"] == 12288  # half of Welcome's 24,576
 
     s = _welcome(service, "gpt-6")
     updates = s.finish()

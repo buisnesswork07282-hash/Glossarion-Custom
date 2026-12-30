@@ -72,6 +72,10 @@ Rules: Python 3.10 compatible; never import PySide6, translator_gui or dpi_setup
 
 import json
 import os
+# Multi-instance: an instance >= 2 keeps its payload folders under Payloads/Instance N
+from instance_plan import instance_payloads_dir
+from subtitle_processor import SUBTITLE_EXTENSIONS
+from urllib.parse import unquote
 import re
 import sys
 import threading
@@ -80,6 +84,7 @@ from dataclasses import dataclass, field
 
 from app_paths import _get_app_dir
 from epub_package import find_epub_opf_member, find_opf_path
+from glossary_document import extraction_backup_note
 from image_job import ImageJobMixin
 from job_runner import JobHooksMixin
 from rpgmaker_job import RPGMAKER_GAME_INPUTS_ATTR, RpgMakerJobMixin
@@ -87,6 +92,7 @@ from run_env import RunEnvMixin
 from settings_rules import delay_log_value
 from stop_control import clear_client_cancellation, make_run_id, prepare_glossary_stop_file, reset_stop_env
 from title_tag_translation import DEFAULT_IMAGE_ONLY_TITLE_TAG_SYSTEM_PROMPT
+from video_subtitle_job import MEDIA_EXTENSIONS, VideoSubtitleMixin
 
 __all__ = [
     "GlossaryPipelineMixin",
@@ -118,6 +124,86 @@ UI_QUESTION_FIELDS = {
 UNSHARED_UI_REQUESTS = {
     "trigger_qa_scan": "⚠️ The post-translation QA scan is not available in this build yet; skipped",
 }
+
+#: Input extensions a run handles by name (the desktop Browse filter); a file with another
+#: extension is checked for EPUB content by ``_windows_supported_input_path``.
+SUPPORTED_INPUT_EXTENSIONS = frozenset({
+    '.epub', '.zip', '.cbz', '.pdf', '.html', '.htm', '.xhtml', '.txt', '.json', '.csv', '.md',
+    '.sdlxliff', '.xliff', *SUBTITLE_EXTENSIONS, *IMAGE_ATTACHMENT_EXTENSIONS, *MEDIA_EXTENSIONS, '.exe',
+})
+
+
+def _windows_long_path(path):
+    """The long form of a Windows short (8.3) path such as ``61B035~1.EPU``; *path* otherwise."""
+    if not sys.platform.startswith('win') or '~' not in str(path or ''):
+        return path
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        get_long = ctypes.windll.kernel32.GetLongPathNameW
+        get_long.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_long.restype = wintypes.DWORD
+        source = os.path.normpath(str(path))
+        size = 1024
+        for _attempt in range(3):
+            buffer = ctypes.create_unicode_buffer(size)
+            length = get_long(source, buffer, size)
+            if not length:
+                return path
+            if length < size:
+                long_path = buffer.value
+                if os.path.normcase(long_path) == os.path.normcase(source):
+                    return path
+                return long_path
+            size = length + 1
+    except Exception:
+        pass
+    return path
+
+
+def _copy_disguised_epub_input(owner, path, name):
+    """Copy an EPUB that cannot be renamed in place into the work or output folder as ``.epub``."""
+    try:
+        folder = (
+            getattr(owner, '_direct_text_archive_conversion_dir', '')
+            or os.environ.get('OUTPUT_DIRECTORY')
+            or (getattr(owner, 'config', None) or {}).get('output_directory')
+        )
+        if not folder:
+            try:
+                folder = owner._get_output_base_dir(path)
+            except Exception:
+                folder = os.path.join(_get_app_dir(), "Converted Inputs")
+        os.makedirs(folder, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(name))[0].rstrip(" .") or "input"
+        candidate = os.path.join(folder, stem + '.epub')
+        counter = 2
+        while os.path.exists(candidate):
+            try:
+                # The same book picked again reuses its earlier copy.
+                if (os.path.getsize(candidate) == os.path.getsize(path)
+                        and os.path.getmtime(candidate) >= os.path.getmtime(path)):
+                    owner.append_log(f"📝 Using the earlier .epub copy of {os.path.basename(path)}: {candidate}")
+                    return candidate
+            except OSError:
+                pass
+            candidate = os.path.join(folder, f"{stem}_windows_safe_{counter}.epub")
+            counter += 1
+        import shutil
+
+        shutil.copy2(path, candidate)
+        owner.append_log(
+            f"📝 {os.path.basename(path)} is an EPUB; copied it as {os.path.basename(candidate)} "
+            f"into {folder} so it can be translated"
+        )
+        return candidate
+    except Exception as exc:
+        try:
+            owner.append_log(f"⚠️ Could not copy {os.path.basename(path)} as an .epub: {exc}")
+        except Exception:
+            pass
+        return path
 
 #: Every name PipelineHooksMixin defines (desktop hooks / GUI method defaults).
 PIPELINE_HOOKS = (
@@ -255,6 +341,33 @@ class PipelineHooksMixin(JobHooksMixin):
         return None
 
 
+def _image_glossary_run_stop(output_dir, folder_name):
+    """The image glossary run's stop tracker (glossary_history.RunStop) for ``<folder>_glossary``: a stop
+    that ends the run records the glossary when it started -> what it left behind. Tracking off: inert."""
+    import glossary_history
+    return glossary_history.RunStop(
+        glossary_history.glossary_file_for(os.path.join(output_dir, f"{folder_name}_glossary.json")),
+        "stop_image_glossary", "Image glossary")
+
+
+def _is_relations_tracker_file(name):
+    """A relations tracker sidecar is never a glossary candidate."""
+    try:
+        from glossary_paths import is_relations_tracker_file
+    except Exception:
+        return False
+    return is_relations_tracker_file(name)
+
+
+def _is_description_tracker_file(name):
+    """A Description tracker sidecar is never a glossary candidate."""
+    try:
+        from glossary_paths import is_description_tracker_file
+    except Exception:
+        return False
+    return is_description_tracker_file(name)
+
+
 class GlossaryPipelineMixin(PipelineHooksMixin):
     """Glossary extraction and glossary auto-loading/auto-mapping, plus the input-selection
     helpers both pipelines use (moved verbatim; see the module docstring)."""
@@ -373,7 +486,7 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
                 manifest = {}
                 for item in root.findall('.//opf:manifest/opf:item', ns):
                     item_id = item.get('id')
-                    href = item.get('href')
+                    href = unquote(item.get('href') or '')
                     media_type = item.get('media-type', '')
                     if item_id and href and (
                         'html' in media_type.lower() or
@@ -560,7 +673,7 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
                 manifest = {}
                 for item in root.findall('.//opf:manifest/opf:item', ns):
                     item_id = item.get('id')
-                    href = item.get('href')
+                    href = unquote(item.get('href') or '')
                     
                     if item_id and href:
                         filename = os.path.basename(href)
@@ -721,6 +834,35 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
             self.append_log(f"⚠️ Error in OPF sorting: {e}")
             return file_list
 
+    def _glossary_setup_refusal(self):
+        """Why glossary extraction of a text source cannot start, in the words
+        ``_extract_glossary_from_text_file`` logs when it refuses: no model, a Vertex AI model
+        without credentials, a keyed model without an API key. None when it can start (a
+        traditional translation API skips the extraction by itself). Reads only, logs nothing.
+
+        ``_process_text_file`` makes the same checks, so a run that fails here cannot translate
+        either.
+        """
+        model = str(getattr(self, 'model_var', '') or '').strip()
+        if not model:
+            return "No model is selected."
+        from text_jobs import is_traditional_translation_api
+        if is_traditional_translation_api(model):
+            return None
+        if '@' in model or model.startswith('vertex/'):
+            google_creds = self.config.get('google_cloud_credentials')
+            if not google_creds or not os.path.exists(google_creds):
+                return "Google Cloud credentials required for Vertex AI models."
+            return None
+        try:
+            from unified_api_client import UnifiedClient as _UC
+            model_needs_api_key = _UC._model_needs_api_key(model)
+        except Exception:
+            model_needs_api_key = bool(model)  # safe fallback
+        if model_needs_api_key and not self.api_key_entry.text():
+            return "Please enter your API key."
+        return None
+
     def run_glossary_extraction_direct(self, force_balanced_request_merging=False):
         """Run glossary extraction directly - handles multiple files and different file types"""
         try:
@@ -814,23 +956,23 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
             # Ensure streaming flags are applied to glossary runtime (mirrors translation flow)
             _force_stream = bool(getattr(self, '_force_stream_all', False))
             try:
-                stream_on = _force_stream or bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', False)))
+                stream_on = _force_stream or bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', True)))
                 os.environ['ENABLE_STREAMING'] = '1' if stream_on else '0'
                 self.append_log(f"🛰️ Streaming {'enabled' if stream_on else 'disabled'} (exported ENABLE_STREAMING)")
             except Exception:
                 pass
             try:
-                allow_batch_logs = _force_stream or bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', False)))
+                allow_batch_logs = _force_stream or bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', True)))
                 os.environ['ALLOW_BATCH_STREAM_LOGS'] = '1' if allow_batch_logs else '0'
             except Exception:
                 pass
             try:
-                allow_authgpt_logs = _force_stream or bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', False)))
+                allow_authgpt_logs = _force_stream or bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', True)))
                 os.environ['ALLOW_AUTHGPT_BATCH_STREAM_LOGS'] = '1' if allow_authgpt_logs else '0'
             except Exception:
                 pass
             try:
-                stream_thinking = _force_stream or bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', False)))
+                stream_thinking = _force_stream or bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', True)))
                 os.environ['STREAM_THINKING_LOGS'] = '1' if stream_thinking else '0'
             except Exception:
                 pass
@@ -844,6 +986,7 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
                 os.environ['THINKING_BUDGET'] = self.thinking_budget_var if self.enable_gemini_thinking_var else '0'
                 os.environ['GEMINI_THINKING_LEVEL'] = getattr(self, 'thinking_level_var', 'high')
                 os.environ['GEMINI_SERVICE_TIER'] = getattr(self, 'gemini_service_tier_var', 'off')
+                os.environ['GEMINI_LONG_DECODE'] = getattr(self, 'gemini_long_decode_var', 'auto')
                 os.environ['FORCE_SERVICE_TIER_UNKNOWN_ROUTES'] = '1' if self.force_service_tier_unknown_routes_var else '0'
                 # GPT/OpenRouter reasoning
                 os.environ['ENABLE_GPT_THINKING'] = "1" if self.enable_gpt_thinking_var else "0"
@@ -929,10 +1072,10 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
                     image_files.append(file_path)
                 elif ext in {
                     '.epub', '.txt', '.pdf', '.sdlxliff',
-                    '.srt', '.ass', '.lrc',
+                    *SUBTITLE_EXTENSIONS,
                 }:
                     glossary_source = file_path
-                    if ext in {'.srt', '.ass', '.lrc'}:
+                    if ext in SUBTITLE_EXTENSIONS:
                         subtitle_info = self._subtitle_zip_output_info(file_path)
                         if isinstance(subtitle_info, dict):
                             archive_path = str(
@@ -1045,12 +1188,18 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
                 ):
                     successful += 1
                     successful_items.append(f"📄 {output_path}")
+                    successful_items[-1] += extraction_backup_note(
+                        output_path, complete=True, config=self.config, append_log=self.append_log)
                 else:
                     # If failed but we have a partial file (checked inside _extract...), add to success list with note
                     # We need to manually check if partial file exists since _extract returns False on stop
                     partial_path = os.path.splitext(output_path)[0] + '.csv'
                     if os.path.exists(partial_path):
                         successful_items.append(f"📄 {partial_path} (Partial)")
+                        # The stopped run's glossary is backed up too (Glossary Editor > Restore Backup)
+                        successful_items[-1] += extraction_backup_note(
+                            output_path, complete=False, stopped=bool(self.stop_requested),
+                            config=self.config, append_log=self.append_log)
                     failed += 1
             
             # Final summary
@@ -1083,7 +1232,8 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
             # Payloads > Auto-update (desktop setting): this run's payloads into the readable summary
             import payload_summary
             payload_summary.auto_update(self)
-            
+            return successful > 0 and failed == 0 and not self.stop_requested
+
         except Exception as e:
             self.append_log(f"❌ Glossary extraction setup error: {e}")
             import traceback
@@ -1132,6 +1282,7 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
             self.glossary_progress_manager = self._init_image_glossary_progress_manager(folder_name, output_dir)
             
             all_glossary_entries = []
+            run_stop = _image_glossary_run_stop(output_dir, folder_name)  # the diff history's stop version
             processed = 0
             skipped = 0
             
@@ -1221,7 +1372,7 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
             # Set up thread-safe payload directory
             thread_name = threading.current_thread().name
             thread_id = threading.current_thread().ident
-            thread_dir = os.path.join("Payloads", "glossary", f"{thread_name}_{thread_id}")
+            thread_dir = os.path.join(instance_payloads_dir("Payloads"), "glossary", f"{thread_name}_{thread_id}")
             try:
                 os.makedirs(thread_dir, exist_ok=True)
             except (PermissionError, OSError):
@@ -1236,6 +1387,7 @@ class GlossaryPipelineMixin(PipelineHooksMixin):
             for i, image_path in enumerate(image_files):
                 if self.stop_requested:
                     self.append_log("⏹️ Glossary extraction stopped by user")
+                    run_stop.where = f"before image {i+1}/{len(image_files)}"
                     break
                 
                 image_name = os.path.basename(image_path)
@@ -1388,8 +1540,15 @@ Important rules:
                     self.append_log(f"      🌐 Extracting glossary from image...")
                     
                     # API call with interrupt support (use 'glossary' context so empty responses are handled correctly)
-                    response = self._call_api_with_interrupt(
-                        client, messages, image_base64, temperature, max_tokens, context='glossary'
+                    # A tall image is chunked like image translation chunks it (image_translator).
+                    from image_translator import send_image_glossary_request
+                    response = send_image_glossary_request(
+                        lambda msgs, b64: self._call_api_with_interrupt(
+                            client, msgs, b64, temperature, max_tokens, context='glossary'
+                        ),
+                        messages, image_path, image_base64, log=self.append_log,
+                        stop_check=lambda: self.stop_requested,
+                        history_path=os.path.join(output_dir, f"{folder_name}_glossary.json"),
                     )
                     
                     # If the user requested stop *after* this API call returned:
@@ -1398,6 +1557,7 @@ Important rules:
                     if self.stop_requested and not (bool(getattr(self, 'graceful_stop_active', False)) or (os.environ.get('GRACEFUL_STOP') == '1')):
                         self.append_log("⏹️ Glossary extraction stopped after API call")
                         self.glossary_progress_manager.update(image_path, content_hash, status="cancelled")
+                        run_stop.record(f"after image {i+1}/{len(image_files)}")
                         return False
                     
                     # Get response content
@@ -1438,6 +1598,16 @@ Important rules:
                             
                             # Parse JSON
                             glossary_data = json.loads(glossary_json)
+                            if isinstance(glossary_data, dict):
+                                # {"entries": [...]} (or "glossary", ...) is the list inside; one entry, a list of one
+                                glossary_data = next((
+                                    value for key, value in glossary_data.items()
+                                    if key in ('entries', 'glossary', 'characters', 'terms', 'data')
+                                    and isinstance(value, list)
+                                ), [glossary_data] if 'raw_name' in glossary_data else glossary_data)
+                            if not isinstance(glossary_data, list):
+                                # {}, {"error": ...} or a quoted sentence: not a glossary, never "0 entries"
+                                raise json.JSONDecodeError("not a JSON glossary array", glossary_json, 0)
                             
                             # Process entries
                             entries_for_this_image = []
@@ -1504,6 +1674,7 @@ Important rules:
                             # which handles JSON, CSV with headers, and headerless CSV
                             try:
                                 from extract_glossary_from_epub import parse_api_response
+                                from glossary_translation_gate import is_empty_glossary_answer
                                 parsed_entries = parse_api_response(glossary_json.strip())
                                 entries_for_this_image = []
                                 for entry in parsed_entries:
@@ -1534,6 +1705,16 @@ Important rules:
                                     processed += 1
                                     if all_glossary_entries:
                                         self._save_intermediate_glossary_with_skip(folder_name, all_glossary_entries)
+                                elif is_empty_glossary_answer(
+                                    glossary_json,
+                                    response[1] if isinstance(response, (list, tuple)) and len(response) >= 2 else None,
+                                ):
+                                    # Only the CSV header (or []): an image without names, 0 entries
+                                    self.append_log(f"      ✅ Extracted 0 entries (no names in this image)")
+                                    self.glossary_progress_manager.update(
+                                        image_path, content_hash, status="completed", extracted_data=[]
+                                    )
+                                    processed += 1
                                 else:
                                     raise ValueError("No valid entries found")
                             except Exception:
@@ -1560,6 +1741,11 @@ Important rules:
                     skipped += 1
             
             if not all_glossary_entries:
+                from glossary_translation_gate import image_glossary_complete
+                if image_glossary_complete(self.glossary_progress_manager.PROGRESS_FILE, image_files)[0]:
+                    # Every image finished with 0 entries (no names in them): a completed extraction
+                    self.append_log(f"\n📝 No glossary entries in {len(image_files)} image(s); extraction is complete")
+                    return True
                 self.append_log(f"❌ No glossary entries extracted from any images")
                 return False
             
@@ -1580,6 +1766,8 @@ Important rules:
                     final_entries = skip_duplicate_entries(
                         all_glossary_entries,
                         glossary_path=output_file,
+                        history_operation="dedup_image_glossary",
+                        history_context=f"Image glossary – final dedup ({processed} image(s))",
                     )
                 except:
                     # Fallback implementation
@@ -1694,6 +1882,8 @@ Important rules:
                     self.append_log(f"❌ File was not created!")
                     return False
                 
+                if self.stop_requested:  # a stop ended the run: what it left behind
+                    run_stop.record()
                 return True
                 
             except Exception as e:
@@ -1836,7 +2026,9 @@ Important rules:
             # Apply skip logic
             try:
                 from extract_glossary_from_epub import skip_duplicate_entries
-                unique_entries = skip_duplicate_entries(entries, glossary_path=output_file)
+                unique_entries = skip_duplicate_entries(
+                    entries, glossary_path=output_file, history_operation="dedup_image_glossary",
+                    history_context=f"Image glossary – intermediate save dedup ({len(entries)} entries)")
             except:
                 # Fallback
                 seen = set()
@@ -2025,28 +2217,66 @@ Important rules:
         return False
 
     def _windows_supported_input_path(self, path):
-        """Rename Windows-hostile input filenames before output-folder creation."""
+        """Rename Windows-hostile input filenames before output-folder creation.
+
+        On every platform an EPUB whose extension is not a supported input type
+        (``.EPU``, ``.zip``-less download, no extension) is renamed to ``.epub``.
+        A Windows short (8.3) name is expanded first and never renamed: the long
+        name usually ends in ``.epub`` already. When the rename fails, the EPUB is
+        copied into the work or output folder instead.
+        """
         try:
-            if not sys.platform.startswith('win'):
+            if not path or path == "__generative_mode__":
                 return path
-            if not path or path == "__generative_mode__" or not os.path.isfile(path):
+            long_path = _windows_long_path(path)
+            if long_path != path and os.path.isfile(long_path):
+                try:
+                    self.append_log(
+                        f"📝 Using the full file name instead of the Windows short name: "
+                        f"{os.path.basename(path)} → {os.path.basename(long_path)}"
+                    )
+                except Exception:
+                    pass
+                path = long_path
+            if not os.path.isfile(path):
                 return path
             folder, filename = os.path.split(path)
             stem, ext = os.path.splitext(filename)
-            safe_stem = stem.rstrip(" .")
-            if safe_stem == stem:
+            new_ext = ext
+            if ext.lower() not in SUPPORTED_INPUT_EXTENSIONS:
+                from image_archive_epub import is_epub_zip
+
+                if is_epub_zip(path):
+                    new_ext = '.epub'
+            if new_ext != ext and long_path != path:
+                # An unexpanded short name: renaming it would replace the real file name.
+                return _copy_disguised_epub_input(self, path, os.path.basename(long_path))
+            safe_stem = stem.rstrip(" .") if sys.platform.startswith('win') else stem
+            if safe_stem == stem and new_ext == ext:
                 return path
             if not safe_stem:
                 safe_stem = "input"
 
-            candidate = os.path.join(folder, safe_stem + ext)
+            candidate = os.path.join(folder, safe_stem + new_ext)
             if os.path.normcase(os.path.abspath(candidate)) == os.path.normcase(os.path.abspath(path)):
                 return path
 
             counter = 2
             while os.path.exists(candidate):
-                candidate = os.path.join(folder, f"{safe_stem}_windows_safe_{counter}{ext}")
+                candidate = os.path.join(folder, f"{safe_stem}_windows_safe_{counter}{new_ext}")
                 counter += 1
+
+            if new_ext != ext:
+                try:
+                    os.rename(path, candidate)
+                except OSError as exc:
+                    self.append_log(f"⚠️ Could not rename {filename} to .epub ({exc}); copying it instead")
+                    return _copy_disguised_epub_input(self, path, safe_stem + new_ext)
+                self.append_log(
+                    f"📝 {filename} is an EPUB; renamed it so it can be translated: "
+                    f"{filename} → {os.path.basename(candidate)}"
+                )
+                return candidate
 
             os.rename(path, candidate)
             if ext.lower() == '.epub':
@@ -2272,7 +2502,7 @@ Important rules:
                 pass
             try:
                 self.config['last_input_files'] = normalized
-                source_files = [p for p in normalized if isinstance(p, str) and p.lower().endswith(('.epub', '.html', '.htm', '.xhtml', '.txt', '.pdf', '.md', '.sdlxliff', '.srt', '.ass', '.lrc'))]
+                source_files = [p for p in normalized if isinstance(p, str) and p.lower().endswith(('.epub', '.html', '.htm', '.xhtml', '.txt', '.pdf', '.md', '.sdlxliff', *SUBTITLE_EXTENSIONS))]
                 if source_files:
                     self.config['last_epub_path'] = source_files[0]
                 self.save_config(show_message=False)
@@ -2330,7 +2560,7 @@ Important rules:
                 # Subtitle ZIP extraction replaces the selected archive with
                 # temporary member paths. Include the original archive name so
                 # the one shared archive-level glossary can be auto-loaded.
-                if ext in {'.srt', '.ass', '.lrc'}:
+                if ext in SUBTITLE_EXTENSIONS:
                     subtitle_info = self._subtitle_zip_output_info(file_path)
                     if isinstance(subtitle_info, dict):
                         archive_path = str(
@@ -2382,6 +2612,8 @@ Important rules:
                         if (
                             '_progress' in stem_lower
                             or stem_lower.endswith('_gender_tracker')
+                            or _is_relations_tracker_file(fn)
+                            or _is_description_tracker_file(fn)
                             or stem_lower.endswith('_glossary_history')
                         ):
                             continue
@@ -2709,6 +2941,8 @@ Important rules:
                         or stem_cf.endswith('glossary_progress')
                         or '_progress' in stem_cf
                         or stem_cf.endswith('_gender_tracker')
+                        or _is_relations_tracker_file(fn)
+                        or _is_description_tracker_file(fn)
                         or stem_cf.endswith('_glossary_history')
                     ):
                         continue
@@ -3015,12 +3249,13 @@ Important rules:
         return copied
 
 
-class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJobMixin):
+class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJobMixin, VideoSubtitleMixin):
     """The translation run (set-up, worker, run_translation_direct) and QA-failure /
     multipass refinement planning (moved verbatim; see the module docstring).
 
-    The image / video, generative-only and RPG Maker runners ``run_translation_direct``
-    dispatches to come from ``ImageJobMixin`` / ``RpgMakerJobMixin`` (U7)."""
+    The image, generative-only and RPG Maker runners ``run_translation_direct`` dispatches to
+    come from ``ImageJobMixin`` / ``RpgMakerJobMixin`` (U7), the video and audio one from
+    ``VideoSubtitleMixin``."""
 
     def _clear_automatic_glossary_for_non_epub_selection(self, input_paths):
         """Drop a stale auto-selected glossary when switching away from EPUB input."""
@@ -3164,6 +3399,9 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                 if not isinstance(chapter_info, dict):
                     continue
                 status = str(chapter_info.get("status", "")).lower()
+                # An ignored QA failure counts as completed: never retried.
+                if status == "qa_failed" and chapter_info.get("qa_ignored"):
+                    continue
                 if foreign_character_only and not self._entry_has_foreign_character_qa_failure(chapter_info):
                     continue
                 issues = chapter_info.get("qa_issues_found") or []
@@ -3758,7 +3996,11 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                 self._resolve_zip_inputs_for_translation()
                 if self.stop_requested:
                     return False
-            
+
+            # Videos and audio files: their subtitles (or their speech) take their place for this run
+            if not getattr(self, '_metadata_only_run', False) and not self._prepare_video_inputs():
+                return False
+
             # Check for large EPUBs and set optimization parameters
             epub_files = (
                 []
@@ -3933,7 +4175,25 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                     
                     self.append_log(f"📑 Running glossary extraction before translation...")
                     self.append_log(f"{'='*60}")
-                    
+
+                    # Without a key, a model or credentials the extraction refuses every file and
+                    # generates nothing; the steps below would still report it complete and ask to
+                    # accept the glossary. End the run with the reason (the translation makes the
+                    # same checks and could not start either).
+                    self._run_setup_error = self._glossary_setup_refusal() if has_text_files else None
+                    if self._run_setup_error:
+                        self.append_log(f"❌ Error: {self._run_setup_error}")
+                        self.append_log(
+                            "⏹️ Translation cancelled: glossary generation could not start"
+                        )
+                        if saved_env:
+                            for key, val in saved_env.items():
+                                if val is None:
+                                    os.environ.pop(key, None)
+                                else:
+                                    os.environ[key] = val
+                        return False
+
                     try:
                         # Reuse the exact same Extract Glossary flow
                         self._glossary_stop_was_requested = False  # Reset before extraction
@@ -4056,7 +4316,15 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                         and not (os.environ.get('OUTPUT_DIRECTORY') or self.config.get('output_directory'))
                         else glossary_root
                     )
-                    progress_path = progress_path_for_source(source, source_root)
+                    progress_path = progress_path_for_source(
+                        source, source_root,
+                        # the image-folder glossary's own folder (run_glossary_extraction_direct)
+                        image_glossary_dir=os.path.join(
+                            os.path.dirname(os.path.abspath(self.selected_files[0])),
+                            os.environ.get('OUTPUT_DIRECTORY') or self.config.get('output_directory') or '',
+                            "Glossary",
+                        ),
+                    )
                     base = os.path.splitext(os.path.basename(source))[0]
                     glossary_path = next((
                         os.path.join(os.path.dirname(progress_path), f'{base}_glossary{ext}')
@@ -4077,6 +4345,7 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                         ),
                         require_minimal_pass=self._glossary_add_minimal_pass_env_value() == '1',
                         is_epub=str(source).lower().endswith('.epub'),
+                        source_path=source,
                     )
                     if not ready:
                         self.append_log(
@@ -4108,6 +4377,13 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                 )
                 translation_completed = self.run_translation_direct()
             
+            # Interactive Images: its own step after a finished run (interactive_images_runner; a failure only logs)
+            try:
+                from interactive_images_runner import run_after_translation
+                run_after_translation(self, bool(translation_completed) and not self.stop_requested)
+            except Exception as e:
+                self.append_log(f"⚠️ Interactive Images after translation failed: {e}")
+            
             # Post-translation scanning phase
             # If scanning phase toggle is enabled, launch scanner after translation
             # BUT only if translation completed successfully (not stopped by user)
@@ -4123,7 +4399,7 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                 sdlxliff_files = [f for f in self.selected_files if f.lower().endswith('.sdlxliff')]
                 subtitle_files = [
                     f for f in self.selected_files
-                    if f.lower().endswith(('.srt', '.ass', '.lrc'))
+                    if f.lower().endswith(SUBTITLE_EXTENSIONS)
                 ]
                 
                 if csv_json_files:
@@ -4184,6 +4460,7 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
             self._metadata_worker_processes = set()
             os.environ.pop('METADATA_ONLY', None)
 
+            self._restore_video_inputs()
             self._clear_translation_run_overrides()
             self._single_qa_resolution_request = None
             # Reset stop flags ONCE, at the true end of the (possibly
@@ -4297,23 +4574,23 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
             # regardless of the user's persisted settings.
             _force_stream = bool(getattr(self, '_force_stream_all', False))
             try:
-                stream_on = _force_stream or bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', False)))
+                stream_on = _force_stream or bool(getattr(self, 'enable_streaming_var', self.config.get('enable_streaming', True)))
                 os.environ['ENABLE_STREAMING'] = '1' if stream_on else '0'
                 self.append_log(f"🛰️ Streaming {'enabled' if stream_on else 'disabled'} (exported ENABLE_STREAMING)")
             except Exception:
                 pass
             try:
-                allow_batch_logs = _force_stream or bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', False)))
+                allow_batch_logs = _force_stream or bool(getattr(self, 'allow_batch_stream_logs_var', self.config.get('allow_batch_stream_logs', True)))
                 os.environ['ALLOW_BATCH_STREAM_LOGS'] = '1' if allow_batch_logs else '0'
             except Exception:
                 pass
             try:
-                allow_authgpt_logs = _force_stream or bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', False)))
+                allow_authgpt_logs = _force_stream or bool(getattr(self, 'allow_authgpt_batch_stream_logs_var', self.config.get('allow_authgpt_batch_stream_logs', True)))
                 os.environ['ALLOW_AUTHGPT_BATCH_STREAM_LOGS'] = '1' if allow_authgpt_logs else '0'
             except Exception:
                 pass
             try:
-                stream_thinking = _force_stream or bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', False)))
+                stream_thinking = _force_stream or bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', True)))
                 os.environ['STREAM_THINKING_LOGS'] = '1' if stream_thinking else '0'
             except Exception:
                 pass
@@ -4405,6 +4682,9 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
             total_files = len(self.selected_files)
             successful = 0
             failed = 0
+            if self._video_sources is not None:  # videos that could not be read or transcribed
+                failed = self._video_inputs_failed
+                total_files += failed
 
             # Honor OUTPUT_DIRECTORY override globally for this run
             try:
@@ -4428,9 +4708,7 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                 return self._run_parallel_metadata_files(self.selected_files)
             
             # Check if we're processing multiple images - if so, create a combined output folder
-            image_extensions = set(IMAGE_ATTACHMENT_EXTENSIONS)
-            video_extensions = {'.mp4', '.mov', '.avi', '.mkv', '.webm'}
-            media_extensions = image_extensions | video_extensions
+            media_extensions = set(IMAGE_ATTACHMENT_EXTENSIONS)
             image_files = [f for f in self.selected_files if os.path.splitext(f)[1].lower() in media_extensions]
             
             combined_image_output_dir = None
@@ -4534,8 +4812,14 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                 ext = os.path.splitext(file_path)[1].lower()
                 
                 try:
-                    if ext in media_extensions:
-                        # Process as image/video with combined output directory if applicable
+                    if self._video_source_info(file_path):
+                        # A video or audio file: one subtitle run per language, then the output
+                        if self._process_video_source(file_path):
+                            successful += 1
+                        else:
+                            failed += 1
+                    elif ext in media_extensions:
+                        # Process as image with combined output directory if applicable
                         if self._process_image_file(file_path, combined_image_output_dir):
                             successful += 1
                         else:
@@ -4546,7 +4830,7 @@ class TranslationPipelineMixin(GlossaryPipelineMixin, ImageJobMixin, RpgMakerJob
                             successful += 1
                         else:
                             failed += 1
-                    elif ext in {'.epub', '.txt', '.csv', '.json', '.pdf', '.md', '.sdlxliff', '.srt', '.ass', '.lrc'}:
+                    elif ext in {'.epub', '.txt', '.csv', '.json', '.pdf', '.md', '.sdlxliff', *SUBTITLE_EXTENSIONS}:
                         # Process as EPUB/text/PDF/SDLXLIFF/subtitle input.
                         if len(subtitle_bundle_files) > 1:
                             self.append_log(

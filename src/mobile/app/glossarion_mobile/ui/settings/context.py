@@ -15,6 +15,7 @@ from typing import Any, Callable, Optional
 
 from glossarion_mobile.state.config_store import MobileConfigStore
 from glossarion_mobile.ui.router import RouteError, build_route
+from glossarion_mobile.ui.settings.model import INLINE_SECTIONS
 from glossarion_mobile.ui.settings.schema_access import SchemaAccess
 
 __all__ = ["SettingsContext"]
@@ -35,6 +36,7 @@ class SettingsContext:
     tablet: bool = False
     file_picker_factory: Optional[Callable[[], Any]] = None
     extras: dict = field(default_factory=dict)
+    copy_text: Optional[Callable[[str], Any]] = None  # clipboard (app._copy_text): the placeholder value sheet's Copy
 
     # ---- threading ------------------------------------------------------------------------
 
@@ -52,6 +54,10 @@ class SettingsContext:
         if dispatcher is not None and getattr(dispatcher, "bound", False):
             return await dispatcher.run_in_thread(fn, *args, name="gl-settings-io")
         return await asyncio.to_thread(fn, *args)
+
+    async def io(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """``run_io`` under the Tools context's name (the model download rows a settings tile shows use it)."""
+        return await self.run_io(fn, *args)
 
     def spawn(self, coro: Any) -> Any:
         dispatcher = self.dispatcher
@@ -130,4 +136,6 @@ class SettingsContext:
                 section_id = resolve(section_id, key) or section_id
             except Exception:
                 pass
+        if section_id in INLINE_SECTIONS:  # its one switch sits on the Settings home (no page of its own)
+            return self.go("settings")
         return self.go("settings.section", {"section": section_id}, fragment=key)

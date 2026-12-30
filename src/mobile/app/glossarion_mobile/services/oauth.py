@@ -301,6 +301,7 @@ class SignInState:
     plan: str = ""
     user_code: str = ""  # device-code flow (Grok)
     verification_uri: str = ""
+    approve_url: str = ""  # device flow: the approval page itself, without the sign-out first
     manual_url: str = ""  # Claude: the code page (code#state to paste)
     notice: str = ""  # waiting, but maybe stuck: the LoginPanel shows this and the paste field
 
@@ -593,7 +594,7 @@ class OAuthBridge:
         self._pasting = False
         self._paste_claimed = False
         self._set(provider=provider, step="opening", message="", account_id=account_id, auth_url="",
-                  email="", plan="", user_code="", verification_uri="", manual_url="", notice="")
+                  email="", plan="", user_code="", verification_uri="", approve_url="", manual_url="", notice="")
         if info.flow == "device":
             return await self._sign_in_device(provider, account_id)
         try:
@@ -660,8 +661,12 @@ class OAuthBridge:
         verification = str(_first_attr(session, ("verification_uri", "verification_url")) or "")
         open_url = str(_first_attr(session, ("open_url", "signed_out_url", "browser_url", "verification_uri_complete",
                                              "verification_url_complete")) or verification)
+        # the approval page itself (code filled in) for "Open verification page"; the first open goes through
+        # xAI's sign-out so the account can be chosen
+        approve_url = str(_first_attr(session, ("verification_uri_complete", "verification_url_complete")) or "")
         await self._start_fgs(info)
         self._set(step="waiting", auth_url=open_url, verification_uri=verification or open_url,
+                  approve_url=approve_url or verification,
                   user_code=str(_first_attr(session, ("user_code",)) or ""))
         self._open(open_url)
         try:
@@ -682,8 +687,32 @@ class OAuthBridge:
             self._set(step="error", message=str(exc))
             await self._stop_fgs()
             raise
-        self._open_device_return_page(provider, info.label)
+        await self._leave_device_page(provider, info.label)
         return await self._finished(account_id, provider)
+
+    async def _leave_device_page(self, provider: str, label: str) -> None:
+        """The approval finished in the browser: back to the app, the browser closed (v9.15.7 hotfix 6, owner:
+        the "Return to Glossarion" page after a Grok sign-in never loaded - the app's sign-in service stopped
+        right after opening it, so Android froze the app that serves it). Android starts the app's Activity
+        again over the Custom Tab (Custom Tabs have no close call); iOS closes SFSafariViewController. The
+        return page only when Android could not come back (an older native extension)."""
+        if self.is_android and self.native is not None:
+            try:
+                if await self.native.bring_to_front():
+                    return
+            except Exception as exc:
+                log.info("bringing the app back after the device sign-in failed: %s", exc)
+            self._open_device_return_page(provider, label)
+            return
+        if self.close_browser is not None:
+            try:
+                result = self.close_browser()
+                if asyncio.iscoroutine(result):
+                    await result
+                return
+            except Exception:
+                log.debug("closing the in-app browser failed", exc_info=True)
+        self._open_device_return_page(provider, label)
 
     def _open_device_return_page(self, provider: str, label: str) -> None:
         """U11 item 4: a device-code sign-in (Grok) ends on the provider's own page, so it never showed the
@@ -777,7 +806,13 @@ class OAuthBridge:
             log.warning("opening the sign-in page failed: %s", exc)
 
     def reopen_browser(self) -> bool:
-        url = self.state.auth_url or getattr(self._session, "auth_url", "")
+        """Open the sign-in page again. A device sign-in (Grok) opens its approval page directly: the first open
+        signed xAI out, and signing back in there can end on xAI's home page instead of the approval (v9.15.7
+        hotfix 5, owner: "my account is clearly logged, just not caught" until a second try); opening the
+        sign-out page again would sign the user out once more."""
+        state = self.state
+        url = ((state.approve_url if state.device else "") or state.auth_url
+               or getattr(self._session, "auth_url", ""))
         if not url:
             return False
         if self._service_missing():
@@ -902,7 +937,7 @@ class OAuthBridge:
         with self._lock:
             self.signed_in.discard(slot_key(provider, account_id))
         if self.state.provider == provider and self.state.account_id == account_id:
-            self._set(step="idle", message="", email="", plan="", user_code="", verification_uri="", manual_url="")
+            self._set(step="idle", message="", email="", plan="", user_code="", verification_uri="", approve_url="", manual_url="")
 
     def sign_out_everywhere(self, config_get: Optional[Callable[[str, Any], Any]] = None) -> list:
         """Blocking: sign every slot of every provider out; returns the slot keys cleared."""
@@ -931,15 +966,6 @@ class OAuthBridge:
         return cleared
 
     # ---- Gemini extras ---------------------------------------------------------------------------
-
-    def gemini_status(self, account_id: int = 0) -> dict:
-        """Blocking: desktop 📊 (``authgem_auth.check_account_status``) for a signed-in slot."""
-        module = self.module("authgem")
-        store = self.store(account_id, "authgem")
-        if not store.has_tokens:
-            raise RuntimeError("Not logged in — sign in to Gemini first.")
-        token = store.get_valid_access_token(auto_login=False)
-        return dict(module.check_account_status(token, int(account_id or 0)) or {})
 
     def gemini_projects(self, account_id: int = 0) -> list:
         """Blocking: ``[(project_id, "billed"|"unknown"|"unbilled")]`` for the GCP project picker.

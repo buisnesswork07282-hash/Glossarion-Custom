@@ -59,7 +59,7 @@ from glossarion_mobile.ui.components.dialogs import ConfirmDialog, close_dialog
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.screens.prompt_editor import PLACEHOLDERS, PromptEditorPane
-from glossarion_mobile.ui.theme import HIT_TARGET
+from glossarion_mobile.ui.theme import HIT_TARGET, toggle
 
 __all__ = [
     "PROFILE_CONFIG_KEYS",
@@ -115,6 +115,7 @@ SPECIALISED_PROFILES = frozenset((
     "Original",
     "SDLXLIFF Editing v2",
     "Subtitle Translation",
+    "Transcription",
 ))
 TRANSLATION_GROUP = "Translation"
 SPECIALISED_GROUP = "Specialised"
@@ -1090,10 +1091,14 @@ class ProfileDetailScreen(_ProfilesBase):
         builtin = listing.is_builtin(self.name)
         editable = self.service.available
         self.name_field = ft.TextField(label="Profile name", value=self.name, dense=True, read_only=not editable)
+        from glossarion_mobile.services.prompt_placeholders import translation_links
+
         self.editor = PromptEditorPane(value=listing.texts.get(self.name, ""), placeholders=PLACEHOLDERS, mono=self.mono,
-                                       run_io=getattr(self.ctx, "run_io", None), model=self.model)
+                                       run_io=getattr(self.ctx, "run_io", None), model=self.model,
+                                       links=translation_links(self.service.store),
+                                       copy=getattr(self.ctx, "copy_text", None))
         self.editor.field.read_only = not editable
-        self.role_switch = ft.Switch(
+        self.role_switch = toggle(
             label="Send as user message (🔀)", value=self.service.role_is_user(),
             on_change=lambda e: self.service.set_role_user(bool(e.control.value)),
         )

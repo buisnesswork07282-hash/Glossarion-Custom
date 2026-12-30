@@ -5,10 +5,12 @@ Handles OCR, translation, and advanced text rendering for manga panels
 Now with proper history management and full page context support
 """
 
+from auto_redaction import register_glossary_text
 from safe_image import open_image, open_page_image, cv2_imdecode, cv2_imread, cv2_refusal
 
 import os
 import json
+import math
 import base64
 import logging
 import time
@@ -32,18 +34,41 @@ def _get_bubble_detector_class():
     return BubbleDetector
 from TransateKRtoEN import send_with_interrupt
 
-# Google Cloud Vision imports
-try:
-    from google.cloud import vision
-    GOOGLE_CLOUD_VISION_AVAILABLE = True
-except ImportError:
-    try:
-        # REST fallback (mobile, U8): same surface, used only when the SDK is not installed
-        from google_vision_rest import vision
-        GOOGLE_CLOUD_VISION_AVAILABLE = True
-    except ImportError:
-        GOOGLE_CLOUD_VISION_AVAILABLE = False
-        print("Warning: Google Cloud Vision not installed. Install with: pip install google-cloud-vision")
+# Google Cloud Vision: imported on first use. Importing google.cloud.vision runs google.api_core's
+# Python version check, which reads the file list of every installed package (about 4 s per import on
+# a desktop source install), so the module only checks here that one of the two is installed.
+def _find_vision_module():
+    import importlib.util
+    for name in ("google.cloud.vision", "google_vision_rest"):
+        try:
+            if importlib.util.find_spec(name) is not None:
+                return name
+        except (ImportError, ValueError):
+            continue
+    return None
+
+
+class _LazyVision:
+    """``vision``: google.cloud.vision, or the REST fallback (mobile, U8) used only when the SDK is not
+    installed, imported by the first attribute access."""
+
+    _module = None
+
+    def __getattr__(self, attr):
+        module = type(self)._module
+        if module is None:
+            try:
+                from google.cloud import vision as module
+            except ImportError:
+                from google_vision_rest import vision as module
+            type(self)._module = module
+        return getattr(module, attr)
+
+
+GOOGLE_CLOUD_VISION_AVAILABLE = _find_vision_module() is not None
+vision = _LazyVision() if GOOGLE_CLOUD_VISION_AVAILABLE else None
+if not GOOGLE_CLOUD_VISION_AVAILABLE:
+    print("Warning: Google Cloud Vision not installed. Install with: pip install google-cloud-vision")
 
 
 def _manga_print_hijack_enabled():
@@ -236,11 +261,259 @@ class TextRegion:
         }
         # Detector metadata is assigned dynamically. Preserve it so imported
         # OCR keeps the same free-text and inpainting behavior as the first run.
-        for key in ('bubble_bounds', 'bubble_type', 'should_inpaint', 'shape', 'polygon', 'rect_index'):
+        for key in ('bubble_bounds', 'bubble_type', 'should_inpaint', 'shape', 'polygon', 'rect_index', 'style',
+                    'rendered_font_size'):
             value = getattr(self, key, None)
             if value is not None:
                 data[key] = value
         return data
+
+
+# Per-box text style (the manual editor's Format toolbar): font faces of a family
+#: Synthesized italic: horizontal shift per pixel of height (about 11 degrees).
+SYNTHETIC_ITALIC_SHEAR = 0.2
+_FONT_FACE_EXTENSIONS = ('.ttf', '.ttc', '.otf')
+_FONT_FACE_CACHE: Dict[tuple, Optional[Tuple[str, int]]] = {}
+_FONT_FACE_LOCK = threading.Lock()
+
+
+def _font_style_flags(style_name) -> Tuple[bool, bool]:
+    """(bold, italic) of a face's style name ("Bold Italic", "Oblique", "Black", ...)."""
+    name = str(style_name or '').lower()
+    return any(word in name for word in ('bold', 'black', 'heavy')), ('italic' in name or 'oblique' in name)
+
+
+def _font_face_name(path, index=0):
+    """(family, style) of a font file's face, or None."""
+    try:
+        return ImageFont.truetype(path, 12, index=index).getname()
+    except Exception:
+        return None
+
+
+def find_font_face(font_path, bold, italic) -> Optional[Tuple[str, int]]:
+    """``(path, face index)`` of the face of ``font_path``'s family with that weight and slant, or None.
+
+    Looks at the font file's own faces (TrueType collections) and the files beside it whose names
+    start like it (arial.ttf -> arialbd.ttf / ariali.ttf, DejaVuSans.ttf -> DejaVuSans-Bold.ttf).
+    """
+    if not font_path or not os.path.isfile(font_path):
+        return None
+    font_path = os.path.abspath(font_path)
+    key = (os.path.normcase(font_path), bool(bold), bool(italic))
+    with _FONT_FACE_LOCK:
+        if key in _FONT_FACE_CACHE:
+            return _FONT_FACE_CACHE[key]
+    found = None
+    base = _font_face_name(font_path)
+    if base:
+        family = str(base[0] or '').lower()
+        folder = os.path.dirname(font_path)
+        prefix = os.path.splitext(os.path.basename(font_path))[0].lower()[:4]
+        candidates = [font_path]
+        try:
+            for name in sorted(os.listdir(folder)):
+                path = os.path.join(folder, name)
+                if (name.lower().startswith(prefix) and name.lower().endswith(_FONT_FACE_EXTENSIONS)
+                        and os.path.normcase(path) != key[0]):
+                    candidates.append(path)
+        except OSError:
+            pass
+        best = None
+        for path in candidates:
+            for index in (range(8) if path.lower().endswith('.ttc') else range(1)):
+                face = _font_face_name(path, index)
+                if face is None:
+                    break
+                if str(face[0] or '').lower() != family or _font_style_flags(face[1]) != (bool(bold), bool(italic)):
+                    continue
+                rank = len(str(face[1] or ''))  # "Bold" before "Bold Condensed"
+                if best is None or rank < best[0]:
+                    best = (rank, path, index)
+        if best is not None:
+            found = (best[1], best[2])
+    with _FONT_FACE_LOCK:
+        _FONT_FACE_CACHE[key] = found
+    return found
+
+
+def _mark_text_output_only(client) -> None:
+    """Manga requests (region / full-page translation, glossary, vision OCR) are read as text, so
+    the main tab's Output mode never turns them into image requests (UnifiedClient
+    ``_text_output_only``). The custom image edit inpainter sends on its own forced-image client."""
+    if client is None:
+        return
+    try:
+        client._text_output_only = True
+    except Exception:
+        pass
+
+
+#: Western quote marks a translation may come wrapped in: opening char -> closing chars.
+_WRAP_QUOTE_PAIRS = {
+    '"': '"', '“': '”', '”': '”', '„': '“”', '`': '`',
+    "'": "'", '‘': '’', '’': '’',
+}
+_SINGLE_QUOTES = "'‘’"
+#: Double-style quote families: one lone mark of a family at either end is a stray.
+_DOUBLE_QUOTE_FAMILIES = ('"', '“”„', '`')
+
+
+_WEBTOON_MODE_ALIASES = {
+    'enabled': 'enabled', 'enable': 'enabled', 'force': 'enabled', 'force_webtoon': 'enabled',
+    'on': 'enabled', 'true': 'enabled', '1': 'enabled',
+    'disabled': 'disabled', 'disable': 'disabled', 'force_manga': 'disabled', 'off': 'disabled',
+    'false': 'disabled', '0': 'disabled', 'none': 'disabled',
+}
+
+
+def _normalize_webtoon_mode(value) -> str:
+    """The Webtoon Mode setting as 'auto', 'enabled' or 'disabled'.
+
+    The settings dialog saves auto / enabled / disabled; older configs hold 'force', the web UI
+    force_webtoon / force_manga, and hand-edited ones a bool.
+    """
+    if isinstance(value, bool):
+        return 'enabled' if value else 'disabled'
+    return _WEBTOON_MODE_ALIASES.get(str(value or 'auto').strip().lower(), 'auto')
+
+
+def _quote_partner_index(text: str, start: int) -> int:
+    """Index of the mark that closes the quote opened at ``start``, or -1.
+
+    A single quote between two letters or digits is an apostrophe (can't, rock'n'roll) and
+    never closes a quote. Curly quotes nest (an inner opening mark needs its own closing one).
+    """
+    opener = text[start]
+    closers = _WRAP_QUOTE_PAIRS.get(opener, '')
+    nests = opener not in closers  # “…” nests, a straight " does not
+    depth = 0
+    for index in range(start + 1, len(text)):
+        char = text[index]
+        if char in _SINGLE_QUOTES and index < len(text) - 1 \
+                and text[index - 1].isalnum() and text[index + 1].isalnum():
+            continue
+        if nests and char == opener:
+            depth += 1
+        elif char in closers:
+            if depth == 0:
+                return index
+            depth -= 1
+    return -1
+
+
+def _strip_wrapping_quotes(text: str) -> str:
+    """Remove quote marks that wrap the whole text, and lone stray double quotes at its ends.
+
+    A quote mark that pairs with one inside the text is part of it and stays:
+    ``"Bread" means "sharing"!`` and ``'Praise' → 'Sincerity'`` are unchanged, while
+    ``"Hello"`` becomes ``Hello``. A double quote (", “, ”, `) at either end is a stray only
+    when it is the one mark of its kind in the text; a lone single quote may be an apostrophe
+    (goin', 'cause) and is kept.
+    """
+    while text:
+        before = text
+        first, last = text[0], text[-1]
+        if len(text) >= 2 and first in _WRAP_QUOTE_PAIRS and last in _WRAP_QUOTE_PAIRS[first] \
+                and _quote_partner_index(text, 0) == len(text) - 1:
+            text = text[1:-1].strip()
+        else:
+            for family in _DOUBLE_QUOTE_FAMILIES:
+                if sum(text.count(mark) for mark in family) != 1:
+                    continue
+                if first in family:
+                    text = text[1:].strip()
+                    break
+                if last in family:
+                    text = text[:-1].strip()
+                    break
+        if text == before:
+            break
+    return text
+
+
+#: Words a model puts in brackets in place of a translation it could not make
+#: ("[Illegible upside-down text]", "[Unintelligible text]", "(text unreadable)").
+_UNREADABLE_MARKER_WORDS = (
+    'illegible', 'unintelligible', 'unreadable', 'indecipherable', 'undecipherable', 'garbled',
+    'gibberish', 'untranslatable', 'not readable', 'cannot be read', "can't be read",
+    'cannot read', "can't read", 'unclear text', 'text unclear', 'no readable',
+)
+#: In parentheses, which is also how a thought or an aside is translated ("(I can't read
+#: him at all...)"), only these adjectives make a note.
+_UNREADABLE_ADJECTIVES = (
+    'illegible', 'unintelligible', 'unreadable', 'indecipherable', 'undecipherable', 'untranslatable',
+)
+#: A model's note is a few words; a longer bracketed text is a translation.
+_UNREADABLE_NOTE_MAX_WORDS = 6
+#: A source that opens with one of these is bracketed itself (a system window, a thought):
+#: its translation keeps the brackets and is never a note.
+_SOURCE_OPENING_BRACKETS = '[(（【〔「『<〈《'
+_BRACKETED_RE = None
+_NO_TEXT_NOTE_RE = None
+
+
+def _is_unreadable_translation(text, source_text=None) -> bool:
+    """True when a translation is a marker instead of text: an API failure placeholder or a
+    bracketed note that the source could not be read. Such a region is not lettered.
+
+    ``source_text`` (the OCR text) keeps a bracketed source's bracketed translation
+    ("[Quest: no text messages]" for a system window) from counting as a note."""
+    global _BRACKETED_RE, _NO_TEXT_NOTE_RE
+    value = str(text or '').strip()
+    if not value:
+        return False
+    if value.upper() in {'[AI RESPONSE UNAVAILABLE]', '[API RESPONSE UNAVAILABLE]'}:
+        return True
+    try:
+        from unified_api_client import UnifiedClient
+        if UnifiedClient._is_api_error_placeholder(value):
+            return True
+    except Exception:
+        pass
+    if _BRACKETED_RE is None:
+        import re
+        # (the pattern tested first is set last: another thread may read it meanwhile)
+        _NO_TEXT_NOTE_RE = re.compile(
+            r'no (?:readable |legible |visible )?text(?: (?:found|detected|visible|here|present))?')
+        _BRACKETED_RE = re.compile(
+            r'[\[(\uff08\u3010]\s*([^\[\]()\uff08\uff09\u3010\u3011]{1,80}?)\s*[\])\uff09\u3011][.!?\u2026]*')
+    match = _BRACKETED_RE.fullmatch(value)
+    if not match:
+        return False
+    source = str(source_text or '').strip()
+    if source and source[0] in _SOURCE_OPENING_BRACKETS:
+        return False
+    inner = ' '.join(match.group(1).lower().split())
+    if len(inner.split()) > _UNREADABLE_NOTE_MAX_WORDS:
+        return False
+    if _NO_TEXT_NOTE_RE.fullmatch(inner):
+        return True
+    words = _UNREADABLE_ADJECTIVES if value[0] in '(（' else _UNREADABLE_MARKER_WORDS
+    return any(word in inner for word in words)
+
+
+#: Model confidence (the OCR model's own score) under which a 1-2 character read of a
+#: region outside any bubble is taken for a detector hit on the art, not text.
+ART_MISREAD_CONFIDENCE = 0.2
+
+
+def _ocr_read_is_art_noise(result, region) -> bool:
+    """A detection on the art: a 1-2 character read the OCR model itself scored very low,
+    in a free-text region (no speech bubble). Needs a provider that scores its reads
+    (``result.confidence_scored``); a threshold echoed back as the confidence never counts."""
+    if not getattr(result, 'confidence_scored', False):
+        return False
+    try:
+        confidence = float(result.confidence)
+    except (TypeError, ValueError):
+        return False
+    if confidence >= ART_MISREAD_CONFIDENCE:
+        return False
+    if len(''.join(str(getattr(region, 'text', '') or '').split())) > 2:
+        return False
+    kind = getattr(region, 'bubble_type', None) or getattr(region, 'region_type', None)
+    return kind == 'free_text'
 
 
 def _region_has_ocr_text(region) -> bool:
@@ -266,6 +539,12 @@ def _prepare_precomputed_regions(
             except Exception:
                 pass
     return prepared
+
+
+def _imported_regions_merge(regions) -> bool:
+    """Whether an Import OCR's regions merge with the page's detection (the import's merge
+    option, ``_imported_ocr_merge`` on each region) instead of replacing it."""
+    return any(getattr(region, '_imported_ocr_merge', False) for region in (regions or []))
 
 
 def _regions_requiring_translation(
@@ -746,6 +1025,18 @@ def sort_regions_by_reading_order(regions: List[TextRegion], right_to_left: bool
 class MangaTranslator:
     """Main class for manga translation pipeline using Google Cloud Vision + API Key"""
     
+    @property
+    def client(self):
+        """The translator's UnifiedClient (``main_gui.client`` in a batch run)."""
+        return self.__dict__.get('_client')
+
+    @client.setter
+    def client(self, value):
+        # every client the translator sends on (also one the batch runner swaps in after a
+        # model change) asks for text replies, whatever the main tab's Output mode
+        _mark_text_output_only(value)
+        self.__dict__['_client'] = value
+
     # Global, process-wide registry to make local inpainting init safe across threads
     # Only dictionary operations are locked (microseconds); heavy work happens outside the lock.
     _inpaint_pool_lock = threading.Lock()
@@ -1120,7 +1411,8 @@ class MangaTranslator:
                 pass
     
     
-    def __init__(self, ocr_config: dict, unified_client, main_gui, log_callback=None, skip_inpainter_init: bool = False, skip_ocr_init: bool = False):
+    def __init__(self, ocr_config: dict, unified_client, main_gui, log_callback=None,
+                 skip_inpainter_init: bool = False, skip_ocr_init: bool = False, *, manage_print: bool = True):
         """Initialize with OCR configuration and API client from main GUI
         
         Args:
@@ -1133,6 +1425,7 @@ class MangaTranslator:
                 }
             skip_inpainter_init: If True, skip automatic inpainter initialization (for pool access only)
             skip_ocr_init: If True, skip OCR provider initialization (for bubble detector preload only)
+            manage_print: Disable the process-wide print hook for local overlay rendering.
         """
         # CRITICAL: Set thread limits FIRST before any heavy library operations
         # This must happen before cv2, torch, numpy operations
@@ -1221,9 +1514,10 @@ class MangaTranslator:
         
         # Store the callback for later use
         import threading
+        self._manage_print = manage_print
         if not hasattr(builtins, '_manga_log_callbacks'):
             builtins._manga_log_callbacks = {}
-        if log_callback:
+        if log_callback and self._manage_print:
             builtins._manga_log_callbacks[id(self)] = log_callback
         
         # Store original print as class variable for fallback (only once)
@@ -1664,7 +1958,7 @@ class MangaTranslator:
         if (
             not skip_inpainter_init
             and not getattr(self, 'skip_inpainting', False)
-            and self.manga_settings.get('inpainting', {}).get('method') == 'local'
+            and self.manga_settings.get('inpainting', {}).get('method') in ('local', 'api')
         ):
             self._initialize_local_inpainter()
         elif getattr(self, 'skip_inpainting', False):
@@ -1775,6 +2069,8 @@ class MangaTranslator:
     
     def restore_print(self):
         """Restore original print function to builtins"""
+        if not getattr(self, '_manage_print', False):
+            return
         try:
             import builtins
             import sys
@@ -4957,7 +5253,7 @@ class MangaTranslator:
                 ocr_results = []
                 
                 # Special handling for manga-ocr / hayai-ocr (crop recognizers: need region detection first)
-                if self.ocr_provider in ('manga-ocr', 'hayai-ocr'):
+                if self.ocr_provider in ('manga-ocr', 'hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl'):
                     # IMPORTANT: Initialize fresh results list
                     ocr_results = []
                     
@@ -5826,6 +6122,11 @@ class MangaTranslator:
                             log_func=self._log
                         )
                     
+                    if _ocr_read_is_art_noise(result, region):
+                        self._log(f"   Skipping a detection on the art: '{cleaned_result_text}' "
+                                  f"(OCR confidence {result.confidence:.2f}, outside any bubble)", "info")
+                        continue
+
                     regions.append(region)
                     if not getattr(self, 'concise_logs', False):
                         self._log(f"   Found text ({result.confidence:.2f}): {cleaned_result_text[:50]}...")
@@ -5834,7 +6135,7 @@ class MangaTranslator:
             # Check if bubble detection is enabled
             if ocr_settings.get('bubble_detection_enabled', True):
                 # Build list of providers that should skip merging
-                skip_merge_providers = ['rapidocr', 'manga-ocr', 'hayai-ocr', 'Qwen2-VL', 'custom-api', 'easyocr', 'paddleocr', 'doctr']
+                skip_merge_providers = ['rapidocr', 'manga-ocr', 'hayai-ocr', 'qota-ocr', 'ppocrv5-korean', 'paddleocr-vl', 'Qwen2-VL', 'custom-api', 'easyocr', 'paddleocr', 'doctr']
                 
                 # If RT-DETR guidance is enabled for cloud providers, they also skip merging
                 # (they use full-image OCR + RT-DETR matching, so results are already aligned to bubbles)
@@ -7313,7 +7614,8 @@ class MangaTranslator:
                 is_gemini_3 = False
                 if hasattr(self.client, 'model'):
                     model_name = str(self.client.model).lower()
-                    if 'gemini-3' in model_name or 'gemini-exp-' in model_name:
+                    from gemini_policy import uses_gemini_thinking_level  # Gemini 3+, 4, gemini-helium
+                    if 'gemini-3' in model_name or 'gemini-exp-' in model_name or uses_gemini_thinking_level(model_name):
                         is_gemini_3 = True
                 
                 if is_gemini_3:
@@ -7417,7 +7719,7 @@ class MangaTranslator:
         if not glossary_text or not source_text or not self._manga_glossary_compression_enabled():
             return glossary_text
         try:
-            from glossary_compressor import compress_glossary
+            from glossary_compressor import compress_glossary, OCR_SOURCE_MATCH_SETTINGS
             glossary_path = self._get_manga_glossary_path()
             chapter_ref = {
                 "chapter_num": None,
@@ -7430,6 +7732,8 @@ class MangaTranslator:
                 glossary_format='auto',
                 glossary_path=glossary_path,
                 chapter_ref=chapter_ref,
+                # the page text is OCR output: its Korean word spacing is unreliable
+                settings=OCR_SOURCE_MATCH_SETTINGS,
             )
             compressed = compressed if isinstance(compressed, str) else str(compressed or "")
             compressed_length = len(compressed)
@@ -7460,7 +7764,7 @@ class MangaTranslator:
         except Exception:
             append_prompt = default_append_prompt
 
-        glossary_block = f"{str(append_prompt).rstrip()}\n{glossary_text}"
+        glossary_block = f"{str(append_prompt).rstrip()}\n{register_glossary_text(glossary_text)}"
         if not getattr(self, '_manga_glossary_prompt_logged', False):
             entry_count = sum(1 for line in glossary_text.splitlines() if line.lstrip().startswith("* "))
             self._log(f"📚 Embedding generated manga glossary in translation prompt ({entry_count} entries)")
@@ -9153,20 +9457,10 @@ class MangaTranslator:
             self._log(f"🎯 Preserving punctuation-only text: '{text}'", "debug")
             return text
         
-        # Remove quotes from start/end but PRESERVE CJK quotation marks
-        # CJK quotation marks (「」『』【】《》〈〉) are now rendered with Meiryo font
-        # Only strip Western quotes that don't render well
-        while len(text) > 0:
-            old_len = len(text)
-            
-            # Remove ONLY Western-style quotes from start/end
-            # Preserve CJK quotation marks for proper Meiryo rendering
-            text = text.lstrip('"\'`‘’“”')
-            text = text.rstrip('"\'`‘’“”')
-            
-            # If nothing changed, we're done
-            if len(text) == old_len:
-                break
+        # Remove Western quotes that wrap the whole translation (or a lone stray one at
+        # an end), never one that pairs with a mark inside it ("Bread" means "sharing"!).
+        # CJK quotation marks (「」『』【】《》〈〉) are kept: they render with Meiryo.
+        text = _strip_wrapping_quotes(text)
         
         # Final strip
         text = text.strip()
@@ -9488,10 +9782,26 @@ class MangaTranslator:
         empty_bubble_count = 0
         free_text_count = 0
         
+        from image_edit_check import region_needs_no_lettering
+        redraw_free_text = self._image_edit_translates_text()
         for i, region in enumerate(regions):
             if not _region_has_ocr_text(region):
                 regions_skipped += 1
                 self._log(f"   Region {i+1}: SKIPPED (no OCR text)", "debug")
+                continue
+            if region_needs_no_lettering(region.text, getattr(region, 'translated_text', None)):
+                # Digits that translate to themselves (clocks, page numbers) keep their art.
+                # Inpainting runs alongside translation, so the translation may not be known
+                # yet: remember the art was kept, so a translation that arrives later
+                # ("11:59 AM", "What?!") is not lettered over the uncleaned text.
+                if not str(getattr(region, 'translated_text', None) or '').strip():
+                    region.art_kept_unmasked = True
+                regions_skipped += 1
+                self._log(f"   Region {i+1}: SKIPPED (number-only text stays as drawn)", "debug")
+                continue
+            if redraw_free_text and self._leave_to_image_edit_redraw(region):
+                regions_skipped += 1
+                self._log(f"   Region {i+1}: SKIPPED (outside bubbles: the translate image edit prompt redraws it)", "debug")
                 continue
 
             # CHECK: Should this region be inpainted?
@@ -9639,17 +9949,72 @@ class MangaTranslator:
         
         return mask
 
+    def _custom_image_edit_prompts(self):
+        """``(system, user)`` custom image edit prompts of the run: the config, then the main GUI's vars."""
+        main_gui = getattr(self, 'main_gui', None)
+        cfg = getattr(main_gui, 'config', {}) if main_gui is not None else {}
+        system_prompt = user_prompt = ''
+        if isinstance(cfg, dict):
+            system_prompt = cfg.get('custom_image_edit_system_prompt', '') or cfg.get('custom_image_edit_prompt', '')
+            user_prompt = cfg.get('custom_image_edit_user_prompt', '')
+        if not system_prompt and main_gui is not None:
+            system_prompt = (
+                getattr(main_gui, 'custom_image_edit_system_prompt_var', '')
+                or getattr(main_gui, 'custom_image_edit_prompt_var', '')
+            )
+        if not user_prompt and main_gui is not None:
+            user_prompt = getattr(main_gui, 'custom_image_edit_user_prompt_var', '')
+        return system_prompt, user_prompt
+
+    def _image_edit_translates_text(self) -> bool:
+        """True when the page is cleaned by the custom image edit with a translate prompt (``{target_lang}``,
+        the Translate SFX profiles): the model redraws the sound effects / background text translated, so
+        the text outside speech bubbles and caption boxes is left to it (``_leave_to_image_edit_redraw``)."""
+        try:
+            if getattr(self, 'skip_inpainting', False) or getattr(self, 'use_cloud_inpainting', False):
+                return False
+            if str(self._get_live_local_inpaint_method() or '').lower() != 'custom-image-edit':
+                return False
+            from local_inpainter import custom_image_edit_prompt_translates
+            return custom_image_edit_prompt_translates(*self._custom_image_edit_prompts())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _leave_to_image_edit_redraw(region) -> bool:
+        """Under a translate image edit prompt: a region the detector classed as free text (outside any
+        speech bubble or caption box: sound effects, signs, titles, notes) is neither masked nor lettered;
+        the model redraws it translated and the edit keeps what it redrew (or, when the prompt leaves such
+        text alone, as Translate SFX does for signs, the source art stays). Marks it ``image_edit_redraws``."""
+        kind = getattr(region, 'bubble_type', None) or getattr(region, 'region_type', None)
+        if str(kind or '').strip().lower().replace('-', '_').replace(' ', '_') != 'free_text':
+            return False
+        region.image_edit_redraws = True
+        return True
+
+    def _mark_regions_left_to_image_edit(self, regions):
+        """Flag the free-text regions a translate image edit prompt redraws (not lettered)."""
+        if not self._image_edit_translates_text():
+            for region in regions or []:
+                if getattr(region, 'image_edit_redraws', False):
+                    region.image_edit_redraws = False  # the prompt changed since: letter it again
+            return
+        for region in regions or []:
+            if self._leave_to_image_edit_redraw(region):
+                self._log(
+                    f"   ⏭️ Not lettering '{str(getattr(region, 'text', ''))[:20]}': outside bubbles, "
+                    "redrawn by the translate image edit prompt",
+                    "debug",
+                )
+
     def _apply_custom_image_edit_request_config(self, inpainter):
         """Scope custom-image-edit prompt/language to the manga inpainter request object."""
         try:
             if inpainter is None or not hasattr(inpainter, 'config') or not isinstance(inpainter.config, dict):
                 return
             cfg = getattr(self.main_gui, 'config', {}) if hasattr(self, 'main_gui') else {}
-            system_prompt = ''
-            user_prompt = ''
+            system_prompt, user_prompt = self._custom_image_edit_prompts()
             if isinstance(cfg, dict):
-                system_prompt = cfg.get('custom_image_edit_system_prompt', '') or cfg.get('custom_image_edit_prompt', '')
-                user_prompt = cfg.get('custom_image_edit_user_prompt', '')
                 inpainter.config['manga_settings'] = cfg.get('manga_settings') or getattr(self, 'manga_settings', {})
                 inpainter.config['manga_batch_image_requests_enabled'] = cfg.get('manga_batch_image_requests_enabled', True)
                 inpainter.config['manga_batch_image_requests_size'] = cfg.get('manga_batch_image_requests_size', 5)
@@ -9659,13 +10024,6 @@ class MangaTranslator:
                 inpainter.config['inpainter_keys'] = cfg.get('inpainter_keys', []) or []
                 inpainter.config['force_key_rotation'] = cfg.get('force_key_rotation', True)
                 inpainter.config['rotation_frequency'] = cfg.get('rotation_frequency', 1)
-            if not system_prompt and hasattr(self, 'main_gui'):
-                system_prompt = (
-                    getattr(self.main_gui, 'custom_image_edit_system_prompt_var', '')
-                    or getattr(self.main_gui, 'custom_image_edit_prompt_var', '')
-                )
-            if not user_prompt and hasattr(self, 'main_gui'):
-                user_prompt = getattr(self.main_gui, 'custom_image_edit_user_prompt_var', '')
             if system_prompt:
                 inpainter.config['custom_image_edit_system_prompt'] = system_prompt
                 inpainter.config['custom_image_edit_prompt'] = system_prompt
@@ -10091,12 +10449,8 @@ class MangaTranslator:
                                 current_method = local_method  # Default to the method we're preloading
                                 if hasattr(self, 'main_gui') and hasattr(self.main_gui, 'manga_translator'):
                                     try:
-                                        mg = self.main_gui.manga_translator
-                                        # Prefer combo text if available (most live)
-                                        if hasattr(mg, 'local_model_combo'):
-                                            current_method = mg.local_model_combo.currentText()
-                                        else:
-                                            current_method = mg.local_model_type_value
+                                        # Live dropdown value; the API method reads as custom-image-edit
+                                        current_method = self._get_live_local_inpaint_method()
                                     except Exception:
                                         current_method = self.manga_settings.get('inpainting', {}).get('local_method', 'anime_onnx')
                                 else:
@@ -10230,11 +10584,8 @@ class MangaTranslator:
             current_method = local_method  # Default to the method we're preloading
             if hasattr(self, 'main_gui') and hasattr(self.main_gui, 'manga_translator'):
                 try:
-                    mg = self.main_gui.manga_translator
-                    if hasattr(mg, 'local_model_combo'):
-                        current_method = mg.local_model_combo.currentText()
-                    else:
-                        current_method = mg.local_model_type_value
+                    # Live dropdown value; the API method reads as custom-image-edit
+                    current_method = self._get_live_local_inpaint_method()
                 except Exception:
                     current_method = self.manga_settings.get('inpainting', {}).get('local_method', 'anime_onnx')
             else:
@@ -10357,11 +10708,8 @@ class MangaTranslator:
                                 current_method = local_method  # Default to the method we're preloading
                                 if hasattr(self, 'main_gui') and hasattr(self.main_gui, 'manga_translator'):
                                     try:
-                                        mg = self.main_gui.manga_translator
-                                        if hasattr(mg, 'local_model_combo'):
-                                            current_method = mg.local_model_combo.currentText()
-                                        else:
-                                            current_method = mg.local_model_type_value
+                                        # Live dropdown value; the API method reads as custom-image-edit
+                                        current_method = self._get_live_local_inpaint_method()
                                     except Exception:
                                         current_method = self.manga_settings.get('inpainting', {}).get('local_method', 'anime_onnx')
                                 else:
@@ -10654,7 +11002,10 @@ class MangaTranslator:
                     if endpoint:
                         self.main_gui.config['manga_custom-image-edit_model_path'] = endpoint
             saved_inpaint_method = self.main_gui.config.get('manga_inpaint_method', 'cloud')
-            
+            if str(saved_inpaint_method or '').lower() == 'api':
+                # API (Recommended) is the custom-image-edit inpainter
+                saved_local_method = 'custom-image-edit'
+
             # MIGRATION: Ensure manga_ prefixed model path keys exist for ONNX methods
             # This fixes compatibility where model paths were saved without manga_ prefix
             for method_variant in ['anime', 'anime_onnx', 'lama', 'lama_onnx', 'aot', 'aot_onnx', 'custom-image-edit']:
@@ -10677,8 +11028,8 @@ class MangaTranslator:
             
             # Now get the values (they'll be correct now)
             inpaint_method = self.manga_settings.get('inpainting', {}).get('method', 'cloud')
-            
-            if inpaint_method == 'local':
+
+            if inpaint_method in ('local', 'api'):
                 # This will now get the correct saved value
                 local_method = self.manga_settings.get('inpainting', {}).get('local_method', 'anime')
                 
@@ -10997,6 +11348,103 @@ class MangaTranslator:
             return False
 
 
+    def _restore_art_of_unreadable_regions(self, source, cleaned, regions) -> int:
+        """Put the source art back, in place in ``cleaned``, where a region's translation is
+        only a placeholder ("[Illegible upside-down text]"): the region is not lettered, so its
+        original text stays as drawn instead of a blank patch. Inpainting runs alongside
+        translation, so the region was cleaned before its translation was known.
+        Returns how many regions were restored."""
+        if not isinstance(source, np.ndarray) or not isinstance(cleaned, np.ndarray) \
+                or source.shape != cleaned.shape:
+            return 0
+        targets = [r for r in regions or []
+                   if _is_unreadable_translation(getattr(r, 'translated_text', ''), getattr(r, 'text', ''))]
+        if not targets:
+            return 0
+        from image_edit_check import edit_footprint
+        target_ids = {id(r) for r in targets}
+        others = [r for r in regions if id(r) not in target_ids and not self._region_left_unlettered(r)]
+        keep = self.create_text_mask(source, others) if others else None
+        if keep is not None and np.any(keep):
+            keep = cv2.dilate(keep, np.ones((7, 7), np.uint8))
+        height, width = source.shape[:2]
+        restored = 0
+        for region in targets:
+            boxes = [b for b in (getattr(region, 'bounding_box', None), getattr(region, 'bubble_bounds', None)) if b]
+            if not boxes:
+                continue
+            x0 = min(int(b[0]) for b in boxes)
+            y0 = min(int(b[1]) for b in boxes)
+            x1 = max(int(b[0]) + int(b[2]) for b in boxes)
+            y1 = max(int(b[1]) + int(b[3]) for b in boxes)
+            pad = max(20, int(0.25 * max(x1 - x0, y1 - y0)))
+            wx0, wy0 = max(0, x0 - pad), max(0, y0 - pad)
+            wx1, wy1 = min(width, x1 + pad), min(height, y1 + pad)
+            if wx1 <= wx0 or wy1 <= wy0:
+                continue
+            own = self.create_text_mask(source, [region])[wy0:wy1, wx0:wx1]
+            if not np.any(own):  # no mask of its own (filtered out): its box
+                own = np.zeros((wy1 - wy0, wx1 - wx0), np.uint8)
+                own[max(0, y0 - wy0):y1 - wy0, max(0, x0 - wx0):x1 - wx0] = 255
+            footprint, _redo = edit_footprint(source[wy0:wy1, wx0:wx1], cleaned[wy0:wy1, wx0:wx1], own, own)
+            if keep is not None:
+                footprint &= keep[wy0:wy1, wx0:wx1] == 0  # the regions lettered nearby stay clean
+            cleaned[wy0:wy1, wx0:wx1][footprint] = source[wy0:wy1, wx0:wx1][footprint]
+            restored += 1
+            self._log(
+                f"   ⏭️ Not lettering '{str(region.text)[:20]}': the translation is a placeholder "
+                f"('{str(region.translated_text)[:40]}'), so its art stays as drawn", "warning")
+        return restored
+
+    def _remember_text_left_by_image_edit(self, edited, unremoved_mask):
+        """Keep the mask of text an image edit left in ``edited`` for the render step."""
+        import weakref
+        store = self.__dict__.setdefault('_image_edit_text_left', {})
+        for key, (ref, _mask) in list(store.items()):
+            if ref() is None:
+                store.pop(key, None)
+        if not isinstance(edited, np.ndarray) or unremoved_mask is None or not np.any(unremoved_mask):
+            return
+        store[id(edited)] = (weakref.ref(edited), unremoved_mask)
+
+    def _mark_regions_with_text_left(self, image, regions):
+        """Flag the regions whose source text is still in ``image`` (not lettered over)."""
+        store = getattr(self, '_image_edit_text_left', None) or {}
+        entry = store.pop(id(image), None)
+        if not entry or entry[0]() is not image:
+            return
+        unremoved = entry[1] > 0
+        height, width = unremoved.shape[:2]
+        for region in regions:
+            try:
+                x, y, w, h = (int(v) for v in region.bounding_box)
+            except Exception:
+                continue
+            x0, y0 = max(0, x), max(0, y)
+            x1, y1 = min(width, x + w), min(height, y + h)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            if float(np.mean(unremoved[y0:y1, x0:x1])) >= 0.3:
+                region.image_edit_text_left = True
+                self._log(
+                    f"   ⏭️ Not lettering '{str(region.text)[:20]}': its text is still in the image",
+                    "warning",
+                )
+
+    @staticmethod
+    def _region_left_unlettered(region) -> bool:
+        """Regions whose art stays as drawn: text the edit left, unchanged digits (11:59) or
+        symbols (also when their translation arrived after the mask kept their art), and a
+        translation that is only a placeholder ("[Illegible text]"); free text a translate image
+        edit prompt redraws (``image_edit_redraws``)."""
+        if (getattr(region, 'image_edit_text_left', False) or getattr(region, 'art_kept_unmasked', False)
+                or getattr(region, 'image_edit_redraws', False)):
+            return True
+        if _is_unreadable_translation(getattr(region, 'translated_text', ''), getattr(region, 'text', '')):
+            return True
+        from image_edit_check import region_needs_no_lettering
+        return region_needs_no_lettering(getattr(region, 'text', ''), getattr(region, 'translated_text', ''))
+
     def inpaint_regions(self, image: np.ndarray, mask: np.ndarray, inpainter=None) -> np.ndarray:
         """Inpaint using configured method (cloud, local, or hybrid)
         
@@ -11005,7 +11453,8 @@ class MangaTranslator:
             mask: The mask indicating regions to inpaint
             inpainter: Optional pre-checked-out inpainter instance to reuse (avoids pool exhaustion)
         """
-        if mask is None or not np.any(mask):
+        # A translate image edit prompt also redraws the free text left out of the mask (sound effects).
+        if mask is None or (not np.any(mask) and not self._image_edit_translates_text()):
             self._log("   ⏭️ No OCR text in inpaint mask; skipping inpainting", "info")
             return image.copy()
 
@@ -11066,10 +11515,16 @@ class MangaTranslator:
             self._apply_custom_image_edit_request_config(inp_obj)
             previous_callback = getattr(inp_obj, 'log_callback', None)
             inp_obj.set_log_callback(self._log)
+            # Text the image edit leaves in place keeps its source art (no local inpainter
+            # fallback with the image edit); it is reported so it is not lettered over.
             try:
-                return inp_obj.inpaint(image, mask, **inpaint_kwargs)
+                edited = inp_obj.inpaint(image, mask, **inpaint_kwargs)
             finally:
                 inp_obj.set_log_callback(previous_callback)
+            self._remember_text_left_by_image_edit(
+                edited, getattr(inp_obj, 'last_image_edit_unremoved_mask', None)
+            )
+            return edited
         
         # Use provided inpainter if available, otherwise get from thread-local pool
         if inpainter is not None:
@@ -11388,7 +11843,9 @@ class MangaTranslator:
             )
             if hasattr(region, 'translated_text'):
                 adjusted_region.translated_text = region.translated_text
-            
+            if getattr(region, 'style', None):
+                adjusted_region.style = region.style  # per-box text style (Format toolbar)
+
             # IMPORTANT: Preserve original index to maintain text mapping
             adjusted_region.original_index = idx
             adjusted_region.original_bbox = tuple(region.bounding_box)  # Store original position
@@ -11740,7 +12197,82 @@ class MangaTranslator:
             cur_x += cw
             i += 1
 
-    
+    # ------------------------------------------------------------------
+    # Per-box text style (the manual editor's Format toolbar)
+    # ------------------------------------------------------------------
+    def _region_text_style(self, region) -> dict:
+        """The region's own text style (``region.style``), normalized; {} = the Rendering Settings."""
+        style = getattr(region, 'style', None)
+        if not style:
+            return {}
+        try:
+            from manga_ocr_io import normalize_region_style
+            return normalize_region_style(style)
+        except Exception:
+            return {}
+
+    def _resolve_region_font(self, style: dict):
+        """``(font path, face index, synthesize bold, synthesize italic)`` for a box style.
+
+        The path is None when the box keeps the Rendering Settings font face. Bold / italic use the
+        family's real face when one exists (arialbd.ttf for arial.ttf, a collection's other face);
+        what has no face is synthesized by the renderer (bold: a same-colour stroke; italic: a shear).
+        """
+        if not style:
+            return None, 0, False, False
+        style_font = style.get('font')
+        if not (style_font and os.path.isfile(style_font)):
+            style_font = None
+        want_bold, want_italic = bool(style.get('bold')), bool(style.get('italic'))
+        if not (want_bold or want_italic):
+            return style_font, 0, False, False
+        base = style_font or self.selected_font_style or self.font_path
+        name = _font_face_name(base) if base and os.path.isfile(base) else None
+        if name is None:
+            return style_font, 0, want_bold, want_italic
+        base_bold, base_italic = _font_style_flags(name[1])
+        bold, italic = base_bold or want_bold, base_italic or want_italic
+        if (bold, italic) == (base_bold, base_italic):
+            return style_font, 0, False, False
+        for face_bold, face_italic in ((bold, italic), (bold, base_italic), (base_bold, italic)):
+            if (face_bold, face_italic) == (base_bold, base_italic):
+                continue
+            face = find_font_face(base, face_bold, face_italic)
+            if face:
+                return face[0], face[1], bold and not face_bold, italic and not face_italic
+        return style_font, 0, bold and not base_bold, italic and not base_italic
+
+    def _draw_text_underline(self, draw, x, y, width, font, font_size, outline_width, fill_rgba, outline_rgba):
+        """Underline a rendered line (drawn before the text, so the glyph outlines cut through it)."""
+        try:
+            ascent, descent = font.getmetrics()
+        except Exception:
+            ascent, descent = int(font_size * 0.8), int(font_size * 0.2)
+        thickness = max(1, int(round(font_size / 16.0)))
+        top = int(round(y + ascent + max(1, descent // 3)))
+        x0, x1 = int(round(x)), int(round(x + width))
+        if outline_width > 0:
+            draw.rectangle([x0 - outline_width, top - outline_width, x1 + outline_width,
+                            top + thickness - 1 + outline_width], fill=outline_rgba)
+        draw.rectangle([x0, top, x1, top + thickness - 1], fill=fill_rgba)
+
+    def _shear_text_lines(self, layer, bands, padding, shear=SYNTHETIC_ITALIC_SHEAR):
+        """Synthesized italic: shear each line's band of ``layer`` around the line's middle."""
+        width, height = layer.size
+        out = Image.new('RGBA', layer.size, (0, 0, 0, 0))
+        for i, (top, line_height) in enumerate(bands):
+            band_top = top - (padding if i == 0 else 0)
+            band_bottom = bands[i + 1][0] if i + 1 < len(bands) else top + line_height + padding
+            band_top, band_bottom = max(0, int(band_top)), min(height, int(math.ceil(band_bottom)))
+            if band_bottom <= band_top:
+                continue
+            band = layer.crop((0, band_top, width, band_bottom))
+            middle = (top + line_height / 2.0) - band_top
+            sheared = band.transform(band.size, Image.AFFINE, (1, shear, -shear * middle, 0, 1, 0),
+                                     resample=Image.BICUBIC)
+            out.alpha_composite(sheared, dest=(0, band_top))
+        return out
+
     def render_translated_text(self, image: np.ndarray, regions: List[TextRegion]) -> np.ndarray:
         """Enhanced text rendering with customizable backgrounds and styles"""
         # OPTIMIZATION: Reduce logging overhead - only log summary
@@ -11763,7 +12295,17 @@ class MangaTranslator:
         
         # Get image dimensions for boundary checking
         image_height, image_width = image.shape[:2]
-        
+
+        # The size each region is drawn with (auto fit or a fixed size): the manual editor shows it
+        # (region_font_sizes). A region without a translation draws nothing and records nothing.
+        for region in regions:
+            region.rendered_font_size = None
+        # Text the image edit could not remove is left as drawn rather than lettered over,
+        # and so are digits that translate to themselves. Indexes survive the layout copies.
+        self._mark_regions_with_text_left(image, regions)
+        self._mark_regions_left_to_image_edit(regions)
+        unlettered_indexes ={i for i, region in enumerate(regions) if self._region_left_unlettered(region)}
+
         # OPTIMIZATION: Cache mask creation result
         if not hasattr(self, '_cached_mask') or not hasattr(self, '_cached_mask_regions'):
             self._cached_mask = None
@@ -11847,6 +12389,8 @@ class MangaTranslator:
             outline_width_factor = self.outline_width_factor
             
             def _render_one(region, idx):
+                if getattr(region, 'original_index', idx) in unlettered_indexes:
+                    return None  # unchanged digits / text the edit left: keep the art
                 # Build a separate overlay for this region
                 from PIL import Image as _PIL
                 overlay = _PIL.new('RGBA', pil_image.size, (0,0,0,0))
@@ -11887,6 +12431,9 @@ class MangaTranslator:
                     else:
                         # Last resort: use simple bounding box
                         render_x, render_y, render_w, render_h = x, y, w, h
+                    # Keep text inside the bubble / box actually drawn on the page
+                    render_x, render_y, render_w, render_h = self._container_render_area(
+                        image, region, (render_x, render_y, render_w, render_h), regions)
                     # Cache the result
                     region._cached_safe_area = (render_x, render_y, render_w, render_h)
                 else:
@@ -11902,26 +12449,35 @@ class MangaTranslator:
                     self._log(f"  📝 Text wrap settings: strict={self.strict_text_wrapping}, constrain={self.constrain_to_bubble}", "debug")
                     self._logged_wrap_settings = True
                 
-                if self.custom_font_size:
-                    # Custom font size mode: use greedy_word_wrap from _pil_word_wrap
-                    font_size = self.custom_font_size
+                # Per-box text style (the manual editor's Format toolbar): own font face, fixed size,
+                # bold / italic / underline, alignment and colour. No style renders exactly as before.
+                style = self._region_text_style(region)
+                style_font_path, style_font_index, synth_bold, synth_italic = self._resolve_region_font(style)
+                text_rgb = tuple(style['color']) if style.get('color') else self.text_color
+                align = style.get('align')
+
+                if style.get('font_size') or self.custom_font_size:
+                    # Custom font size mode (or the box's own size): use greedy_word_wrap from _pil_word_wrap
+                    font_size = style.get('font_size') or self.custom_font_size
                     font = self._get_font(font_size)
                     wrapped_text, _ = self._pil_word_wrap(
                         text=tr_text,
-                        font_path=self.selected_font_style or self.font_path,
+                        font_path=style_font_path or self.selected_font_style or self.font_path,
                         roi_width=render_w,
                         roi_height=render_h,
-                        init_font_size=self.custom_font_size,
-                        min_font_size=self.custom_font_size,
-                        draw=draw
+                        init_font_size=font_size,
+                        min_font_size=font_size,
+                        draw=draw,
+                        font_index=style_font_index
                     )
                     lines = wrapped_text.split('\n')
                 else:
                     # Normal mode: use _fit_text_to_region for optimal sizing
                     # Pass use_as_is=True since render dimensions are already safe area
-                    font_size, lines = self._fit_text_to_region(tr_text, render_w, render_h, draw, region, use_as_is=True)
+                    font_size, lines = self._fit_text_to_region(tr_text, render_w, render_h, draw, region, use_as_is=True,
+                                                                font_path=style_font_path, font_index=style_font_index)
                 # Fonts
-                font = self._get_font(font_size)
+                font = self._get_font(font_size, font_path=style_font_path, index=style_font_index)
                 # Mixed font fallback if available (Meiryo for symbols/CJK)
                 # EXCLUDED for custom fonts outside predefined authorized locations
                 # Authorized locations: Windows/Fonts, project fonts dir, saved custom fonts in config
@@ -11963,10 +12519,17 @@ class MangaTranslator:
                 except Exception:
                     pass
                 if draw_bg:
-                    self._draw_text_background(draw, render_x, render_y, render_w, render_h, lines, font, font_size, start_y, emote_font)
+                    if align:
+                        self._draw_text_background(draw, render_x, render_y, render_w, render_h, lines, font, font_size, start_y, emote_font, align=align)
+                    else:
+                        self._draw_text_background(draw, render_x, render_y, render_w, render_h, lines, font, font_size, start_y, emote_font)
                 # Get image dimensions for bounds checking
                 img_width, img_height = overlay.size
-                
+                # A synthesized italic is drawn on its own layer and sheared line by line afterwards
+                text_layer = _PIL.new('RGBA', overlay.size, (0, 0, 0, 0)) if synth_italic else overlay
+                tdraw = ImageDraw.Draw(text_layer) if synth_italic else draw
+                line_bands = []
+
                 # Text - use render dimensions for centering
                 for i, line in enumerate(lines):
                     if emote_font is not None:
@@ -11974,12 +12537,17 @@ class MangaTranslator:
                     else:
                         tb = draw.textbbox((0,0), line, font=font)
                         text_width = tb[2]-tb[0]
-                    tx = render_x + (render_w - text_width)//2
+                    if align == 'left':
+                        tx = render_x
+                    elif align == 'right':
+                        tx = render_x + render_w - text_width
+                    else:
+                        tx = render_x + (render_w - text_width)//2
                     ty = start_y + i*line_height
                     
                     # CLIPPING: Ensure text stays within image bounds
                     # Add small padding to account for outline width
-                    ow = max(1, font_size // self.outline_width_factor)
+                    ow = max(1, int(font_size // self.outline_width_factor))  # whole px (a size may be 28.5)
                     padding = ow + 2
                     
                     # Horizontal bounds check
@@ -11997,31 +12565,56 @@ class MangaTranslator:
                     # Ensure final position is valid
                     tx = max(0, min(tx, img_width - 1))
                     ty = max(0, min(ty, img_height - 1))
+                    line_bands.append((ty, line_height))
+                    if style.get('underline'):
+                        self._draw_text_underline(tdraw, tx, ty, text_width, font, font_size, ow,
+                                                  text_rgb + (255,), self.outline_color + (255,))
+                    # Synthesized bold (no bold face of the font): a same-colour stroke inside the outline
+                    bold_px = max(1, int(round(font_size / 24.0))) if synth_bold else 0
                     if emote_font is not None:
-                        self._draw_text_line_emote_mixed(draw, line, tx, ty, font, emote_font,
-                                                         self.text_color + (255,), self.outline_color + (255,), ow,
-                                                         self.shadow_enabled,
-                                                         self.shadow_color + (255,) if isinstance(self.shadow_color, tuple) and len(self.shadow_color)==3 else (0,0,0,255),
-                                                         (self.shadow_offset_x, self.shadow_offset_y))
+                        shadow_rgba = self.shadow_color + (255,) if isinstance(self.shadow_color, tuple) and len(self.shadow_color)==3 else (0,0,0,255)
+                        if bold_px:
+                            self._draw_text_line_emote_mixed(tdraw, line, tx, ty, font, emote_font,
+                                                             self.outline_color + (255,), self.outline_color + (255,), ow + bold_px,
+                                                             self.shadow_enabled, shadow_rgba,
+                                                             (self.shadow_offset_x, self.shadow_offset_y))
+                            self._draw_text_line_emote_mixed(tdraw, line, tx, ty, font, emote_font,
+                                                             text_rgb + (255,), text_rgb + (255,), bold_px,
+                                                             False, shadow_rgba, (0, 0))
+                        else:
+                            self._draw_text_line_emote_mixed(tdraw, line, tx, ty, font, emote_font,
+                                                             text_rgb + (255,), self.outline_color + (255,), ow,
+                                                             self.shadow_enabled,
+                                                             shadow_rgba,
+                                                             (self.shadow_offset_x, self.shadow_offset_y))
                     else:
                         if self.shadow_enabled:
-                            self._draw_text_shadow(draw, tx, ty, line, font)
+                            self._draw_text_shadow(tdraw, tx, ty, line, font)
                         # OPTIMIZED: Use PIL's built-in stroke parameter (10x faster than nested loop)
                         # This replaces the O(n²) nested loop with a single draw call
                         try:
-                            draw.text(
-                                (tx, ty), line, font=font,
-                                fill=self.text_color + (255,),
-                                stroke_width=ow,
-                                stroke_fill=self.outline_color + (255,)
-                            )
+                            if bold_px:
+                                tdraw.text((tx, ty), line, font=font, fill=self.outline_color + (255,),
+                                           stroke_width=ow + bold_px, stroke_fill=self.outline_color + (255,))
+                                tdraw.text((tx, ty), line, font=font, fill=text_rgb + (255,),
+                                           stroke_width=bold_px, stroke_fill=text_rgb + (255,))
+                            else:
+                                tdraw.text(
+                                    (tx, ty), line, font=font,
+                                    fill=text_rgb + (255,),
+                                    stroke_width=ow,
+                                    stroke_fill=self.outline_color + (255,)
+                                )
                         except TypeError:
                             # Fallback for older PIL versions without stroke support
                             for dx in range(-ow, ow+1):
                                 for dy in range(-ow, ow+1):
                                     if dx!=0 or dy!=0:
-                                        draw.text((tx+dx, ty+dy), line, font=font, fill=self.outline_color + (255,))
-                            draw.text((tx, ty), line, font=font, fill=self.text_color + (255,))
+                                        tdraw.text((tx+dx, ty+dy), line, font=font, fill=self.outline_color + (255,))
+                            tdraw.text((tx, ty), line, font=font, fill=text_rgb + (255,))
+                if synth_italic:
+                    overlay = _PIL.alpha_composite(overlay, self._shear_text_lines(text_layer, line_bands, ow + 2))
+                region.rendered_font_size = font_size
                 return overlay
 
             overlays = []
@@ -12153,6 +12746,7 @@ class MangaTranslator:
                 
                 # Load font
                 font = self._get_font(font_size)
+                region.rendered_font_size = font_size
                 
                 # Calculate text layout - use render dimensions
                 # CRITICAL: Use actual text bbox height for accurate positioning
@@ -12204,7 +12798,7 @@ class MangaTranslator:
                     text_y = start_y + i * line_height
                     
                     # CLIPPING: Ensure text stays within image bounds
-                    outline_width = max(1, font_size // self.outline_width_factor)
+                    outline_width = max(1, int(font_size // self.outline_width_factor))
                     padding = outline_width + 2
                     
                     # Horizontal bounds check
@@ -12243,6 +12837,13 @@ class MangaTranslator:
                                             font=font, fill=self.outline_color)
                         draw.text((text_x, text_y), line, font=font, fill=self.text_color)
         
+        # The overlap adjustment drew copies of the regions: give the regions passed in their sizes
+        if adjusted_regions is not regions:
+            for adjusted in adjusted_regions:
+                index = getattr(adjusted, 'original_index', None)
+                if isinstance(index, int) and 0 <= index < len(regions):
+                    regions[index].rendered_font_size = getattr(adjusted, 'rendered_font_size', None)
+
         # Convert back to numpy array
         result_rgb = np.array(pil_image)
         result = cv2.cvtColor(result_rgb, cv2.COLOR_RGB2BGR)
@@ -12282,9 +12883,10 @@ class MangaTranslator:
 
     def _draw_text_background(self, draw: ImageDraw, x: int, y: int, w: int, h: int,
                             lines: List[str], font: ImageFont, font_size: int, 
-                            start_y: int, emote_font: ImageFont = None):
+                            start_y: int, emote_font: ImageFont = None, align: str = None):
         """Draw background behind text with selected style.
         If emote_font is provided, measure lines with emote-only mixing.
+        align: 'left' / 'right' puts the background under left / right aligned text (per-box style).
         """
         # Early return if opacity is 0 (fully transparent)
         if self.text_bg_opacity == 0:
@@ -12309,6 +12911,10 @@ class MangaTranslator:
         
         # Center background
         bg_x = x + (w - bg_width) // 2
+        if align == 'left':
+            bg_x = x - padding
+        elif align == 'right':
+            bg_x = x + w + padding - bg_width
         bg_y = int(start_y - padding)
         
         # Create semi-transparent color
@@ -12340,6 +12946,10 @@ class MangaTranslator:
                 
                 line_bg_width = int((line_width + padding) * self.text_bg_reduction)
                 line_bg_x = x + (w - line_bg_width) // 2
+                if align == 'left':
+                    line_bg_x = x - padding // 2
+                elif align == 'right':
+                    line_bg_x = x + w + padding // 2 - line_bg_width
                 line_bg_y = int(start_y + i * line_height - padding // 2)
                 line_bg_height = int(line_height + padding // 2)
                 
@@ -12387,20 +12997,24 @@ class MangaTranslator:
         draw.pieslice([x1, y2 - 2 * radius, x1 + 2 * radius, y2], 90, 180, fill=fill)
         draw.pieslice([x2 - 2 * radius, y2 - 2 * radius, x2, y2], 0, 90, fill=fill)
     
-    def _get_font(self, font_size: int) -> ImageFont:
-        """Get font with specified size, using selected style if available"""
-        font_path = self.selected_font_style or self.font_path
-        
+    def _get_font(self, font_size: int, font_path: str = None, index: int = 0) -> ImageFont:
+        """Get font with specified size, using selected style if available.
+        ``font_path`` / ``index``: a box's own font face (per-box style) instead of the selected one."""
+        font_path = font_path or self.selected_font_style or self.font_path
+
         if font_path:
             try:
+                if index:
+                    return ImageFont.truetype(font_path, font_size, index=index)
                 return ImageFont.truetype(font_path, font_size)
             except:
                 pass
         
-        return ImageFont.load_default()
+        return ImageFont.load_default(size=font_size)
      
     def _pil_word_wrap(self, text: str, font_path: str, roi_width: int, roi_height: int,
-                       init_font_size: int, min_font_size: int, draw: ImageDraw) -> Tuple[str, int]:
+                       init_font_size: int, min_font_size: int, draw: ImageDraw, font_index: int = 0,
+                       container: Optional[Dict[str, Any]] = None) -> Tuple[str, int]:
         """Binary search for perfect-fit font sizing.
         
         When strict_text_wrapping is disabled:
@@ -12413,7 +13027,17 @@ class MangaTranslator:
         
         When strict_text_wrapping is enabled:
         - Falls back to original column-based algorithm (legacy behavior)
+
+        With a ``container`` (bubble interior from _find_text_container) every line is fitted to
+        the interior's width at its own height instead (_fit_lines_to_container).
         """
+        if container is not None:
+            wrapped, size, _fits = self._fit_lines_to_container(
+                text, font_path, container, init_font_size, min_font_size, draw, font_index=font_index)
+            return wrapped, size
+        def font_at(size):
+            return self._get_font(size, font_path=font_path, index=font_index)
+
         from hyphen_textwrap import wrap as hyphen_wrap
         import statistics
         
@@ -12646,13 +13270,7 @@ class MangaTranslator:
             return (max_width, total_height)
         
         # Get initial font
-        try:
-            if font_path:
-                font = ImageFont.truetype(font_path, font_size)
-            else:
-                font = ImageFont.load_default()
-        except Exception:
-            font = ImageFont.load_default()
+        font = font_at(font_size)
         
         # BINARY SEARCH FOR PERFECT FIT: When strict mode disabled
         if not self.strict_text_wrapping:
@@ -12702,16 +13320,14 @@ class MangaTranslator:
                     allow_overflow = (auto_fit_style in ['readable', 'balanced'])
                     merge_width = roi_width
                     
-                    best_wrapped = wrap_narrow_bubble_with_shortword_merge(text, ImageFont.truetype(font_path, max(min_font_size, 10)) if font_path else ImageFont.load_default(), merge_width, allow_overflow)
+                    best_wrapped = wrap_narrow_bubble_with_shortword_merge(
+                        text, font_at(max(min_font_size, 10)), merge_width, allow_overflow)
                     
                     while low <= high:
-                        mid = (low + high) // 2
+                        mid = low if low == high else (low + high) // 2  # a fixed 28.5 is measured at 28.5
                         
                         # Load font at this size
-                        try:
-                            test_font = ImageFont.truetype(font_path, mid) if font_path else ImageFont.load_default()
-                        except Exception:
-                            test_font = ImageFont.load_default()
+                        test_font = font_at(mid)
                         
                         # Wrap: one word per line, merge short words
                         wrapped = wrap_narrow_bubble_with_shortword_merge(text, test_font, merge_width, allow_overflow)
@@ -12742,7 +13358,8 @@ class MangaTranslator:
                     # Fallback
                     allow_overflow = (auto_fit_style in ['readable', 'balanced'])
                     merge_width = roi_width
-                    wrapped = wrap_narrow_bubble_with_shortword_merge(text, ImageFont.truetype(font_path, max(min_font_size, 10)) if font_path else ImageFont.load_default(), merge_width, allow_overflow)
+                    wrapped = wrap_narrow_bubble_with_shortword_merge(
+                        text, font_at(max(min_font_size, 10)), merge_width, allow_overflow)
                     # Ensure we respect minimum font size
                     return wrapped, max(min_font_size, init_font_size)
             
@@ -12753,16 +13370,14 @@ class MangaTranslator:
                 high = init_font_size
                 low = min_font_size
                 best_font_size = min_font_size
-                best_wrapped = wrap_narrow_bubble_with_shortword_merge(text, ImageFont.truetype(font_path, max(min_font_size, 10)) if font_path else ImageFont.load_default(), roi_width, allow_overflow=False)
+                best_wrapped = wrap_narrow_bubble_with_shortword_merge(
+                    text, font_at(max(min_font_size, 10)), roi_width, allow_overflow=False)
                 
                 while low <= high:
-                    mid = (low + high) // 2
+                    mid = low if low == high else (low + high) // 2  # a fixed 28.5 is measured at 28.5
                     
                     # Load font at this size
-                    try:
-                        test_font = ImageFont.truetype(font_path, mid) if font_path else ImageFont.load_default()
-                    except Exception:
-                        test_font = ImageFont.load_default()
+                    test_font = font_at(mid)
                     
                     # Wrap: one word per line, merge short words (strict width in compact mode)
                     wrapped = wrap_narrow_bubble_with_shortword_merge(text, test_font, roi_width, allow_overflow=False)
@@ -12796,13 +13411,10 @@ class MangaTranslator:
             best_wrapped = text
             
             while low <= high:
-                mid = (low + high) // 2
+                mid = low if low == high else (low + high) // 2  # a fixed 28.5 is measured at 28.5
                 
                 # Load font at this size
-                try:
-                    test_font = ImageFont.truetype(font_path, mid) if font_path else ImageFont.load_default()
-                except Exception:
-                    test_font = ImageFont.load_default()
+                test_font = font_at(mid)
                 
                 # Normal: greedy word wrapping with short-word protection
                 wrapped = greedy_word_wrap(text, test_font, roi_width)
@@ -12859,26 +13471,14 @@ class MangaTranslator:
                 # Only apply if it's a significant improvement (>10% larger)
                 if ideal_font_size > font_size * 1.1:
                     font_size = ideal_font_size
-                    try:
-                        if font_path:
-                            font = ImageFont.truetype(font_path, font_size)
-                        else:
-                            font = ImageFont.load_default()
-                    except Exception:
-                        font = ImageFont.load_default()
+                    font = font_at(font_size)
                     
                     if not getattr(self, 'concise_logs', False):
                         self._log(f"  📊 Median-based sizing: {init_font_size} → {font_size} (median_width={median_width:.0f}, roi_width={roi_width})", "debug")
         
         # Top-down algorithm: start with large font, shrink until it fits
         while font_size > min_font_size:
-            try:
-                if font_path:
-                    font = ImageFont.truetype(font_path, font_size)
-                else:
-                    font = ImageFont.load_default()
-            except Exception:
-                font = ImageFont.load_default()
+            font = font_at(font_size)
             
             width, height = eval_metrics(mutable_message, font)
             
@@ -12906,13 +13506,7 @@ class MangaTranslator:
         if font_size <= min_font_size:
             font_size = min_font_size
             
-            try:
-                if font_path:
-                    font = ImageFont.truetype(font_path, font_size)
-                else:
-                    font = ImageFont.load_default()
-            except Exception:
-                font = ImageFont.load_default()
+            font = font_at(font_size)
             
             # Use greedy word wrap for best fit at minimum font size
             mutable_message = greedy_word_wrap(text, font, roi_width)
@@ -13136,18 +13730,482 @@ class MangaTranslator:
         
         return safe_x, safe_y, safe_width, safe_height
     
-    def _fit_text_to_region(self, text: str, max_width: int, max_height: int, draw: ImageDraw, region: TextRegion = None, use_as_is: bool = False) -> Tuple[int, List[str]]:
+    def _text_ink_pads(self, font_size: int) -> Tuple[int, int, int, int]:
+        """Pixels the outline stroke and the drop shadow add around a line's glyph box.
+
+        Returns (left, top, right, bottom). Mirrors render_translated_text's
+        ow = max(1, font_size // outline_width_factor) and _draw_text_shadow's offset and blur.
+        """
+        try:
+            ow = max(1, int(font_size) // max(1, int(getattr(self, 'outline_width_factor', 15) or 15)))
+        except Exception:
+            ow = 1
+        left = top = right = bottom = ow
+        if getattr(self, 'shadow_enabled', False):
+            try:
+                blur = max(0, int(getattr(self, 'shadow_blur', 0) or 0))
+                sx = int(getattr(self, 'shadow_offset_x', 0) or 0)
+                sy = int(getattr(self, 'shadow_offset_y', 0) or 0)
+            except Exception:
+                blur = sx = sy = 0
+            left, right = max(left, blur - sx), max(right, blur + sx)
+            top, bottom = max(top, blur - sy), max(bottom, blur + sy)
+        return left, top, right, bottom
+
+    def _find_text_container(self, image: np.ndarray, area, clip_bounds=None) -> Optional[Dict[str, Any]]:
+        """Interior of the speech bubble or narration box a region's text sits in, read from the page.
+
+        The (cleaned) page is flood-filled from the middle of ``area`` with the bubble's own fill
+        colour, inside ``area`` united with ``clip_bounds`` (the detector's bubble box). Holes left
+        by leftover text are filled, and the interior is kept a margin away from the bubble outline.
+        Returns None when the middle of the area is not a uniform fill (free text over art).
+
+        Detector boxes are often not centred on their bubble: one reaches into the neighbouring
+        bubble, or covers only part of its own. The bubble holding most of the middle of the area
+        is the text's container when its outline closes it, and when the window cuts the bubble
+        open, it is looked for again in a window grown by its own size on every side.
+
+        Returned dict: ``rect`` (x, y, w, h) to lay text out in (its centre column is the
+        interior's centre), ``cx``, ``row0`` and per-row ``left`` / ``right`` (pixels of interior
+        left/right of ``cx`` on row ``row0 + i``, -1 where ``cx`` is outside it), ``margin``.
+        """
+        if image is None or not hasattr(image, 'shape') or len(image.shape) < 2:
+            return None
+        ih, iw = image.shape[:2]
+        ax, ay, aw, ah = (int(round(float(v))) for v in area)
+        if aw < 8 or ah < 8:
+            return None
+        x0, y0, x1, y1 = ax, ay, ax + aw, ay + ah
+        if clip_bounds:
+            try:
+                bx, by, bw, bh = (int(round(float(v))) for v in clip_bounds)
+                if bw > 0 and bh > 0:
+                    x0, y0 = min(x0, bx), min(y0, by)
+                    x1, y1 = max(x1, bx + bw), max(y1, by + bh)
+            except Exception:
+                pass
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(iw, x1), min(ih, y1)
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            return None
+        area = (ax, ay, aw, ah)
+        found, closed = self._text_container_in_window(image, area, (x0, y0, x1, y1))
+        if found is not None and not self._container_holds_area(found, area):
+            found = None
+        if closed is None or closed:
+            return found  # no uniform fill to look further for, or a bubble closed by its outline
+        gx, gy = x1 - x0, y1 - y0
+        grown = (max(0, x0 - gx), max(0, y0 - gy), min(iw, x1 + gx), min(ih, y1 + gy))
+        if grown != (x0, y0, x1, y1):
+            again, closed = self._text_container_in_window(image, area, grown)
+            # a bubble the box covers part of, not a whole panel of plain background around free text
+            if (again is not None and closed and again['rect'][2] <= 2 * gx and again['rect'][3] <= 2 * gy
+                    and self._container_holds_area(again, area)):
+                return again
+        return found
+
+    @staticmethod
+    def _container_holds_area(container, area) -> bool:
+        """True when a found container is the bubble of the text box ``area`` (x, y, w, h).
+
+        Speech bubbles and narration boxes are convex (ovals, rectangles, a thin tail at most): a
+        closed patch that is not (white page boxed in by locks of hair, speed lines and the panel
+        border, often reaching up beside the box above) is not a bubble. The container must also
+        hold the box: its middle and at least half of it. A bubble that runs far past one edge of
+        the box while the box runs past its opposite edge is a neighbouring bubble (the box was
+        dragged half off it): the text would be centred on it, outside the box. A box inside a
+        larger bubble (narrower, or over part of an oval) stays inside it, so it keeps the bubble.
+        Without a container the text is centred in its own box.
+        """
+        solidity = container.get('solidity')
+        if solidity is not None and solidity < 0.9:
+            return False
+        ax, ay, aw, ah = area
+        cx0, cy0, cw, ch = container['rect']
+        cx1, cy1 = cx0 + cw, cy0 + ch
+        mx, my = ax + aw / 2.0, ay + ah / 2.0
+        if not (cx0 <= mx <= cx1 and cy0 <= my <= cy1):
+            return False
+        slack = container.get('margin', 0) + 4  # outline and margin a box drawn on the bubble passes
+        if cx0 >= ax - slack and cy0 >= ay - slack and cx1 <= ax + aw + slack and cy1 <= ay + ah + slack:
+            # A closed box wholly inside a loose detector box (a webtoon narration box): its own
+            # bubble however much of the box it covers. Stray patches reach outside the box.
+            return True
+        iw = max(0, min(ax + aw, cx1) - max(ax, cx0))
+        ih = max(0, min(ay + ah, cy1) - max(ay, cy0))
+        if iw * ih < 0.5 * aw * ah:
+            return False
+        for before, after, size in ((ax - cx0, cx1 - (ax + aw), aw), (ay - cy0, cy1 - (ay + ah), ah)):
+            # > 0: the container reaches past that edge of the box; < 0: the box runs past it
+            for out, short in ((before, after), (after, before)):
+                if out > 0.25 * size and -short - slack > 0.1 * size:
+                    return False
+        return True
+
+    def _text_container_in_window(self, image: np.ndarray, area, window):
+        """_find_text_container's search inside one window (x0, y0, x1, y1) of the page.
+
+        Returns (container or None, closed): ``closed`` is True when the bubble found is closed by
+        its outline inside the window, False when the window cut it open (or no bubble was
+        accepted, so a larger window may still find one), None when the middle of the area is
+        not a uniform fill at all (free text over art: no window will find a container).
+        """
+        ax, ay, aw, ah = area
+        x0, y0, x1, y1 = window
+        win = image[y0:y1, x0:x1]
+        if win.ndim == 2:
+            win = win[:, :, None]
+        win = win[:, :, :3].astype(np.int16)
+        # Seed: the middle half of the text area, where the cleaned bubble fill is
+        sx0, sx1 = max(ax + aw // 4, x0) - x0, min(ax + aw - aw // 4, x1) - x0
+        sy0, sy1 = max(ay + ah // 4, y0) - y0, min(ay + ah - ah // 4, y1) - y0
+        if sx1 <= sx0 or sy1 <= sy0:
+            return None, None
+        seed = np.median(win[sy0:sy1, sx0:sx1].reshape(-1, win.shape[2]), axis=0)
+        near = (np.abs(win - seed).max(axis=2) <= 32).astype(np.uint8)
+        if float(near[sy0:sy1, sx0:sx1].mean()) < 0.55:
+            return None, None  # busy background: free text, no container
+        near = cv2.morphologyEx(near, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))  # cut 1-2 px leaks
+        count, labels = cv2.connectedComponents(near, connectivity=4)
+        if count <= 1:
+            return None, None
+        hits = np.bincount(labels[sy0:sy1, sx0:sx1].ravel(), minlength=count)
+        hits[0] = 0
+        label = int(hits.argmax())
+        if hits[label] == 0:
+            return None, None
+        comp = (labels == label).astype(np.uint8)
+        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        filled = np.zeros_like(comp)
+        cv2.drawContours(filled, contours, -1, 1, thickness=-1)  # fill holes (leftover text, specks)
+        open_patch = bool(filled[0].any() or filled[-1].any() or filled[:, 0].any() or filled[:, -1].any())
+        hull = sum(float(cv2.contourArea(cv2.convexHull(c))) for c in contours)
+        solidity = sum(float(cv2.contourArea(c)) for c in contours) / hull if hull > 0 else 1.0
+        # A bubble's interior covers the middle of its text area; a patch between speed lines or
+        # other art strokes does not (free text). A bubble closed by its outline only needs most
+        # of the middle's fill and a fair share of the area: the rest of the middle is the
+        # neighbouring bubble, or the gap between the two, when the box reaches into it
+        closed_bubble = (not open_patch and 2 * int(hits[label]) >= int(hits.sum())
+                         and int(filled.sum()) >= 0.3 * aw * ah)
+        if not closed_bubble and (int(filled.sum()) < 0.3 * filled.size
+                                  or float(filled[sy0:sy1, sx0:sx1].mean()) < 0.9):
+            return None, False
+        ys, xs = np.nonzero(filled)
+        margin = int(max(3, min(16, round(0.06 * min(xs.max() - xs.min() + 1, ys.max() - ys.min() + 1)))))
+        # Margin from the drawn outline only: window edges are not outlines (border value 1)
+        to_outline = cv2.distanceTransform(
+            cv2.copyMakeBorder(filled, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+        to_wall = cv2.distanceTransform(
+            cv2.copyMakeBorder(filled, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0), cv2.DIST_L2, 5)[1:-1, 1:-1]
+        allowed = (to_outline > margin) & (filled > 0)
+        depth = np.where(allowed, to_wall, 0)
+        dmax = float(depth.max())
+        if dmax <= 0:
+            return None, False
+        # Centre: middle of the deepest ridge (one point for an oval, a line for a wide box)
+        ridge_y, ridge_x = np.nonzero(depth >= dmax * 0.9)
+        cx, cy = int(round(ridge_x.mean())), int(round(ridge_y.mean()))
+        if not allowed[cy, cx]:
+            cy, cx = (int(v) for v in np.unravel_index(int(depth.argmax()), depth.shape))
+
+        def _leading_true(a):
+            return np.where(a.all(axis=1), a.shape[1], a.argmin(axis=1))
+
+        left = (_leading_true(allowed[:, cx::-1]) - 1).astype(np.int32)
+        right = (_leading_true(allowed[:, cx:]) - 1).astype(np.int32)
+        up, down = allowed[cy::-1, cx], allowed[cy:, cx]
+        top = cy - (len(up) if up.all() else int(up.argmin())) + 1
+        bottom = cy + (len(down) if down.all() else int(down.argmin())) - 1
+        half = int(np.minimum(left, right)[top:bottom + 1].max())
+        if half < 4 or bottom - top < 8:
+            return None, False
+        # A flat patch that runs out of the window is not closed by an outline: when it leaves
+        # much less room than the text area, art inside it narrowed it (a plain stretch of floor
+        # or curtain behind a sound effect, the clear half of a sign). It is not the text's
+        # container, and the text keeps its whole area. A bubble or box drawn inside the window
+        # is closed by its outline and is always trusted.
+        text_w = min(ax + aw, x1) - max(ax, x0)
+        text_h = min(ay + ah, y1) - max(ay, y0)
+        if open_patch and (2 * half + 1 < 0.8 * text_w or bottom - top + 1 < 0.8 * text_h):
+            return None, False
+        # The same when art cuts into the patch over part of its height (a lock of hair poking
+        # into the box's corner): lines fitted around it come out far smaller than the box allows
+        widths = 2 * np.minimum(left, right)[top:bottom + 1] + 1
+        if open_patch and float(np.mean(widths < 0.8 * text_w)) > 0.1:
+            return None, False
+        return {
+            'rect': (x0 + cx - half, y0 + top, 2 * half + 1, bottom - top + 1),
+            'cx': x0 + cx, 'row0': y0, 'left': left, 'right': right, 'margin': margin,
+            'solidity': solidity,
+        }, not open_patch
+
+    @staticmethod
+    def _region_classed_free_text(region, source_regions=None) -> bool:
+        """True when the detector (or the editor's box) labels the region free text.
+
+        Only the explicit label counts (``bubble_type`` / ``region_type``), never a guess from the
+        box's shape. A copy made by _adjust_overlapping_regions is looked up in ``source_regions``.
+        """
+        def labelled(r):
+            for key in ('bubble_type', 'region_type'):
+                kind = getattr(r, key, None)
+                if isinstance(kind, str) and kind.strip().lower().replace('-', '_').replace(' ', '_') == 'free_text':
+                    return True
+            return False
+
+        if labelled(region):
+            return True
+        idx = getattr(region, 'original_index', None)
+        return bool(source_regions and isinstance(idx, int) and 0 <= idx < len(source_regions)
+                    and labelled(source_regions[idx]))
+
+    def _container_render_area(self, image: np.ndarray, region: TextRegion, area,
+                               source_regions=None) -> Tuple[int, int, int, int]:
+        """Render area for auto-sized text that respects the bubble / box drawn on the page.
+
+        With a container (see _find_text_container) the area becomes its interior, and the
+        container is stored on ``region._fit_container`` for _fit_text_to_region. Without one
+        (free text over art) the area only loses what the outline stroke and shadow add. Text the
+        detector classed as free text has no bubble to look for: plain background boxed in by art
+        (white page between locks of black hair) would be taken for one, and the text, fitted to
+        that patch, came out small and pinned to the top of its box.
+        ``source_regions`` are the regions render_translated_text was given: with several,
+        it lays out _adjust_overlapping_regions' copies, which carry no bubble_bounds.
+
+        A copy the overlap adjustment moved off its place (its detector box overlaps a
+        neighbour's) still looks for its bubble where the region really is: the bubbles'
+        outlines keep the two texts apart, and the moved box would straddle the neighbour's
+        outline. Text without a bubble is laid out in the region's own box too.
+        """
+        region._fit_container = None
+        if not getattr(self, 'constrain_to_bubble', True):
+            return area
+        # A safe area the user switched on is an explicit limit: stay inside it
+        safe_area = getattr(self, 'safe_area_enabled', False)
+        clip = None if safe_area else getattr(region, 'bubble_bounds', None)
+        idx = getattr(region, 'original_index', None)
+        orig = tuple(getattr(region, 'original_bbox', None) or ())
+        find_area = area
+        if (clip is None and source_regions and isinstance(idx, int) and 0 <= idx < len(source_regions)
+                and len(orig) == 4):
+            # the copy's own region; a moved copy is looked up at the region's place
+            if not safe_area:
+                clip = getattr(source_regions[idx], 'bubble_bounds', None)
+            dx, dy = orig[0] - region.bounding_box[0], orig[1] - region.bounding_box[1]
+            find_area = (area[0] + dx, area[1] + dy, area[2], area[3])
+        if self._region_classed_free_text(region, source_regions):
+            container = None
+        else:
+            try:
+                container = self._find_text_container(image, find_area, clip)
+            except Exception as e:
+                container = None
+                self._log(f"  ⚠️ Bubble interior detection failed: {e}", "debug")
+        if container is not None and source_regions:
+            # a patch that holds another box's middle is shared page, not this text's own bubble
+            cx0, cy0, cw, ch = container['rect']
+            for j, other in enumerate(source_regions):
+                if other is region or j == idx:
+                    continue
+                try:
+                    ox, oy, ow, oh = (float(v) for v in other.bounding_box)
+                except Exception:
+                    continue
+                if cx0 <= ox + ow / 2 <= cx0 + cw and cy0 <= oy + oh / 2 <= cy0 + ch:
+                    container = None
+                    break
+        if container is not None:
+            region._fit_container = container
+            return container['rect']
+        # Without a bubble the text is centred in the region's own box, where it was placed: a
+        # neighbour it overlaps does not push it off (out of its panel, or onto the art)
+        area = tuple(find_area)
+        x, y, w, h = area
+        try:
+            l, t, r, b = self._text_ink_pads(int(self.max_font_size_limit))
+        except Exception:
+            return area
+        if w - l - r >= 16 and h - t - b >= 16:
+            return x + l, y + t, w - l - r, h - t - b
+        return area
+
+    def _fit_lines_to_container(self, text: str, font_path: str, container: Dict[str, Any],
+                                init_font_size: int, min_font_size: int, draw: ImageDraw,
+                                font_index: int = 0) -> Tuple[str, int, bool]:
+        """Largest font size whose wrapped lines all stay inside a bubble interior.
+
+        Lays the block out the way render_translated_text does (vertically centred in
+        ``container['rect']``, every line centred on its centre column) and checks each line's ink,
+        outline stroke and shadow included, against the interior's width on the rows that line
+        covers, so lines get shorter where an oval narrows. Returns (wrapped_text, size, fits).
+        """
+        import math
+        words = text.split()
+        min_font_size = int(min_font_size)
+        init_font_size = max(int(init_font_size), min_font_size)
+        if not words:
+            return text, min_font_size, True
+        rx, ry, rw, rh = container['rect']
+        cx, row0 = container['cx'], container['row0']
+        left, right = container['left'], container['right']
+        nrows = len(left)
+        try:
+            mixed = not self._is_truly_custom_font()  # the renderer mixes in the emote font then
+        except Exception:
+            mixed = False
+
+        def make(size):
+            font = self._get_font(size, font_path=font_path, index=font_index)
+            emote = self._get_emote_fallback_font(size) if mixed else None
+            pads = self._text_ink_pads(size)
+            word_cache = {}
+            space_w = self._line_width_emote_mixed(draw, ' ', font, emote) if emote is not None else 0
+
+            def measure(ws):
+                """(left bearing, ink top, ink bottom, render width) of a line."""
+                if emote is None:
+                    bb = draw.textbbox((0, 0), ' '.join(ws), font=font)
+                    return bb[0], bb[1], bb[3], bb[2] - bb[0]
+                parts = []
+                for wd in ws:
+                    part = word_cache.get(wd)
+                    if part is None:
+                        part = word_cache[wd] = (draw.textbbox((0, 0), wd, font=font),
+                                                 self._line_width_emote_mixed(draw, wd, font, emote))
+                    parts.append(part)
+                return (parts[0][0][0], min(p[0][1] for p in parts), max(p[0][3] for p in parts),
+                        sum(p[1] for p in parts) + space_w * (len(ws) - 1))
+
+            def line_height(first):
+                bb = draw.textbbox((0, 0), ' '.join(first) if first else "Ay", font=font)
+                return max(size * 1.2, (bb[3] - bb[1]) * 1.1)
+
+            def fits_at(ws, ty, cap=None):
+                bb0, top, bottom, width = measure(ws)
+                if cap is not None and width > cap:
+                    return False
+                a = int(math.floor(ty + top - pads[1])) - row0
+                b = int(math.ceil(ty + bottom + pads[3])) - row0
+                if a < 0 or b > nrows or b <= a:
+                    return False
+                room_l, room_r = int(left[a:b].min()), int(right[a:b].min())
+                if room_l < 0 or room_r < 0:
+                    return False
+                tx = rx + (rw - width) // 2
+                return (cx - (tx + min(0, bb0) - pads[0]) <= room_l
+                        and (tx + width + max(0, bb0) + pads[2] - 1) - cx <= room_r)
+
+            def wrap(n, lh, cap=None):
+                total = n * lh
+                start = max(ry, min(ry + (rh - total) // 2, ry + rh - total))
+                out, i = [], 0
+                for k in range(n):
+                    if i >= len(words):
+                        return None
+                    ty = start + k * lh
+                    cur = [words[i]]
+                    if not fits_at(cur, ty, cap):
+                        return None
+                    i += 1
+                    # Leave a word for every line still to come: n lines are laid out at the
+                    # n-line positions, so running out of words early is not an (n-1)-line fit
+                    while (i < len(words) - (n - 1 - k)
+                           and fits_at(cur + [words[i]], ty, cap)):
+                        cur.append(words[i])
+                        i += 1
+                    out.append(cur)
+                return out if i >= len(words) else None
+
+            return measure, line_height, wrap, pads
+
+        def orphaned(lines):
+            """A line holding one 1-2 letter word ("I", "A", "IT.") that the other lines left alone."""
+            return len(lines) > 1 and any(
+                len(ws) == 1 and len(ws[0].strip('.,!?~;:"\'')) <= 2 for ws in lines)
+
+        def try_size(size, no_orphans=False):
+            measure, line_height, wrap, pads = make(size)
+            lh = size * 1.2
+            usable = max(1, rw - pads[0] - pads[2])
+            n_lo = max(1, int(math.ceil(measure(words)[3] / usable)))
+            for n in range(n_lo, int(rh // lh) + 1):
+                out = wrap(n, lh)
+                if out is None:
+                    continue
+                real_lh = line_height(out[0])
+                if real_lh > lh:  # the renderer spaces lines by the first line's ink height
+                    lh = real_lh
+                    out = wrap(n, lh)
+                    if out is None or line_height(out[0]) > lh:
+                        lh = size * 1.2
+                        continue
+                if no_orphans and orphaned(out):
+                    continue
+                return out, n, lh
+            return None
+
+        def largest(hi, no_orphans=False):
+            lo, found = min_font_size, None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                out = try_size(mid, no_orphans)
+                if out is not None:
+                    found = (mid,) + out
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return found
+
+        best = largest(init_font_size)
+        if best is not None and orphaned(best[1]):
+            # Like the rectangle fit, keep short words with a neighbour when that costs little size
+            tidy = largest(best[0], no_orphans=True)
+            if tidy is not None and tidy[0] >= best[0] - max(2, best[0] // 10):
+                best = tidy
+        if best is not None:
+            size, lines, n, lh = best
+            if n > 1:
+                # Balance the lines: the narrowest width cap that still wraps into n lines
+                measure, line_height, wrap, _pads = make(size)
+                lo_cap = max(measure([wd])[3] for wd in words)
+                hi_cap = max(measure(ws)[3] for ws in lines)
+                keep_tidy = not orphaned(lines)
+                while lo_cap < hi_cap:
+                    cap = (lo_cap + hi_cap) // 2
+                    out = wrap(n, lh, cap)
+                    if (out is not None and line_height(out[0]) <= lh
+                            and not (keep_tidy and orphaned(out))):
+                        lines, hi_cap = out, cap
+                    else:
+                        lo_cap = cap + 1
+            return '\n'.join(' '.join(ws) for ws in lines), size, True
+        # Nothing fits even at the minimum size: wrap to the widest line at the minimum size
+        measure, _line_height, _wrap, pads = make(min_font_size)
+        usable = max(1, rw - pads[0] - pads[2])
+        lines, cur = [], []
+        for wd in words:
+            if cur and measure(cur + [wd])[3] > usable:
+                lines.append(cur)
+                cur = [wd]
+            else:
+                cur.append(wd)
+        lines.append(cur)
+        return '\n'.join(' '.join(ws) for ws in lines), min_font_size, False
+
+    def _fit_text_to_region(self, text: str, max_width: int, max_height: int, draw: ImageDraw, region: TextRegion = None, use_as_is: bool = False, font_path: str = None, font_index: int = 0) -> Tuple[int, List[str]]:
         """Find optimal font size using comic-translate's pil_word_wrap algorithm with algorithm-aware adjustments
-        
+
         Args:
             text: Text to fit
             max_width: Maximum width available
-            max_height: Maximum height available  
+            max_height: Maximum height available
             draw: PIL ImageDraw object
             region: Optional TextRegion for safe area calculation
             use_as_is: If True, use max_width/max_height directly without further shrinking
+            font_path: Optional font file to fit with (a box's own font) instead of the selected one
+            font_index: the face of ``font_path`` when it is a font collection
         """
-        
+        font_path = font_path or self.selected_font_style or self.font_path
+
         # Get font sizing settings
         try:
             manga_settings = self.main_gui.config.get('manga_settings', {})
@@ -13179,8 +14237,9 @@ class MangaTranslator:
             usable_width = int(max_width * margin)
             usable_height = int(max_height * margin)
         
-        # Font size limits (GUI settings with algorithm adjustments)
-        min_font_size = max(10, self.min_readable_size)
+        # Font size limits (GUI settings with algorithm adjustments). The user's Minimum Font Size is the floor
+        # (owner 2026-11-06: a hard 10 px floor ignored a minimum of 8 and let text leak out of its box).
+        min_font_size = max(1, int(self.min_readable_size))
         
         # Adjust initial font size based on algorithm and prefer_larger
         base_init = min(40, self.max_font_size_limit)
@@ -13193,15 +14252,20 @@ class MangaTranslator:
         else:
             init_font_size = base_init
         
+        # Bubble interior found by render_translated_text (_container_render_area): fit lines to it
+        container = getattr(region, '_fit_container', None) if (use_as_is and region is not None) else None
+
         # Use comic-translate's pil_word_wrap algorithm
         wrapped_text, final_font_size = self._pil_word_wrap(
             text=text,
-            font_path=self.selected_font_style or self.font_path,
+            font_path=font_path,
             roi_width=usable_width,
             roi_height=usable_height,
             init_font_size=init_font_size,
             min_font_size=min_font_size,
-            draw=draw
+            draw=draw,
+            font_index=font_index,
+            container=container
         )
         
         # Convert wrapped text to lines
@@ -13213,24 +14277,30 @@ class MangaTranslator:
         
         # Apply multiplier if in multiplier mode
         if self.font_size_mode == 'multiplier':
-            target_size = int(final_font_size * self.font_size_multiplier)
+            target_size = max(1, int(final_font_size * self.font_size_multiplier))
             
             # Check if multiplied size still fits (if constrained)
             if self.constrain_to_bubble:
                 # Re-wrap at target size to check fit
-                test_wrapped, _ = self._pil_word_wrap(
-                    text=text,
-                    font_path=self.selected_font_style or self.font_path,
-                    roi_width=usable_width,
-                    roi_height=usable_height,
-                    init_font_size=target_size,
-                    min_font_size=target_size,  # Force this size
-                    draw=draw
-                )
+                if container is not None:
+                    test_wrapped, _, test_fits = self._fit_lines_to_container(
+                        text, font_path, container, target_size, target_size, draw, font_index=font_index)
+                else:
+                    test_wrapped, _ = self._pil_word_wrap(
+                        text=text,
+                        font_path=font_path,
+                        roi_width=usable_width,
+                        roi_height=usable_height,
+                        init_font_size=target_size,
+                        min_font_size=target_size,  # Force this size
+                        draw=draw,
+                        font_index=font_index
+                    )
+                    test_fits = None
                 test_lines = test_wrapped.split('\n') if test_wrapped else [text]
                 test_height = len(test_lines) * target_size * 1.2
                 
-                if test_height <= usable_height:
+                if test_fits if test_fits is not None else test_height <= usable_height:
                     final_font_size = target_size
                     lines = test_lines
                 else:
@@ -14054,6 +15124,18 @@ class MangaTranslator:
 
     def _get_live_local_inpaint_method(self) -> str:
         """Return the live local inpaint method from MangaIntegration dropdown if available."""
+        # The API inpaint method is the custom-image-edit inpainter (it has no dropdown)
+        try:
+            mg = getattr(self, 'main_gui', None) and getattr(self.main_gui, 'manga_translator', None)
+            method = getattr(mg, 'inpaint_method_value', None) if mg else None
+            if not method and getattr(self, 'main_gui', None) is not None:
+                method = self.main_gui.config.get('manga_inpaint_method', '')
+            if not method:
+                method = (self.manga_settings.get('inpainting', {}) or {}).get('method', '')
+            if str(method or '').strip().lower() == 'api':
+                return 'custom-image-edit'
+        except Exception:
+            pass
         # Prefer the live MangaIntegration GUI (dropdown)
         try:
             mg = getattr(self, 'main_gui', None) and getattr(self.main_gui, 'manga_translator', None)
@@ -14791,6 +15873,26 @@ class MangaTranslator:
             except Exception:
                 pass
 
+    def _merge_imported_ocr_regions(self, detected, imported):
+        """Import OCR with merge on: the page's detected regions plus the imported ones, an imported
+        region replacing every detected region it overlaps (``manga_ocr_io.merge_regions``)."""
+        import manga_ocr_io
+
+        imported = _prepare_precomputed_regions(imported or [], preserve_translations=True)
+        merged, replaced = manga_ocr_io.merge_regions(detected or [], imported)
+        for index, region in enumerate(merged):
+            try:
+                region.rect_index = index
+            except Exception:
+                pass
+        self._log(
+            f"📥 Imported OCR merged with detection: {len(imported)} imported + "
+            f"{len(detected or []) - len(replaced)} detected regions "
+            f"({len(replaced)} detected regions replaced by an overlapping imported one)",
+            "info",
+        )
+        return merged
+
     def process_image(self, image_path: str, output_path: Optional[str] = None, 
                      batch_index: int = None, batch_total: int = None,
                      ocr_only: bool = False,
@@ -14985,7 +16087,11 @@ class MangaTranslator:
             
             # Format detection if enabled. Webtoon chunk processing currently
             # owns its full translate/render path, so skip that shortcut for
-            # OCR-only and precomputed-region glossary passes.
+            # OCR-only and precomputed-region glossary passes. An OCR-only pass
+            # still detects a webtoon strip chunk by chunk (same regions as the
+            # webtoon path), and the translation pass reuses those regions.
+            webtoon_chunk_ocr = False
+            merge_imported_regions = None
             used_precomputed_regions = precomputed_regions is not None
             used_imported_regions = bool(
                 used_precomputed_regions
@@ -15002,11 +16108,19 @@ class MangaTranslator:
                     except Exception as import_error:
                         imported_regions = None
                         self._log(f"WARNING: Imported OCR could not be resolved: {import_error}", "warning")
-                    if imported_regions is not None:
+                    if imported_regions is not None and _imported_regions_merge(imported_regions):
+                        # Import OCR with merge: the page is still detected below and the
+                        # imported regions join (and replace overlapping) detected ones
+                        merge_imported_regions = imported_regions
+                    elif imported_regions is not None:
                         precomputed_regions = imported_regions
                         used_precomputed_regions = True
                         used_imported_regions = True
-            if self.manga_settings.get('advanced', {}).get('format_detection', False):
+            # Webtoon Mode: 'auto' chunks a page format detection finds to be a webtoon
+            # strip, 'enabled' chunks any page taller than one chunk, 'disabled' never chunks.
+            webtoon_mode = _normalize_webtoon_mode(
+                self.manga_settings.get('advanced', {}).get('webtoon_mode', 'auto'))
+            if self.manga_settings.get('advanced', {}).get('format_detection', False) or webtoon_mode == 'enabled':
                 self._log("🔍 Analyzing image format...")
                 img = open_image(image_path)
                 width, height = img.size
@@ -15035,22 +16149,29 @@ class MangaTranslator:
                 result['format_info'] = format_info
                 
                 # Handle webtoon mode if detected and enabled
-                webtoon_mode = self.manga_settings.get('advanced', {}).get('webtoon_mode', 'auto')
-                if (not ocr_only and not used_precomputed_regions and
-                        format_info['is_webtoon'] and webtoon_mode != 'disabled'):
-                    if webtoon_mode == 'auto' or webtoon_mode == 'force':
-                        self._log("🔄 Webtoon mode active - will process in chunks for better OCR")
-                        # Process webtoon in chunks. This specialized path returns
-                        # before the normal OCR callback below, so persist its
-                        # combined region data here.
-                        webtoon_result = self._process_webtoon_chunks(image_path, output_path, result)
-                        export_callback = getattr(self, 'ocr_export_callback', None)
-                        if callable(export_callback):
-                            try:
-                                export_callback(image_path, webtoon_result.get('regions', []))
-                            except Exception as export_error:
-                                self._log(f"WARNING: Could not save OCR text: {export_error}", "warning")
-                        return webtoon_result
+                if webtoon_mode == 'enabled':
+                    chunk_height = self.manga_settings.get('preprocessing', {}).get('chunk_height', 1000)
+                    chunk_webtoon = height > chunk_height
+                else:
+                    chunk_webtoon = webtoon_mode == 'auto' and format_info['is_webtoon']
+                if ((ocr_only or merge_imported_regions is not None) and not used_precomputed_regions and
+                        chunk_webtoon):
+                    self._log("🔄 Webtoon mode active - will OCR in chunks for better OCR")
+                    webtoon_chunk_ocr = True
+                if (not ocr_only and not used_precomputed_regions and merge_imported_regions is None and
+                        chunk_webtoon):
+                    self._log("🔄 Webtoon mode active - will process in chunks for better OCR")
+                    # Process webtoon in chunks. This specialized path returns
+                    # before the normal OCR callback below, so persist its
+                    # combined region data here.
+                    webtoon_result = self._process_webtoon_chunks(image_path, output_path, result)
+                    export_callback = getattr(self, 'ocr_export_callback', None)
+                    if callable(export_callback):
+                        try:
+                            export_callback(image_path, webtoon_result.get('regions', []))
+                        except Exception as export_error:
+                            self._log(f"WARNING: Could not save OCR text: {export_error}", "warning")
+                    return webtoon_result
             
             # Step 1: Detect text regions using OCR, reuse an explicit prior
             # pass, or resolve regions from a user-imported OCR document.
@@ -15060,9 +16181,22 @@ class MangaTranslator:
                     precomputed_regions or [],
                     preserve_translations=used_imported_regions,
                 )
+            elif webtoon_chunk_ocr:
+                self._log(f"📍 [STEP 1] Text Detection Phase (webtoon chunks)")
+                _, regions, num_chunks = self._detect_webtoon_chunk_regions(image_path)
+                result['format_info']['chunks_processed'] = num_chunks
+                if self._check_stop():
+                    # A stopped chunk OCR returns no regions for the chunks it skipped:
+                    # do not save or hand over that partial page as its OCR.
+                    result['interrupted'] = True
+                    self._log("⏹️ Webtoon chunk OCR stopped", "warning")
+                    return result
             else:
                 self._log(f"📍 [STEP 1] Text Detection Phase")
                 regions = self.detect_text_regions(image_path)
+            if merge_imported_regions is not None:
+                regions = self._merge_imported_ocr_regions(regions, merge_imported_regions)
+                used_imported_regions = True  # imported translations are reused, detected regions translated
 
             # Save OCR as soon as it exists, before translation/inpainting can
             # fail. The GUI integration attaches this callback per run.
@@ -15276,7 +16410,7 @@ class MangaTranslator:
                     except Exception:
                         pass
                     mask_local = self.create_text_mask(image, regions)
-                    if not np.any(mask_local):
+                    if not np.any(mask_local) and not self._image_edit_translates_text():
                         self._log("⏭️ No OCR-confirmed text to inpaint; preserving original image", "info")
                         _save_cleaned_image_if_changed(image, "thread")
                         return image.copy()
@@ -15549,8 +16683,12 @@ class MangaTranslator:
             # Render translated text
             self._log(f"✍️ Rendering translated text...")
             # OPTIMIZATION: Skip verbose logging during rendering
+            if self._restore_art_of_unreadable_regions(image, inpainted, regions) and cleaned_image_path:
+                # The cleaned image was saved before the translations were known: save it
+                # again with that art back, so the editor shows the same page.
+                _save_cleaned_image_if_changed(inpainted, "placeholder art restored")
             final_image = self.render_translated_text(inpainted, regions)
-            
+
             # Final stop check before saving (aggressive - ignores graceful stop)
             if self.is_globally_cancelled() or (hasattr(self, 'stop_flag') and self.stop_flag and self.stop_flag.is_set()):
                 result['interrupted'] = True
@@ -15923,94 +17061,11 @@ class MangaTranslator:
     def _process_webtoon_chunks(self, image_path: str, output_path: str, result: Dict) -> Dict:
         """Process webtoon in chunks for better OCR"""
         import cv2
-        import numpy as np
-        from PIL import Image as PILImage
         
         try:
             self._log("📱 Processing webtoon in chunks for better OCR", "info")
             
-            # Load the image
-            image = cv2_imread(image_path)
-            if image is None:
-                pil_image = open_page_image(image_path)
-                image = cv2.cvtColor(np.array(pil_image), cv2.COLOR_RGB2BGR)
-            
-            height, width = image.shape[:2]
-            
-            # Get chunk settings from config
-            chunk_height = self.manga_settings.get('preprocessing', {}).get('chunk_height', 1000)
-            chunk_overlap = self.manga_settings.get('preprocessing', {}).get('chunk_overlap', 100)
-            
-            self._log(f"   Image dimensions: {width}x{height}", "info")
-            self._log(f"   Chunk height: {chunk_height}px, Overlap: {chunk_overlap}px", "info")
-            
-            # Calculate number of chunks needed
-            effective_chunk_height = chunk_height - chunk_overlap
-            num_chunks = max(1, (height - chunk_overlap) // effective_chunk_height + 1)
-            
-            self._log(f"   Will process in {num_chunks} chunks", "info")
-            
-            # Process each chunk
-            all_regions = []
-            chunk_offsets = []
-            
-            for i in range(num_chunks):
-                # Calculate chunk boundaries
-                start_y = i * effective_chunk_height
-                end_y = min(start_y + chunk_height, height)
-                
-                # Make sure we don't miss the bottom part
-                if i == num_chunks - 1:
-                    end_y = height
-                
-                self._log(f"\n   📄 Processing chunk {i+1}/{num_chunks} (y: {start_y}-{end_y})", "info")
-                
-                # Extract chunk
-                chunk = image[start_y:end_y, 0:width]
-                
-                # Save chunk temporarily for OCR
-                import tempfile
-                with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
-                    chunk_path = tmp.name
-                    cv2.imwrite(chunk_path, chunk)
-                
-                try:
-                    # Detect text in this chunk
-                    chunk_regions = self.detect_text_regions(chunk_path)
-                    
-                    # Adjust region coordinates to full image space
-                    for region in chunk_regions:
-                        # Adjust bounding box
-                        x, y, w, h = region.bounding_box
-                        region.bounding_box = (x, y + start_y, w, h)
-                        
-                        # Adjust vertices if present
-                        if hasattr(region, 'vertices') and region.vertices:
-                            adjusted_vertices = []
-                            for vx, vy in region.vertices:
-                                adjusted_vertices.append((vx, vy + start_y))
-                            region.vertices = adjusted_vertices
-                        
-                        # Mark which chunk this came from (for deduplication)
-                        region.chunk_index = i
-                        region.chunk_y_range = (start_y, end_y)
-                    
-                    all_regions.extend(chunk_regions)
-                    chunk_offsets.append(start_y)
-                    
-                    self._log(f"   Found {len(chunk_regions)} text regions in chunk {i+1}", "info")
-                    
-                finally:
-                    # Clean up temp file
-                    import os
-                    if os.path.exists(chunk_path):
-                        os.remove(chunk_path)
-            
-            # Remove duplicate regions from overlapping areas
-            self._log(f"\n   🔍 Deduplicating regions from overlaps...", "info")
-            unique_regions = self._deduplicate_chunk_regions(all_regions, chunk_overlap)
-            
-            self._log(f"   Total regions: {len(all_regions)} → {len(unique_regions)} after deduplication", "info")
+            image, unique_regions, num_chunks = self._detect_webtoon_chunk_regions(image_path)
             
             if not unique_regions:
                 self._log("⚠️ No text regions detected in webtoon", "warning")
@@ -16040,6 +17095,7 @@ class MangaTranslator:
             
             # Render translated text
             self._log(f"✍️ Rendering translated text...", "info")
+            self._restore_art_of_unreadable_regions(image, inpainted, unique_regions)
             final_image = self.render_translated_text(inpainted, unique_regions)
             
             # Save output
@@ -16048,7 +17104,13 @@ class MangaTranslator:
                 output_path = f"{base}_translated{ext}"
             
             cv2.imwrite(output_path, final_image)
-            
+
+            # The cleaned page beside it, as the single-page path saves it: the editor renders an edited
+            # box on this run's cleaned page (the image edit's redraw), not on an older Clean's.
+            cleaned_image_path = self._save_webtoon_cleaned_image(image, inpainted, output_path)
+            if cleaned_image_path:
+                result['cleaned_image_path'] = cleaned_image_path
+
             result['output_path'] = output_path
             result['regions'] = [r.to_dict() for r in unique_regions]
             result['success'] = True
@@ -16064,63 +17126,268 @@ class MangaTranslator:
             result['errors'].append(error_msg)
             return result
 
+    def _save_webtoon_cleaned_image(self, image, inpainted, output_path):
+        """Save the webtoon run's cleaned page as ``<output>_cleaned<ext>`` (the path the single-page run
+        uses and the editor's ``_resolve_cleaned_image_for_render`` finds); returns it, or None when
+        nothing was cleaned (no file is written or removed then)."""
+        if not output_path or not isinstance(inpainted, np.ndarray):
+            return None
+        base, ext = os.path.splitext(output_path)
+        cleaned_path = f"{base}_cleaned{ext}"
+        try:
+            if inpainted.shape == image.shape and np.array_equal(inpainted, image):
+                return None
+            params = {'.png': [cv2.IMWRITE_PNG_COMPRESSION, 0], '.jpg': [cv2.IMWRITE_JPEG_QUALITY, 100],
+                      '.jpeg': [cv2.IMWRITE_JPEG_QUALITY, 100], '.webp': [cv2.IMWRITE_WEBP_QUALITY, 100]}
+            ok, encoded = cv2.imencode(ext or '.png', inpainted, params.get(ext.lower(), []))
+            if not ok:
+                return None
+            with open(cleaned_path, 'wb') as handle:  # also a non-ASCII path (cv2.imwrite is not)
+                handle.write(encoded.tobytes())
+            self._log(f"Saved cleaned image (webtoon): {os.path.basename(cleaned_path)}", "info")
+            return cleaned_path
+        except Exception as exc:
+            self._log(f"WARNING: Failed to save webtoon cleaned image: {exc}", "warning")
+            return None
+
+    def _detect_webtoon_chunk_regions(self, image_path: str):
+        """Detect the text of a tall webtoon strip chunk by chunk.
+
+        Returns ``(image, regions, num_chunks)``: the loaded BGR page, the regions in
+        full-image coordinates with the overlap duplicates removed, and the chunk count.
+        The webtoon translation path and the glossary OCR-only pass both call this, so the
+        regions a glossary pass hands to translation are the ones translation would detect.
+        """
+        import cv2
+        import numpy as np
+        
+        # Load the image
+        image = cv2_imread(image_path)
+        if image is None:
+            pil_image = open_page_image(image_path)
+            image = cv2.cvtColor(np.array(pil_image), cv2.COLOR_RGB2BGR)
+        
+        height, width = image.shape[:2]
+        
+        # Get chunk settings from config
+        chunk_height = self.manga_settings.get('preprocessing', {}).get('chunk_height', 1000)
+        chunk_overlap = self.manga_settings.get('preprocessing', {}).get('chunk_overlap', 100)
+        
+        self._log(f"   Image dimensions: {width}x{height}", "info")
+        self._log(f"   Chunk height: {chunk_height}px, Overlap: {chunk_overlap}px", "info")
+        
+        # Calculate number of chunks needed
+        effective_chunk_height = chunk_height - chunk_overlap
+        num_chunks = max(1, (height - chunk_overlap) // effective_chunk_height + 1)
+        
+        self._log(f"   Will process in {num_chunks} chunks", "info")
+        
+        # Process each chunk
+        all_regions = []
+        chunk_offsets = []
+        
+        for i in range(num_chunks):
+            # Calculate chunk boundaries
+            start_y = i * effective_chunk_height
+            end_y = min(start_y + chunk_height, height)
+            
+            # Make sure we don't miss the bottom part
+            if i == num_chunks - 1:
+                end_y = height
+            
+            self._log(f"\n   📄 Processing chunk {i+1}/{num_chunks} (y: {start_y}-{end_y})", "info")
+            
+            # Extract chunk
+            chunk = image[start_y:end_y, 0:width]
+            
+            # Save chunk temporarily for OCR
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+                chunk_path = tmp.name
+                cv2.imwrite(chunk_path, chunk)
+            
+            try:
+                # Detect text in this chunk
+                chunk_regions = self.detect_text_regions(chunk_path)
+                
+                # Adjust region coordinates to full image space: the box and polygon of the
+                # region and of a merged region's lines (create_text_mask masks those), and the
+                # RT-DETR bubble it is masked and rendered in
+                shifted_ids = set()
+                for region in chunk_regions:
+                    for shifted in [region] + list(getattr(region, 'original_regions', None) or []):
+                        if id(shifted) in shifted_ids:
+                            continue
+                        shifted_ids.add(id(shifted))
+                        # Adjust bounding box
+                        x, y, w, h = shifted.bounding_box
+                        shifted.bounding_box = (x, y + start_y, w, h)
+                        
+                        # Adjust vertices if present
+                        if hasattr(shifted, 'vertices') and shifted.vertices:
+                            shifted.vertices = [(vx, vy + start_y) for vx, vy in shifted.vertices]
+                    
+                    bubble_bounds = getattr(region, 'bubble_bounds', None)
+                    if bubble_bounds:
+                        bx, by, bw, bh = bubble_bounds
+                        region.bubble_bounds = (bx, by + start_y, bw, bh)
+                    
+                    # Mark which chunk this came from (for deduplication)
+                    region.chunk_index = i
+                    region.chunk_y_range = (start_y, end_y)
+                
+                all_regions.extend(chunk_regions)
+                chunk_offsets.append(start_y)
+                
+                self._log(f"   Found {len(chunk_regions)} text regions in chunk {i+1}", "info")
+                
+            finally:
+                # Clean up temp file
+                import os
+                if os.path.exists(chunk_path):
+                    os.remove(chunk_path)
+        
+        # Remove duplicate regions from overlapping areas
+        self._log(f"\n   🔍 Deduplicating regions from overlaps...", "info")
+        unique_regions = self._deduplicate_chunk_regions(all_regions, chunk_overlap)
+        
+        self._log(f"   Total regions: {len(all_regions)} → {len(unique_regions)} after deduplication", "info")
+        
+        return image, unique_regions, num_chunks
+
     def _deduplicate_chunk_regions(self, regions: List, overlap_height: int) -> List:
-        """Remove duplicate regions from overlapping chunk areas"""
+        """Remove the copies two neighbouring chunks made of one text in their overlap band.
+
+        Text in the band between two chunks is seen by both. Each pair of overlapping regions
+        from neighbouring chunks is one text, settled by which copy the chunk edge cut:
+
+        * A copy is cut when it touches its chunk's edge on the side facing the other chunk
+          and the other copy reaches past that edge (so there really is more of it). A cut
+          copy holds half-glyph OCR noise; when the other copy is whole, the cut one goes.
+        * When both are cut (a text taller than the overlap crosses the seam), they are the
+          two halves of it: they become one region over both boxes, with both readings joined.
+        * When neither is cut, both chunks saw the whole text: the larger box is kept (the
+          earlier chunk's on a tie).
+
+        Regions without chunk information are kept as they are.
+        """
         if not regions:
             return regions
-        
+
         # Sort regions by y position
         regions.sort(key=lambda r: r.bounding_box[1])
-        
-        unique_regions = []
-        used_indices = set()
-        
-        for i, region1 in enumerate(regions):
-            if i in used_indices:
+        edge_tol = 6  # a cut glyph's box ends within a few pixels of the chunk edge
+
+        def chunk_of(region):
+            index = getattr(region, 'chunk_index', None)
+            y_range = getattr(region, 'chunk_y_range', None)
+            if index is None or not y_range:
+                return None
+            return index, y_range[0], y_range[1]
+
+        def overlaps(a, b):
+            ax, ay, aw, ah = a.bounding_box
+            bx, by, bw, bh = b.bounding_box
+            ix = min(ax + aw, bx + bw) - max(ax, bx)
+            iy = min(ay + ah, by + bh) - max(ay, by)
+            if ix <= 0 or iy < 0:
+                return 0.0, 0.0
+            return ix / max(1, min(aw, bw)), (ix * iy) / max(1, min(aw * ah, bw * bh))
+
+        dropped = set()
+        merge_with = {}  # id(lower half) -> upper half region
+        for i, upper in enumerate(regions):
+            upper_chunk = chunk_of(upper)
+            if upper_chunk is None:
                 continue
-            
-            # Check if this region is in an overlap zone
-            x1, y1, w1, h1 = region1.bounding_box
-            chunk_idx = region1.chunk_index if hasattr(region1, 'chunk_index') else 0
-            chunk_y_start, chunk_y_end = region1.chunk_y_range if hasattr(region1, 'chunk_y_range') else (0, float('inf'))
-            
-            # Check if region is near chunk boundary (in overlap zone)
-            in_overlap_zone = (y1 < chunk_y_start + overlap_height) and chunk_idx > 0
-            
-            if in_overlap_zone:
-                # Look for duplicate in previous chunk's regions
-                found_duplicate = False
-                
-                for j, region2 in enumerate(regions):
-                    if j >= i or j in used_indices:
-                        continue
-                    
-                    if hasattr(region2, 'chunk_index') and region2.chunk_index == chunk_idx - 1:
-                        x2, y2, w2, h2 = region2.bounding_box
-                        
-                        # Check if regions are the same (similar position and size)
-                        if (abs(x1 - x2) < 20 and 
-                            abs(y1 - y2) < 20 and 
-                            abs(w1 - w2) < 20 and 
-                            abs(h1 - h2) < 20):
-                            
-                            # Check text similarity
-                            if region1.text == region2.text:
-                                # This is a duplicate
-                                found_duplicate = True
-                                used_indices.add(i)
-                                self._log(f"   Removed duplicate: '{region1.text[:30]}...'", "debug")
-                                break
-                
-                if not found_duplicate:
-                    unique_regions.append(region1)
-                    used_indices.add(i)
-            else:
-                # Not in overlap zone, keep it
-                unique_regions.append(region1)
-                used_indices.add(i)
-        
+            for lower in regions[i + 1:] + regions[:i]:
+                lower_chunk = chunk_of(lower)
+                if lower_chunk is None or lower_chunk[0] != upper_chunk[0] + 1:
+                    continue
+                x_share, area_share = overlaps(upper, lower)
+                if x_share < 0.5:
+                    continue
+                _ux, uy, _uw, uh = upper.bounding_box
+                _lx, ly, _lw, lh = lower.bounding_box
+                upper_end, lower_start = upper_chunk[2], lower_chunk[1]
+                upper_cut = uy + uh >= upper_end - edge_tol and ly + lh > upper_end + edge_tol
+                lower_cut = ly <= lower_start + edge_tol and uy < lower_start - edge_tol
+                if upper_cut and lower_cut:
+                    merge_with.setdefault(id(lower), upper)
+                elif upper_cut:
+                    dropped.add(id(upper))
+                elif lower_cut:
+                    dropped.add(id(lower))
+                elif area_share >= 0.5:
+                    # Both whole: the same text seen twice.
+                    if lh * _lw > uh * _uw:
+                        dropped.add(id(upper))
+                    else:
+                        dropped.add(id(lower))
+
+        unique_regions = []
+        for region in regions:
+            if id(region) in dropped:
+                self._log(f"   Removed chunk-seam copy: '{str(region.text)[:30]}' at {region.bounding_box}", "debug")
+                continue
+            upper = merge_with.get(id(region))
+            while upper is not None and id(upper) in merge_with:  # a text over three chunks
+                upper = merge_with[id(upper)]
+            if upper is not None and id(upper) not in dropped:
+                self._merge_seam_halves(upper, region)
+                self._log(f"   Joined the two chunk halves of '{str(upper.text)[:30]}' at {upper.bounding_box}", "debug")
+                continue
+            unique_regions.append(region)
+        removed = len(regions) - len(unique_regions)
+        if removed:
+            self._log(f"   Chunk seams: {len(dropped)} cut-off copies removed, "
+                      f"{removed - len(dropped)} split texts joined", "info")
         return unique_regions
+
+    @staticmethod
+    def _merge_seam_texts(upper_text: str, lower_text: str) -> str:
+        """One reading of a text from the readings of its upper and lower halves.
+
+        Both halves read the overlap band, so the end of the upper reading usually repeats
+        at the start of the lower one: that repeat is kept once.
+        """
+        upper_text, lower_text = str(upper_text or '').strip(), str(lower_text or '').strip()
+        if not upper_text or lower_text.startswith(upper_text):
+            return lower_text
+        if not lower_text or upper_text.endswith(lower_text):
+            return upper_text
+        for size in range(min(len(upper_text), len(lower_text)), 0, -1):
+            if upper_text.endswith(lower_text[:size]):
+                return upper_text + lower_text[size:]
+        return f"{upper_text} {lower_text}"
+
+    def _merge_seam_halves(self, upper, lower) -> None:
+        """Fold ``lower`` (the lower half of a text cut by a chunk seam) into ``upper``."""
+        import copy
+        upper_part = copy.copy(upper)  # the upper half's own box, for the merged line list
+        ux, uy, uw, uh = upper.bounding_box
+        lx, ly, lw, lh = lower.bounding_box
+        x0, y0 = min(ux, lx), min(uy, ly)
+        x1, y1 = max(ux + uw, lx + lw), max(uy + uh, ly + lh)
+        upper.bounding_box = (x0, y0, x1 - x0, y1 - y0)
+        upper.vertices = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        upper.text = self._merge_seam_texts(upper.text, lower.text)
+        try:
+            upper.confidence = min(float(upper.confidence), float(lower.confidence))
+        except (TypeError, ValueError):
+            pass
+        boxes = [b for b in (getattr(upper, 'bubble_bounds', None), getattr(lower, 'bubble_bounds', None)) if b]
+        if boxes:
+            bx0 = min(b[0] for b in boxes)
+            by0 = min(b[1] for b in boxes)
+            bx1 = max(b[0] + b[2] for b in boxes)
+            by1 = max(b[1] + b[3] for b in boxes)
+            upper.bubble_bounds = (bx0, by0, bx1 - bx0, by1 - by0)
+        upper_lines = list(getattr(upper_part, 'original_regions', None) or [])
+        lower_lines = list(getattr(lower, 'original_regions', None) or [])
+        if upper_lines or lower_lines:
+            # create_text_mask masks a merged region's lines: keep both halves' lines
+            upper.original_regions = (upper_lines or [upper_part]) + (lower_lines or [lower])
 
     def _save_intermediate_image(self, original_path: str, image, stage: str, debug_base_dir: str = None):
         """Save intermediate processing stages under translated_images/debug or provided base dir"""

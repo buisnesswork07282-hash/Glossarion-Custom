@@ -49,6 +49,7 @@ from typing import Any, Callable, Mapping, Optional
 from glossarion_mobile.services.library import CoreMissing
 from glossarion_mobile.ui.reader import bridge
 from glossarion_mobile.ui.reader import model as rm
+from glossarion_mobile.ui.reader.annotations import page_highlights
 from glossarion_mobile.ui.reader.blocks import Block, html_to_blocks
 from glossarion_mobile.ui.reader.session import MODE_DUAL, MODE_OVERLAY, MODE_WORKSPACE, ReaderSession
 
@@ -251,6 +252,9 @@ class DocumentBuilder:
         self.session = session
         self.registrar = ImageRegistrar(register_image, session)
         self.font_faces: dict = {}  # imported Aa families -> served URL (ReaderScreen sets it)
+        # An interactive style preset forced over the book's own (``rm.preset_stylesheet``; '' = the book's own):
+        # the pages carry it instead of the book's ``glossarion_interactive.css``.
+        self.forced_style = ""
         self._docs: dict = {}
         self._lock = threading.Lock()
         # one page at a time per builder: a background prefetch and a turn share the documents
@@ -290,7 +294,10 @@ class DocumentBuilder:
                 )
                 # The book's stylesheet sits inside the page's <style>: keep it from closing it.
                 embedded = doc._get_embedded_css
-                doc._get_embedded_css = lambda embedded=embedded: inert_css(embedded())
+                doc._get_embedded_css = lambda doc=doc, embedded=embedded: inert_css(
+                    self._without_own_style(doc, embedded()))
+                doc._get_interactive_css = lambda doc=doc: (  # a preset gets the same "<" escape as the book's own style
+                    self.forced_style.replace("<", "\\3C ") or self._own_style(doc))
                 self._docs[key] = doc
         # State that changes while the session is open (the overlay refresh swaps images /
         # image folders; the desktop dialog updates the same attributes on itself).
@@ -299,6 +306,35 @@ class DocumentBuilder:
         doc._translated_overlay = (session.overlay or None) if plan.mode == MODE_OVERLAY else None
         doc._show_raw = flavor == rm.ORIGINAL
         return doc
+
+    @staticmethod
+    def _own_style(doc: Any) -> str:
+        """The book's own interactive style text (``ReaderDocument._get_interactive_css`` before ``document`` replaced it)."""
+        return str(type(doc)._get_interactive_css(doc) or "")
+
+    def _without_own_style(self, doc: Any, css: str) -> str:
+        """The embedded CSS with the book's own interactive style cut out while a preset is forced (an EPUB's
+        embedded CSS holds every ``.css`` in it, that file too): the preset replaces it instead of adding to it."""
+        if not self.forced_style:
+            return css
+        own = self._own_style(doc).replace("\\3C ", "<")  # ``_get_interactive_css`` escapes "<"
+        return css.replace(own, "") if own else css
+
+    def book_css(self) -> str:
+        """The book's own interactive style text for the page on screen ('' when it has none; a forced preset does not count)."""
+        try:
+            return self._own_style(self.document(self.session.flavor))
+        except Exception:
+            log.debug("looking up the book's interactive style failed", exc_info=True)
+            return ""
+
+    def has_book_style(self) -> bool:
+        """True when the page on screen carries the book's own interactive style."""
+        return bool(self.book_css())
+
+    def style_in_force(self) -> bool:
+        """True when an interactive style (the book's or a forced preset) paints the page: the theme's colours stay out."""
+        return bool(self.forced_style) or self.has_book_style()
 
     def close(self) -> None:
         with self._lock:
@@ -322,11 +358,16 @@ class DocumentBuilder:
         find: Optional[Mapping[str, Any]] = None,
         anchor: Optional[str] = None,
         turn: Optional[Mapping[str, Any]] = None,
+        highlights: Optional[list] = None,
+        reveal_highlight: Optional[str] = None,
     ) -> BuiltDocument:
-        """The page for chapter ``index``. ``turn`` is the page-turn motion (``bridge.turn_config``)."""
+        """The page for chapter ``index``. ``turn`` is the page-turn motion (``bridge.turn_config``);
+        ``highlights`` the stored highlights of what the page shows (the Reader picks them: this chapter's, or the
+        whole book's in Scroll all), ``reveal_highlight`` the id of one to page to once the page is up."""
         with self._build_lock:
             return self._build(index, settings=settings, layout=layout, theme=theme, doc_id=doc_id,
-                               event_url=event_url, hint=hint, find=find, anchor=anchor, turn=turn)
+                               event_url=event_url, hint=hint, find=find, anchor=anchor, turn=turn,
+                               highlights=highlights, reveal_highlight=reveal_highlight)
 
     def prefetch(self, index: int, layout: str) -> bool:
         """Process chapter ``index`` ahead of a turn to it (blocking; on the io pool): its images are
@@ -345,9 +386,11 @@ class DocumentBuilder:
 
     def _build(self, index: int, *, settings: rm.ReaderSettings, layout: str, theme: Mapping[str, Any],
                doc_id: str, event_url: str, hint: Optional[Mapping[str, Any]], find: Optional[Mapping[str, Any]],
-               anchor: Optional[str], turn: Optional[Mapping[str, Any]]) -> BuiltDocument:
+               anchor: Optional[str], turn: Optional[Mapping[str, Any]], highlights: Optional[list] = None,
+               reveal_highlight: Optional[str] = None) -> BuiltDocument:
         session = self.session
         flavor = session.flavor
+        self.forced_style = rm.preset_stylesheet(session.engine.config, settings.style_preset)
         if session.plan.mode == MODE_WORKSPACE and flavor in (rm.ORIGINAL, rm.BILINGUAL):
             for row in (range(session.count) if layout == rm.LAYOUT_ALL else (index,)):
                 session.ensure_workspace_raw(row)
@@ -376,10 +419,14 @@ class DocumentBuilder:
         cfg = bridge.bridge_config(doc=doc_id, layout=layout, tap_zones=settings.tap_zones,
                                    chapter=index if layout == rm.LAYOUT_ALL else None,
                                    scroll_all=layout == rm.LAYOUT_ALL, hint=hint, find=find, anchor=anchor,
-                                   turn=turn if paged else None)
+                                   turn=turn if paged else None,
+                                   highlights=page_highlights(highlights or (), None,
+                                                              with_offset=layout != rm.LAYOUT_ALL),
+                                   reveal_highlight=reveal_highlight)
         has_shell = bridge.has_shell_bridge(page)
         html = bridge.inject_extras(page, cfg, live_css=rm.override_css(theme, settings, layout=layout,
-                                                                       font_faces=self.font_faces))
+                                                                       font_faces=self.font_faces,
+                                                                       book_style=bool(doc._get_interactive_css())))
         # Book scripts are gone (sanitize_book_html, inert_css, defang_book_scripts): every <script>
         # left is the page's own.
         nonce = secrets.token_urlsafe(18)

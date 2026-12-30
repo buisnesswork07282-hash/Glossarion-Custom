@@ -845,11 +845,13 @@ class MangaRunMixin:
                     self._log("🚫 Skip Inpainter enabled — skipping panel inpainter preload", "info")
                 elif (
                     effective_workers > 1
-                    and inpaint_method == 'local'
+                    and inpaint_method in ('local', 'api')
                     and hasattr(self, 'translator')
                     and self.translator
                 ):
                     local_method = self.main_gui.config.get('manga_local_inpaint_model', 'anime')
+                    if inpaint_method == 'api':  # API (Recommended) = the custom-image-edit inpainter
+                        local_method = 'custom-image-edit'
                     model_path = self.main_gui.config.get(f'manga_{local_method}_model_path', '')
                     if not model_path:
                         model_path = self.main_gui.config.get(f'{local_method}_model_path', '')
@@ -1904,14 +1906,17 @@ class MangaRunMixin:
                         pass
                     
                     # Filter out important GUI processes we should keep
+                    from instance_plan import in_instance_process_tree
                     processes_to_terminate = []
                     for child in children:
                         try:
                             # Get process name to avoid killing important processes
                             name = child.name().lower()
                             # Only terminate Python/script processes, not system processes
-                            # Skip inpainter workers — they survive stop and are reused
-                            if ('python' in name or 'glossarion' in name) and child.pid not in _protected_pids:
+                            # Skip inpainter workers — they survive stop and are reused — and the
+                            # instance processes of a multi-instance run (they have their own Stop)
+                            if (('python' in name or 'glossarion' in name) and child.pid not in _protected_pids
+                                    and not in_instance_process_tree(child)):
                                 processes_to_terminate.append(child)
                         except (psutil.NoSuchProcess, psutil.AccessDenied):
                             continue
@@ -2055,25 +2060,36 @@ class MangaRunMixin:
             client = self.main_gui.client
             previous_client_context = getattr(client, 'context', None)
             previous_session_context = getattr(client, 'current_session_context', None)
+            image_batches = None
             try:
-                response, _finish_reason, _raw_obj = send_with_interrupt(
-                    messages=messages,
-                    client=client,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    stop_check_fn=lambda: self.stop_flag.is_set(),
-                    context='glossary',
-                )
+                if self._manga_glossary_include_images_enabled():
+                    image_batches = self._send_manga_glossary_page_image_batches(ocr_pages, client, temperature, max_tokens)
+                if image_batches is None:
+                    response, _finish_reason, _raw_obj = send_with_interrupt(
+                        messages=messages,
+                        client=client,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        stop_check_fn=lambda: self.stop_flag.is_set(),
+                        context='glossary',
+                    )
             finally:
                 try:
                     client.context = previous_client_context
                     client.current_session_context = previous_session_context
                 except Exception:
                     pass
-            response_text = self._normalize_manga_api_response_text(response)
-            self._log(f"📥 Manga glossary response received ({len(response_text)} chars)", "info")
+            if image_batches is None:
+                response_text = self._normalize_manga_api_response_text(response)
+                self._log(f"📥 Manga glossary response received ({len(response_text)} chars)", "info")
 
-            parsed_entries = parse_api_response(response_text)
+                parsed_entries = parse_api_response(response_text)
+            else:
+                # the entries of every page-image request, merged; validated and de-duplicated below
+                response_text = "\n\n".join(
+                    f"=== REQUEST {batch['request']}/{len(image_batches)} ===\n{batch['response']}" for batch in image_batches
+                )
+                parsed_entries = [entry for batch in image_batches for entry in batch['entries']]
             entries = []
             for entry in parsed_entries:
                 try:
@@ -2088,6 +2104,7 @@ class MangaRunMixin:
                 response_text,
                 parsed_entries,
                 entries,
+                image_batches=image_batches,
             )
 
             if entries:
@@ -2097,6 +2114,8 @@ class MangaRunMixin:
                         entries,
                         output_dir=os.path.dirname(manga_glossary_path),
                         glossary_path=manga_glossary_path,
+                        history_operation="dedup_manga",
+                        history_context=f"Manga glossary – generation dedup ({len(entries)} entries)",
                     )
                 except Exception as dedupe_err:
                     self._log(f"⚠️ Manga glossary dedupe skipped: {dedupe_err}", "warning")
@@ -2156,6 +2175,100 @@ class MangaRunMixin:
             return None
         finally:
             self._restore_manga_glossary_env(previous_env)
+
+    def _send_manga_glossary_page_image_batches(self, ocr_pages: List[Dict[str, Any]], client, temperature, max_tokens) -> Optional[List[Dict[str, Any]]]:
+        """Send the manga glossary requests with the page images ("Include page images in glossary generation").
+
+        The pages go in batches: the glossary Request Merging count when merging is on, otherwise one
+        page per request (the image glossary sends one image per request). A request is build_prompt()
+        over its pages' OCR text (_build_manga_glossary_input) with their images after it
+        (image_translator.image_glossary_page_parts: a page as its own file, a tall page cut into chunks
+        the way translation cuts it). The chunks of a tall page share the batch's request only with
+        SINGLE_API_IMAGE_CHUNKS=1; otherwise (the default) each chunk is its own request with its page's
+        OCR text, as the image glossary sends the chunks of a tall image.
+
+        Returns ``[{request, pages, images, response, entries}]`` (entries parsed, validated and
+        de-duplicated by the caller), or None when the model / route cannot take images: one warning,
+        and the caller sends the text-only request instead. A stop ends the run before the next request.
+        """
+        from extract_glossary_from_epub import build_prompt, parse_api_response
+        from image_translator import image_glossary_content, image_glossary_page_parts, is_image_input_unsupported_error
+        from TransateKRtoEN import send_with_interrupt
+        from unified_api_client import UnifiedClientError
+
+        config = getattr(self.main_gui, 'config', None) or {}
+        chunks_in_one_request = os.getenv('SINGLE_API_IMAGE_CHUNKS', '1') == '1'
+        pages_per_request = 1
+        if config.get('glossary_request_merging_enabled', False):
+            try:
+                pages_per_request = max(1, int(config.get('glossary_request_merge_count', 10) or 10))
+            except (TypeError, ValueError):
+                pages_per_request = 10
+        self._log(
+            f"🖼️ Manga glossary: sending the page images ({pages_per_request} page(s) per request, tall pages "
+            f"in chunks{' in the same request' if chunks_in_one_request else ', one request per chunk'})", "info",
+        )
+
+        batches: List[Dict[str, Any]] = []
+        images_accepted = False
+        for start in range(0, len(ocr_pages), pages_per_request):
+            if self.stop_flag.is_set():
+                raise UnifiedClientError("Manga glossary generation stopped by user", error_type="cancelled")
+            whole_pages, whole_images, groups = [], [], []
+            for page in ocr_pages[start:start + pages_per_request]:
+                parts = image_glossary_page_parts(page.get('path', ''), log=lambda message: self._log(message, "info"))
+                if len(parts) > 1 and not chunks_in_one_request:
+                    groups.extend(([page], [(page, label, url)]) for label, url in parts)
+                else:
+                    whole_pages.append(page)
+                    whole_images.extend((page, label, url) for label, url in parts)
+            if whole_pages:
+                groups.insert(0, (whole_pages, whole_images))
+            for group_pages, group_images in groups:
+                if self.stop_flag.is_set():
+                    raise UnifiedClientError("Manga glossary generation stopped by user", error_type="cancelled")
+                request_number = len(batches) + 1
+                system_prompt, user_prompt = build_prompt(self._build_manga_glossary_input(group_pages))
+                messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": image_glossary_content(user_prompt, [url for _page, _label, url in group_images])},
+                ]
+                page_numbers = ", ".join(str(page.get('index', '?')) for page in group_pages)
+                self._log(
+                    f"📤 Manga glossary request {request_number}: page(s) {page_numbers}, {len(group_images)} image(s)",
+                    "info",
+                )
+                try:
+                    response, _finish_reason, _raw_obj = send_with_interrupt(
+                        messages=messages,
+                        client=client,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        stop_check_fn=lambda: self.stop_flag.is_set(),
+                        context='glossary',
+                    )
+                except Exception as e:
+                    if group_images and not images_accepted and not self.stop_flag.is_set() and is_image_input_unsupported_error(e):
+                        self._log(f"⚠️ The model cannot take images ({e}); generating the manga glossary from the OCR text only", "warning")
+                        return None
+                    raise
+                images_accepted = images_accepted or bool(group_images)
+                response_text = self._normalize_manga_api_response_text(response)
+                self._log(f"📥 Manga glossary response {request_number} received ({len(response_text)} chars)", "info")
+                batches.append({
+                    'request': request_number,
+                    'pages': [
+                        {'index': page.get('index'), 'filename': os.path.basename(page.get('path', ''))}
+                        for page in group_pages
+                    ],
+                    'images': [
+                        {'page': page.get('index'), 'filename': os.path.basename(page.get('path', '')), 'image': label}
+                        for page, label, _url in group_images
+                    ],
+                    'response': response_text,
+                    'entries': parse_api_response(response_text) if response_text else [],
+                })
+        return batches
 
     def _handle_manga_translation_result(self, filepath: str, result: Dict[str, Any]) -> None:
         """Apply the normal sequential result handling for glossary workflow pages."""
@@ -2778,6 +2891,37 @@ class MangaRunMixin:
                 self._log(traceback.format_exc(), "debug")
 
 
+def _records_stopped_manga_glossary(generate):
+    """A manga glossary generation a stop ended gets a diff history version: the manga glossary when it
+    started -> what it left behind (glossary_history.RunStop). Wrapped here, outside MangaRunMixin, so the
+    method stays the moved desktop text. Never raises; tracking off: nothing is read."""
+    import functools
+
+    @functools.wraps(generate)
+    def wrapper(self, ocr_pages):
+        run_stop = None
+        try:
+            import glossary_history
+            run_stop = glossary_history.RunStop(
+                glossary_history.glossary_file_for(self._manga_glossary_output_json_path()),
+                "stop_manga", "Manga glossary")
+        except Exception:
+            run_stop = None
+        try:
+            return generate(self, ocr_pages)
+        finally:
+            try:
+                if run_stop is not None and run_stop.tracking and self.stop_flag.is_set():
+                    run_stop.record(f"while generating from {len(ocr_pages or [])} page(s)")
+            except Exception:
+                pass
+    return wrapper
+
+
+MangaRunMixin._generate_manga_glossary_from_ocr_pages = _records_stopped_manga_glossary(
+    MangaRunMixin._generate_manga_glossary_from_ocr_pages)
+
+
 # ---------------------------------------------------------------------------
 # Headless batch runner (the MANGA job adapter's entry point)
 # ---------------------------------------------------------------------------
@@ -2982,6 +3126,7 @@ class HeadlessMangaRunner(MangaRunMixin, HeadlessMangaState):
         if glossary_only is not None:
             self._manga_glossary_only_run = bool(glossary_only)
         self._last_glossary_only = bool(getattr(self, '_manga_glossary_only_run', False))
+        self._manga_batch_cbz = None
         launched = False
         try:
             launched = self.start()
@@ -3035,14 +3180,9 @@ class HeadlessMangaRunner(MangaRunMixin, HeadlessMangaState):
         for cbz_file in (getattr(self, 'cbz_jobs', {}) or {}):
             base = os.path.splitext(os.path.basename(cbz_file))[0]
             candidates.append(os.path.join(os.path.dirname(cbz_file), f"{base}_translated.cbz"))
-        parents = []
-        override_dir = ((getattr(self.main_gui, 'config', {}) or {}).get('output_directory', '')
-                        or os.environ.get('OUTPUT_DIRECTORY', ''))
-        if override_dir and os.path.isdir(override_dir):
-            parents.append(override_dir)
-        parents.extend(os.path.dirname(path) for path in self._run_files[:1])
-        for parent_dir in parents:
-            candidates.append(os.path.join(parent_dir, f"{os.path.basename(parent_dir)}_translated.cbz"))
+        batch_archive = getattr(self, '_manga_batch_cbz', None)
+        if batch_archive:
+            candidates.append(batch_archive)
         paths = []
         for candidate in candidates:
             if candidate and os.path.isfile(candidate) and candidate not in paths:

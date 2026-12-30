@@ -643,7 +643,7 @@ def test_graceful_stop_aborts_antigravity_429_retry_before_second_post(monkeypat
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     monkeypatch.setattr(unified_api_client, "_antigravity_cancel_stream", lambda: None)
 
@@ -676,7 +676,7 @@ def test_antigravity_worker_never_resets_shared_cancel_event(monkeypatch):
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     monkeypatch.setattr(unified_api_client, "_antigravity_reset_cancel", lambda: reset_calls.append(True))
     monkeypatch.setattr(unified_api_client, "_antigravity_send", lambda **_kwargs: None)
@@ -710,7 +710,7 @@ def test_antigravity_lifecycle_logs_connect_before_ready_and_progress_after(monk
     events = []
     client._debug_log = lambda message: events.append(message)
 
-    def ensure_running(log_fn=None):
+    def ensure_running(log_fn=None, **_kwargs):
         events.append("proxy_ready")
         return {"running": True}
 
@@ -761,7 +761,7 @@ def test_antigravity_forced_stream_logs_ignore_general_streaming_toggle(monkeypa
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     monkeypatch.setattr(unified_api_client, "_antigravity_is_cancelled", lambda: False)
     monkeypatch.setattr(unified_api_client, "_antigravity_send_stream", successful_send)
@@ -785,7 +785,7 @@ def test_antigravity_fresh_request_uses_explicit_lifecycle_cancel_reset(monkeypa
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     monkeypatch.setattr(unified_api_client, "_antigravity_send", lambda **_kwargs: None)
 
@@ -821,7 +821,7 @@ def test_antigravity_cancelled_generation_cannot_retry_after_reset(monkeypatch):
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     monkeypatch.setattr(unified_api_client, "_antigravity_send", lambda **_kwargs: None)
 
@@ -1100,13 +1100,13 @@ def test_antigravity_zero_prefix_reaches_proxy_without_forced_account(monkeypatc
     monkeypatch.setattr(
         antigravity_proxy,
         "_ensure_proxy_for_request",
-        lambda _log: captured.setdefault("update_checked", True),
+        lambda _log, **_kwargs: captured.setdefault("update_checked", True),
     )
     monkeypatch.setattr(antigravity_proxy, "_ensure_proxy_log_forwarder", lambda _log: None)
     monkeypatch.setattr(
         antigravity_proxy,
         "_ensure_account_slot_available",
-        lambda account_id, *_args: captured.setdefault("account_id", account_id),
+        lambda account_id, *_args, **_kwargs: captured.setdefault("account_id", account_id),
     )
 
     def fake_post(_payload, **kwargs):
@@ -1134,7 +1134,7 @@ def test_antigravity_zero_prefix_reaches_proxy_without_forced_account(monkeypatc
 def test_stream_request_checks_proxy_updater_before_opening_http_stream(monkeypatch):
     calls = []
 
-    def stop_after_update_check(_log):
+    def stop_after_update_check(_log, **_kwargs):
         calls.append("update")
         raise RuntimeError("update-check-sentinel")
 
@@ -1158,7 +1158,7 @@ def test_proxy_request_readiness_propagates_update_failure(monkeypatch):
     monkeypatch.setattr(
         antigravity_proxy,
         "ensure_proxy_running",
-        lambda log_fn=None: {"running": False, "error": "download failed"},
+        lambda log_fn=None, **_kwargs: {"running": False, "error": "download failed"},
     )
 
     with pytest.raises(RuntimeError, match="download failed"):
@@ -1171,27 +1171,46 @@ def test_stream_chat_with_httpx_disables_compression(monkeypatch):
             self.timeout = timeout
             self.connect = connect
 
+    class FakeStream:
+        def __enter__(self):
+            return "response"
+
+        def __exit__(self, *exc):
+            return False
+
+    class FakeClient:
+        def __init__(self, owner, timeout):
+            self.owner = owner
+            owner.call = {"timeout": timeout}
+
+        def stream(self, method, url, **kwargs):
+            self.owner.call.update({"method": method, "url": url, **kwargs})
+            return FakeStream()
+
+        def close(self):
+            self.owner.closed = True
+
     class FakeHttpx:
         Timeout = FakeTimeout
 
         def __init__(self):
             self.call = None
+            self.closed = False
 
-        def stream(self, method, url, **kwargs):
-            self.call = {"method": method, "url": url, **kwargs}
-            return object()
+        def Client(self, timeout=None):
+            return FakeClient(self, timeout)
 
     fake_httpx = FakeHttpx()
     monkeypatch.setattr(antigravity_proxy, "httpx", fake_httpx)
 
-    result = antigravity_proxy._stream_chat_with_httpx(
+    with antigravity_proxy._stream_chat_with_httpx(
         "http://localhost:3000/v1/chat/completions",
         {"stream": True},
         {"Content-Type": "application/json"},
         300,
-    )
-
-    assert result is not None
+    ) as result:
+        assert result == "response"
+    assert fake_httpx.closed
     assert fake_httpx.call["method"] == "POST"
     assert fake_httpx.call["headers"]["Accept"] == "text/event-stream"
     assert fake_httpx.call["headers"]["Accept-Encoding"] == "identity"
@@ -1218,7 +1237,7 @@ def test_wait_for_auth_keeps_httpx_stream_open_until_consumer_closes(monkeypatch
     monkeypatch.setattr(
         antigravity_proxy,
         "_wait_for_cancel",
-        lambda _seconds, _generation=None: False,
+        lambda _seconds, _generation=None, _should_stop=None: False,
     )
     monkeypatch.setattr(antigravity_proxy, "_open_auth_browser_once", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(antigravity_proxy, "_proxy_has_accounts", lambda: True)
@@ -1260,7 +1279,7 @@ def test_wait_for_auth_cancel_does_not_launch_retry_post(monkeypatch):
     monkeypatch.setattr(
         antigravity_proxy,
         "_wait_for_cancel",
-        lambda _seconds, _generation=None: (antigravity_proxy.cancel_stream() or True),
+        lambda _seconds, _generation=None, _should_stop=None: (antigravity_proxy.cancel_stream() or True),
     )
     monkeypatch.setattr(
         antigravity_proxy.requests,
@@ -1299,6 +1318,10 @@ def test_model_options_match_current_antigravity_dashboard_catalog():
     }
 
     expected = {
+        "antigravity/gemini-4-argon",
+        "antigravity/gemini-4-argon-low",
+        "antigravity/gemini-4-argon-medium",
+        "antigravity/gemini-4-argon-high",
         "antigravity/gemini-3-flash",
         "antigravity/gemini-3-flash-agent",
         "antigravity/gemini-3.1-flash-image",
@@ -1425,6 +1448,193 @@ def test_cached_runtime_update_compares_running_proxy_version(tmp_path, monkeypa
     assert antigravity_proxy._cached_runtime_needs_update(
         str(tmp_path), running_version="0.7.1"
     ) is True
+
+
+class _ThrottledResponse(FakeHTTPResponse):
+    def raise_for_status(self):
+        raise antigravity_proxy.requests.HTTPError("429 temporarily being throttled")
+
+
+def test_latest_proxy_release_reads_git_refs_when_github_api_is_throttled(monkeypatch):
+    """GitHub's REST API answering 429 must not drop the check to the stale GitLab fork."""
+    revision = "d" * 40
+    refs = (
+        b"001e# service=git-upload-pack\n0000"
+        + f"0155{'b' * 40} HEAD\x00multi_ack side-band-64k\n".encode()
+        + f"003f{revision} refs/heads/main\n".encode()
+        + b"0000"
+    )
+    requested = []
+
+    def fake_get(url, headers=None, timeout=15, params=None):
+        requested.append(url)
+        if url == antigravity_proxy.PROXY_GITHUB_API_MAIN:
+            return _ThrottledResponse()
+        if url == f"{antigravity_proxy.PROXY_REPO_URL}.git/info/refs":
+            assert params == {"service": "git-upload-pack"}
+            return FakeHTTPResponse(content=refs)
+        if url == antigravity_proxy.PROXY_GITHUB_RAW_PACKAGE_URL.format(revision=revision):
+            return FakeHTTPResponse(json_data={"version": "0.7.17"})
+        raise AssertionError(f"unexpected request: {url}")
+
+    monkeypatch.delenv("ANTIGRAVITY_PROXY_TAG", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_PROXY_VERSION", raising=False)
+    monkeypatch.setattr(antigravity_proxy.requests, "get", fake_get)
+
+    release = antigravity_proxy._latest_proxy_release()
+
+    assert release["tag"] == f"main-{'d' * 12}"
+    assert release["version"] == "0.7.17"
+    assert release["resolved"] is True
+    assert not any("gitlab.com" in url for url in requested)
+
+
+def test_cached_runtime_update_never_downgrades_to_older_fork_snapshot(tmp_path, monkeypatch):
+    """The GitLab fork's main (0.7.11) is not an update for a running 0.7.16 proxy."""
+    runtime_dir = tmp_path / "runtime" / "main-new"
+    runtime_dir.mkdir(parents=True)
+    monkeypatch.setattr(antigravity_proxy, "_cached_runtime_needs_patch", lambda _data: False)
+    monkeypatch.setattr(antigravity_proxy, "_latest_existing_runtime", lambda _root: str(runtime_dir))
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_read_runtime_metadata",
+        lambda _runtime: {"tag": "main-13793ea8f456", "version": "0.7.16"},
+    )
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_latest_proxy_release",
+        lambda: {"tag": "main-27e15defff3f", "version": "0.7.11", "resolved": True},
+    )
+
+    assert antigravity_proxy._cached_runtime_needs_update(
+        str(tmp_path), running_version="0.7.16", force_update_check=True,
+    ) is False
+    assert antigravity_proxy._cached_runtime_needs_update(
+        str(tmp_path), force_update_check=True,
+    ) is False
+    # A proxy still labelled with the inherited upstream 1.7.1 is older than any 0.7.x fork release.
+    assert antigravity_proxy._cached_runtime_needs_update(
+        str(tmp_path), running_version="1.7.1", force_update_check=True,
+    ) is True
+
+
+def test_forced_update_check_skips_interval_and_failed_download_block(tmp_path, monkeypatch):
+    release_calls = []
+    monkeypatch.setattr(antigravity_proxy, "_cached_runtime_needs_patch", lambda _data: False)
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_latest_proxy_release",
+        lambda: release_calls.append(True) or {
+            "tag": "main-d58dbcd9ff9a", "version": "0.7.17", "resolved": True,
+        },
+    )
+    monkeypatch.setattr(antigravity_proxy.time, "monotonic", lambda: 1000.0)
+    antigravity_proxy._proxy_last_update_check_at = 990.0
+    antigravity_proxy._block_proxy_update_retry_until_new_run()
+
+    assert antigravity_proxy._cached_runtime_needs_update(
+        str(tmp_path), running_version="0.7.16",
+    ) is False
+    assert release_calls == []
+
+    assert antigravity_proxy._cached_runtime_needs_update(
+        str(tmp_path), running_version="0.7.16", force_update_check=True,
+    ) is True
+    assert release_calls == [True]
+    assert antigravity_proxy.last_update_check()["version"] == "0.7.17"
+
+
+def test_forced_update_check_keeps_an_up_to_date_proxy_running(tmp_path, monkeypatch):
+    killed = []
+    monkeypatch.setattr(antigravity_proxy, "_ensure_proxy_config", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "check_proxy_health",
+        lambda: {"healthy": True, "details": {"version": "0.7.17"}},
+    )
+    monkeypatch.setattr(antigravity_proxy, "_cached_runtime_needs_patch", lambda _data: False)
+    monkeypatch.setattr(antigravity_proxy, "_latest_existing_runtime", lambda _root: None)
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_latest_proxy_release",
+        lambda: {"tag": "main-d58dbcd9ff9a", "version": "0.7.17", "resolved": True},
+    )
+    monkeypatch.setattr(antigravity_proxy, "_kill_proxy_by_port", lambda port: killed.append(port))
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_ensure_proxy_runtime",
+        lambda *_a, **_k: pytest.fail("an up-to-date proxy must not be re-downloaded"),
+    )
+    antigravity_proxy._proxy_last_update_check_at = time.monotonic()
+
+    status = antigravity_proxy.ensure_proxy_running(notify_started=False, force_update_check=True)
+
+    assert status == {"running": True, "auto_launched": False, "version": "0.7.17"}
+    assert killed == []
+
+
+def _fake_fork_runtime(root, name, version, mtime):
+    runtime = root / name
+    (runtime / "src" / "utils").mkdir(parents=True)
+    (runtime / "src" / "server.ts").write_text("// server", encoding="utf-8")
+    (runtime / "package.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+    (runtime / "src" / "utils" / "transform.ts").write_text(
+        "GEMINI_37_FLASH_ALIASES GEMINI_37_FLASH_WIRE_MODEL gemini-3.7-flash-high "
+        "GEMINI_31_PRO_HIGH_WIRE_MODEL GEMINI_35_FLASH_ALIASES gemini35FlashWireModel",
+        encoding="utf-8",
+    )
+    (runtime / ".glossarion-runtime.json").write_text(
+        json.dumps({"tag": name.rsplit("-ag-", 1)[0], "version": version,
+                    "client_version": "2.24.0",
+                    "patch_version": antigravity_proxy.RUNTIME_PATCH_VERSION}),
+        encoding="utf-8",
+    )
+    os.utime(runtime, (mtime, mtime))
+    return runtime
+
+
+def test_latest_existing_runtime_ranks_by_version_not_download_time(tmp_path):
+    root = tmp_path / "runtime"
+    newer = _fake_fork_runtime(root, "main-13793ea8f456-ag-2.24.0", "0.7.16", 1000)
+    _fake_fork_runtime(root, "main-27e15defff3f-ag-2.24.0", "0.7.11", 3000)
+    _fake_fork_runtime(root, "main-6aea7945cbff-ag-2.2.1", "1.7.1", 2000)
+
+    assert antigravity_proxy._latest_existing_runtime(str(root)) == str(newer)
+
+
+def test_ensure_runtime_keeps_newer_cache_when_only_an_older_release_resolves(tmp_path, monkeypatch):
+    data_dir = tmp_path
+    root = data_dir / "runtime"
+    newer = _fake_fork_runtime(root, "main-13793ea8f456-ag-2.24.0", "0.7.16", 1000)
+    _fake_fork_runtime(root, "main-27e15defff3f-ag-2.24.0", "0.7.11", 3000)
+    logs = []
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_latest_proxy_release",
+        lambda: {"tag": "main-27e15defff3f", "version": "0.7.11", "resolved": True,
+                 "archive_url": "https://gitlab.example/archive.zip"},
+    )
+    monkeypatch.setattr(antigravity_proxy, "_latest_antigravity_client_version", lambda: "2.24.0")
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_download_proxy_runtime",
+        lambda *_a, **_k: pytest.fail("an older release must not be downloaded"),
+    )
+
+    chosen = antigravity_proxy._ensure_proxy_runtime(str(data_dir), log_fn=logs.append)
+
+    assert chosen == str(newer)
+    assert any("keeping the cached runtime" in line for line in logs)
+    # The proxy reports the version in its working directory's package.json.
+    package = json.loads((data_dir / "package.json").read_text(encoding="utf-8"))
+    assert package["version"] == "0.7.16"
+
+
+def test_pinned_proxy_tag_may_select_an_older_release():
+    assert antigravity_proxy._release_is_older({"version": "0.7.11"}, "0.7.16") is True
+    assert antigravity_proxy._release_is_older(
+        {"version": "0.7.11", "pinned": True}, "0.7.16"
+    ) is False
 
 
 def test_failed_download_with_patched_cache_retries_only_on_next_gui_run(
@@ -1875,7 +2085,7 @@ def test_antigravity_exhausted_quota_is_not_retried(monkeypatch):
     monkeypatch.setattr(
         unified_api_client,
         "_antigravity_ensure_running",
-        lambda log_fn=None: {"running": True},
+        lambda log_fn=None, **_kwargs: {"running": True},
     )
     calls = []
 
@@ -1961,6 +2171,279 @@ def test_patch_runtime_verbose_access_denied_preserves_upstream_details(tmp_path
     assert "combinedErrorText" in errors
     assert "detailText" in errors
     assert "status, message" in errors
+
+
+_FORK_TIMER_SNIPPET = (
+    "          console.log(`[Request] Model: ${openaiBody.model}`);\n"
+    "\n"
+    "          const timeoutKey = Object.keys(config.models.timeouts || {}).find(k => openaiBody.model.toLowerCase().includes(k)) || 'default';\n"
+    "          const timeoutMs = (config.models.timeouts && config.models.timeouts[timeoutKey]) || 30000;\n"
+    "          const controller = new AbortController();\n"
+    "          const timeoutId = setTimeout(() => controller.abort(), timeoutMs);\n"
+    "\n"
+    "          try {\n"
+    "            let googleRes = await fetch(GOOGLE_URL, { method: \"POST\", signal: controller.signal });\n"
+    "            clearTimeout(timeoutId);\n"
+    "            } catch (e: any) {\n"
+    "             if (e.name === 'AbortError') {\n"
+    "                 console.error(`[Timeout] Request timed out for ${account.email} after ${timeoutMs}ms`);\n"
+    "                 account.healthScore = Math.max(config.scoring.healthRange.min, account.healthScore - 5);\n"
+    "             } else {\n"
+    "                 console.error(`Proxy error for ${account.email}:`, e);\n"
+    "             }\n"
+    "             if (attempts < MAX_ATTEMPTS) continue;\n"
+)
+
+
+def test_patch_runtime_no_request_timeout_removes_proxy_timer(tmp_path):
+    server_file = tmp_path / "src" / "server.ts"
+    server_file.parent.mkdir(parents=True)
+    server_file.write_text(_FORK_TIMER_SNIPPET, encoding="utf-8")
+
+    assert antigravity_proxy._patch_runtime_no_request_timeout(str(tmp_path))
+    once = server_file.read_text(encoding="utf-8")
+    # Already applied: still True and unchanged.
+    assert antigravity_proxy._patch_runtime_no_request_timeout(str(tmp_path))
+    server = server_file.read_text(encoding="utf-8")
+
+    assert server == once
+    assert "config.models.timeouts" not in server
+    assert "setTimeout(() => controller.abort()" not in server
+    assert "30000" not in server
+    # Glossarion closing its connection (its timeout or Stop) aborts the upstream call...
+    assert 'req.signal?.addEventListener("abort", () => controller.abort(), { once: true });' in server
+    assert "if (req.signal?.aborted) controller.abort();" in server
+    # ...and is not retried with another account or counted against the account.
+    cancel_at = server.index("if (req.signal?.aborted) {")
+    assert cancel_at < server.index("if (e.name === 'AbortError')")
+    assert "return new Response(null, { status: 499 });" in server
+    assert "${timeoutMs}" not in server
+    assert "clearTimeout(timeoutId);" in server
+    assert "const timeoutId: ReturnType<typeof setTimeout> | undefined = undefined;" in server
+
+
+def test_patch_runtime_no_request_timeout_fails_on_unknown_layout(tmp_path):
+    server_file = tmp_path / "src" / "server.ts"
+    server_file.parent.mkdir(parents=True)
+    server_file.write_text(
+        "const controller = new AbortController();\n"
+        "const timeoutId = setTimeout(() => controller.abort(), 30000);\n",
+        encoding="utf-8",
+    )
+
+    assert not antigravity_proxy._patch_runtime_no_request_timeout(str(tmp_path))
+    assert not antigravity_proxy._patch_runtime_no_request_timeout(str(tmp_path / "missing"))
+
+
+def _run_every_runtime_patch(runtime_dir):
+    results = {}
+    antigravity_proxy._patch_runtime_package_json(runtime_dir, "0.0.0-test")
+    results["_patch_runtime_antigravity_client_version"] = (
+        antigravity_proxy._patch_runtime_antigravity_client_version(runtime_dir, "2.24.0")
+    )
+    for name in sorted(dir(antigravity_proxy)):
+        if not name.startswith("_patch_runtime_") or name in results:
+            continue
+        if name in ("_patch_runtime_package_json", "_patch_runtime_antigravity_client_version"):
+            continue
+        results[name] = getattr(antigravity_proxy, name)(runtime_dir)
+    return results
+
+
+_FORK_CHECKOUT = os.environ.get(
+    "ANTIGRAVITY_PROXY_FORK_DIR", r"C:\Users\ADMIN\Projects\Antigravity Proxy"
+)
+
+
+@pytest.mark.skipif(
+    not os.path.exists(os.path.join(_FORK_CHECKOUT, "src", "server.ts")),
+    reason="local Antigravity Proxy fork checkout not available",
+)
+def test_every_runtime_patch_applies_to_current_fork_tree(tmp_path):
+    import shutil
+
+    runtime = tmp_path / "runtime"
+    shutil.copytree(
+        _FORK_CHECKOUT,
+        runtime,
+        ignore=shutil.ignore_patterns(".git", "node_modules", "config.json", "*accounts*.json"),
+    )
+
+    first = _run_every_runtime_patch(str(runtime))
+    assert "_patch_runtime_no_request_timeout" in first
+    assert first and all(first.values()), first
+    # Every patch must also report True when it is already applied.
+    second = _run_every_runtime_patch(str(runtime))
+    assert all(second.values()), second
+
+    server = (runtime / "src" / "server.ts").read_text(encoding="utf-8")
+    assert "config.models.timeouts" not in server
+    assert "setTimeout(() => controller.abort()" not in server
+
+
+@pytest.mark.parametrize(
+    "existing_config",
+    [
+        # Fresh install: the proxy wrote its DEFAULT_CONFIG (30 s default).
+        {
+            "rotation": {"strategy": "hybrid"},
+            "models": {"timeouts": {"default": 30000, "claude": 60000, "gemini-3-pro": 45000, "gemini-3.1-pro": 45000, "thinking": 120000}},
+            "features": {"jitterEnabled": True},
+        },
+        # A user's manual workaround plus unrelated settings.
+        {
+            "rotation": {"strategy": "round-robin"},
+            "models": {"timeouts": {"default": 120000, "gemini-3.8": 120000, "gemini-4": 120000}, "blacklist": ["x"]},
+            "retry": {"maxAttempts": 3},
+        },
+        # No models section at all: the proxy falls back to DEFAULT_CONFIG's 30000.
+        {"rotation": {"strategy": "sticky"}},
+    ],
+)
+def test_patched_cached_runtime_ignores_proxy_config_timeouts_and_keeps_config(
+    tmp_path, existing_config
+):
+    data_dir = tmp_path / "data"
+    runtime = data_dir / "runtime" / "main-test-ag-2.24.0"
+    (runtime / "src").mkdir(parents=True)
+    server_file = runtime / "src" / "server.ts"
+    server_file.write_text(_FORK_TIMER_SNIPPET, encoding="utf-8")
+    config_file = data_dir / "config.json"
+    config_text = json.dumps(existing_config, indent=2)
+    config_file.write_text(config_text, encoding="utf-8")
+
+    assert antigravity_proxy._patch_runtime_no_request_timeout(str(runtime))
+
+    server = server_file.read_text(encoding="utf-8")
+    # Whatever models.timeouts holds, the patched proxy no longer reads it...
+    assert "config.models.timeouts" not in server
+    assert "timeoutMs" not in server
+    # ...so the user's config.json is left exactly as it was (no settings lost).
+    assert config_file.read_text(encoding="utf-8") == config_text
+
+
+def test_cached_runtime_without_timeout_patch_needs_repatch(tmp_path):
+    runtime = tmp_path / "runtime" / "main-test-ag-2.24.0"
+    (runtime / "src" / "utils").mkdir(parents=True)
+    (runtime / "package.json").write_text("{}", encoding="utf-8")
+    (runtime / "src" / "server.ts").write_text(_FORK_TIMER_SNIPPET, encoding="utf-8")
+    (runtime / "src" / "utils" / "transform.ts").write_text(
+        "GEMINI_37_FLASH_ALIASES GEMINI_37_FLASH_WIRE_MODEL gemini-3.7-flash-high "
+        "GEMINI_31_PRO_HIGH_WIRE_MODEL GEMINI_35_FLASH_ALIASES gemini35FlashWireModel",
+        encoding="utf-8",
+    )
+    (runtime / ".glossarion-runtime.json").write_text(
+        json.dumps({"tag": "main-test", "patch_version": "2026-09-13-serialized-account-storage-v2"}),
+        encoding="utf-8",
+    )
+
+    assert antigravity_proxy._cached_runtime_needs_patch(str(tmp_path))
+
+
+def test_stop_closes_stream_still_waiting_for_proxy_headers(monkeypatch):
+    _run_pre_header_stop_test(monkeypatch, via_system_proxy=False)
+
+
+def test_stop_closes_pre_header_stream_routed_through_system_proxy(monkeypatch):
+    # A system proxy (HTTP_PROXY, registry, macOS) makes httpx use a proxy mount;
+    # Stop must shut that socket down too, not only the default transport's.
+    _run_pre_header_stop_test(monkeypatch, via_system_proxy=True)
+
+
+def _run_pre_header_stop_test(monkeypatch, via_system_proxy):
+    import socket
+
+    if antigravity_proxy.httpx is None:
+        pytest.skip("httpx not installed")
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    accepted = []
+    peer_closed = threading.Event()
+
+    def silent_proxy():
+        conn, _ = server.accept()
+        accepted.append(conn)
+        conn.settimeout(10)
+        try:
+            while conn.recv(65536):
+                pass
+        except OSError:
+            pass
+        peer_closed.set()
+
+    threading.Thread(target=silent_proxy, daemon=True).start()
+
+    for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "http_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    if via_system_proxy:
+        # The silent server plays the system proxy; the proxy URL itself is never dialled.
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(antigravity_proxy, "get_proxy_url", lambda: "http://127.0.0.1:9")
+    else:
+        monkeypatch.delenv("HTTP_PROXY", raising=False)
+        monkeypatch.setattr(antigravity_proxy, "get_proxy_url", lambda: f"http://127.0.0.1:{port}")
+    monkeypatch.setattr(antigravity_proxy, "_ensure_proxy_for_request", lambda *a, **k: None)
+    monkeypatch.setattr(antigravity_proxy, "_ensure_proxy_log_forwarder", lambda *a, **k: None)
+    monkeypatch.setattr(antigravity_proxy, "_ensure_account_slot_available", lambda *a, **k: None)
+
+    outcome = {}
+
+    def request():
+        try:
+            # No Glossarion timeout: only Stop may end this request.
+            antigravity_proxy.send_message_stream(
+                [{"role": "user", "content": "hi"}],
+                model="gemini-3.8-flash-high",
+                timeout=None,
+                account_id=0,
+            )
+        except Exception as exc:
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=request, daemon=True)
+    try:
+        worker.start()
+        deadline = time.time() + 5
+        while not accepted and time.time() < deadline:
+            time.sleep(0.05)
+        assert accepted, "request never reached the fake proxy"
+        time.sleep(0.3)
+
+        pending = [
+            item for item in antigravity_proxy._active_responses.values()
+            if isinstance(item, antigravity_proxy._PendingHttpxRequest)
+        ]
+        assert len(pending) == 1
+        default_transport = pending[0]._client._transport
+        mounted_sockets = [
+            pending[0]._connection_socket(conn)
+            for transport in pending[0]._transports()
+            if transport is not default_transport
+            for conn in transport._pool.connections
+        ]
+        if via_system_proxy:
+            assert len([s for s in mounted_sockets if s is not None]) == 1
+        else:
+            assert mounted_sockets == []
+
+        antigravity_proxy.cancel_stream()
+        worker.join(5)
+
+        assert not worker.is_alive()
+        assert isinstance(outcome.get("error"), RuntimeError)
+        assert "cancelled by user" in str(outcome["error"])
+        assert peer_closed.wait(5)
+        assert not any(
+            isinstance(item, antigravity_proxy._PendingHttpxRequest)
+            for item in antigravity_proxy._active_responses.values()
+        )
+    finally:
+        for conn in accepted:
+            conn.close()
+        server.close()
 
 
 def test_account_summary_strips_tokens_and_reports_unsupported_models():
@@ -2171,7 +2654,7 @@ def test_ensure_proxy_running_restarts_healthy_stale_runtime(tmp_path, monkeypat
     monkeypatch.setattr(
         antigravity_proxy,
         "_cached_runtime_needs_update",
-        lambda _data, _running_version=None: True,
+        lambda _data, _running_version=None, **_kwargs: True,
     )
     monkeypatch.setattr(
         antigravity_proxy,

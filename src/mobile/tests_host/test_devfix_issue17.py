@@ -409,7 +409,13 @@ def test_phone_drawer_with_200_chats_footer_pinned_and_keys_open_the_key_manager
             # padding must not exceed it, or a drag scrolls the whole drawer, footer included (the U8 box,
             # height - status bar, overshot it by exactly the navigation bar).
             viewport = height - STATUS_BAR
-            box = float(shell.drawer_box.height)
+            if shell.drawer_box.height is None:
+                from flet_glossarion_native.navigation_drawer import NavigationDrawer
+
+                assert isinstance(nav_drawer, NavigationDrawer) and shell.drawer_box.expand
+                box = viewport - nav  # native Drawer > SafeArea, no outer ListView
+            else:
+                box = float(shell.drawer_box.height)
             assert box + nav <= viewport, f"the NavigationDrawer list scrolls by {box + nav - viewport} dp"
             # ... and the fixed rows leave the chat list room, so the footer ends inside the box (on screen)
             room = box - _fixed_rows(drawer)
@@ -472,7 +478,7 @@ def test_tablet_sidebar_with_200_chats_footer_pinned_and_keys_open_in_the_main_a
             assert _has_control(uf._walk(page.views[0]), shell.sidebar)
             # the sidebar fills the screen height (Row STRETCH, SafeArea, expanding Column) and the
             # fixed rows plus the docked JobStrip slot leave the chat list room above the footer
-            column = shell.sidebar.content.content
+            column = shell.sidebar_body.content
             assert not _scrolls(column) and column.expand and column.controls[0].expand
             room = height - STATUS_BAR - 48.0 - 60.0 - _fixed_rows(drawer)
             assert room >= MIN_VISIBLE_ROWS * 48, f"only {room} dp left for the chat list above the footer"

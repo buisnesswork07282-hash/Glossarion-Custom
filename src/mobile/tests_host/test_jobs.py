@@ -49,6 +49,7 @@ from glossarion_mobile.services.jobs import (  # noqa: E402
     JobState,
     Progress,
     format_duration,
+    notification_lines,
     notification_text,
     progress_line,
     strip_model_for,
@@ -864,7 +865,7 @@ def test_logs_go_to_buffer_and_file_and_feed_the_shared_request_stream(tmp_path,
 
         def feed(self, line):
             self.fed.append(line)
-            if line.startswith("[DIRECT_TEXT_RESPONSE_PAYLOAD]"):
+            if line.startswith("[DIRECT_TEXT_RESPONSE_PAYLOAD]") or line.startswith("Streamed"):
                 return "suppress-main-log"
             if "Sending API call" in line:
                 self.segs.append({"label": f"Chapter {len(self.segs) + 1}", "phase": "processing", "text": "",
@@ -886,10 +887,13 @@ def test_logs_go_to_buffer_and_file_and_feed_the_shared_request_stream(tmp_path,
     fake_stream.make_stream = make_stream
     monkeypatch.setitem(sys.modules, "direct_text_stream", fake_stream)
     service, backend = make_service(tmp_path)
+    lines_during_stream = []
 
     def chatty(owner, request):
         owner.host.log("📤 Sending API call now")
         owner.host.log("[DIRECT_TEXT_RESPONSE_PAYLOAD] {\"t\": 1}")
+        owner.host.log("Streamed text the desktop hides from its log")
+        lines_during_stream.append(service.snapshot().last_line)
         owner.host.log("Hello world.\n\nSecond paragraph")  # streamed text keeps its blank line
         owner.host.log("")
         owner.host.log("❌ error: something", kind="error")
@@ -906,10 +910,20 @@ def test_logs_go_to_buffer_and_file_and_feed_the_shared_request_stream(tmp_path,
     buffer = service.log_buffer(job_id)
     texts = [line.text for line in buffer.snapshot()]
     assert "📤 Sending API call now" in texts and not any("PAYLOAD" in t for t in texts)
+    # Owner: Logs shows the stream for every provider; hiding it only made sense for the desktop's Direct Text
+    assert "Streamed text the desktop hides from its log" in texts
+    assert lines_during_stream == ["📤 Sending API call now"]  # the job line never shows the book's text
     assert "Second paragraph" in texts and "" not in texts  # the buffer and the file keep non-blank lines
     assert [line.kind for line in buffer.snapshot() if line.text.startswith("❌")] == ["error"]
     file_lines = service.read_log_tail(job_id)
-    assert any("PAYLOAD" in t for t in file_lines)  # the file keeps everything
+    # a finished job's Log comes from this file once its buffer is gone, and Share sends it: no payload there either
+    assert "📤 Sending API call now" in file_lines and not any("PAYLOAD" in t for t in file_lines)
+    log_file = Path(service.job_log_path(job_id))
+    assert "PAYLOAD" not in log_file.read_text(encoding="utf-8")
+    # a log written by an older version still has them; the page shows it without them
+    with log_file.open("a", encoding="utf-8") as handle:
+        handle.write('[DIRECT_TEXT_RESPONSE_PAYLOAD] {"content": "the book"}\n')
+    assert not any("PAYLOAD" in t for t in service.read_log_tail(job_id))
     stream = service.request_stream(job_id)
     assert isinstance(stream, RequestStream)
     # the desktop listener's view: every message whole, blank ones included (append_log -> _on_log_line)
@@ -917,7 +931,8 @@ def test_logs_go_to_buffer_and_file_and_feed_the_shared_request_stream(tmp_path,
     assert [s["label"] for s in service.request_segments(job_id)] == ["Chapter 1", "Chapter 2"]
     # drained on the job side while it ran, and completely when it ended (still on the job thread)
     assert stream.drains and stream.drains[-1] is True
-    assert made == [{"source_is_attachment": False, "request_number": None, "model": None}]
+    # a book's run names chapters in its request cards like a chat attachment (the job line reads them)
+    assert made == [{"source_is_attachment": True, "request_number": None, "model": None}]
     assert events == [("custom_event", {"value": 3})]
     service.close()
 
@@ -972,8 +987,8 @@ def test_checkpoint_kill_recover_and_resume(tmp_path, monkeypatch):
     assert service3.wait_idle(TIMEOUT) and state_of(service3, new_id) is JobState.DONE
     assert service3.snapshot(new_id).spec == spec and backend2.owners[-1].calls[0][1] == [os.path.abspath(source)]
     assert service3.interrupted == () and not (killed / "jobs" / "interrupted.state").exists()
-    history = {s.id: s for s in service3.view().history}
-    assert history[job_id].resolution == "resumed"
+    # it carries on as its new job: not listed next to it, and a second Resume is refused
+    assert job_id not in {s.id for s in service3.view().history} and service3.resume(job_id) is None
     service2.close()
     service3.close()
 
@@ -1169,7 +1184,8 @@ def test_strip_model_progress_line_and_notification_text():
     assert (failed.title, failed.state) == ("Failed · Book.epub", "failed")
     assert strip_model_for(_snap(state=JobState.CANCELLED)).title == "Stopped · Book.epub"
     assert strip_model_for(None) is None
-    assert notification_text(snap) == "Translating Book.epub: 12/80 chapters · 3 in flight"
+    assert notification_text(snap) == "Translating • 12/80 · 3 in flight — Book.epub"
+    assert notification_lines(snap) == ("Translating • 12/80 · 3 in flight", "Book.epub")
     assert format_duration(3723) == "1:02:03" and format_duration(None) == ""
     assert done_text(_snap(state=JobState.CANCELLED, progress=Progress(total=80, completed=12))) == (
         "Stopped: Book.epub (12/80)", "Tap to resume")
@@ -1323,7 +1339,7 @@ def test_android_background_service_lifecycle():
         jobs.snap = snap
         await background.on_transition(snap, JobState.QUEUED)
         start = [c for c in native.calls if c[0] == "start_job_service"][0]
-        assert start[1] == ("Glossarion", "Translating Book.epub")
+        assert start[1] == ("Translating", "Book.epub")
         assert start[2]["buttons"] == [{"id": "stop", "text": "Stop"}, {"id": "open", "text": "Open"}]
         assert background.service_running and background.wakelock.calls == []  # Android: FGS wake lock only
         running = _snap(progress=Progress(total=80, completed=1))
@@ -1332,7 +1348,7 @@ def test_android_background_service_lifecycle():
         clock.now += 0.6
         assert await background.job_progress(running)
         updates = [c for c in native.calls if c[0] == "update_job_service"]
-        assert updates[-1][2]["text"] == "Translating Book.epub: 1/80 chapters"
+        assert (updates[-1][2]["title"], updates[-1][2]["text"]) == ("Translating • 1/80", "Book.epub")
         # notification Stop -> request_stop (escalating, like a tap); Open -> the job route
         await background.on_foreground_event({"type": "button", "button_id": "stop"})
         await background.on_foreground_event({"type": "button", "button_id": "open"})
@@ -1499,7 +1515,7 @@ def test_jobs_screen_sections_actions_and_detail(tmp_path):
         detail.did_show()
         assert detail.state_chip.text == "Running" and detail.stop_button.visible
         assert detail.origin_button.visible and detail.origin_button.content == "Open Chat · Novel"
-        assert detail.progress_text.value.startswith("Ch 1/10")
+        assert detail.progress_text.value.startswith("Translating • 1/10")
         detail._on_stop()
         assert service.snapshot(running).state is JobState.STOPPING
         detail._apply(service.snapshot(running))
@@ -1840,6 +1856,58 @@ def test_a_lost_chatgpt_login_sends_one_sign_in_event(tmp_path):
     service.close()
 
 
+def test_stop_ends_a_job_that_waits_for_a_browser_sign_in(tmp_path, monkeypatch):
+    """The shared backend's wait (oauth_session.SharedSignIn), the job service's own Stop: the job ends at
+    once, the callback listener is closed, and the login prompt names the route."""
+    monkeypatch.syspath_prepend(str(MOBILE_DIR.parent))
+    import oauth_session
+
+    shared = oauth_session.SharedSignIn("NanoGPT", account_id=2)
+    closed = threading.Event()
+
+    class Listener:
+        def wait(self, timeout):
+            time.sleep(timeout)
+            return False
+
+    def browser_sign_in():
+        try:
+            oauth_session.wait_for_browser(Listener(), 60)
+        finally:
+            closed.set()
+
+    ended = []
+
+    def worker(owner, request):
+        def request_api():
+            with oauth_session.sign_in_scope(owner.host.is_stop_requested, owner.host.log):
+                try:
+                    shared.sign_in(browser_sign_in, "your saved NanoGPT key has expired or was refused")
+                except oauth_session.SignInCancelled:
+                    ended.append("cancelled")
+
+        threads = [threading.Thread(target=request_api) for _ in range(5)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    service, backend = make_service(tmp_path)
+    backend.behavior = worker
+    events = []
+    service.on_event(lambda job_id, kind, data: events.append((kind, dict(data or {}))))
+    job_id = service.submit(JobSpec("translate", "Book", (epub(tmp_path),)))
+    assert wait_for(lambda: any(kind == "sign_in_required" for kind, _data in events))
+    started = time.monotonic()
+    service.request_stop(job_id, force=True)
+    assert service.wait_idle(TIMEOUT)
+    assert time.monotonic() - started < 2.0
+    assert ended == ["cancelled"] * 5 and closed.is_set()
+    prompts = [data for kind, data in events if kind == "sign_in_required"]
+    assert len(prompts) == 1 and prompts[0]["provider"] == "authnan"
+    service.close()
+
+
 def test_background_transitions_run_in_order():
     """A job that fails right after STARTING (Stop while starting, a missing Inbox file) must not
     leave the Android foreground service up: the transitions are handled one after another."""
@@ -1984,7 +2052,9 @@ def _jobs_feature(tmp_path, *, dispatcher=None, native=None, runs=None, platform
 
 
 def _service_texts(native):
-    return [c[2].get("text") or "" for c in native.calls if c[0] == "update_job_service"]
+    # the notification's headline and, under it, the book's title (``notification_lines``)
+    return [" — ".join(filter(None, (c[2].get("title"), c[2].get("text"))))
+            for c in native.calls if c[0] == "update_job_service"]
 
 
 def _posted(native, channel=None):
@@ -2020,9 +2090,9 @@ def test_fgs_progress_updates_while_app_hidden(tmp_path):
             background.on_lifecycle("hide")
             assert background.ticker_running
             asker.go.set()
-            assert await _until(lambda: any("waiting for your glossary decision" in t for t in _service_texts(native)))
+            assert await _until(lambda: any("Waiting for your glossary decision" in t for t in _service_texts(native)))
             texts = _service_texts(native)
-            assert any(t.endswith("5/10 chapters") or "5/10 chapters ·" in t for t in texts), texts
+            assert any(t.startswith("Translating • 5/10") for t in texts), texts
             assert not page.app_visible  # all of it while the app was hidden
             note = _posted(native, "jobs.action")[-1]  # hidden: the glossary question notified
             assert note[1][1] == "Glossary ready: review needed" and note[2]["payload"] == "glossarion://app/chat/7"
@@ -2057,7 +2127,7 @@ def test_job_progress_sends_the_throttled_update_later():
         await asyncio.sleep(0.2)  # ticks while the (fake) clock stands still: still held back
         assert _service_texts(native) == []
         clock.now += 0.1
-        assert await _until(lambda: _service_texts(native) == ["Translating Book.epub: 1/80 chapters"])
+        assert await _until(lambda: _service_texts(native) == ["Translating • 1/80 — Book.epub"])
         assert await _until(lambda: not background.ticker_running)  # visible app: nothing left to send
         clock.now += 0.01
         assert not await background.job_progress(first)  # an unchanged text is never queued
@@ -2154,7 +2224,7 @@ def test_async_batch_question_gets_its_own_notification(tmp_path):
             await _settle()
             assert len(_posted(native)) == 2 and notes[-1][:2] == ("Answer needed: Split the batch?", "Answer")
             # the FGS text names the question kind (C1: notification_text per kind)
-            assert notification_text(snap).endswith("waiting for your answer")
+            assert notification_text(snap).startswith("Waiting for your answer")
         finally:
             feature.close()
 
@@ -2488,14 +2558,14 @@ def test_dismissed_fgs_notification_is_reposted_while_a_job_runs():
         assert await background.job_progress(running)
         sent = len(_service_texts(native))
         await background.on_foreground_event({"type": "dismissed"})
-        assert _service_texts(native)[sent:] == ["Translating Book.epub: 3/80 chapters"]  # the same text again
+        assert _service_texts(native)[sent:] == ["Translating • 3/80 — Book.epub"]  # the same text again
         await background.on_foreground_event({"type": "dismissed"})  # within a second: not at once ...
         assert len(_service_texts(native)) == sent + 1
         assert background._repost_wanted and background.ticker_running  # ... but the swipe is kept
         assert not await background.tick() and len(_service_texts(native)) == sent + 1  # still in the second
         clock.now += 1.0
         assert await background.tick()  # the ticker posts it once the second is over (the text is unchanged)
-        assert _service_texts(native)[sent + 1:] == ["Translating Book.epub: 3/80 chapters"]
+        assert _service_texts(native)[sent + 1:] == ["Translating • 3/80 — Book.epub"]
         assert not background._repost_wanted
         clock.now += 1.5
         await background.on_foreground_event({"type": "dismissed"})
@@ -2509,3 +2579,71 @@ def test_dismissed_fgs_notification_is_reposted_while_a_job_runs():
         assert not await background.tick() and not background.ticker_running
 
     asyncio.run(scenario())
+
+
+def _write_marks(folder, failed: int, chapters: int = 6) -> None:
+    """A real ``translation_progress.json`` (with the output files the summary checks): ``failed`` chapters QA-failed."""
+    os.makedirs(folder, exist_ok=True)
+    rows = {}
+    for index in range(1, chapters + 1):
+        output = f"response_{index:03d}.html"
+        Path(folder, output).write_text("<p>done</p>", encoding="utf-8")
+        rows[str(index)] = {"actual_num": index, "output_file": output, "content_hash": f"h{index}",
+                            "status": "qa_failed" if index <= failed else "completed"}
+    Path(folder, "translation_progress.json").write_text(json.dumps({"chapters": rows, "chapter_chunks": {}}),
+                                                         encoding="utf-8")
+
+
+def test_a_finished_jobs_counts_follow_the_books_progress_file(tmp_path, monkeypatch):
+    """Owner 2026-10-31: the Job page stayed at "24 QA failed" after a QA scan left 9. Another job ending on the book
+    and opening the Job page both show the marks as they are now; the file's own summary is what the watcher reads."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    import job_runner
+
+    from glossarion_mobile.services.jobs import JobBackend, position_line, progress_line
+    from glossarion_mobile.ui.screens.job_detail import JobDetailScreen
+
+    service, backend = make_service(tmp_path)
+    backend.progress_summary = job_runner._default_summary_reader
+    source = epub(tmp_path)
+    folder = {}
+
+    def translate(owner, request):
+        folder["path"] = owner._resolve_translation_output_dir(request["files"][0])
+        _write_marks(folder["path"], failed=4)
+        owner.host.emit("progress", total=6, completed=2, in_progress=0, failed=4)
+
+    backend.behavior = translate
+    first = service.submit(JobSpec("translate", "Book.epub", (source,)))
+    assert service.wait_idle(TIMEOUT) and state_of(service, first) is JobState.DONE
+    assert service.snapshot(first).progress.failed == 4
+
+    # a later job on the same book resolves QA marks: the finished job's counts follow when it ends
+    backend.behavior = lambda owner, request: _write_marks(folder["path"], failed=1)
+    second = service.submit(JobSpec("translate", "Book.epub", (source,)))
+    assert service.wait_idle(TIMEOUT) and state_of(service, second) is JobState.DONE
+    assert wait_for(lambda: service.snapshot(first).progress.failed == 1), service.snapshot(first).progress
+    assert service.view().find(first).progress.failed == 1
+    snap = service.snapshot(first)
+    assert (snap.progress.completed, snap.progress.total) == (5, 6)
+    assert position_line(snap) == "Translating • 5/6" and "1 failed" in progress_line(snap, verb=True)
+    detail = JobDetailScreen(_match(f"/jobs/{first}"), service=service)
+    detail.get_body()
+    detail._apply(service.snapshot(first))
+    assert detail.qa_chip.label.value == "1 QA failed" and detail.qa_chip.visible
+
+    # marks changed with no job (Progress manager): opening the Job page reads them; a clean book hides the chip
+    _write_marks(folder["path"], failed=0)
+    assert service.refresh_finished_progress(first) is True
+    assert service.refresh_finished_progress(first) is False  # nothing new: no write, no view delivery
+    detail._apply(service.snapshot(first))
+    assert not detail.qa_chip.visible
+    saved = json.loads(Path(service.history_state_path).read_text(encoding="utf-8"))
+    # survives a restart (the second job replaced it under Finished; it is still read by its id)
+    assert next(j for j in saved["carried_on"] if j["id"] == first)["progress"]["failed"] == 0
+
+    # no progress file any more: the job keeps what it saved; so does a job over several books
+    Path(folder["path"], "translation_progress.json").unlink()
+    assert service.refresh_finished_progress(first) is False
+    assert service.snapshot(first).progress.completed == 6
+    assert JobBackend().progress_summary(str(tmp_path / "missing.json")) is None

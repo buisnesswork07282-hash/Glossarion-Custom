@@ -5,8 +5,10 @@ Complete implementation - no truncation
 """
 
 import os
+from urllib.parse import unquote
 import json
 import ast
+import threading
 
 # GUI imports - optional for non-GUI usage
 try:
@@ -45,6 +47,7 @@ _GLOSSARY_CONFIG_OPTIONS = {
     'append_glossary_prompt': 'APPEND_GLOSSARY_PROMPT',
     'compress_glossary_prompt': 'COMPRESS_GLOSSARY_PROMPT',
     'add_additional_glossary': 'ADD_ADDITIONAL_GLOSSARY',
+    'additional_glossary_path': 'ADDITIONAL_GLOSSARY_PATH',
     'enable_unified_glossary': 'ENABLE_UNIFIED_GLOSSARY',
     'generate_unified_glossary': 'GENERATE_UNIFIED_GLOSSARY',
     'unified_glossary_source_language': 'UNIFIED_GLOSSARY_SOURCE_LANGUAGE',
@@ -60,6 +63,11 @@ _GLOSSARY_CONFIG_OPTIONS = {
     'glossary_skip_gender_tracking': 'GLOSSARY_SKIP_GENDER_TRACKING',
     'glossary_gender_noise_threshold': 'GLOSSARY_GENDER_NOISE_THRESHOLD',
     'glossary_gender_tracking_bias': 'GLOSSARY_GENDER_TRACKING_BIAS',
+    'glossary_enable_relations_tracker': 'GLOSSARY_ENABLE_RELATIONS_TRACKER',
+    'glossary_relations_history_mode': 'GLOSSARY_RELATIONS_HISTORY_MODE',
+    'glossary_relations_field_name': 'GLOSSARY_RELATIONS_FIELD',
+    'glossary_placeholder_texts': 'GLOSSARY_PLACEHOLDER_TEXTS',
+    'glossary_minimal_include_relations': 'GLOSSARY_MINIMAL_INCLUDE_RELATIONS',
     'compress_glossary_strict_matching_mode': 'COMPRESS_GLOSSARY_STRICT_MATCHING_MODE',
     'compress_glossary_strict_matching_custom_types': 'COMPRESS_GLOSSARY_STRICT_MATCHING_CUSTOM_TYPES',
     'compress_glossary_consider_translated_column': 'COMPRESS_GLOSSARY_CONSIDER_TRANSLATED_COLUMN',
@@ -93,10 +101,18 @@ def _prepare_artifact_glossary_request(
     client,
     *,
     chapter_ref=None,
+    relations=True,
 ):
-    """Use the chapter translation glossary pipeline for metadata artifacts."""
+    """Use the chapter translation glossary pipeline for metadata artifacts.
+
+    ``relations=False`` leaves the Relations Tracker column (and its log line) out:
+    a request that is not one chapter's translation.
+    """
     config = config or {}
     settings = _glossary_request_settings(config)
+    if not relations:
+        settings = dict(settings or {})
+        settings['GLOSSARY_ENABLE_RELATIONS_TRACKER'] = '0'
     output_dir = (
         config.get('output_dir')
         or getattr(client, 'output_dir', None)
@@ -418,7 +434,11 @@ class MetadataBatchTranslatorUI:
             
             # --- Gather all EPUB paths ---
             epub_paths = []
-            selected_files = getattr(self.gui, 'selected_epub_files', None) or getattr(self.gui, 'selected_files', None) or []
+            try:
+                from instance_runs import user_selection  # a multi-instance run narrows selected_files
+            except ImportError:  # no desktop GUI (Glossarion Mobile)
+                user_selection = lambda gui: list(getattr(gui, 'selected_files', None) or [])
+            selected_files = getattr(self.gui, 'selected_epub_files', None) or user_selection(self.gui)
             for f in selected_files:
                 f_str = str(f)
                 if f_str.lower().endswith('.epub') and os.path.isfile(f_str):
@@ -1190,11 +1210,12 @@ class MetadataBatchTranslatorUI:
         self.title_user_text.setPlainText(self.gui.config.get('book_title_prompt',
             ""))
         tab_layout.addWidget(self.title_user_text)
-        
+
         var_label = QLabel("Variables available: {target_lang} - detected source language")
         var_label.setStyleSheet("color: #5a9fd4; font-size: 10pt;")
         var_label.setContentsMargins(0, 10, 0, 0)
         tab_layout.addWidget(var_label)
+        self._link_prompt_placeholders(self.title_system_text, self.title_user_text, var_label)
         
         tab_layout.addStretch()
     
@@ -1312,11 +1333,12 @@ class MetadataBatchTranslatorUI:
             "Return ONLY a JSON object with chapter numbers as keys.\n"
             "Format: {\"1\": \"translated title\", \"2\": \"translated title\"}"))
         tab_layout.addWidget(self.header_batch_text)
-        
+
         var_label = QLabel("Variables available: {target_lang} - detected source language")
         var_label.setStyleSheet("color: #5a9fd4; font-size: 10pt;")
         var_label.setContentsMargins(0, 10, 0, 0)
         tab_layout.addWidget(var_label)
+        self._link_prompt_placeholders(self.header_batch_system_text, self.header_batch_text, var_label)
         
         tab_layout.addStretch()
     
@@ -1444,7 +1466,9 @@ class MetadataBatchTranslatorUI:
         var_label.setStyleSheet("color: #5a9fd4; font-size: 10pt;")
         var_label.setContentsMargins(0, 10, 0, 0)
         tab_layout.addWidget(var_label)
-        
+        self._link_prompt_placeholders(self.metadata_batch_text)
+        self._link_prompt_placeholders(*self.field_prompt_widgets.values(), var_label, field_value=True)
+
         tab_layout.addStretch()
         scroll_area.setWidget(scroll_widget)
         
@@ -1690,7 +1714,30 @@ class MetadataBatchTranslatorUI:
         tab_layout.addWidget(output_group)
         
         tab_layout.addStretch()
-    
+
+    def _prompt_placeholder_value(self, name):
+        """What a metadata prompt placeholder says now, for its hover tooltip: {target_lang} is the Output
+        Language of this dialog (the main window's target language until it exists)."""
+        if name == 'field_value':
+            return {'per_request': True, 'text': "the text of the metadata field being translated."}
+        combo = getattr(self, 'output_lang_combo', None)
+        try:
+            language = combo.currentText().strip() if combo is not None else ''
+        except RuntimeError:
+            language = ''
+        from qt_widget_helpers import target_language_now
+        return language or target_language_now(self.gui)
+
+    def _link_prompt_placeholders(self, *widgets, field_value=False):
+        """{target_lang} (and {field_value} in the field prompts) like links, with the live value on hover."""
+        from qt_widget_helpers import link_placeholders, link_placeholders_in_label
+        names = frozenset({'target_lang', 'field_value'} if field_value else {'target_lang'})
+        for widget in widgets:
+            if isinstance(widget, QLabel):
+                link_placeholders_in_label(widget, names, self._prompt_placeholder_value)
+            else:
+                link_placeholders(widget, names, self._prompt_placeholder_value)
+
     def _save_all_prompt_configs(self):
         """Save all prompt configurations"""
         # Book title prompts
@@ -1778,7 +1825,7 @@ class MetadataBatchTranslatorUI:
                 "Translate these chapter titles to {target_lang}.\n"
                 "- For titles with parenthetical text, translate both the main title and the parenthetical content.\n"
                 "- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n"
-                "- Preserve the chapter number format exactly as shown.\n"
+                "- Preserve the chapter number format exactly as shown entirely in {target_lang}.\n"
                 "Return ONLY a JSON object with chapter numbers as keys.\n"
                 "Format: {\"1\": \"translated title\", \"2\": \"translated title\"}"))
         if hasattr(self, 'header_prepend_number_entry'):
@@ -2013,9 +2060,166 @@ def prepend_number_pattern_to_headers(headers, ordered_source=None, config=None)
     return result
 
 
+# Elements inside a heading that the QA scan checks were kept (links, pictures,
+# tables): replacing the heading's text must not delete them.
+_HEADING_QA_CHECKED_TAGS = frozenset((
+    'img', 'svg', 'path', 'circle', 'ellipse', 'rect', 'line', 'polygon',
+    'polyline', 'image', 'use', 'canvas', 'object', 'embed', 'picture',
+    'video', 'source', 'table', 'caption', 'thead', 'tbody', 'tfoot', 'tr',
+    'th', 'td',
+))
+
+
+def _heading_has_qa_checked_markup(tag):
+    """True when *tag* holds a link with an href, a picture, a table or a CSS
+    background picture."""
+    for element in tag.find_all(True):
+        name = str(element.name or '').lower()
+        if name in _HEADING_QA_CHECKED_TAGS:
+            return True
+        if name == 'a' and str(element.get('href') or '').strip():
+            return True
+        if re.search(r'url\s*\(', str(element.get('style') or ''), flags=re.IGNORECASE):
+            return True
+    return False
+
+
+def replace_heading_text_keep_markup(tag, new_text):
+    """Put *new_text* into a heading (a BeautifulSoup element) without dropping
+    a link, picture or table inside it.
+
+    A heading without such markup gets *new_text* as its whole content, as
+    before (layout markup such as <br/>, <span> or <em> goes). Otherwise the
+    text goes into the heading's first non-blank text node (the link text of
+    ``<h1><a href="...">Old</a></h1>``) and its other text nodes are removed,
+    so the elements stay. A heading whose only content is such markup (a
+    picture, no text) has no place for the text and is left as it is.
+
+    Returns "updated", "unchanged" (it already reads *new_text*) or "kept".
+    """
+    from bs4.element import CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction
+    if not _heading_has_qa_checked_markup(tag):
+        if len(tag.contents) == 1 and type(tag.contents[0]) is NavigableString \
+                and str(tag.contents[0]) == new_text:
+            return "unchanged"
+        tag.clear()
+        tag.string = new_text
+        return "updated"
+    not_text = (Comment, CData, ProcessingInstruction, Declaration, Doctype)
+    texts = [s for s in tag.find_all(string=True)
+             if not isinstance(s, not_text) and str(s).strip()]
+    if not texts:
+        return "kept"
+    if len(texts) == 1 and str(texts[0]) == new_text:
+        return "unchanged"
+    texts[0].replace_with(new_text)
+    for extra in texts[1:]:
+        extra.extract()
+    return "updated"
+
+
+def _source_chapter_first_heading(html_dir, html_file):
+    """The first heading (h1, else h2 ... h6) of the source EPUB chapter behind
+    an output file, parsed on its own, or None."""
+    from output_workspace import read_workspace_source_path
+    from progress_core import _normalize_progress_match_name
+    epub_path = read_workspace_source_path(html_dir)
+    if not epub_path.lower().endswith('.epub') or not os.path.isfile(epub_path):
+        return None
+    found = _source_first_headings(epub_path).get(_normalize_progress_match_name(html_file).lower())
+    return BeautifulSoup(found[1], 'html.parser').find(found[0]) if found else None
+
+
+_SOURCE_HEADINGS_CACHE = {}
+_HEADING_TAG = re.compile(r'<h[1-6][\s>/]', re.IGNORECASE)
+
+
+def _source_first_headings(epub_path):
+    """``{chapter stem: (tag name, first heading HTML)}`` of a source EPUB, read once per version of the file
+    (opening the EPUB again for every output file took most of a header update)."""
+    from progress_core import _index_epub_html_members
+    try:
+        stat = os.stat(epub_path)
+    except OSError:
+        return {}
+    key = os.path.abspath(epub_path)
+    cached = _SOURCE_HEADINGS_CACHE.get(key)
+    if cached and cached[0] == (stat.st_mtime_ns, stat.st_size):
+        return cached[1]
+    headings = {}
+    try:
+        with zipfile.ZipFile(epub_path, 'r') as zf:
+            _by_path, _by_basename, by_stem = _index_epub_html_members(zf.namelist())
+            for stem, member in by_stem.items():
+                source = zf.read(member).decode('utf-8', errors='ignore')
+                for tag_name in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6'):
+                    match = re.search(rf'<{tag_name}\b[^>]*>[\s\S]*?</{tag_name}>', source, flags=re.IGNORECASE)
+                    if match:
+                        headings[stem] = (tag_name, match.group(0))
+                        break
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return {}
+    _SOURCE_HEADINGS_CACHE.clear()   # one book at a time
+    _SOURCE_HEADINGS_CACHE[key] = ((stat.st_mtime_ns, stat.st_size), headings)
+    return headings
+
+
+def restore_source_heading_links(html_dir, html_file):
+    """Give the heading of an output file back the link its source heading holds.
+
+    AO3 / WebToEpub chapters put a link inside the chapter title. An output
+    whose heading lost it (the heading was rewritten as plain text) gets the
+    source heading's content with the output's own title text in it; the
+    output's heading tag and attributes stay. Nothing changes when the output
+    heading still holds a link, picture or table, when the source heading has
+    no link, or when the output already has every such link somewhere.
+
+    Returns True when the file was rewritten.
+    """
+    html_path = os.path.join(html_dir, html_file)
+    try:
+        with open(html_path, 'r', encoding='utf-8') as rf:
+            content = rf.read()
+    except OSError:
+        return False
+    match = None
+    for tag_name in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6'):
+        match = re.search(rf'(<{tag_name}\b[^>]*>)([\s\S]*?)(</{tag_name}>)', content, flags=re.IGNORECASE)
+        if match:
+            break
+    if not match:
+        return False
+    inner = BeautifulSoup(match.group(2), 'html.parser')
+    title = inner.get_text().strip()
+    if not title or _heading_has_qa_checked_markup(inner):
+        return False
+    source_heading = _source_chapter_first_heading(html_dir, html_file)
+    if source_heading is None:
+        return False
+    source_links = [
+        str(link.get('href')).strip() for link in source_heading.find_all('a')
+        if str(link.get('href') or '').strip()
+    ]
+    if not source_links:
+        return False   # nothing to restore: no need to parse the whole page
+    output_links = {
+        str(link.get('href') or '').strip()
+        for link in BeautifulSoup(content, 'html.parser').find_all('a')
+    }
+    if not any(href not in output_links for href in source_links):
+        return False
+    if replace_heading_text_keep_markup(source_heading, title) == "kept":
+        return False
+    new_inner = source_heading.decode_contents().strip()
+    content = content[:match.start(2)] + new_inner + content[match.end(2):]
+    with open(html_path, 'w', encoding='utf-8') as wf:
+        wf.write(content)
+    return True
+
+
 class BatchHeaderTranslator:
     """Translate chapter headers in batches"""
-    
+
     def __init__(self, client, config: dict = None, stop_check_fn=None):
         self.client = client
         self.config = config if config is not None else {}
@@ -2449,6 +2653,7 @@ class BatchHeaderTranslator:
                         self.config,
                         self.client,
                         chapter_ref=_first_header_chapter_ref(batch_headers),
+                        relations=False,
                     )
                 )
                 titles_json = json.dumps(
@@ -2960,17 +3165,27 @@ class BatchHeaderTranslator:
             html_file = current_info['filename']
             html_path = os.path.join(html_dir, html_file)
 
+            # A heading that lost the link its source heading holds gets it back
+            # first, also when the title itself is already up to date
+            try:
+                if restore_source_heading_links(html_dir, html_file):
+                    print(f"🔗 Restored the heading link of {html_file} from the source")
+            except Exception as e:
+                print(f"⚠️ Could not restore the heading link of {html_file}: {e}")
+
             # Skip if the translated name is identical to what's already in the file
             if new_title.strip() == current_title.strip():
                 skipped_files.append(html_file)
                 continue
 
             try:
-                # Check if HTML has a header
-                has_header, soup = self._check_html_has_header(html_path)
-                
-                if not soup:
+                # Check if HTML has a header (h1-h6): a plain text search, no parse of the page
+                if not os.path.exists(html_path):
                     continue
+                with open(html_path, 'r', encoding='utf-8') as rf:
+                    has_header = bool(_HEADING_TAG.search(rf.read()))
+                if not has_header:
+                    print(f"📝 {html_file} has no header tags (h1-h6)")
                 
                 if not has_header:
                     # HTML has no header, insert the translated one WITHOUT rewriting the rest of the file
@@ -3007,12 +3222,15 @@ class BatchHeaderTranslator:
                     from bs4 import BeautifulSoup as BS
                     temp_soup = BS(content, 'html.parser')
                     tag_updated = False
+                    heading_kept = False
                     for tag_name in ['h1', 'h2', 'h3', 'p', 'div', 'span']:
                         tag = temp_soup.find(tag_name)
                         if tag and tag.get_text().strip() == current_title:
-                            # Clear the tag and set new content
-                            tag.clear()
-                            tag.string = new_title
+                            # Change only the text: a link or picture inside the heading stays
+                            if replace_heading_text_keep_markup(tag, new_title) == "kept":
+                                heading_kept = True
+                                print(f"⚠️ Kept the <{tag_name}> of {html_file} as it is: it contains markup the new title cannot be placed in")
+                                break
                             content2 = str(temp_soup)
                             if content2 != content:
                                 updated = True
@@ -3021,7 +3239,7 @@ class BatchHeaderTranslator:
                                 break
                     
                     # Fallback to regex if BeautifulSoup didn't work
-                    if not tag_updated:
+                    if not tag_updated and not heading_kept:
                         for tag in ['h1', 'h2', 'h3', 'p', 'div', 'span']:
                             pattern = rf'(<{tag}[^>]*>)\s*{_re.escape(current_title)}\s*(</{tag}>)'
                             def replacement_func(match):
@@ -3053,10 +3271,13 @@ class BatchHeaderTranslator:
                         with open(html_path, 'w', encoding='utf-8') as wf:
                             wf.write(content)
                         updated_count += 1
-                        print(f"✓ Updated {html_file}: '{current_title}' → '{new_title}'")
-                    else:
+                        if heading_kept:
+                            print(f"✓ Updated the title of {html_file} (heading kept): '{current_title}' → '{new_title}'")
+                        else:
+                            print(f"✓ Updated {html_file}: '{current_title}' → '{new_title}'")
+                    elif not heading_kept:
                         print(f"⚠️ Could not find '{current_title}' in {html_file}")
-                    
+
             except Exception as e:
                 print(f"❌ Error processing {html_file}: {e}")
                 import traceback
@@ -3185,10 +3406,20 @@ class BatchHeaderTranslator:
                         content = content2
                     # Replace first h1/h2/h3
                     for tag in ['h1', 'h2', 'h3']:
-                        content2, n = _re.subn(rf'(<{tag}[^>]*>)[\s\S]*?(</{tag}>)', lambda m: m.group(1) + new_title + m.group(2), content, count=1, flags=_re.IGNORECASE)
-                        if n > 0:
+                        m = _re.search(rf'(<{tag}[^>]*>)([\s\S]*?)(</{tag}>)', content, flags=_re.IGNORECASE)
+                        if m:
+                            new_inner = new_title
+                            if '<' in m.group(2):
+                                # Change only the text: a link or picture inside the heading stays
+                                from bs4 import BeautifulSoup as BS
+                                inner_soup = BS(m.group(2), 'html.parser')
+                                if _heading_has_qa_checked_markup(inner_soup):
+                                    if replace_heading_text_keep_markup(inner_soup, new_title) == "kept":
+                                        print(f"⚠️ Kept the <{tag}> of {html_file} as it is: it contains markup the new title cannot be placed in")
+                                        break
+                                    new_inner = str(inner_soup)
+                            content = content[:m.start()] + m.group(1) + new_inner + m.group(3) + content[m.end():]
                             updated = True
-                            content = content2
                             break
                     # Update or add meta og:title (set content=...)
                     # Replace existing
@@ -3241,6 +3472,10 @@ class MetadataTranslator:
         self.client = client
         self.config = config or {}
         self.progress_callback = progress_callback
+        # Optional: called with the field names of a request right before it reaches the provider
+        # (the key and model are chosen by then), so the caller can show the real model.
+        self.before_send_callback = None
+        self._request_fields = threading.local()
         self.last_completed_fields = set()
         self.last_requested_fields = set()
         self.last_no_request_fields = set()
@@ -3368,6 +3603,19 @@ class MetadataTranslator:
     def _send_with_retry(self, messages, temperature, max_tokens, context=None):
         """Send API request through send_with_interrupt for retry/timeout/interrupt support."""
         self._raise_if_stop_requested()
+        before_send = None
+        request_callback = getattr(self, 'before_send_callback', None)
+        if callable(request_callback):
+            # The fields of this thread's request (set by the two request builders).
+            field_names = list(getattr(
+                getattr(self, '_request_fields', None), 'names', ()
+            ))
+
+            def before_send():
+                try:
+                    request_callback(field_names)
+                except Exception as callback_error:
+                    self._print(f"⚠️ Metadata pre-send callback failed: {callback_error}")
         try:
             from TransateKRtoEN import send_with_interrupt, _skip_thinking_env
             with _skip_thinking_env('METADATA', quiet=self._quiet):
@@ -3378,6 +3626,7 @@ class MetadataTranslator:
                     max_tokens=max_tokens,
                     stop_check_fn=self.stop_check_fn,
                     context=context,
+                    before_send_callback=before_send,
                 )
         except ImportError:
             # Fallback to direct send if send_with_interrupt is not available
@@ -3528,6 +3777,7 @@ class MetadataTranslator:
         if not fields_to_send:
             return {}
         self.last_requested_fields.update(fields_to_send)
+        self._request_fields.names = [str(field) for field in fields_to_send]
         
         # Get configured prompt
         prompt_template = self.config.get('metadata_batch_prompt',
@@ -3720,6 +3970,7 @@ class MetadataTranslator:
         """Translate a single field using configured prompts"""
         if self._is_already_target_language(field_value):
             return field_value
+        self._request_fields.names = [str(field_name)]
         is_list_value = isinstance(field_value, list)
         field_value_text = (
             json.dumps(field_value, ensure_ascii=False)
@@ -4329,7 +4580,7 @@ def extract_source_headers_and_current_titles(epub_path: str, html_dir: str, log
                     
                     for item in root.findall('.//opf:manifest/opf:item', ns):
                         item_id = item.get('id')
-                        href = item.get('href')
+                        href = unquote(item.get('href') or '')
                         media_type = item.get('media-type', '')
                         
                         if item_id and href and ('html' in media_type.lower() or href.endswith(('.html', '.xhtml', '.htm'))):

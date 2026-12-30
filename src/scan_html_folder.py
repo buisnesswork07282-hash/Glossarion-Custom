@@ -22,13 +22,19 @@ OPTIMIZATION TIPS:
 
 
 import os
+from urllib.parse import unquote
 import hashlib
 import json
 import zipfile
 import csv
 from bs4 import BeautifulSoup, Comment, NavigableString
 from bs4.element import CData, RubyTextString, RubyParenthesisString
-from _empty_attr_fix import count_empty_attr_tags, find_empty_attr_tags
+from _empty_attr_fix import (
+    count_empty_attr_tags,
+    count_missing_tag_brackets,
+    find_empty_attr_tags,
+    find_missing_tag_brackets,
+)
 from langdetect import detect, LangDetectException
 from difflib import SequenceMatcher
 from collections import Counter, defaultdict
@@ -44,6 +50,8 @@ from typing import Dict, List, Tuple, Set, Optional
 import warnings
 from functools import lru_cache
 import concurrent.futures
+import contextlib
+import functools
 import multiprocessing
 from threading import Lock
 import mobile_runtime
@@ -106,6 +114,102 @@ def stop_scan():
     _stop_flag = True
     print("🛑 STOP SCAN CALLED - Global flag set to True")  # More visible debug
     return True  # Return True to confirm it was called
+
+
+class _ScanStopped(BaseException):
+    """Unwinds a stopped scan from wherever its thread is (``_raise_if_stopped``). A BaseException: the scan's
+    many ``except Exception`` blocks must not swallow it."""
+
+
+#: the stop check of the scan running on this thread (none on worker threads and outside a scan)
+_scan_thread = threading.local()
+
+
+def _raise_if_stopped():
+    """For the scan's long sequential work: ends the scan at once when a stop was requested."""
+    check = getattr(_scan_thread, 'should_stop', None)
+    if check is not None and check():
+        raise _ScanStopped()
+
+
+def _stops_at_once(scan):
+    """``scan_html_folder`` returns None as soon as ``_raise_if_stopped`` finds a stop, like its other stop paths."""
+    @functools.wraps(scan)
+    def wrapper(*args, **kwargs):
+        try:
+            return scan(*args, **kwargs)
+        except _ScanStopped:
+            return None
+        finally:
+            _scan_thread.should_stop = None
+    return wrapper
+
+
+def _abandon_pool(pool):
+    """Leave a pool without waiting for it: what is queued never starts and a process pool's workers are killed
+    (a thread worker cannot be, it sees the stop at its next file: ``_submit_worker``)."""
+    processes = list((getattr(pool, '_processes', None) or {}).values())
+    pool.shutdown(wait=False, cancel_futures=True)
+    for process in processes:
+        try:
+            process.kill()
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def _stoppable_pool(factory, should_stop, *args, **kwargs):
+    """``with factory(...) as pool``, except that leaving it after a stop does not wait (``_abandon_pool``)."""
+    pool = factory(*args, **kwargs)
+    try:
+        yield pool
+    finally:
+        if should_stop():
+            _abandon_pool(pool)
+        else:
+            pool.shutdown(wait=True)
+
+
+def _completed_until_stop(futures, should_stop, poll=0.1):
+    """``as_completed`` that notices a stop while it waits: it just ends."""
+    pending = set(futures)
+    while pending:
+        if should_stop():
+            return
+        done, pending = concurrent.futures.wait(pending, timeout=poll,
+                                                return_when=concurrent.futures.FIRST_COMPLETED)
+        yield from done
+
+
+def _submit_worker(pool, worker, args, should_stop):
+    """A thread worker gets the scan's stop check, for between its files. A process worker cannot see it, and does
+    not need to: its pool is killed."""
+    if isinstance(pool, concurrent.futures.ThreadPoolExecutor):
+        return pool.submit(worker, args, should_stop)
+    return pool.submit(worker, args)
+
+
+def _finish_api_calls_in_flight(pool, futures, should_stop, force_stopped, log, *, poll=0.1, force_grace=1.0):
+    """A stop during an API stage: the queued calls never start. A graceful stop lets the calls in flight finish;
+    a forced one (the second Stop) aborts them and does not wait for them beyond ``force_grace`` seconds. Polling
+    the stop check here is what notices that second Stop."""
+    pool.shutdown(wait=False, cancel_futures=True)
+    pending = {future for future in futures if not future.done()}
+    told = False
+    forced_at = None
+    while pending:
+        _done, pending = concurrent.futures.wait(pending, timeout=poll)
+        if not pending:
+            return
+        should_stop()
+        if forced_at is None and force_stopped():
+            forced_at = time.monotonic()
+        if forced_at is not None:
+            if time.monotonic() - forced_at >= force_grace:
+                return
+        elif not told:
+            told = True
+            log(f"   ⏳ Waiting for {len(pending)} API call(s) in flight to finish. Stop again to cancel them.")
 
 def _is_vision_output_mode(qa_settings=None):
     settings = qa_settings if isinstance(qa_settings, dict) else {}
@@ -1234,7 +1338,10 @@ def is_korean_separator_pattern(text, excluded_chars=None):
     # Check if all characters are separators or excluded characters
     return all(c in excluded_chars or c.isspace() for c in cleaned)
 
-def detect_non_english_content(text, qa_settings=None):
+_QA_SCRIPT_CHAR = re.compile("[" + "".join(f"{chr(start)}-{chr(end)}" for start, end, _ in SCRIPT_RANGES) + "]")
+
+
+def detect_non_english_content(text, qa_settings=None, *, check_language=True):
     """Detect content not in the target language.
     
     For Latin-based languages (English, Spanish, French, etc.): Uses language detection
@@ -1304,8 +1411,10 @@ def detect_non_english_content(text, qa_settings=None):
         # Accepted Cyrillic lookalikes: Latin o, a, e, c, p, x, y.
         # This is a QA whitelist only; the saved text remains unchanged.
         all_excluded_chars.update('\u043e\u0430\u0435\u0441\u0440\u0445\u0443')
+        # A standalone Cyrillic К looks identical to a Latin initial K.
+        filtered_text = re.sub(r'(?<!\w)\u041a(?!\w)', 'K', filtered_text)
     
-    if target_language in latin_languages and len(filtered_text.strip()) > 100:
+    if check_language and target_language in latin_languages and len(filtered_text.strip()) > 100:
         # Try to detect the actual language of the text
         try:
             from langdetect import detect_langs
@@ -1398,7 +1507,8 @@ def detect_non_english_content(text, qa_settings=None):
             continue
         
         # Check characters in this part
-        for char in part:
+        for match in _QA_SCRIPT_CHAR.finditer(part):
+            char = match[0]
             # Skip characters in excluded set
             if char in all_excluded_chars:
                 continue
@@ -1838,7 +1948,7 @@ def extract_epub_image_info(epub_path, log=print):
                     if manifest:
                         for item in manifest.find_all('item'):
                             item_id = item.get('id')
-                            href = item.get('href')
+                            href = unquote(item.get('href') or '')
                             if item_id and href:
                                 manifest_map[item_id] = href
                     
@@ -1873,6 +1983,7 @@ def extract_epub_image_info(epub_path, log=print):
                 
                 extracted_count = 0
                 for spine_index, file_info in sorted(spine_files.items()):
+                    _raise_if_stopped()
                     try:
                         file_path = file_info['href']
                         
@@ -1925,6 +2036,7 @@ def extract_epub_image_info(epub_path, log=print):
                 html_files.sort()
                 
                 for idx, file_path in enumerate(html_files, start=1):
+                    _raise_if_stopped()
                     try:
                         content = zf.read(file_path).decode('utf-8', errors='ignore')
                         soup = BeautifulSoup(content, 'html.parser')
@@ -1952,26 +2064,36 @@ def detect_missing_images(
         translated_html,
         chapter_num,
         original_image_info,
-        image_rename_map=None):
+        image_rename_map=None,
+        svg_picture_conversion=None):
     """
     Detect missing or extra images by comparing translated HTML with original EPUB image info.
-    
+
     Args:
         translated_html: The translated HTML content (string)
         chapter_num: The chapter number to check
         original_image_info: Dict from extract_epub_image_info()
-    
+        svg_picture_conversion: Optional ``_svg_picture_conversions()``
+            result; svg-wrapped pictures shown as ``<img>`` on the other
+            side count as the same picture.
+
     Returns:
         tuple: (has_issues, details)
     """
     try:
         from bs4 import BeautifulSoup
-        
+
         # If no original image info for this chapter, skip check
         if chapter_num not in original_image_info:
             return False, []
-        
+
         orig_info = original_image_info[chapter_num]
+        if svg_picture_conversion:
+            orig_info = _image_info_with_svg_picture_conversion(
+                orig_info,
+                svg_picture_conversion,
+                image_rename_map,
+            )
         orig_img_count = orig_info['image_count']
         
         # If no images in original, nothing to check
@@ -1980,7 +2102,9 @@ def detect_missing_images(
         
         # Parse translated HTML
         soup_trans = BeautifulSoup(translated_html, 'html.parser')
-        trans_images = soup_trans.find_all('img')
+        # Interactive Images (Interactive_Images/Glossarion_*) are added after translation: not counted
+        from interactive_images_core import is_interactive_image_src
+        trans_images = [img for img in soup_trans.find_all('img') if not is_interactive_image_src(img.get('src', ''))]
         trans_img_count = len(trans_images)
         
         details = []
@@ -2024,12 +2148,7 @@ def detect_missing_images(
         # extraction's image_rename_map.json and path-only differences.
         orig_srcs = orig_info.get('image_srcs') or []
         if orig_srcs and trans_img_count == orig_img_count:
-            normalized_map = {
-                os.path.basename(str(old_name).replace('\\', '/')).casefold():
-                os.path.basename(str(new_name).replace('\\', '/')).casefold()
-                for old_name, new_name in (image_rename_map or {}).items()
-                if old_name and new_name
-            }
+            normalized_map = _normalized_image_rename_map(image_rename_map)
             source_refs = Counter(
                 ref for ref in (
                     _normalize_preserved_reference(src, normalized_map, image=True)
@@ -2120,7 +2239,7 @@ def extract_epub_punctuation_info(epub_path, log=print):
                     if manifest:
                         for item in manifest.find_all('item'):
                             item_id = item.get('id')
-                            href = item.get('href')
+                            href = unquote(item.get('href') or '')
                             if item_id and href:
                                 manifest_map[item_id] = href
                     
@@ -2154,6 +2273,7 @@ def extract_epub_punctuation_info(epub_path, log=print):
                 
                 extracted_count = 0
                 for spine_index, file_info in sorted(spine_files.items()):
+                    _raise_if_stopped()
                     try:
                         file_path = file_info['href']
                         
@@ -2216,6 +2336,7 @@ def extract_epub_punctuation_info(epub_path, log=print):
                 html_files.sort()
                 
                 for idx, file_path in enumerate(html_files, start=1):
+                    _raise_if_stopped()
                     try:
                         content = zf.read(file_path).decode('utf-8', errors='ignore')
                         soup = BeautifulSoup(content, 'html.parser')
@@ -2568,7 +2689,7 @@ def extract_epub_quotation_info(
                     if manifest:
                         for item in manifest.find_all('item'):
                             item_id = item.get('id')
-                            href = item.get('href')
+                            href = unquote(item.get('href') or '')
                             if item_id and href:
                                 manifest_map[item_id] = href
 
@@ -2589,6 +2710,7 @@ def extract_epub_quotation_info(
                     base_dir += '/'
 
                 for spine_index, file_path in sorted(spine_files.items()):
+                    _raise_if_stopped()
                     content = None
                     for candidate in (file_path, base_dir + file_path, 'OEBPS/' + file_path, 'OPS/' + file_path):
                         try:
@@ -2618,6 +2740,7 @@ def extract_epub_quotation_info(
                     and 'cover' not in filename.lower()
                 ]
                 for index, file_path in enumerate(sorted(html_files), start=1):
+                    _raise_if_stopped()
                     try:
                         content = zf.read(file_path).decode('utf-8', errors='ignore')
                     except Exception:
@@ -3350,7 +3473,7 @@ def merge_duplicate_groups(duplicate_groups, filename1, filename2):
                 duplicate_groups[filename] = min_group
 
 
-def process_enhance_duplicate_batch(args):
+def process_enhance_duplicate_batch(args, should_stop=None):
     """Process a batch of enhanced duplicate detection - MUST BE AT MODULE LEVEL"""
     batch_type, batch_data, worker_data = args
     batch_results = []
@@ -3370,6 +3493,8 @@ def process_enhance_duplicate_batch(args):
         threshold = worker_data['similarity_threshold']
         
         for idx1, idx2, file1, file2, chapter_num in comparisons:
+            if should_stop is not None and should_stop():
+                break
             # Get text data
             data1 = text_data[idx1]
             data2 = text_data[idx2]
@@ -3523,6 +3648,7 @@ def _resolve_scan_max_workers_config(extra_sections=()):
 
 def enhance_duplicate_detection(results, duplicate_groups, duplicate_confidence, config, log, should_stop=None):
     """Additional duplicate detection - PROCESSPOOLEXECUTOR VERSION"""
+    _stopped = should_stop or (lambda: False)
 
     log("🔍 Enhanced duplicate detection (different naming formats)...")
 
@@ -3639,20 +3765,19 @@ def enhance_duplicate_detection(results, duplicate_groups, duplicate_confidence,
             batch = chapter_comparisons[i:i + batch_size]
             batches.append(('chapter_comparison', batch, worker_data))
         
-        with _ExecCls(**_kw) as executor:
+        with _stoppable_pool(_ExecCls, _stopped, **_kw) as executor:
             futures = []
-            
+
             for batch_args in batches:
-                if should_stop and should_stop():
+                if _stopped():
                     log("⛔ Enhanced detection interrupted by user.")
-                    executor.shutdown(wait=True)
                     return duplicates_found
-                
-                future = executor.submit(process_enhance_duplicate_batch, batch_args)
+
+                future = _submit_worker(executor, process_enhance_duplicate_batch, batch_args, _stopped)
                 futures.append(future)
             
             # Collect results
-            for future in concurrent.futures.as_completed(futures):
+            for future in _completed_until_stop(futures, _stopped):
                 batch_results = future.result()
                 
                 # Process results
@@ -3733,21 +3858,20 @@ def enhance_duplicate_detection(results, duplicate_groups, duplicate_confidence,
             batch = preview_comparisons[i:i + batch_size]
             batches.append(('preview_comparison', batch, worker_data))
         
-        with _ExecCls(**_kw) as executor:
+        with _stoppable_pool(_ExecCls, _stopped, **_kw) as executor:
             futures = []
-            
+
             for batch_args in batches:
-                if should_stop and should_stop():
+                if _stopped():
                     log("⛔ Enhanced detection interrupted by user.")
-                    executor.shutdown(wait=True)
                     return duplicates_found
-                
-                future = executor.submit(process_enhance_duplicate_batch, batch_args)
+
+                future = _submit_worker(executor, process_enhance_duplicate_batch, batch_args, _stopped)
                 futures.append(future)
             
             # Collect results with progress
             completed = 0
-            for future in concurrent.futures.as_completed(futures):
+            for future in _completed_until_stop(futures, _stopped):
                 completed += 1
                 if completed % 10 == 0:
                     log(f"   📊 Preview comparison progress: {completed}/{len(futures)} batches")
@@ -4158,7 +4282,7 @@ def detect_duplicates(results, log, should_stop, config):
     
     return duplicate_groups, near_duplicate_groups, duplicate_confidence
 
-def process_deep_similarity_batch(args):
+def process_deep_similarity_batch(args, should_stop=None):
     """Process a batch of deep similarity comparisons with enhanced error handling"""
     try:
         batch, data = args
@@ -4178,6 +4302,8 @@ def process_deep_similarity_batch(args):
         semantic_cache = {}
         
         for i, j, filename_i, filename_j in batch:
+            if should_stop is not None and should_stop():
+                break
             try:
                 # Get text samples
                 sample_i = text_samples.get(i)
@@ -4375,25 +4501,22 @@ def perform_deep_similarity_check(results, duplicate_groups, duplicate_confidenc
         
         try:
             # Process with ProcessPoolExecutor
-            with mobile_runtime.make_pool_executor(max_workers) as executor:
+            with _stoppable_pool(mobile_runtime.make_pool_executor, should_stop, max_workers) as executor:
                 # Submit all batches
                 futures = []
                 for args in batch_args:
                     if should_stop():
                         log("⛔ Deep similarity check interrupted by user.")
-                        executor.shutdown(wait=True)
                         return
-                    
-                    future = executor.submit(process_deep_similarity_batch, args)
+
+                    future = _submit_worker(executor, process_deep_similarity_batch, args, should_stop)
                     futures.append(future)
-                
+
                 # Process results as they complete
-                for completed_future in concurrent.futures.as_completed(futures):
+                for completed_future in _completed_until_stop(futures, should_stop):
                     if should_stop():
-                        log("⛔ Deep similarity check interrupted by user.")
-                        executor.shutdown(wait=True)
-                        return
-                    
+                        break
+
                     try:
                         # NO TIMEOUT - let it run as long as needed
                         batch_results = completed_future.result()
@@ -4473,6 +4596,10 @@ def perform_deep_similarity_check(results, duplicate_groups, duplicate_confidenc
                         executor.shutdown(wait=False)
                         break
                 
+                if should_stop():
+                    log("⛔ Deep similarity check interrupted by user.")
+                    return
+
                 # If we completed successfully
                 if use_parallel:
                     # Final summary
@@ -5176,6 +5303,146 @@ def _chunk_issue_matches(issue, chunk_html, chunk_text, source_text, qa_settings
     return False
 
 
+# Source-preservation findings a chunk can be charged with by comparing its own
+# recorded source with its own output block.
+_CHUNK_PRESERVATION_ISSUE_RE = re.compile(
+    r"^(?:(?P<links>missing_link_targets_|changed_link_targets_)"
+    r"|missing_table_elements_(?P<table>[a-z]+)_)(?P<count>\d+)_"
+)
+# Angle-bracket candidates, and the markdown link targets html2text writes for
+# enhanced extraction ([text](<href>), href possibly with spaces) to skip.
+_ANGLE_BRACKET_RE = re.compile(r"<([^<>]*)>")
+_MARKDOWN_LINK_TARGET_RE = re.compile(r"\]\(<[^<>\n]*>")
+_ANGLE_TAG_NAME_RE = re.compile(r"\s*/?\s*([A-Za-z][A-Za-z0-9]*)")
+# Tags enhanced (html2text) extraction keeps as raw HTML inside its markdown,
+# the ones convert_enhanced_text_to_html restores: pictures and ruby. A source
+# holding only these is still markdown.
+_MARKDOWN_RAW_HTML_TAGS = frozenset((
+    'img', 'svg', 'picture', 'figure', 'figcaption', 'image', 'source',
+    'canvas', 'map', 'area', 'ruby', 'rt', 'rp', 'rb', 'rtc',
+))
+
+
+def _chunk_source_as_html(source):
+    """A chunk's recorded source as HTML the preservation profile can read.
+
+    HTML sources are returned as they are. Markdown sources of enhanced
+    extraction (links as ``[text](<href>)``, tables as pipe rows) are rendered
+    with the markdown library the translation's own markdown-to-HTML step
+    uses, so their links and tables count like the output's. A source is HTML
+    when it has a real tag by the same test that keeps markup elsewhere
+    (looks_like_valid_html_tag): prose such as <Status Window>, autolinks such
+    as <https://...> or <#note> and link targets are not tags. Returns None
+    when markdown cannot be rendered."""
+    from html_tag_entities import looks_like_valid_html_tag
+    for match in _ANGLE_BRACKET_RE.finditer(_MARKDOWN_LINK_TARGET_RE.sub("](", source)):
+        inner = match.group(1)
+        name = _ANGLE_TAG_NAME_RE.match(inner)
+        if (name and name.group(1).lower() not in _MARKDOWN_RAW_HTML_TAGS
+                and looks_like_valid_html_tag(inner)):
+            return source
+    try:
+        import markdown
+        return markdown.markdown(source, extensions=['tables'])
+    except Exception:
+        return None
+
+
+def _chunk_preservation_losses(marked, chunk_entry):
+    """Per marker block, the links and table elements its recorded source has
+    and its output block lost (or, for links, gained).
+
+    Uses the document check's own profile, so hrefs are normalised the same
+    way; a markdown source (enhanced extraction) is rendered to HTML first.
+    A loss only counts when the chunks together lost it too: a link the
+    model moved into the next chunk charges nobody. Returns None when a chunk
+    has no recorded source (older progress files) or a markdown source cannot
+    be rendered; the findings then stay whole-document ones.
+    """
+    profiles = {}
+    for index, block in marked.items():
+        record = chunk_entry.get("entries", {}).get(str(index), {})
+        source = record.get("source") if isinstance(record, dict) else None
+        if not isinstance(source, str) or not source.strip():
+            return None
+        source_html = _chunk_source_as_html(source)
+        if source_html is None:
+            return None
+        profiles[index] = (
+            _html_preservation_profile(source_html),
+            _html_preservation_profile(block.get("content", "")),
+        )
+    totals = {"source_links": Counter(), "output_links": Counter(),
+              "source_tables": Counter(), "output_tables": Counter()}
+    for source_profile, output_profile in profiles.values():
+        totals["source_links"].update(source_profile.get("link_hrefs") or {})
+        totals["output_links"].update(output_profile.get("link_hrefs") or {})
+        totals["source_tables"].update(source_profile.get("table_counts") or {})
+        totals["output_tables"].update(output_profile.get("table_counts") or {})
+    all_lost_links = totals["source_links"] - totals["output_links"]
+    all_extra_links = totals["output_links"] - totals["source_links"]
+    all_lost_tables = totals["source_tables"] - totals["output_tables"]
+    losses = {}
+    for index, (source_profile, output_profile) in profiles.items():
+        source_links = Counter(source_profile.get("link_hrefs") or {})
+        output_links = Counter(output_profile.get("link_hrefs") or {})
+        source_tables = Counter(source_profile.get("table_counts") or {})
+        output_tables = Counter(output_profile.get("table_counts") or {})
+        lost_tables = (source_tables - output_tables) & all_lost_tables
+        losses[index] = {
+            "lost_links": list(((source_links - output_links) & all_lost_links).elements()),
+            "extra_links": list(((output_links - source_links) & all_extra_links).elements()),
+            "tables": {
+                tag_name: (source_tables[tag_name], output_tables[tag_name])
+                for tag_name in lost_tables
+            },
+            "lost_tables": dict(lost_tables),
+        }
+    return losses
+
+
+def _chunk_preservation_covers(issue, losses):
+    """True when the chunks together are charged with the whole document-level
+    count of a preservation finding. A finding the chunks only partly account
+    for (a link that no chunk's recorded source holds) stays a whole-document
+    one, so no part of it goes unnamed."""
+    match = _CHUNK_PRESERVATION_ISSUE_RE.match(str(issue or ""))
+    if not match or not losses:
+        return False
+    total = int(match.group("count"))
+    chunk_losses = list(losses.values())
+    if match.group("table"):
+        charged = sum(item["lost_tables"].get(match.group("table"), 0) for item in chunk_losses)
+    else:
+        charged = sum(len(item["lost_links"]) for item in chunk_losses)
+        if match.group("links").startswith("changed"):
+            charged = max(charged, sum(len(item["extra_links"]) for item in chunk_losses))
+    return charged >= total
+
+
+def _chunk_preservation_preview(issue, chunk_losses):
+    """Preview naming this chunk's own losses for a preservation finding, or
+    "" when this chunk lost none of it."""
+    match = _CHUNK_PRESERVATION_ISSUE_RE.match(str(issue or ""))
+    if not match or not chunk_losses:
+        return ""
+    if match.group("table"):
+        counts = chunk_losses["tables"].get(match.group("table"))
+        if not counts:
+            return ""
+        return f"<{match.group('table')}>: source={counts[0]}, output={counts[1]}"
+    lost = chunk_losses["lost_links"]
+    if match.group("links").startswith("missing"):
+        return ', '.join(lost[:5])
+    extra = chunk_losses["extra_links"]
+    parts = []
+    if lost:
+        parts.append("missing: " + ', '.join(lost[:3]))
+    if extra:
+        parts.append("unexpected: " + ', '.join(extra[:3]))
+    return "; ".join(parts)
+
+
 def _attach_chunk_results_to_scan(
     folder_path,
     results,
@@ -5264,6 +5531,15 @@ def _attach_chunk_results_to_scan(
             continue
 
         unmatched = set(range(len(all_issues)))
+        preservation_losses = None
+        localisable = set()
+        if any(_CHUNK_PRESERVATION_ISSUE_RE.match(str(issue)) for issue in all_issues):
+            preservation_losses = _chunk_preservation_losses(marked, chunk_entry)
+            localisable = {
+                issue_index
+                for issue_index, issue in enumerate(all_issues)
+                if _chunk_preservation_covers(issue, preservation_losses)
+            }
         for index, block in sorted(marked.items()):
             chunk_html = block.get("content", "")
             chunk_text = BeautifulSoup(chunk_html, "html.parser").get_text(
@@ -5275,7 +5551,14 @@ def _attach_chunk_results_to_scan(
             localized = []
             local_previews = {}
             for issue_index, issue in enumerate(all_issues):
-                if not _chunk_issue_matches(
+                local_preview = None
+                if issue_index in localisable:
+                    local_preview = _chunk_preservation_preview(
+                        issue, preservation_losses.get(index)
+                    )
+                    if not local_preview:
+                        continue
+                elif not _chunk_issue_matches(
                     issue,
                     chunk_html,
                     chunk_text,
@@ -5287,7 +5570,9 @@ def _attach_chunk_results_to_scan(
                 unmatched.discard(issue_index)
                 local_issue = _chunk_local_issue_text(issue, chunk_cache)
                 localized.append(local_issue)
-                if previews.get(str(issue)) is not None:
+                if local_preview:
+                    local_previews[local_issue] = local_preview
+                elif previews.get(str(issue)) is not None:
                     local_previews[local_issue] = previews[str(issue)]
             chunk_results.append({
                 "chunk_index": index,
@@ -5485,7 +5770,7 @@ def _spine_display_numbers(folder_path):
         ns = {"opf": root.tag.split("}")[0].strip("{")} if root.tag.startswith("{") else {}
         prefix = "opf:" if ns else ""
         manifest = {
-            item.get("id"): os.path.basename(item.get("href") or "")
+            item.get("id"): os.path.basename(unquote(item.get("href") or ""))
             for item in root.iter(("{%s}item" % ns["opf"]) if ns else "item")
         }
         spine = root.find(f".//{prefix}spine", ns)
@@ -6095,6 +6380,8 @@ def update_new_format_progress(prog, faulty_chapters, resolved_chapters, log, fo
             chapter_info["qa_issue_previews"] = {}
             chapter_info["qa_timestamp"] = time.time()
             chapter_info["duplicate_confidence"] = resolved_row.get("duplicate_confidence", 0)
+            # A passing chapter has no QA failure left to ignore.
+            chapter_info.pop("qa_ignored", None)
             # Keep content_hash/output_file untouched
 
             # DUPLICATE ENTRIES FIX: mirror the cleared QA fields onto any
@@ -6123,6 +6410,7 @@ def update_new_format_progress(prog, faulty_chapters, resolved_chapters, log, fo
                     _sib["qa_issue_previews"] = {}
                     _sib["qa_timestamp"] = chapter_info["qa_timestamp"]
                     _sib["duplicate_confidence"] = chapter_info["duplicate_confidence"]
+                    _sib.pop("qa_ignored", None)
 
             resolved_count += 1
             chapter_num = _choose_log_num(
@@ -6251,7 +6539,7 @@ def extract_epub_word_counts(epub_path, log=print, min_file_length=0):
                     if manifest:
                         for item in manifest.find_all('item'):
                             item_id = item.get('id')
-                            href = item.get('href')
+                            href = unquote(item.get('href') or '')
                             if item_id and href:
                                 manifest_map[item_id] = href
                     
@@ -6286,6 +6574,7 @@ def extract_epub_word_counts(epub_path, log=print, min_file_length=0):
                 
                 extracted_count = 0
                 for spine_index, file_info in sorted(spine_files.items()):
+                    _raise_if_stopped()
                     try:
                         file_path = file_info['href']
                         
@@ -6374,6 +6663,7 @@ def extract_epub_word_counts(epub_path, log=print, min_file_length=0):
                 html_files.sort()
                 
                 for idx, file_path in enumerate(html_files, start=1):
+                    _raise_if_stopped()
                     try:
                         content = zf.read(file_path).decode('utf-8', errors='ignore')
                         soup = BeautifulSoup(content, 'html.parser')
@@ -6503,6 +6793,7 @@ def extract_epub_html_content(epub_path, log=print):
         html_files.sort()
 
         for idx, file_path in enumerate(html_files, start=1):
+            _raise_if_stopped()
             try:
                 content = zf.read(file_path).decode('utf-8', errors='ignore')
                 fallback_contents[idx] = {
@@ -6537,7 +6828,7 @@ def extract_epub_html_content(epub_path, log=print):
             if manifest:
                 for item in manifest.find_all('item'):
                     item_id = item.get('id')
-                    href = item.get('href')
+                    href = unquote(item.get('href') or '')
                     if item_id and href:
                         manifest_map[item_id] = href
 
@@ -6554,6 +6845,7 @@ def extract_epub_html_content(epub_path, log=print):
 
             spine_index = 1
             for itemref in spine.find_all('itemref'):
+                _raise_if_stopped()
                 idref = itemref.get('idref')
                 if idref and idref in manifest_map:
                     href = manifest_map[idref]
@@ -6687,12 +6979,11 @@ def run_glossary_name_check(folder_path, results, qa_settings, log=print, *, epu
     sources = " + ".join([os.path.basename(glossary_path)] + [
         origin for _path, origin in name_check.glossary_layers(glossary_path, layer_settings)[1:]])
     log(f"\n📖 Glossary name check (experimental): {len(entries.entries)} entries from {sources}")
-    use_ner = qa_settings.get("_glossary_name_use_ner")
-    ner = name_check.resolve_ner(name_check.use_ner_from_env() if use_ner is None else use_ner, log)
+    ner = name_check.resolve_ner(log)
+    if ner is None:
+        return 0  # NER only: resolve_ner logged why no names are checked
     workers = name_check.chapter_workers(ner, chosen=qa_settings.get("_glossary_name_workers") or 0)
-    log(f"   🔎 Names found with "
-        + (f"the named-entity model (NER), {workers} chapter(s) at once" if ner is not None
-           else "the capitalization heuristic"))
+    log(f"   🔎 Names found with the named-entity model (NER), {workers} chapter(s) at once")
     # progress: a line every tenth of the chapters (at most every 15 s apart) and the last one
     shown = {"done": 0, "at": time.monotonic()}
     shown_lock = threading.Lock()
@@ -7607,6 +7898,16 @@ def _normalize_preserved_reference(value, rename_map=None, *, image=False):
     return str(mapped or basename).casefold()
 
 
+def _normalized_image_rename_map(image_rename_map):
+    """Return image_rename_map.json keyed and valued by casefolded basename."""
+    return {
+        os.path.basename(str(old_name).replace('\\', '/')).casefold():
+        os.path.basename(str(new_name).replace('\\', '/')).casefold()
+        for old_name, new_name in (image_rename_map or {}).items()
+        if old_name and new_name
+    }
+
+
 def _html_preservation_profile(html_content, image_rename_map=None):
     """Return compact source/output structure used by preservation QA."""
     if not isinstance(html_content, str) or not html_content:
@@ -7665,13 +7966,11 @@ def _html_preservation_profile(html_content, image_rename_map=None):
     graphic_counts = {name: count for name, count in graphic_counts.items() if count}
 
     image_srcs = Counter()
-    normalized_map = {
-        os.path.basename(str(old_name).replace('\\', '/')).casefold():
-        os.path.basename(str(new_name).replace('\\', '/')).casefold()
-        for old_name, new_name in (image_rename_map or {}).items()
-        if old_name and new_name
-    }
+    normalized_map = _normalized_image_rename_map(image_rename_map)
+    from interactive_images_core import is_interactive_image_src
     for image in soup.find_all('img'):
+        if is_interactive_image_src(image.get('src', '')):
+            continue  # Interactive Images are added after translation
         src = _normalize_preserved_reference(
             image.get('src', ''),
             normalized_map,
@@ -7703,6 +8002,8 @@ def _html_preservation_profile(html_content, image_rename_map=None):
             if reference:
                 graphic_refs[f'{tag}.{attribute}:{reference}'] += 1
 
+    svg_pictures = _svg_picture_wrappers(soup, normalized_map)
+
     table_shapes = []
     for table in soup.find_all('table'):
         rows = table.find_all('tr')
@@ -7731,7 +8032,144 @@ def _html_preservation_profile(html_content, image_rename_map=None):
         'graphic_counts': graphic_counts,
         'graphic_refs': dict(graphic_refs),
         'image_srcs': dict(image_srcs),
+        'svg_pictures': svg_pictures,
     }
+
+
+# SVG children that carry no drawing of their own. An <svg> holding only
+# these plus <image> elements is the usual EPUB full-page picture wrapper.
+_SVG_PICTURE_WRAPPER_TAGS = frozenset({'image', 'desc', 'title', 'metadata', 'g'})
+
+
+def _svg_picture_wrappers(soup, normalized_map):
+    """Return the <svg> elements that only wrap <image> pictures.
+
+    Each entry is ``(refs, hrefs, graphic_ref_keys, custom_tags)``: per
+    wrapped image its canonical file identity (same normalisation as
+    ``<img src>``), its raw reference and the tuple of ``graphic_refs`` keys
+    it produced, plus the number of non-standard tag occurrences (an SVG
+    ``<desc>``) inside the wrapper, which leave with it when it becomes
+    ``<img>``.
+    """
+    pictures = []
+    for svg in soup.find_all('svg'):
+        children = svg.find_all(True)
+        if not children or any(
+                str(child.name or '').lower() not in _SVG_PICTURE_WRAPPER_TAGS
+                for child in children):
+            continue
+        refs, hrefs, keys = [], [], []
+        for image in svg.find_all('image'):
+            image_ref = ''
+            image_keys = []
+            for attribute in ('href', 'xlink:href'):
+                raw_value = image.get(attribute, '')
+                reference = _normalize_preserved_reference(
+                    raw_value,
+                    normalized_map,
+                    image=True,
+                )
+                if reference:
+                    image_keys.append(f'image.{attribute}:{reference}')
+                    if not image_ref:
+                        image_ref = reference
+                        hrefs.append(raw_value)
+            if not image_ref:
+                refs = []
+                break
+            refs.append(image_ref)
+            keys.append(tuple(image_keys))
+        if refs:
+            pictures.append((
+                tuple(refs),
+                tuple(hrefs),
+                tuple(keys),
+                _count_custom_tag_occurrences(str(svg)),
+            ))
+    return pictures
+
+
+def _svg_picture_conversions(source_profile, output_profile):
+    """Pair svg-wrapped pictures with ``<img>`` tags naming the same file.
+
+    Glossarion's own extraction may turn an EPUB ``<svg><image/></svg>``
+    wrapper into ``<img>`` (and the reverse can happen). Such a picture is
+    not lost. Wrappers kept as svg on both sides pair first; the rest pair
+    with ``<img>`` references the other side does not already account for.
+    A wrapper of several images of which only some became ``<img>`` is
+    credited with those images only, so the others stay reported as lost.
+    Each credited entry has the shape of a ``_svg_picture_wrappers`` entry.
+    """
+    result = {
+        'source_to_img': [],   # source svg wrappers now shown as <img>
+        'output_from_img': [],  # output svg wrappers that were source <img>
+    }
+    if not isinstance(source_profile, dict) or not isinstance(output_profile, dict):
+        return result
+    source_wrappers = list(source_profile.get('svg_pictures') or [])
+    output_wrappers = list(output_profile.get('svg_pictures') or [])
+    if not source_wrappers and not output_wrappers:
+        return result
+
+    kept = Counter(tuple(sorted(wrapper[0])) for wrapper in output_wrappers)
+    unmatched_source = []
+    for wrapper in source_wrappers:
+        signature = tuple(sorted(wrapper[0]))
+        if kept[signature] > 0:
+            kept[signature] -= 1
+        else:
+            unmatched_source.append(wrapper)
+    kept = Counter(tuple(sorted(wrapper[0])) for wrapper in source_wrappers)
+    unmatched_output = []
+    for wrapper in output_wrappers:
+        signature = tuple(sorted(wrapper[0]))
+        if kept[signature] > 0:
+            kept[signature] -= 1
+        else:
+            unmatched_output.append(wrapper)
+
+    source_imgs = Counter(source_profile.get('image_srcs') or {})
+    output_imgs = Counter(output_profile.get('image_srcs') or {})
+    for wrappers, spare, bucket in (
+            (unmatched_source, output_imgs - source_imgs, 'source_to_img'),
+            (unmatched_output, source_imgs - output_imgs, 'output_from_img')):
+        for refs, hrefs, keys, custom_tags in wrappers:
+            found = []
+            for index, ref in enumerate(refs):
+                if spare[ref] > 0:
+                    spare[ref] -= 1
+                    found.append(index)
+            if found:
+                result[bucket].append((
+                    tuple(refs[index] for index in found),
+                    tuple(hrefs[index] for index in found),
+                    tuple(keys[index] for index in found),
+                    custom_tags,
+                ))
+    return result
+
+
+def _image_info_with_svg_picture_conversion(orig_info, conversion, image_rename_map=None):
+    """Return source ``<img>`` info as seen after svg/img picture pairing."""
+    source_to_img = (conversion or {}).get('source_to_img') or []
+    output_from_img = (conversion or {}).get('output_from_img') or []
+    if not source_to_img and not output_from_img:
+        return orig_info
+    normalized_map = _normalized_image_rename_map(image_rename_map)
+    now_svg = Counter(ref for wrapper in output_from_img for ref in wrapper[0])
+    srcs = []
+    for src in orig_info.get('image_srcs') or []:
+        ref = _normalize_preserved_reference(src, normalized_map, image=True)
+        if ref and now_svg[ref] > 0:
+            now_svg[ref] -= 1
+            continue
+        srcs.append(src)
+    removed = len(orig_info.get('image_srcs') or []) - len(srcs)
+    added = [href for wrapper in source_to_img for href in wrapper[1]]
+    adjusted = dict(orig_info)
+    adjusted['image_srcs'] = srcs + added
+    adjusted['image_count'] = max(0, int(orig_info.get('image_count', 0) or 0) - removed) + len(added)
+    return adjusted
 
 
 def _build_source_preservation_info(original_html_content, image_rename_map=None):
@@ -7809,9 +8247,30 @@ def _preservation_count_issues(source_profile, output_profile):
             ', '.join(list(unexpected_links.elements())[:5]),
         ))
 
+    # An svg-wrapped picture on one side and an <img> of the same file on the
+    # other is one picture: credit it to the side that shows it as <img>.
+    adjusted_graphic_counts = {
+        'source': Counter(source_profile.get('graphic_counts') or {}),
+        'output': Counter(output_profile.get('graphic_counts') or {}),
+    }
+    adjusted_graphic_refs = {
+        'source': Counter(source_profile.get('graphic_refs') or {}),
+        'output': Counter(output_profile.get('graphic_refs') or {}),
+    }
+    picture_conversions = _svg_picture_conversions(source_profile, output_profile)
+    for bucket, credited_side in (('source_to_img', 'output'), ('output_from_img', 'source')):
+        for refs, _hrefs, keys, _custom_tags in picture_conversions[bucket]:
+            adjusted_graphic_counts[credited_side]['svg'] += 1
+            adjusted_graphic_counts[credited_side]['image'] += len(refs)
+            for image_keys in keys:
+                adjusted_graphic_refs[credited_side].update(image_keys)
+
     for family, label in (('table_counts', 'table_elements'), ('graphic_counts', 'graphics')):
         source_counts = source_profile.get(family) or {}
         output_counts = output_profile.get(family) or {}
+        if family == 'graphic_counts':
+            source_counts = adjusted_graphic_counts['source']
+            output_counts = adjusted_graphic_counts['output']
         for tag_name in sorted(set(source_counts) | set(output_counts)):
             source_count = int(source_counts.get(tag_name, 0) or 0)
             output_count = int(output_counts.get(tag_name, 0) or 0)
@@ -7840,8 +8299,8 @@ def _preservation_count_issues(source_profile, output_profile):
             'table row/cell/span structure differs from source',
         ))
 
-    source_graphic_refs = Counter(source_profile.get('graphic_refs') or {})
-    output_graphic_refs = Counter(output_profile.get('graphic_refs') or {})
+    source_graphic_refs = adjusted_graphic_refs['source']
+    output_graphic_refs = adjusted_graphic_refs['output']
     missing_graphic_refs = source_graphic_refs - output_graphic_refs
     unexpected_graphic_refs = output_graphic_refs - source_graphic_refs
     if missing_graphic_refs or unexpected_graphic_refs:
@@ -8418,7 +8877,7 @@ def _sample_text_from_epub(epub_path: str, max_spine_items: int = 3, max_chars: 
             if manifest:
                 for item in manifest.find_all('item'):
                     item_id = item.get('id')
-                    href = item.get('href')
+                    href = unquote(item.get('href') or '')
                     if item_id and href:
                         manifest_map[item_id] = href
 
@@ -9147,7 +9606,7 @@ def cross_reference_word_counts(original_counts, translated_file, translated_tex
         'reason': 'No matching chapter found in original'
     }
 
-def process_html_file_batch(args):
+def process_html_file_batch(args, should_stop=None):
     """Process a batch of HTML or text files - MUST BE AT MODULE LEVEL"""
     if len(args) >= 12:
         (
@@ -9207,6 +9666,8 @@ def process_html_file_batch(args):
     small_file_word_threshold = _get_small_file_word_threshold(qa_settings)
     
     for idx, filename in file_batch:
+        if should_stop is not None and should_stop():
+            break
         full_path = os.path.join(folder_path, filename)
         
         try:
@@ -9294,11 +9755,21 @@ def process_html_file_batch(args):
         
         # Detect translation artifacts
         artifacts = []
+        # Checked in RAW HTML under its own toggle: these tags are not visible text.
+        if raw_file_content and qa_settings.get('check_missing_tag_bracket', True):
+            missing_bracket_count = count_missing_tag_brackets(raw_file_content)
+            if missing_bracket_count:
+                artifacts.append({
+                    'type': 'empty_attribute_tags',
+                    'count': missing_bracket_count,
+                    'examples': find_missing_tag_brackets(raw_file_content, limit=10),
+                    'severity': 'medium'
+                })
         check_translation_artifacts = qa_settings.get('check_translation_artifacts', False)
         check_ai_artifacts = qa_settings.get('check_ai_artifacts', False)
         # Allow checking artifacts in quick scan if explicitly enabled (regex is fast)
         if check_translation_artifacts:
-            artifacts = detect_translation_artifacts(raw_text)
+            artifacts.extend(detect_translation_artifacts(raw_text))
             
             # Check for "LLM Token Fix"-style empty-attribute tag hallucinations
             # in RAW HTML content (these are tags, so stripped from ``raw_text``).
@@ -9415,9 +9886,15 @@ def process_html_file_batch(args):
             and source_preservation_profile
             and output_preservation_profile
         ):
+            # Lost or changed link targets are a check of their own, off by
+            # default: models often relink a picture or an address shown as text.
+            check_link_targets = qa_settings.get('check_link_targets', False)
             for resource_issue, resource_preview in _preservation_count_issues(
                     source_preservation_profile,
                     output_preservation_profile):
+                if not check_link_targets and resource_issue.startswith(
+                        ('missing_link_targets_', 'changed_link_targets_')):
+                    continue
                 issues.append(resource_issue)
                 if resource_preview:
                     qa_issue_previews[resource_issue] = resource_preview
@@ -9444,7 +9921,11 @@ def process_html_file_batch(args):
                 has_missing_imgs = False
                 img_issues = []
                 matched_key = None
-                
+                svg_picture_conversion = _svg_picture_conversions(
+                    source_preservation_profile,
+                    output_preservation_profile,
+                )
+
                 # For text_file_mode, keys are filenames; for EPUB mode, keys are spine indices
                 if text_file_mode:
                     # Direct filename match or basename match
@@ -9465,6 +9946,7 @@ def process_html_file_batch(args):
                             matched_key,
                             original_image_info,
                             image_rename_map=image_rename_map,
+                            svg_picture_conversion=svg_picture_conversion,
                         )
                         # print(f"[IMAGE DEBUG] Matched {filename} to original chunk '{matched_key}'")
                     else:
@@ -9484,6 +9966,7 @@ def process_html_file_batch(args):
                                 spine_idx,
                                 original_image_info,
                                 image_rename_map=image_rename_map,
+                                svg_picture_conversion=svg_picture_conversion,
                             )
                             matched_key = spine_idx
                             # print(f"[IMAGE DEBUG] Matched {filename} to spine file '{orig_filename}' at spine_idx={spine_idx}")
@@ -9967,7 +10450,20 @@ def process_html_file_batch(args):
                     trans_entity_count = 0
                 trans_any_count = trans_angle_count + trans_entity_count
 
-                missing_count = source_count - trans_any_count
+                # An svg picture wrapper shown as <img> on the other side
+                # takes its SVG <desc> along; that is not a lost story tag.
+                picture_conversions = _svg_picture_conversions(
+                    source_preservation_profile,
+                    output_preservation_profile,
+                )
+                compared_source_count = max(0, source_count - sum(
+                    wrapper[3] for wrapper in picture_conversions['source_to_img']
+                ))
+                compared_trans_count = max(0, trans_any_count - sum(
+                    wrapper[3] for wrapper in picture_conversions['output_from_img']
+                ))
+
+                missing_count = compared_source_count - compared_trans_count
                 if missing_count > 0:
                     # Include a preview of the source tag names so the user
                     # can see *what* is missing, not just how many.
@@ -10286,6 +10782,76 @@ def _init_worker_process():
         pass
 
 
+def _auto_repair_flagged_pages(folder_path, html_files, original_image_info,
+                               original_preservation_info, image_rename_map,
+                               check_link_targets, log, epub_path=None):
+    """Auto Link / Image Tag Repair: repair the pages this scan would flag.
+
+    A page qualifies when the scan's own comparison with its source page
+    reports a missing, extra or changed image reference, or (with the link
+    target check on) a lost or changed link target. Only those pages get the
+    image link repair and the picture relinking of a translation run, before
+    they are scanned. When the workspace's extracted images came from another
+    build of *epub_path*, the EPUB is extracted again first, as a run does.
+    Returns the flagged page names.
+    """
+    flagged = []
+    try:
+        for filename in html_files:
+            source_profile = _source_preservation_profile_for_output(
+                original_preservation_info, filename)
+            # The image check's own pairing: the file name without response_ and extension.
+            source_name = filename.lower()
+            if source_name.startswith('response_'):
+                source_name = source_name[9:]
+            source_name = os.path.splitext(source_name)[0]
+            image_key = next(
+                (key for key, info in (original_image_info or {}).items()
+                 if isinstance(info, dict)
+                 and os.path.splitext(str(info.get('filename', '')).lower())[0] == source_name),
+                None,
+            )
+            if source_profile is None and image_key is None:
+                continue
+            try:
+                with open(os.path.join(folder_path, filename), 'r', encoding='utf-8') as handle:
+                    content = handle.read()
+            except (OSError, UnicodeError):
+                continue
+            output_profile = _html_preservation_profile(content, image_rename_map)
+            issue = False
+            if image_key is not None:
+                issue, _details = detect_missing_images(
+                    content,
+                    image_key,
+                    original_image_info,
+                    image_rename_map=image_rename_map,
+                    svg_picture_conversion=_svg_picture_conversions(
+                        source_profile, output_profile),
+                )
+            if not issue and check_link_targets and source_profile is not None:
+                issue = any(
+                    code.startswith(('missing_link_targets_', 'changed_link_targets_'))
+                    for code, _preview in _preservation_count_issues(
+                        source_profile, output_profile)
+                )
+            if issue:
+                flagged.append(filename)
+        if flagged:
+            from image_reference_map import (
+                refresh_stale_extraction, repair_image_references, repair_picture_links)
+            log(f"🛠️ Auto Link / Image Tag Repair: {len(flagged)} file(s) with image or link issues")
+            refresh_stale_extraction(folder_path, epub_path, log)
+            repaired = repair_image_references(folder_path, log=log, only=flagged)
+            relinked = repair_picture_links(
+                folder_path, log=log, only=flagged, epub_path=epub_path)
+            log(f"🛠️ Repaired image links in {repaired} file(s), pictures back in their links in {relinked} file(s)")
+    except Exception as exc:
+        log(f"⚠️ Auto Link / Image Tag Repair skipped: {exc}")
+    return flagged
+
+
+@_stops_at_once
 def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', qa_settings=None, epub_path=None, selected_files=None, text_file_mode=None, progress_path=None):
     """
     Scan HTML folder for QA issues - PROCESSPOOLEXECUTOR VERSION
@@ -10347,8 +10913,24 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                 _stop_logged[0] = True
                 log("⛔ Graceful stop requested via GRACEFUL_STOP env var")
             return True
-        return False
-    
+        # a stop stays requested for this scan: the GUI clears the flags soon after it ended, while a worker it
+        # did not wait for may still be asking
+        return _stop_logged[0]
+
+    def force_stopped():
+        """A forced stop (the second Stop): what aborts API calls in flight. A graceful one lets them finish."""
+        if not should_stop():
+            return False
+        if os.environ.get('GRACEFUL_STOP') != '1':
+            return True
+        try:
+            from unified_api_client import UnifiedClient
+            return UnifiedClient.is_globally_cancelled()
+        except Exception:
+            return False
+
+    _scan_thread.should_stop = should_stop
+
     start_time = time.time()
     
     # Debug info
@@ -10373,6 +10955,8 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
             'check_glossary_leakage': True,
             'check_glossary_names': False,
             'check_missing_images': True,
+            'check_link_targets': False,
+            'auto_repair_image_links': False,
             'exclude_ruby_tags': False,
             'min_file_length': 0,
             'min_duplicate_word_count': 500,
@@ -10386,6 +10970,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
             'sdlxliff_tag_surplus_tolerance': 0.05,
             'sdlxliff_min_source_paragraph_tags': 20,
             'check_invalid_nesting': False,
+            'check_missing_tag_bracket': True,
             'check_silent_truncation': False,
             'check_potential_truncation': False,
             'check_ai_truncation_detection': False,
@@ -10449,6 +11034,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                 chunk_files = [f for f in os.listdir(word_count_folder) if f.lower().endswith(('.html', '.htm', '.xhtml'))]
                 if chunk_files:
                     for chunk_file in chunk_files:
+                        _raise_if_stopped()
                         chunk_path = os.path.join(word_count_folder, chunk_file)
                         try:
                             with open(chunk_path, 'r', encoding='utf-8') as f:
@@ -10513,6 +11099,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                 chunk_files = [f for f in os.listdir(word_count_folder) if f.lower().endswith(('.html', '.htm', '.xhtml'))]
                 if chunk_files:
                     for chunk_file in chunk_files:
+                        _raise_if_stopped()
                         chunk_path = os.path.join(word_count_folder, chunk_file)
                         try:
                             with open(chunk_path, 'r', encoding='utf-8') as f:
@@ -10595,6 +11182,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                     if filename.lower().endswith(('.html', '.htm', '.xhtml', '.txt'))
                 ]
                 for chunk_file in chunk_files:
+                    _raise_if_stopped()
                     chunk_path = os.path.join(word_count_folder, chunk_file)
                     try:
                         with open(chunk_path, 'r', encoding='utf-8') as source_file:
@@ -10709,6 +11297,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                 log(f"🔍 Extracting source HTML content from word_count folder for source comparison")
                 chunk_files = [f for f in os.listdir(word_count_folder) if f.lower().endswith(('.html', '.htm', '.xhtml'))]
                 for chunk_file in chunk_files:
+                    _raise_if_stopped()
                     chunk_path = os.path.join(word_count_folder, chunk_file)
                     try:
                         with open(chunk_path, 'r', encoding='utf-8') as f:
@@ -10765,6 +11354,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                             # Store as {filename: word_count} for easy lookup
                             original_word_counts = {}
                             for chunk_file in chunk_files:
+                                _raise_if_stopped()
                                 chunk_path = os.path.join(word_count_folder, chunk_file)
                                 with open(chunk_path, 'r', encoding='utf-8') as f:
                                     chunk_text = f.read()
@@ -11024,6 +11614,8 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
     log(f"   ✓ Glossary leakage check: {'ENABLED' if qa_settings.get('check_glossary_leakage', True) else 'DISABLED'}")
     log(f"   ✓ Glossary name check (experimental): {'ENABLED' if qa_settings.get('check_glossary_names', False) else 'DISABLED'}")
     log(f"   ✓ Source resource preservation (images/links/tables/graphics): {'ENABLED' if qa_settings.get('check_missing_images', True) else 'DISABLED'}")
+    log(f"   ✓ Link target check (lost or changed links): {'ENABLED' if qa_settings.get('check_link_targets', False) else 'DISABLED'}")
+    log(f"   ✓ Auto Link / Image Tag Repair: {'ENABLED' if qa_settings.get('auto_repair_image_links', False) else 'DISABLED'}")
     log(f"   ✓ Missing HTML tag check: {'ENABLED' if qa_settings.get('check_missing_html_tag', False) else 'DISABLED'}")
     log(f"   ✓ Missing header tags check: {'ENABLED' if qa_settings.get('check_missing_header_tags', False) else 'DISABLED'}")
     log(f"   ✓ Source->output p/h tag check (SDLXLIFF + bookmark fallback): {'ENABLED' if qa_settings.get('check_missing_beautifulsoup_tags', False) else 'DISABLED'}")
@@ -11053,6 +11645,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
             f"{min_source_paragraphs}"
         )
     log(f"   ✓ Invalid nesting check: {'ENABLED' if qa_settings.get('check_invalid_nesting', False) else 'DISABLED'}") 
+    log(f"   ✓ Missing tag bracket check: {'ENABLED' if qa_settings.get('check_missing_tag_bracket', True) else 'DISABLED'}")
     log(f"   ✓ Silent truncation check: {'ENABLED' if qa_settings.get('check_silent_truncation', False) else 'DISABLED'}")
     log(f"   ✓ Potential truncation check: {'ENABLED' if qa_settings.get('check_potential_truncation', False) else 'DISABLED'}")
     log(f"   ✓ AI truncation detection: {'ENABLED' if qa_settings.get('check_ai_truncation_detection', False) else 'DISABLED'}")
@@ -11182,6 +11775,36 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
         except Exception:
             pass
     
+    if (
+        qa_settings.get('auto_repair_image_links', False)
+        and check_missing_imgs
+        and not text_file_mode
+        and str(epub_path or '').lower().endswith('.epub')
+    ):
+        if _auto_repair_flagged_pages(
+            folder_path,
+            html_files,
+            original_image_info,
+            original_preservation_info,
+            image_rename_map,
+            qa_settings.get('check_link_targets', False),
+            log,
+            epub_path=epub_path,
+        ):
+            # A repair may have extracted the EPUB again: the scan compares
+            # with the rename map as it is now.
+            try:
+                with open(image_rename_map_path, 'r', encoding='utf-8') as rename_file:
+                    reloaded_rename_map = json.load(rename_file)
+            except (OSError, ValueError, TypeError):
+                reloaded_rename_map = None
+            if isinstance(reloaded_rename_map, dict) and reloaded_rename_map != image_rename_map:
+                image_rename_map = reloaded_rename_map
+                original_preservation_info = _build_source_preservation_info(
+                    original_html_content,
+                    image_rename_map=image_rename_map,
+                )
+
     file_type = "text" if text_file_mode else "HTML"
     log(f"🔍 Found {len(html_files)} {file_type} files. Starting parallel scan...")
     
@@ -11252,28 +11875,25 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
     processed_count = 0
     broken_batches = []  # batches a broken process pool lost (a worker died): run again on threads below
     
-    with _ExecutorCls(**_exec_kwargs) as executor:
+    with _stoppable_pool(_ExecutorCls, should_stop, **_exec_kwargs) as executor:
         # Submit all batches
         futures = []
         future_args = {}
-        
+
         for args in worker_args:
             if should_stop():
                 log("⛔ QA scan interrupted before processing.")
-                executor.shutdown(wait=True)
                 return
-            
-            future = executor.submit(process_html_file_batch, args)
+
+            future = _submit_worker(executor, process_html_file_batch, args, should_stop)
             futures.append(future)
             future_args[future] = args
-        
+
         # Collect results as they complete
-        for completed_idx, future in enumerate(concurrent.futures.as_completed(futures)):
+        for completed_idx, future in enumerate(_completed_until_stop(futures, should_stop)):
             if should_stop():
-                log("⛔ QA scan interrupted during processing.")
-                executor.shutdown(wait=True)
-                return
-            
+                break
+
             try:
                 batch_results = future.result()
                 
@@ -11344,18 +11964,26 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                 log(f"   ❌ Error processing batch: {e}")
                 import traceback
                 log(f"   Traceback: {traceback.format_exc()}")
-    
+
+        if should_stop():
+            log("⛔ QA scan interrupted during processing.")
+            return
+
     if broken_batches and not should_stop():
         log(f"   🧵 Scanning the {len(broken_batches)} batch(es) it left with threads instead "
             f"(its cause, if it crashed, is in crash.log in the logs folder)")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as thread_executor:
-            for batch_results in thread_executor.map(process_html_file_batch, broken_batches):
+        with _stoppable_pool(concurrent.futures.ThreadPoolExecutor, should_stop, max_workers=max_workers) as thread_executor:
+            thread_futures = [_submit_worker(thread_executor, process_html_file_batch, batch, should_stop)
+                              for batch in broken_batches]
+            for thread_future in _completed_until_stop(thread_futures, should_stop):
                 if should_stop():
-                    log("⛔ QA scan interrupted during processing.")
-                    thread_executor.shutdown(wait=True, cancel_futures=True)
-                    return
+                    break
+                batch_results = thread_future.result()
                 processed_count += len(batch_results)
                 results.extend(batch_results)
+            if should_stop():
+                log("⛔ QA scan interrupted during processing.")
+                return
         log(f"   ✅ {processed_count}/{len(html_files)} files scanned")
     
     # Clear the progress line (like original)
@@ -11437,6 +12065,9 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
     )
     
     dup_time = time.time() - dup_start_time
+    if should_stop():
+        log("⛔ QA scan stopped during duplicate detection.")
+        return
     log(f"✅ Duplicate detection completed in {dup_time:.1f} seconds")
 
     artifact_results = []
@@ -11523,6 +12154,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
         for source_info in original_html_content.values():
             if not isinstance(source_info, dict):
                 continue
+            _raise_if_stopped()
             source_filename = os.path.basename(str(source_info.get('filename', ''))).lower()
             source_basename = _strip_html_like_extensions(source_filename)
             if source_basename.startswith('response_'):
@@ -11544,7 +12176,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
     for idx, result in enumerate(results):
         if should_stop():
             log("⛔ QA scan stopped during issue processing.")
-            break
+            return
         issues = result.get('issues', [])
 
         if result.get('translation_artifact_qa_only'):
@@ -11876,7 +12508,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
     # ---- Silent truncation detection (threadpooled) ----
     if check_truncation and original_html_content and not should_stop():
         import threading as _threading
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from concurrent.futures import ThreadPoolExecutor
 
         src_lang = str(qa_settings.get('source_language', 'auto')).strip()
         tgt_lang = str(qa_settings.get('target_language', 'english')).strip()
@@ -11944,9 +12576,9 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
         max_workers = min(4, len(results))
         log(f"\n🔍 Running silent truncation detection ({max_workers} threads)...")
 
-        with ThreadPoolExecutor(max_workers=max_workers) as trunc_pool:
+        with _stoppable_pool(ThreadPoolExecutor, should_stop, max_workers=max_workers) as trunc_pool:
             futures = {trunc_pool.submit(_check_one, r): r for r in results}
-            for future in as_completed(futures):
+            for future in _completed_until_stop(futures, should_stop):
                 if should_stop():
                     break
                 try:
@@ -11963,7 +12595,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
     # ---- AI Truncation Detection (uses API, threaded) ----
     if check_ai_truncation and original_html_content and not should_stop():
         import threading as _threading_ai
-        from concurrent.futures import ThreadPoolExecutor as _AIThreadPool, as_completed as _ai_as_completed
+        from concurrent.futures import ThreadPoolExecutor as _AIThreadPool
 
         _ai_tail_chars = int(qa_settings.get('ai_truncation_tail_chars', 400))
         _ai_custom_prompt = qa_settings.get('ai_truncation_prompt', None)
@@ -11971,92 +12603,13 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
         # Create a UnifiedClient shared across threads (thread-safe via internal locking)
         _ai_client = None
         try:
-            from unified_api_client import UnifiedClient
-            from extract_glossary_from_epub import create_client_with_multi_key_support
+            from qa_scan_client import build_ai_truncation_client, ai_truncation_send_params
 
-            # Use the live decrypted config injected by QA_Scanner_GUI
-            # (config.json on disk is encrypted, so we MUST use the injected values)
-            _ai_config = qa_settings.get('_live_config', {})
-            if not _ai_config:
-                # Fallback: try to load and decrypt config from file
-                _config_path = _scan_config_json_path()
-                if os.path.exists(_config_path):
-                    try:
-                        from api_key_encryption import decrypt_config
-                        with open(_config_path, 'r', encoding='utf-8') as _cf:
-                            _ai_config = decrypt_config(json.load(_cf))
-                    except Exception:
-                        _ai_config = {}
-
-            # Dedicated AI truncation API settings (from QA Scanner settings dialog)
-            _dedicated_key = qa_settings.get('ai_truncation_api_key', '').strip()
-            _dedicated_model = qa_settings.get('ai_truncation_model', '').strip()
-            _dedicated_url = qa_settings.get('ai_truncation_endpoint_url', '').strip()
-
-            _ai_pool_enabled = bool(_ai_config.get('use_ai_truncation_detection_keys', False))
-            _ai_pool_keys = _ai_config.get('ai_truncation_detection_keys', [])
-            if not isinstance(_ai_pool_keys, list):
-                _ai_pool_keys = []
-            _ai_pool_usable_keys = [
-                key for key in _ai_pool_keys
-                if isinstance(key, dict)
-                and key.get('enabled', True)
-                and key.get('model')
-            ]
-            if _ai_pool_enabled:
-                if not _ai_pool_usable_keys:
-                    raise RuntimeError(
-                        "AI truncation detection key pool is enabled but has no usable enabled keys; refusing to use the main GUI key"
-                    )
-                log(
-                    f"   🔑 AI truncation detection key pool enabled "
-                    f"({len(_ai_pool_usable_keys)} usable key(s)); main GUI key will not be used"
-                )
-
-            # Priority: dedicated key > live main key > config key > env
-            _api_key = _dedicated_key or qa_settings.get('_live_api_key', '') or _ai_config.get('api_key', '') or os.getenv('API_KEY', os.getenv('GEMINI_API_KEY', ''))
-            _model = _dedicated_model or qa_settings.get('_live_model', '') or _ai_config.get('model', '') or os.getenv('MODEL', 'gemini-2.0-flash')
-            if _ai_pool_enabled:
-                _seed_key = _ai_pool_usable_keys[0]
-                _api_key = _seed_key.get('api_key') or 'dummy-key-for-dedicated-endpoint'
-                _model = _seed_key.get('model') or _model
-            _output_dir = folder_path
-
-            os.environ['USE_AI_TRUNCATION_DETECTION_KEYS'] = '1' if _ai_pool_enabled else '0'
-            os.environ['AI_TRUNCATION_DETECTION_API_KEYS'] = json.dumps(_ai_pool_keys)
-
-            # Apply QA scan key environment variables if enabled in config
-            if _ai_config.get('use_qa_scan_keys', False):
-                os.environ['USE_QA_SCAN_KEYS'] = '1'
-                qa_keys = _ai_config.get('qa_scan_keys', [])
-                if qa_keys:
-                    os.environ['QA_SCAN_API_KEYS'] = json.dumps(qa_keys)
-                    UnifiedClient.set_in_memory_qa_scan_keys(
-                        qa_keys,
-                        force_rotation=_ai_config.get('force_key_rotation', True),
-                        rotation_frequency=_ai_config.get('rotation_frequency', 1)
-                    )
-            else:
-                os.environ['USE_QA_SCAN_KEYS'] = '0'
-
-            # Apply custom endpoint URL override for local LLM support
-            if _dedicated_url:
-                _ai_config = dict(_ai_config)  # Don't mutate the original
-                _ai_config['use_custom_openai_endpoint'] = True
-                _ai_config['openai_base_url'] = _dedicated_url
-                log(f"   🔗 Using custom endpoint: {_dedicated_url}")
-
-            _client_config = dict(_ai_config)
-            if _ai_pool_enabled:
-                _client_config['use_multi_api_keys'] = False
-                _client_config['multi_api_keys'] = []
-
-            _ai_client = create_client_with_multi_key_support(_api_key, _model, _output_dir, _client_config)
-            _ai_client.context = 'qa_truncation'
-            # Wire QA scanner's stop flag into the client so in-flight API
-            # calls abort immediately when the user presses Stop.
-            # Force-stop only — no graceful stop needed for simple QA queries.
-            _ai_client._stop_callback = should_stop
+            # The AI Truncation Detection client: dedicated key / model / endpoint, key pool, QA scan keys
+            _ai_built = build_ai_truncation_client(
+                qa_settings, folder_path, log, force_stopped, config_path=_scan_config_json_path())
+            _ai_client = _ai_built.client
+            _ai_config = _ai_built.config
 
             _ai_uses_dedicated_qa_pool = bool(_ai_config.get('use_ai_truncation_detection_keys', False))
             _ai_worker_clients = _threading_ai.local()
@@ -12077,9 +12630,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                     # Re-check stop before expensive client creation
                     if should_stop() or _os.environ.get('TRANSLATION_CANCELLED') == '1':
                         return None
-                    worker_client = create_client_with_multi_key_support(_api_key, _model, _output_dir, _client_config)
-                    worker_client.context = 'qa_truncation'
-                    worker_client._stop_callback = should_stop
+                    worker_client = _ai_built.new_client()
                     _ai_worker_clients.client = worker_client
                 return worker_client
         except Exception as _client_err:
@@ -12149,27 +12700,8 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                     except Exception:
                         pass
 
-                    # Read temperature: dedicated setting (-1 = global, else use value)
-                    _dedicated_temp = float(qa_settings.get('ai_truncation_temperature', 0.0))
-                    if _dedicated_temp < 0:
-                        # -1 means use global temperature
-                        try:
-                            _ai_temperature = float(_ai_config.get('translation_temperature', 0.3))
-                        except (ValueError, TypeError):
-                            _ai_temperature = 0.3
-                    else:
-                        _ai_temperature = _dedicated_temp
-
-                    # Read max_tokens: dedicated setting (-1 = global, else use value)
-                    _dedicated_tokens = int(qa_settings.get('ai_truncation_max_tokens', 2000))
-                    if _dedicated_tokens < 0:
-                        # -1 means use global output token limit
-                        try:
-                            _ai_max_tokens = int(_ai_config.get('max_output_tokens', 128000))
-                        except (ValueError, TypeError):
-                            _ai_max_tokens = 128000
-                    else:
-                        _ai_max_tokens = _dedicated_tokens if _dedicated_tokens > 0 else 2000
+                    # temperature / max_tokens: the dedicated settings (-1 = the global ones)
+                    _ai_temperature, _ai_max_tokens = ai_truncation_send_params(qa_settings, _ai_config)
 
                     # Read delay: dedicated setting (-1 = global, else use value)
                     # a range (min, max): the dedicated one, or -1 = the global delay and its range
@@ -12243,13 +12775,12 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
             if _batch_enabled:
                 os.environ['BATCH_TRANSLATION'] = '1'
             _ai_pool = None
+            _ai_futures = {}
             try:
                 _ai_pool = _AIThreadPool(max_workers=_ai_max_workers)
                 _ai_futures = {_ai_pool.submit(_ai_check_one, r): r for r in results}
-                for _ai_future in _ai_as_completed(_ai_futures):
+                for _ai_future in _completed_until_stop(_ai_futures, should_stop):
                     if should_stop():
-                        for _pending in _ai_futures:
-                            _pending.cancel()
                         break
                     try:
                         _ai_pair = _ai_future.result()
@@ -12266,16 +12797,9 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                         pass
             finally:
                 if _ai_pool is not None:
-                    try:
-                        # ALWAYS wait for threads to finish before returning.
-                        # cancel_futures=True kills QUEUED tasks instantly.
-                        # Running tasks hit stop checks in _ai_check_one/_setup_client
-                        # and exit quickly, so this won't block for long.
-                        # Using wait=False caused threads to outlive the scan function,
-                        # and _check_qa_stop_done would clear stop flags while threads
-                        # were still initializing clients.
-                        _ai_pool.shutdown(wait=True, cancel_futures=True)
-                    except TypeError:
+                    if should_stop():
+                        _finish_api_calls_in_flight(_ai_pool, _ai_futures, should_stop, force_stopped, log)
+                    else:
                         _ai_pool.shutdown(wait=True)
                 # Restore original BATCH_TRANSLATION env var
                 if _orig_batch_env is not None:
@@ -12285,8 +12809,17 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
 
             if should_stop():
                 log(f"   ⛔ AI truncation detection stopped: {_ai_checked} checked, {_ai_flagged} flagged")
-            else:
-                log(f"   ✅ AI truncation detection complete: {_ai_checked} checked, {_ai_flagged} flagged")
+                return
+            log(f"   ✅ AI truncation detection complete: {_ai_checked} checked, {_ai_flagged} flagged")
+
+    # ---- AI image review of the Interactive Images pictures (optional; the AI truncation checker's keys) ----
+    if qa_settings.get('check_ai_image_review', False) and not should_stop():
+        try:
+            from qa_image_review_core import run_scan_step as _run_image_review
+            _run_image_review(folder_path, qa_settings, log, should_stop, force_stopped,
+                              overrides_env=_qa_api_overrides_env, config_path=_scan_config_json_path())
+        except Exception as e:
+            log(f"   ⚠️ AI image review failed: {e}")
 
     if qa_settings.get('check_glossary_names', False) and not should_stop():
         try:
@@ -12294,6 +12827,10 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                                     progress_path=progress_path, should_stop=should_stop)
         except Exception as e:
             log(f"   ⚠️ Glossary name check failed: {e}")
+
+    if should_stop():
+        log("⛔ QA scan stopped before report generation.")
+        return
 
     _attach_chunk_results_to_scan(
         folder_path,
@@ -12312,10 +12849,6 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
         result.pop('structural_sig', None)
         result.pop('normalized_text', None)
         result.pop('qa_header_text', None)
-    
-    if should_stop():
-        log("⛔ QA scan stopped before report generation.")
-        return
 
     # Generate reports
     generate_reports(results, folder_path, duplicate_confidence, log, qa_settings)
@@ -12693,7 +13226,7 @@ def test_stop_functionality():
 
 # ADD THIS AT MODULE LEVEL (outside any function/class)
 
-def process_comparison_batch_fast(args):
+def process_comparison_batch_fast(args, should_stop=None):
     """Process a batch of comparisons - MUST BE AT MODULE LEVEL FOR PICKLING"""
     batch, data = args
     batch_results = []
@@ -12710,6 +13243,8 @@ def process_comparison_batch_fast(args):
     # from scan_html_folder import calculate_semantic_similarity, calculate_structural_similarity
     
     for i, j in batch:
+        if should_stop is not None and should_stop():
+            break
         data_i = all_data[i]
         data_j = all_data[j]
         
@@ -12859,25 +13394,24 @@ def parallel_ai_hunter_check(results, duplicate_groups, duplicate_confidence, co
     batch_args = [(batch, worker_data) for batch in batches]
     
     # Process with ProcessPoolExecutor
-    with mobile_runtime.make_pool_executor(max_workers, initializer=_init_worker_process) as executor:
+    with _stoppable_pool(mobile_runtime.make_pool_executor, should_stop, max_workers,
+                         initializer=_init_worker_process) as executor:
         # Submit all batches
         futures = []
         for args in batch_args:
             if should_stop():
                 log("⛔ AI Hunter interrupted by user.")
-                executor.shutdown(wait=True)
                 return comparisons_done
-            
-            future = executor.submit(process_comparison_batch_fast, args)
+
+            future = _submit_worker(executor, process_comparison_batch_fast, args, should_stop)
             futures.append(future)
-        
+
         # Process results as they complete
-        for completed_future in concurrent.futures.as_completed(futures):
+        for completed_future in _completed_until_stop(futures, should_stop):
             if should_stop():
                 log("⛔ AI Hunter interrupted by user.")
-                executor.shutdown(wait=True)
                 return comparisons_done
-            
+
             # Get results
             batch_results = completed_future.result()
             
@@ -12940,6 +13474,10 @@ def parallel_ai_hunter_check(results, duplicate_groups, duplicate_confidence, co
                 
                 last_progress = progress
     
+    if should_stop():
+        log("⛔ AI Hunter interrupted by user.")
+        return comparisons_done
+
     # Final summary
     elapsed = time.time() - start_time
     log(f"✅ AI Hunter complete! Processed {total_comparisons:,} comparisons in {int(elapsed)}s")

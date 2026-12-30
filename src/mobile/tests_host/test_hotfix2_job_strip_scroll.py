@@ -281,6 +281,9 @@ class PageListClient:
     * with ``auto_scroll`` on, a rebuild of the ListView (one of its own properties patched) schedules a
       post-frame jump to the end in that frame; a ``ScrollMetricsNotification`` (dispatched in a microtask
       after the frame) whose ``maxScrollExtent`` grew schedules one for the next frame;
+    * a change of ``auto_scroll`` itself builds a new Flutter Scrollable (ScrollableControl wraps it in its
+      listener only while ``auto_scroll`` is on): the offset starts again at 0 with the pin on (v9.15.7
+      hotfix 1: on the emulator a scroll up that turned it off threw the Job page to its top);
     * every offset change reaches the server as a ``scroll`` event (scroll_notification_control.dart).
     """
 
@@ -294,6 +297,8 @@ class PageListClient:
         self.max_extent: Optional[float] = None
         self.viewport = viewport()
         self.pinned = True  # _pinnedToEnd starts true
+        self.auto = bool(page_list.auto_scroll)
+        self.resets = 0  # new Scrollables built by an auto_scroll change
         self.last_pixels = 0.0
         self.last_auto_max = 0.0
         self.next_frame: list[Callable[[], None]] = []
@@ -349,6 +354,11 @@ class PageListClient:
                     if offset < 0:
                         offset = float(self.max_extent or 0.0) + offset + 1
                     self._set_pixels(offset)
+        if bool(self.list.auto_scroll) != self.auto:  # a new Scrollable: offset 0, pin on, no scroll event
+            self.auto = bool(self.list.auto_scroll)
+            self.pixels = self.last_pixels = self.last_auto_max = 0.0
+            self.pinned = True
+            self.resets += 1
         # this frame's post-frame callbacks: the ones registered after the previous frame, then a rebuild's
         callbacks, self.next_frame = self.next_frame, []
         if rebuilt and self.list.auto_scroll:
@@ -653,11 +663,17 @@ def test_job_page_stays_at_its_end_while_the_job_ticks(app_env, tmp_path, monkey
             await _TB._route(h.session, f"/jobs/{h.job_id}")
             await h.tick()
             screen = h.job_screen()
-            assert screen.requests_tile.expanded  # the Requests cards are open while the job runs
+            screen.requests_tile.expanded = True  # with the Requests cards open
             client = PageListClient(h.session, h.conn, screen.page_list, h.viewport)
             for n in range(3):  # a few requests and log lines before the reader goes down
                 await h.job_tick(n)
                 await client.frame()
+            first = 3
+            while screen.requests_box.height is None:  # the page's height is still once the cards fill their box
+                await h.job_tick(first)
+                await client.frame()
+                first += 1
+                assert first < 15, "the cards never filled their box"
             await client.user_scroll_to(client.max_extent)
             await client.frame()
             assert client.distance_from_end == 0.0
@@ -666,7 +682,7 @@ def test_job_page_stays_at_its_end_while_the_job_ticks(app_env, tmp_path, monkey
             footer = h.footer_height()
             heights = [client.content_height()]
             strip_texts = [h.app.shell.global_strip.subtitle_text.value]
-            for n in range(3, 15):
+            for n in range(first, 15):
                 await h.job_tick(n)
                 await client.frame()
                 heights.append(client.content_height())
@@ -676,29 +692,37 @@ def test_job_page_stays_at_its_end_while_the_job_ticks(app_env, tmp_path, monkey
                 assert client.distance_from_end == 0.0 and moved == 0.0, (
                     f"tick {n}: the page left its end by {client.distance_from_end:.0f} dp - the Log card moved "
                     f"{moved:+.0f} dp under the reader (content {heights[-2]:.0f} -> {heights[-1]:.0f} dp)")
-            # the scenario did what the phone does: the strip ticked and the content above the Log grew
+            # the scenario did what the phone does: the strip ticked and the requests above the Log grew - in
+            # their box of fixed height since the v9.15.7 batch (test_mobile_batch_9157_log_scroll), so the
+            # page itself kept its height
             assert len(set(strip_texts)) > 5
-            assert heights[-1] > heights[0] + 200
+            assert len(screen.requests_column.controls) >= 8 and screen.requests_box.height is not None
+            assert heights[-1] == heights[0]
             assert not [b for b in client.list_invokes if b.name == "scroll_to"], "the page chased its end"
 
-            # a reader who scrolled up keeps their place: nothing moves under them any more
-            await client.user_scroll_to(client.pixels - 300)
+            # a reader who scrolled up keeps their place: nothing moves under them any more. auto_scroll stays
+            # on (the client suspended its pin): turning it off threw the page to its top (v9.15.7 hotfix 1)
+            resets = client.resets
+            target = client.pixels - 300
+            await client.user_scroll_to(target)
             await client.frame()
-            assert not screen.page_list.auto_scroll
+            assert client.pixels == target, f"a scroll up threw the page to {client.pixels:.0f} dp"
+            assert screen.page_list.auto_scroll and client.resets == resets
             pixels = client.pixels
             for n in range(15, 18):
                 await h.job_tick(n)
                 await client.frame()
                 assert client.pixels == pixels
-            assert client.distance_from_end > 300
+            assert client.distance_from_end >= 300  # the page no longer grows below them (requests box)
 
             # back at the end, the page follows it again
             await client.user_scroll_to(client.max_extent)
             await client.frame()
-            assert screen.page_list.auto_scroll
+            assert screen.page_list.auto_scroll and client.resets == resets  # re-pinned, no new Scrollable
             await h.job_tick(18)
             await client.frame()
             assert client.distance_from_end == 0.0
+            assert client.resets == 1  # turned on once, when the reader first reached the end
         finally:
             await h.stop()
 

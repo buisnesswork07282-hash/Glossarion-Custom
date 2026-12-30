@@ -459,10 +459,13 @@ def test_qa_adapter_mobile_sample_size_default_survives_the_per_folder_reload(tm
     qa_kind.run(ctx)
     assert fake.calls[0]["settings"]["quick_scan_sample_size"] == 0
     assert not any("Quick Scan duplicate check" in line for line in ctx.logs)
-    assert qa_kind.with_mobile_qa_defaults({"quick_scan_sample_size": 1000}, {}) == {"quick_scan_sample_size": 0}
-    assert qa_kind.with_mobile_qa_defaults({"quick_scan_sample_size": 1000},
-                                           {"qa_scanner_settings": {"quick_scan_sample_size": 1000}}) == {
-        "quick_scan_sample_size": 1000}
+    from glossarion_mobile.state.config_store import QA_SDLXLIFF_CHECK
+
+    parent, tags = QA_SDLXLIFF_CHECK
+    assert qa_kind.with_mobile_qa_defaults({"quick_scan_sample_size": 1000}, {}) == {
+        "quick_scan_sample_size": 0, tags: True}
+    saved = {"quick_scan_sample_size": 1000, tags: False}
+    assert qa_kind.with_mobile_qa_defaults(saved, {parent: saved}) == saved
 
 
 def test_chat_qa_job_parts_summary_and_the_job_service(tmp_path, monkeypatch):
@@ -1292,40 +1295,121 @@ def _name_check_book(out: Path) -> None:
         "location,아벨란 제국,Abelan Empire\n", encoding="utf-8")
 
 
+class _TitleCaseTagger:
+    """Stand-in for the NER model (the host venv has no ONNX Runtime and the test must not download the 104 MB
+    model): every capitalized run is a name."""
+
+    def entities(self, text):
+        import types
+
+        import glossary_name_check as name_check
+
+        return [types.SimpleNamespace(text=m.group(1), label="PER", score=1.0)
+                for m in name_check._CAPITALIZED_RUN.finditer(text)]
+
+    def with_threads(self, _threads):
+        return self
+
+
+def _ner_ready(monkeypatch):
+    import glossary_name_check as name_check
+
+    tagger = _TitleCaseTagger()
+    monkeypatch.setattr(name_check, "ner_status", lambda: name_check.NER_READY)
+    monkeypatch.setattr(name_check, "resolve_ner", lambda *a, **k: tagger)
+
+
+@needs_flet
+def test_name_check_without_ner_says_so_and_starts_nothing(tmp_path, monkeypatch):
+    """2026-12-21 (owner): NER only. A build that cannot run it starts no job and says why."""
+    import glossary_name_check as name_check
+    from glossarion_mobile.ui.tools.qa_glossary_names import start_name_check
+
+    monkeypatch.setattr(name_check, "ner_status", lambda: name_check.NER_UNSUPPORTED)
+    tb = _tb()
+    target = tool_target(tmp_path, "Names")
+
+    async def scenario():
+        _conn, session = tb._fake_session("android")
+        ctx = _ctx(session.page, store={})
+        assert await start_name_check(ctx, [target.folder]) is None
+        assert ctx.jobs.specs == []
+        assert any("No names were checked: the named-entity model (NER) cannot run here "
+                   "(NER not available in this build)." in note for note in ctx.notes)
+
+    asyncio.run(scenario())
+
+
 @needs_flet
 def test_qa_fix_glossary_names_sheet_reviews_and_fixes_checked_rows(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "qa_scan_runtime", fake_qa_runtime())
     from glossarion_mobile.ui.router import parse_route
     from glossarion_mobile.ui.tools.qa_screen import QaScannerScreen
+
+    _ner_ready(monkeypatch)
 
     tb = _tb()
     target = tool_target(tmp_path, "Names")
     out = Path(target.folder)
     _name_check_book(out)
+    (out / "metadata.json").write_text(json.dumps({"title": "Translated Names"}), encoding="utf-8")
 
     async def scenario():
         _conn, off_session = tb._fake_session("android")
         off = QaScannerScreen(parse_route("/tools/qa"), _ctx(off_session.page, store={}))
         _mount(off_session.page, off.get_body())
-        assert off.name_fix_button.visible is False  # the QA toggle is off by default
+        assert off.name_fix_button.visible and off.name_fix_button.disabled
         _conn, session = tb._fake_session("android")
         page = session.page
-        # NER off: the host venv has no ONNX Runtime and the test must not download the 104 MB model
-        ctx = _ctx(page, store={"qa_scanner_settings": {"check_glossary_names": True},
-                                "emergency_glossary_compliance_mode": "all",
-                                "glossary_name_check_use_ner": False})
+        ctx = _ctx(page, store={"emergency_glossary_compliance_mode": "all"})
         screen = QaScannerScreen(parse_route("/tools/qa"), ctx)
         _mount(page, screen.get_body())
         assert screen.name_fix_button.visible is True and screen.name_fix_button.disabled is True
         screen.set_targets([target])
         assert screen.name_fix_button.disabled is False
-        sheet = screen.open_name_fix()
-        await sheet.scan()
+        job_id = await screen.open_name_fix()
+        assert job_id == "job1"
+        assert ctx.navigated[-1][:2] == ("jobs.detail", {"jid": job_id})
+        from glossarion_mobile.job_kinds import glossary_names
+        from glossarion_mobile.services.jobs import JobSnapshot
+        from glossarion_mobile.ui.tools.qa_glossary_names import GlossaryNameFixSheet, _preview_snippets
+
+        async def scan(spec):
+            tj = _load("_glossarion_names_jobs_helpers", "test_jobs.py")
+            service, _backend = tj.make_service(tmp_path / "name-check-jobs")
+            try:
+                ident = service.submit(spec)
+                assert await asyncio.to_thread(service.wait_idle, 30.0)
+                snap = service.snapshot(ident)
+                assert snap.state is JobState.DONE and snap.progress.completed == snap.progress.total > 0
+                restored = JobSnapshot.from_dict(json.loads(json.dumps(snap.to_dict())))
+                return glossary_names.load_reviews(restored.result["glossary_name_reviews"])
+            finally:
+                service.close()
+
+        spec = ctx.jobs.specs[0]
+        assert spec.kind == "glossary_names" and spec.title == "Translated Names"
+        sheet = GlossaryNameFixSheet(ctx, await scan(spec)).show(page)
         rows = [(box.value, output_file, finding.describe()) for box, _f, output_file, finding in sheet.rows]
         # the character spellings are pre-checked; the location (report only) is not
         assert rows == [(True, "response_chapter0001.html", "Walter Argent → Valter Argent"),
                         (True, "response_chapter0001.html", "Gang Si-hyeon → Kang Si-hyeon"),
                         (False, "response_chapter0002.html", "Abellan Empire → Abelan Empire")]
+        _, folder, output_file, finding = sheet.rows[0]
+        translated, source = _preview_snippets(folder, output_file, finding, None)
+        assert [match for _, match, _ in translated] == ["Walter Argent"]
+        assert [match for _, match, _ in source] == ["발터 아르겐트"]
+        preview = await sheet.preview(folder, output_file, finding)
+        assert preview is not None and preview.key == "gn-preview" and preview.open
+        from glossarion_mobile.ui.components.dialogs import close_dialog
+
+        close_dialog(page, preview)
+        from dataclasses import replace
+
+        scoped_spec = replace(spec, params={**spec.params, "output_file": output_file})
+        scoped = GlossaryNameFixSheet(ctx, await scan(scoped_spec), output_file=output_file)
+        scoped.render()
+        assert len(scoped.rows) == 2
+        assert all(row[2] == output_file and not row[0].value for row in scoped.rows)
         ctx.extras["answers"] = ["yes"]
         changed = await sheet.apply()
         assert changed == {str(out): {"response_chapter0001.html": 2}}
@@ -1334,6 +1418,72 @@ def test_qa_fix_glossary_names_sheet_reviews_and_fixes_checked_rows(tmp_path, mo
         assert "Abellan" in (out / "response_chapter0002.html").read_text(encoding="utf-8")
         assert (out / "glossary_name_check_backup" / "response_chapter0001.html").is_file()
         assert any("Replaced 2 name(s) in 1 file(s)" in note for note in ctx.notes)
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_a_stopped_name_check_keeps_its_findings_and_the_sheet_says_so(tmp_path, monkeypatch):
+    """Stop during chapter 2: the job keeps chapter 1's names, "Review mismatches" opens them and the sheet
+    says the check was stopped early (glossary_name_check.STOPPED_EARLY, as PySide6 and the Rust app)."""
+    import threading
+
+    import glossary_name_check as name_check
+    from glossarion_mobile.job_kinds import glossary_names
+    from glossarion_mobile.services.jobs import JobSnapshot, JobSpec
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.screens.job_detail import JobDetailScreen
+    from glossarion_mobile.ui.tools.qa_glossary_names import GlossaryNameFixSheet
+
+    second, release = threading.Event(), threading.Event()
+
+    class Tagger(_TitleCaseTagger):
+        chapters = 0
+
+        def entities(self, text):
+            Tagger.chapters += 1
+            if Tagger.chapters == 2:
+                second.set()
+                release.wait(60)
+            return super().entities(text)
+
+    _ner_ready(monkeypatch)
+    tagger = Tagger()
+    monkeypatch.setattr(name_check, "resolve_ner", lambda *a, **k: tagger)
+    tb = _tb()
+    out = Path(tool_target(tmp_path, "Names").folder)
+    _name_check_book(out)
+    tj = _load("_glossarion_names_jobs_helpers", "test_jobs.py")
+    service, _backend = tj.make_service(tmp_path / "name-check-jobs")
+    try:
+        ident = service.submit(JobSpec(kind="glossary_names", title="Names", inputs=(str(out),), params={
+            "scope": name_check.settings_from_config({"emergency_glossary_compliance_mode": "all"}), "workers": 1}))
+        assert second.wait(30.0)
+        service.request_stop(ident)
+        assert service.wait_idle(30.0)
+        snap = service.snapshot(ident)
+        assert snap.state is JobState.CANCELLED
+        reviews = JobSnapshot.from_dict(json.loads(json.dumps(snap.to_dict()))).result["glossary_name_reviews"]
+        detail = JobDetailScreen(parse_route(f"/jobs/{ident}"), service=service, review_names=lambda s: None)
+        detail.get_body()
+        assert detail.names_button.visible is True
+    finally:
+        release.set()
+        service.close()
+
+    async def scenario():
+        _conn, session = tb._fake_session("android")
+        ctx = _ctx(session.page, store={})
+        sheet = GlossaryNameFixSheet(ctx, glossary_names.load_reviews(reviews)).show(session.page)
+        assert [row[2] for row in sheet.rows] == ["response_chapter0001.html"] * 2
+        assert sheet.status.visible and sheet.status.value == "2 name(s) in 1 file(s) differ from glossary.csv."
+        notes = [c.value for c in sheet.results.controls if str(getattr(c, "key", "")).startswith("gn-stopped")]
+        assert notes == [name_check.STOPPED_EARLY]
+        # a check that was not stopped has no note
+        whole = [{**row, "stopped": False} for row in reviews]
+        done = GlossaryNameFixSheet(ctx, glossary_names.load_reviews(whole))
+        done.render()
+        assert not any(str(getattr(c, "key", "")).startswith("gn-stopped") for c in done.results.controls)
 
     asyncio.run(scenario())
 
@@ -1605,16 +1755,46 @@ def test_tools_feature_wraps_the_screen_factory(tmp_path):
                                     settings=None, config_store={}, url_launcher=None)
         feature = await ToolsFeature.install(app)
         assert app.tools is feature and shell.screen_factory == feature.screen_factory
-        for route in ("/tools", "/tools/qa", "/tools/convert", "/tools/headers", "/tools/qa/report/0123456789ab"):
+        for route in ("/tools", "/tools/qa", "/tools/convert", "/tools/headers",
+                      "/tools/qa/report/0123456789ab", "/tools/glossary-names"):
             screen = shell.screen_factory(parse_route(route))
             assert screen != "fallback" and screen.get_body() is not None
         assert shell.screen_factory(parse_route("/tools/progress")) == "fallback" and fallback == ["tools.progress"]
         ctx = feature.context()
         assert ctx.chats_root == os.path.join(str(tmp_path / "Output"), "Direct Text")
         assert ctx.import_dir == os.path.join(str(tmp_path / "data"), "imports") and not ctx.webview_ok()
-        assert IMPLEMENTED_ROUTES == {"tools", "tools.qa", "tools.qa.report", "tools.convert", "tools.headers",
+        assert IMPLEMENTED_ROUTES == {"tools", "tools.qa", "tools.qa.report", "tools.glossary-names",
+                                      "tools.convert", "tools.headers",
                                       # U7 (screens: tests_host/test_tools_u7.py)
-                                      "tools.async", "tools.review", "tools.sdlxliff", "tools.rpgmaker"}
+                                      "tools.async", "tools.review", "tools.sdlxliff", "tools.rpgmaker",
+                                      # Interactive Images (tests_host/test_interactive_images_mobile.py)
+                                      "tools.interactive-images",
+                                      # Glossary diff history (tests_host/test_glossary_history_tool.py)
+                                      "tools.glossary-history"}
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_glossary_names_selects_latest_eligible_output(tmp_path, monkeypatch):
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.tools import targets
+    from glossarion_mobile.ui.tools.qa_glossary_names import GlossaryNamesScreen
+
+    recent = tmp_path / "recent"
+    recent.mkdir()
+    (recent / "chapter.xhtml").write_text("<p>Translated</p>", encoding="utf-8")
+    selected = targets.ToolTarget("Recent book", str(recent))
+    monkeypatch.setattr(targets, "recent_output_targets",
+                        lambda *_a, **_k: [targets.ToolTarget("Raw only"), selected])
+    async def scenario():
+        ctx = _ctx(None)
+        screen = GlossaryNamesScreen(parse_route("/tools/glossary-names"), ctx)
+        screen.get_body()
+        screen._visible = True
+        await screen._select_recent()
+        assert screen.target == selected
+        assert screen._label.value == "Recent book" and not screen._run.disabled
 
     asyncio.run(scenario())
 
@@ -1753,3 +1933,15 @@ def test_reopened_tool_screens_follow_the_queued_job_of_an_earlier_visit(tmp_pat
         qa.dispose()
 
     asyncio.run(scenario())
+
+def test_sdlxliff_row_tag_label_uses_the_desktop_words():
+    """Flet's reviewer names a one-sided row's tag like PySide6 and Rust (Added h2(2), Empty p(3))."""
+    from glossarion_mobile.ui.tools import sdlxliff
+
+    label = sdlxliff.review_tag_label
+    assert label({"source_tag": "p", "target_tag": "p", "source_tag_label": "p(2)", "target_tag_label": "p(2)"}) == "p(2)"
+    assert label({"source_tag": "p", "target_tag": "h2", "source_tag_label": "p", "target_tag_label": "h2(2)"}) == "p -> h2(2)"
+    assert label({"source_tag": "", "target_tag": "h2", "source_tag_label": "", "target_tag_label": "h2(2)"}) == "Added h2(2)"
+    assert label({"source_tag": "p", "target_tag": "", "source_tag_label": "p(3)", "target_tag_label": ""}) == "Empty p(3)"
+    assert label({"source_tag": "", "target_tag": "untagged-text", "target_tag_label": "text(2)"}) == "text(2)"
+    assert label({}) == ""

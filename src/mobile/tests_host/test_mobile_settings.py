@@ -325,6 +325,23 @@ def test_store_missing_and_corrupt_files(tmp_path, test_key):
     assert json.loads(corrupt.read_text(encoding="utf-8")) == {"model": "y"}
 
 
+def test_store_restores_the_newest_valid_backup_of_a_corrupt_file(tmp_path, monkeypatch):
+    import config_store
+
+    monkeypatch.setattr(config_store, "READ_RETRY_SECONDS", 0)
+    path = tmp_path / "config.json"
+    path.write_text('{"model": "x",', encoding="utf-8")
+    backups = tmp_path / "config_backups"
+    backups.mkdir()
+    (backups / "config_20261101_100000.json.bak").write_text('{"model": "saved"}', encoding="utf-8")
+    store = MobileConfigStore(path, debounce=10)
+    assert store.load() == {"model": "saved"} and store.exists and not store.read_only
+    assert "config_20261101_100000.json.bak" in store.load_error
+    assert Path(store.corrupt_backup).read_text(encoding="utf-8") == '{"model": "x",'
+    assert json.loads(path.read_text(encoding="utf-8")) == {"model": "saved"}
+    store.close()
+
+
 @needs_crypto
 def test_store_keeps_undecryptable_keys_untouched(tmp_path, test_key):
     from cryptography.fernet import Fernet
@@ -815,7 +832,15 @@ def test_renderer_builds_every_section_and_tile_kind(tmp_path):
             kinds.update(t.kind for t in screen.tiles.values())
             assert screen.title == section.title
             # U12 item 1: keys that cannot work on mobile are not listed at all
-            assert screen.visible_keys == [k for k in section.keys if ctx.schema.availability(k)[0]]
+            expected_keys = [k for k in section.keys if ctx.schema.availability(k)[0]]
+            if screen.tab_ranges:
+                assert sorted(screen.keys) == sorted(expected_keys)
+                for _title, start, end in screen.tab_ranges:
+                    screen.render_window(start)
+                    assert screen.visible_keys == screen.keys[start:end]
+                    kinds.update(t.kind for t in screen.tiles.values())
+            else:
+                assert screen.visible_keys == expected_keys
             for key, tile in screen.tiles.items():
                 # search's scroll_to target is the tile's top marker, never the tile (its field keeps focus)
                 assert tile.control.content.controls[0].key == __import__("flet").ScrollKey(key)
@@ -923,10 +948,13 @@ def test_tiles_edit_validate_reset_and_show_reasons(tmp_path):
         editor = t["system_prompt"].activate()
         editor._on_reset()
         assert editor.field.value == LONG_PROMPT and editor.save() and store.get("system_prompt") == LONG_PROMPT
-        secret = t["replicate_api_key"].activate()
+        # a secret is edited in place (owner 2026-11-18: no pop-up editor): the shared KeyField
+        assert t["replicate_api_key"].activate() is None
+        secret = t["replicate_api_key"].key_field
         assert secret.field.password and secret.field.can_reveal_password
         secret.field.value = "r8_abcdefghijklmnopqrstuvwxyz"
-        assert secret.save() and t["replicate_api_key"].value_text.value == "r8_…wxyz"
+        assert await secret.save() and secret.message.value == "Saved"
+        assert t["replicate_api_key"].value_text.value == "r8_…wxyz"
         path_editor = t["epub_css_override_path"].activate()
         path_editor.field.value = "/data/imports/book.css"
         assert path_editor.save() and store.get("epub_css_override_path") == "/data/imports/book.css"
@@ -1030,11 +1058,12 @@ def test_nested_lazy_default_and_key_pool_tiles(tmp_path):
         assert nested.path == ("qa_scanner_settings", "min_file_length")
         assert nested.value_text.value == "200 · default" and not nested.stored
         assert nested.apply("300") and store.get("qa_scanner_settings") == {"report_format": "summary", "min_file_length": 300}
-        assert t["qa_scanner_settings.report_format"].value_text.value == "summary"
         sheet = nested.open_help()
         assert "Config key: qa_scanner_settings › min_file_length" in sheet.body
         assert "Files shorter than this are flagged.\n0 disables & skips." in sheet.body and "<b>" not in sheet.body
         assert nested.reset() and store.get("qa_scanner_settings") == {"report_format": "summary"}
+        assert await qa.focus_key("qa_scanner_settings.report_format", highlight=False)
+        assert t["qa_scanner_settings.report_format"].value_text.value == "summary"
         # lazy defaults: shown as notes until resolved, never imported on the loop
         assert t["assistant_prompt"].value_text.value == "Loading default…"
         assert t["extraction_workers"].value_text.value == "Computed when a run starts"
@@ -1154,6 +1183,10 @@ def test_settings_home_groups_chips_banners(tmp_path, test_key):
         page.update()
         home.did_show()
         assert home.group_titles == ["General", "Translation", "Models & keys", "Glossary", "QA", "Data", "About"]
+        translation = next(card for card in home.content.controls if card.title == "Translation")
+        tabs = translation.children[0]
+        bar, panel = tabs.content.controls
+        assert bar.tabs[0].label == "Run" and home.route_tiles["settings.prefill"] in panel.controls
         # (counts the settings the page lists: read-only ones are not listed)
         assert home.section_tiles["context"].subtitle.value == "6 settings · 1 changed"
         assert "settings.appearance" not in home.route_tiles  # the schema section "appearance" covers it
@@ -1167,12 +1200,16 @@ def test_settings_home_groups_chips_banners(tmp_path, test_key):
         home.section_tiles["glossary"].on_click(None)
         home.route_tiles["settings.env_preview"].on_click(None)
         assert navigated == ["/settings/s/glossary", "/settings/logs/env"]
-        # job banner
-        assert not home.banner.visible
+        # Hotfix 4: one action row, no informational job banner on the home screen.
+        assert home.quick_row is home.search.filter_row and len(home.quick_row.controls) == 6
+        assert not home.quick_row.wrap and not hasattr(home, "banner")
+        general = next(card for card in home.content.controls if card.title == "General")
+        # the compact look: a bordered card, its rows divided and flush (no padding, no gaps)
+        assert general.content.spacing == 0 and general.padding == 0 and general.divided and general.border
+        assert all(tile.min_vertical_padding == 0 for tile in general.children)
         store.set_job_running(True)
-        assert home.banner.visible
+        assert not hasattr(home, "banner")
         store.set_job_running(False)
-        assert not home.banner.visible
         # quick chips: Save now, Backup, Move profiles
         store.set("batch_size", 30)
         assert await home._on_save_now() is True and "Settings saved" not in notes
@@ -1186,6 +1223,71 @@ def test_settings_home_groups_chips_banners(tmp_path, test_key):
         home.search.set_query("")
         assert isinstance(home.content.controls[0], type(home.group_cards()[0]))
         assert json.loads(path.read_text(encoding="utf-8"))["api_key"] == "ENC:not-decryptable"
+        home.dispose()
+        store.close()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+@pytest.mark.skipif(not _importable("settings_schema"), reason="settings_schema is not importable")
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_translation_tab_click_switches_rows_and_opens_the_selected_section(tmp_path, platform):
+    from glossarion_mobile.ui.settings.settings_home import SettingsHome
+
+    async def scenario():
+        _, session = _fake_session(platform)
+        schema = SchemaAccess()
+        store = _memory_store(tmp_path, schema=schema)
+        navigated = []
+        ctx = _ctx(store, schema, session.page, navigated=navigated)
+        home = SettingsHome(_match("/settings"), ctx)
+        session.page.views[0].controls.append(home.get_body())
+        session.page.update()
+        home.did_show()
+
+        def controls():
+            card = next(card for card in home.content.controls if card.title == "Translation")
+            tabs = card.children[0]
+            bar, panel = tabs.content.controls
+            return tabs, bar, panel
+
+        tabs, bar, panel = controls()
+        original_tabs = tabs
+        original_tile = home.section_tiles["translation_defaults"]
+        initial_subtitle = original_tile.subtitle.value
+        assert [tab.label for tab in bar.tabs] == ["Run", "Quality", "Files", "Tools"]
+        # the group cards' look: a faint line under the tabs, inset separators between the rows (owner 2026-12-07)
+        from glossarion_mobile.ui.components.section_card import SEPARATOR
+
+        assert bar.divider_color == SEPARATOR
+        kinds = [type(c).__name__ for c in panel.controls]
+        assert kinds[1::2] == ["Divider"] * (len(kinds) // 2) and "Divider" not in kinds[0::2]
+        for index, section in ((2, "epub_output"), (1, "other.response"), (3, "tools.review"),
+                               (0, "translation_defaults"), (2, "epub_output")):
+            # Settings refreshes after edits/imports and when returning from a section.
+            # Exercise Flet's mounted keyed diff, not only the first render.
+            store.set("translation_temperature", 1.1 + 0.1 * index)
+            home.refresh_all()
+            tabs, bar, panel = controls()
+            assert tabs is original_tabs
+            assert home.section_tiles["translation_defaults"] is original_tile
+            assert original_tile.subtitle.value != initial_subtitle
+            # Flutter's click carries the index while Tabs.selected_index can still be stale.
+            assert tabs.selected_index != index
+            await session.dispatch_event(bar._i, "click", index)
+            assert tabs.selected_index == index
+            tile = home.section_tiles[section]
+            assert tile in panel.controls
+            await session.dispatch_event(tile._i, "click", None)
+            assert navigated[-1] == f"/settings/s/{section}"
+
+        home.search.set_query("temperature")
+        home.search.set_query("")
+        tabs, bar, panel = controls()
+        assert tabs.selected_index == 2 and home.section_tiles["epub_output"] in panel.controls
+        await session.dispatch_event(bar._i, "click", 1)
+        assert tabs.selected_index == 1 and home.section_tiles["other.response"] in panel.controls
         home.dispose()
         store.close()
 
@@ -1243,13 +1345,17 @@ def test_real_schema_renders_every_section(tmp_path):
         assert schema.available, schema.error
         sections = schema.sections()
         assert sections, "settings_schema.sections() returned nothing"
-        store = _memory_store(tmp_path, {}, schema)
+        from glossarion_mobile.ui.settings.model import HIDDEN_WHEN_OFF
+        # a section that shows only its switch while off is rendered switched on, so every tile builds
+        store = _memory_store(tmp_path, {switch: True for switch in HIDDEN_WHEN_OFF.values()}, schema)
         ctx = _ctx(store, schema, page)
         built = 0
         for section in sections:
             screen = SectionPage(_match(build_route("settings.section", {"section": section.id})), ctx, window_size=400)
             page.views[0].controls[:] = [screen.get_body()]
             page.update()
+            for _title, start, _end in screen.tab_ranges:
+                screen.render_window(start)
             for key in section.keys:
                 if (schema.spec(key) is not None and schema.display_key(key) == key  # devfix4: folded keys
                         and listed_setting(ctx, schema.spec(key))):  # unavailable / read-only keys are not listed
@@ -1258,8 +1364,202 @@ def test_real_schema_renders_every_section(tmp_path):
                     available, reason = schema.availability(key)
                     assert tile.available is available and (available or reason)
                     built += 1
-        assert built > 0 and not store.keys()  # rendering never writes defaults
+        # rendering never writes defaults (the switches set above are the only keys)
+        assert built > 0 and set(store.keys()) == set(HIDDEN_WHEN_OFF.values())
         store._saver.close()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+@pytest.mark.skipif(not _importable("settings_schema"), reason="settings_schema is not importable")
+def test_mobile_qa_tabs_follow_desktop_order_and_keep_sdlxliff_fields_together(tmp_path):
+    from glossarion_mobile.state.config_store import QA_SDLXLIFF_CHECK
+    from glossarion_mobile.ui.settings.qa_layout import SDLXLIFF_TAG_FIELDS
+    from glossarion_mobile.ui.settings.section_page import SectionPage
+
+    schema = SchemaAccess()
+    store = _memory_store(tmp_path, {}, schema)
+    ctx = _ctx(store, schema)
+    screen = SectionPage(_match("/settings/s/qa.settings"), ctx)
+    screen.get_body()
+    assert [title for title, _, _ in screen.tab_ranges] == ["Detection", "Files & tags", "More checks", "Report & speed"]
+    key = ".".join(QA_SDLXLIFF_CHECK)
+    index = screen.keys.index(key)
+    assert tuple(screen.keys[index + 1:index + 4]) == SDLXLIFF_TAG_FIELDS
+    assert screen.keys.index("qa_scanner_settings.source_language") < index
+    assert index < screen.keys.index("qa_scanner_settings.min_file_length")
+    bar = screen.tabs.content.controls[0]
+    asyncio.run(bar.on_click(types.SimpleNamespace(data=3)))
+    assert screen.tabs.selected_index == 3
+    assert "qa_scanner_settings.report_format" in screen.visible_keys
+    assert not store.has(QA_SDLXLIFF_CHECK)
+    assert asyncio.run(screen.focus_key(key, highlight=False))
+    assert screen.tabs.selected_index == 1 and screen.tile(key).value() is True
+    field = screen.tile(SDLXLIFF_TAG_FIELDS[0])
+    assert field.editable
+    store.set(QA_SDLXLIFF_CHECK, False)
+    screen.refresh_all()
+    assert screen.tile(key).value() is False and not field.editable
+    store._saver.close()
+
+
+@needs_flet
+@pytest.mark.skipif(not _importable("settings_schema"), reason="settings_schema is not importable")
+def test_anti_duplicate_tabs_sliders_and_dependencies(tmp_path):
+    from glossarion_mobile.ui.settings.section_page import SectionPage
+    from glossarion_mobile.ui.settings.settings_home import SettingsHome
+
+    async def scenario():
+        _, session = _fake_session("android")
+        schema = SchemaAccess()
+        store = _memory_store(tmp_path, {"top_p": 0.65, "logit_bias_strength": -1.2}, schema)
+        ctx = _ctx(store, schema, session.page)
+        route = "/settings/s/other.anti_duplicate.core"
+        legacy_route = "/settings/s/other.anti_duplicate.logit_bias"
+        home = SettingsHome(_match("/settings"), ctx)
+        home.get_body()
+        assert home.section_tiles["other.anti_duplicate.core"].title.value == "Anti-Duplicate Parameters"
+        assert "other.anti_duplicate.logit_bias" not in home.section_tiles
+        assert schema.section_for_key("logit_bias_strength").id == "other.anti_duplicate.core"
+        assert schema.search("logit_bias_strength")[0].section_id == "other.anti_duplicate.core"
+
+        screen = SectionPage(_match(route), ctx)
+        body = screen.get_body()
+        session.page.views[0].controls.append(body)
+        session.page.update()
+        screen.did_show()
+        master = screen.tile("enable_anti_duplicate")
+        top_p = screen.tile("top_p")
+        bar = screen.tabs.content.controls[0]
+        assert body.controls[1].content.controls[0] is master.control
+        assert [tab.label for tab in bar.tabs] == ["Core Parameters", "Logit Bias"]
+        assert screen.visible_keys[:4] == ["enable_anti_duplicate", "top_p", "min_p", "bypass_min_p_allowlist"]
+        assert not master.switch.disabled and screen.master_note.visible
+        assert top_p.editor_row.disabled and not top_p.apply(0.2)
+        assert (top_p.slider.min, top_p.slider.max, top_p.slider.divisions) == (0, 1, 100)
+        assert top_p.slider.round == 2 and screen.tile("top_k").slider.round == 0
+        penalty = screen.tile("frequency_penalty").slider
+        assert (penalty.min, penalty.max, penalty.divisions) == (0, 2, 200)
+
+        await session.dispatch_event(bar._i, "click", 1)
+        word_bias = screen.tile("logit_bias_enabled")
+        strength = screen.tile("logit_bias_strength")
+        script_ban = screen.tile("block_other_scripts")
+        seconds = screen.tile("forced_truncation_seconds")
+        assert screen.tabs.selected_index == 1 and "top_p" not in screen.visible_keys
+        assert word_bias.switch.disabled and script_ban.switch.disabled and strength.editor_row.disabled
+        assert strength.slider.value == 1.2 and store.get(("logit_bias_strength",)) == -1.2
+        master.apply(True)
+        assert not screen.master_note.visible and not word_bias.switch.disabled and not script_ban.switch.disabled
+        assert strength.editor_row.disabled and seconds.editor_row.disabled
+        word_bias.apply(True)
+        assert not strength.editor_row.disabled
+        assert (strength.slider.min, strength.slider.max, strength.slider.divisions) == (0, 2, 20)
+        strength.slider.value = 0.7
+        await session.dispatch_event(strength.slider._i, "change_end", 0.7)
+        assert store.get(("logit_bias_strength",)) == 0.7
+        screen.tile("forced_truncation_enabled").apply(True)
+        assert seconds.kind == "number" and not seconds.editor_row.disabled
+
+        await session.dispatch_event(bar._i, "click", 0)
+        assert screen.tabs.selected_index == 0 and not top_p.editor_row.disabled and top_p.slider.value == 0.65
+        assert await screen.focus_key("logit_bias_strength", highlight=False)
+        assert screen.tabs.selected_index == 1
+        assert await screen.focus_key("enable_anti_duplicate", highlight=False)
+        assert screen.tabs.selected_index == 1
+        master.apply(False)
+        assert strength.editor_row.disabled and store.get(("logit_bias_strength",)) == 0.7
+        assert {"top_p", "logit_bias_strength"}.issubset(screen.reset_section())
+
+        legacy = SectionPage(_match(legacy_route), ctx)
+        legacy.get_body()
+        assert legacy.tabs.selected_index == 1
+        result = SectionPage(_match(route + "#logit_bias_strength"), ctx)
+        result.get_body()
+        assert result.tabs.selected_index == 1
+        screen.dispose()
+        home.dispose()
+        store.close()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+@pytest.mark.parametrize("platform", ["android", "ios"])
+@pytest.mark.parametrize("section,keys", [
+    ("qa.settings", ("qa_scanner_settings.check_repetition",
+                     "qa_scanner_settings.check_missing_beautifulsoup_tags",
+                     "qa_scanner_settings.check_missing_header_tags",
+                     "qa_scanner_settings.cache_enabled")),
+    ("other.anti_duplicate.core", ("bypass_min_p_allowlist", "logit_bias_enabled")),
+])
+def test_settings_tabs_survive_edits_back_and_reopen(app_env, caplog, platform, section, keys):
+    """Use real app navigation and mounted Flet diffs, including edits on every tab."""
+    from glossarion_mobile.ui.settings.section_page import SectionPage
+    from glossarion_mobile.ui.settings.settings_home import SettingsHome
+
+    async def scenario():
+        _, session = _fake_session(platform)
+        page = session.page
+        await _load_main_module().main(page)
+        await session.after_event(page)
+        app = page.data
+        route = f"/settings/s/{section}"
+        expected = {}
+        try:
+            await _route(session, "/settings")
+            home = app.shell.top_screen
+            assert isinstance(home, SettingsHome)
+            for cycle in range(2):
+                await app.navigate(route)
+                screen = app.shell.top_screen
+                assert isinstance(screen, SectionPage), (cycle, page.route, app.shell.current_route)
+                tabs = screen.tabs
+                bar = tabs.content.controls[0]
+                if section == "other.anti_duplicate.core":
+                    master = screen.tile("enable_anti_duplicate")
+                    master.switch.value = True
+                    await session.dispatch_event(master.switch._i, "change", True)
+                    assert not screen.tile("top_p").editor_row.disabled
+                for index, key in enumerate(keys):
+                    await session.dispatch_event(bar._i, "click", index)
+                    assert tabs.selected_index == index and key in screen.visible_keys
+                    tile = screen.tile(key)
+                    assert tile.control in screen.shown_tile_controls() and tile.editable
+                    if key in expected:
+                        assert tile.value() == expected[key]
+                    value = not bool(tile.value())
+                    tile.switch.value = value
+                    await session.dispatch_event(tile.switch._i, "change", value)
+                    expected[key] = value
+                    assert app.config_store.get(tile.path) == value
+                    screen.refresh_all()
+                    page.update()
+                    assert screen.tabs is tabs and not hasattr(tabs, "_frozen")
+                    if key.endswith("check_missing_beautifulsoup_tags"):
+                        field = screen.tile("qa_scanner_settings.sdlxliff_tag_retention_threshold")
+                        assert field.editable == value
+                    elif key == "logit_bias_enabled":
+                        assert screen.tile("logit_bias_strength").editable == value
+                # Check backwards navigation across every tab after the config observers ran.
+                for index, key in reversed(list(enumerate(keys))):
+                    await session.dispatch_event(bar._i, "click", index)
+                    assert tabs.selected_index == index and screen.tile(key).value() == expected[key]
+                await screen._on_save_now()
+                await session.dispatch_event(page._i, "view_pop", {"route": route})
+                assert app.shell.top_screen is home
+                card = next(c for c in home.content.controls if c.title == "Translation")
+                home_tabs = card.children[0]
+                for index in (2, 1, 0):
+                    await session.dispatch_event(home_tabs.content.controls[0]._i, "click", index)
+                    assert home_tabs.selected_index == index
+            assert not any("Frozen controls" in r.getMessage() or "Unhandled error" in r.getMessage()
+                           for r in caplog.records)
+        finally:
+            app.settings.close()
+            await app.dispatcher.stop()
+            await asyncio.sleep(0)
 
     asyncio.run(scenario())
 
@@ -1576,7 +1876,18 @@ def test_settings_feature_wires_screens_lifecycle_and_job_banner(app_env, monkey
             feature.store.set("batch_size", 42)
             assert feature.store.dirty and not config_path.exists()
             await session.dispatch_event(page._i, "app_lifecycle_state_change", {"state": "hide"})
-            assert json.loads(config_path.read_text(encoding="utf-8")) == {"batch_size": 42}
+            # a fresh install also saves its seeded Relations Tracker toggles (on: the default model is
+            # not Sigma Q8; setting_writes.apply_relations_fresh_defaults)
+            assert json.loads(config_path.read_text(encoding="utf-8")) == {
+                "batch_size": 42, "glossary_enable_relations_tracker": True,
+                "glossary_minimal_include_relations": True, "custom_glossary_fields": ["description", "relations"],
+                "glossary_relations_fresh_defaults": ["glossary_enable_relations_tracker",
+                                                      "glossary_minimal_include_relations"],
+                # 2026-12-13 owner: "for new users remove the surname active entry type" (apply_fresh_entry_types)
+                "custom_entry_types": __import__("extract_glossary_from_epub").fresh_custom_entry_types(),
+                # the glossary name check upgrade is recorded even on a fresh install, so an Auto-fix picked
+                # later is never turned into Review first (glossary_name_check.migrate_config)
+                "glossary_name_check_migrations": ["mode_review_default"]}
             assert app.lifecycle and app.lifecycle[-1].endswith("hide")  # the app's own handler still ran
 
             # JobStrip -> "Changes apply to the next run"; the model key -> chat header context

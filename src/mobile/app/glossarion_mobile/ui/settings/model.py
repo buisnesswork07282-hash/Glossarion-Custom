@@ -32,7 +32,9 @@ __all__ = [
     "GROUP_ORDER",
     "GROUP_TITLES",
     "HEADING_OVERRIDES",
+    "INLINE_SECTIONS",
     "SECTION_GROUPS",
+    "SECTION_LEAD_KEYS",
     "SECTION_ORDER",
     "SECTION_TITLES",
     "TILE_KINDS",
@@ -50,6 +52,7 @@ __all__ = [
     "is_prompt",
     "is_secret",
     "label_for",
+    "lead_keys_first",
     "mask_secret",
     "ordered_groups",
     "plain_text",
@@ -117,6 +120,54 @@ SECTION_GROUPS = {
     "other.debug": "Data",
     "other.danger": "About",
     "other.stored": "Advanced",
+    # read-aloud's speaking directions: beside the Reader (its strip has the same switch)
+    "other.tts_reasoning": "Reader & Library",
+    "other.subtitles": "Translation",
+}
+#: Sections whose one setting the Settings home shows directly in its group, with no page of their own
+#: (owner 2026-11-18: Debug Controls held only "Show debug buttons"). Search opens the home on that switch.
+INLINE_SECTIONS = frozenset({"other.debug"})
+
+#: Sections that show only their switch while it is off, like the desktop group box (owner 2026-12-08: Text to
+#: Speech Reasoning hides its mode, model and prompts, as Anti-Duplicate Parameters hides its controls on desktop)
+HIDDEN_WHEN_OFF = {"other.tts_reasoning": "tts_reasoning_enabled"}
+
+ANTI_DUPLICATE_SECTION = "other.anti_duplicate.core"
+ANTI_DUPLICATE_BIAS_SECTION = "other.anti_duplicate.logit_bias"
+ANTI_DUPLICATE_MASTER = "enable_anti_duplicate"
+ANTI_DUPLICATE_CORE = ("top_p", "min_p", "bypass_min_p_allowlist", "top_k", "frequency_penalty",
+                       "presence_penalty", "repetition_penalty", "candidate_count", "custom_stop_sequences")
+ANTI_DUPLICATE_BIAS_GROUPS = (
+    ("Word bias · OpenAI", ("logit_bias_enabled", "logit_bias_strength", "bias_common_words", "bias_repetitive_phrases")),
+    ("Script ban", ("block_other_scripts", "script_ban_allow_kaomoji", "script_ban_whitelist_source")),
+    ("Forced truncation", ("forced_truncation_enabled", "forced_truncation_seconds",
+                           "mark_glossary_forced_truncation_complete")),
+)
+ANTI_DUPLICATE_SLIDERS = {
+    "top_p": (0, 1, 100),
+    "min_p": (0, 1, 100),
+    "top_k": (0, 100, 100),
+    "frequency_penalty": (0, 2, 200),
+    "presence_penalty": (0, 2, 200),
+    "repetition_penalty": (1, 2, 100),
+    "candidate_count": (1, 4, 3),
+    "logit_bias_strength": (0, 2, 20),
+}
+ANTI_DUPLICATE_OFF = "Enable Anti-Duplicate Parameters first"
+#: Sub-settings that only apply while a toggle is on: key -> (toggle key, lock reason). The desktop
+#: enables them with their toggle (GlossaryManager_GUI ``_relations_option_widgets``).
+TOGGLE_DEPENDENCIES = {
+    "glossary_relations_history_mode": ("glossary_enable_relations_tracker", "Turn on Enable Relations Tracker first"),
+    "glossary_minimal_include_relations": ("glossary_enable_relations_tracker", "Turn on Enable Relations Tracker first"),
+    # Interactive Images: the type dropdown and its Custom types follow Auto Expand Profiles (as on the desktop)
+    "interactive_images_auto_expand_mode": ("interactive_images_auto_expand", "Turn on Auto Expand Profiles first"),
+    "interactive_images_auto_expand_custom_types": ("interactive_images_auto_expand",
+                                                    "Turn on Auto Expand Profiles first"),
+    # Glossary Refinement: the Description tracker's entry types follow its toggle (as on the desktop)
+    "glossary_description_tracker_mode": ("glossary_description_tracker", "Turn on Description tracker first"),
+    "glossary_description_tracker_custom_types": ("glossary_description_tracker",
+                                                  "Turn on Description tracker first"),
+    "glossary_description_tracker_max": ("glossary_description_tracker", "Turn on Description tracker first"),
 }
 
 #: UI_SPEC §4.15 curated sections (U9): ``(id, title, home group, ((sub-heading, keys), ...))``.
@@ -126,6 +177,10 @@ SECTION_GROUPS = {
 #: remaining keys follow under "Other settings". A desktop section emptied by the move
 #: (``main.run``, ``other.output``) resolves to the curated section that took most of its keys.
 CURATED_SECTIONS: tuple = (
+    (ANTI_DUPLICATE_SECTION, "Anti-Duplicate Parameters", "Translation", (
+        ("", (ANTI_DUPLICATE_MASTER, *ANTI_DUPLICATE_CORE)),
+        *ANTI_DUPLICATE_BIAS_GROUPS,
+    )),
     ("translation_defaults", "Translation defaults", "Translation", (
         ("Language & output mode", ("output_language", "output_mode")),
         ("Sampling & limits", ("translation_temperature", "disable_temperature", "max_output_tokens", "token_limit",
@@ -138,12 +193,14 @@ CURATED_SECTIONS: tuple = (
                       "group_affiliation_trim_count", "traits_trim_count", "refer_trim_count",
                       "locations_trim_count", "glossary_dedupe_translations")),
         ("Chapters & cleanup", ("chapter_range", "use_spine_order", "REMOVE_AI_ARTIFACTS",
-                                "remove_excessive_empty_tags_on_device", "remove_excessive_empty_tags_all_models")),
+                                "remove_excessive_empty_tags_on_device", "remove_excessive_empty_tags_all_models",
+                                "fix_missing_tag_bracket")),
         ("Multipass", ("multipass_mode", "multipass_refinement_mode", "partial_b2_entries_per_request",
                        "refinement_system_prompt", "refinement_user_prompt", "refinement_failed_system_prompt",
                        "refinement_failed_user_prompt", "refinement_full_with_raw_system_prompt",
                        "refinement_full_with_raw_user_prompt", "refinement_full_with_raw_raw_header",
                        "refinement_full_with_raw_raw_footer", "refinement_full_with_raw_raw_role",
+                       "refinement_enhanced_system_prompt", "refinement_enhanced_user_prefix",
                        "refinement_partial_system_prompt", "refinement_partial_user_prompt",
                        "refinement_partial_b_system_prompt", "refinement_partial_b_user_prompt",
                        "refinement_partial_b2_system_prompt", "refinement_partial_b2_user_prompt")),
@@ -178,12 +235,6 @@ CURATED_SECTIONS: tuple = (
         ("Parallel extraction", ("enable_parallel_extraction", "extraction_workers")),
         ("NIM / AuthND helpers", ("authnd_token_concurrency", "authnd_token_concurrency_auto",
                                   "authnd_token_subprocess_concurrency", "authnd_token_timeout")),
-        ("Gemini Free chunking", ("gemini_free_adaptive_split", "gemini_free_html_splitter",
-                                  "gemini_free_html_text_node_transport", "gemini_free_min_subchunk_body_chars",
-                                  "gemini_free_subchunk_balancer", "gemini_free_subchunk_concurrency",
-                                  "gemini_free_subchunk_payload_format", "gemini_free_subchunk_prompt_chars",
-                                  "gemini_free_subchunk_safety_chars", "gemini_free_subchunk_start_delay",
-                                  "gemini_free_subchunk_timeout", "gemini_free_subchunk_url_chars")),
     )),
     ("epub_output", "EPUB output", "Translation", (
         ("Layout & navigation", ("epub_layout_mode", "force_ncx_only", "epub_use_html_method")),
@@ -191,6 +242,35 @@ CURATED_SECTIONS: tuple = (
         ("Contents", ("disable_epub_gallery", "disable_automatic_cover_creation", "skip_non_spine_special_files",
                       "skip_unreferenced_epub_images")),
         ("Styles", ("attach_css_to_chapters", "epub_css_override_path")),
+        # the desktop's "Chapter styles" area: Interactive styles under Attach CSS, and the Interactive Images
+        # settings dialog's plain settings (profiles, prompts, references and the preview: Tools › Interactive
+        # Images, linked at the end of this page)
+        ("Interactive images", ("interactive_css_enabled", "interactive_images_auto_after_translation",
+                                "interactive_images_recompile_after", "interactive_images_text_model",
+                                "interactive_images_image_model", "interactive_images_max_references",
+                                "interactive_images_resolution", "interactive_images_aspect_ratio",
+                                "interactive_images_aspect_choices", "interactive_images_include_gender",
+                                "interactive_images_subjects", "interactive_images_reference_mode",
+                                "interactive_images_reference_custom_types",
+                                "interactive_images_reference_min_chars",
+                                "interactive_images_reference_max_characters",
+                                "interactive_images_profile_max_passages",
+                                "interactive_images_reference_sheets",
+                                "interactive_images_reference_sheets_sent",
+                                "interactive_images_reference_auto",
+                                "interactive_images_auto_expand", "interactive_images_auto_expand_mode",
+                                "interactive_images_auto_expand_custom_types",
+                                "interactive_images_skip_unspecified_art",
+                                "interactive_images_skip_without_glossary",
+                                "interactive_images_image_workers",
+                                # its max: the range field's other end (FOLDED_KEYS)
+                                "interactive_images_skip_range", "interactive_images_skip_range_max",
+                                # Media (Images / GIFs / Mixed) with its GIF skip range and video model; the
+                                # clip length / resolution are the Video output mode's tiles (shared keys)
+                                "interactive_images_gif_skip_range",
+                                "interactive_images_gif_skip_range_max", "interactive_images_video_model",
+                                # Enable TTS: a narration file per chapter (the voice / pool are the TTS tiles)
+                                "interactive_images_tts")),
         ("File names", ("retain_source_extension",)),
         ("Remote images", ("download_remote_image_urls", "remote_image_download_workers",
                            "remote_image_download_interval")),
@@ -211,7 +291,7 @@ CURATED_SECTIONS: tuple = (
     )),
     ("thinking", "Thinking & reasoning", "Models & keys", (
         # Enable thoughts follows the Streaming switch (Response handling & retries, owner 2026-10-08)
-        ("Gemini", ("enable_gemini_thinking", "thinking_budget", "thinking_level")),
+        ("Gemini", ("enable_gemini_thinking", "thinking_budget", "thinking_level", "gemini_long_decode")),
         ("OpenAI / OpenRouter", ("enable_gpt_thinking", "gpt_effort", "gpt_reasoning_tokens",
                                  "openrouter_use_reasoning_tokens", "pass_thinking_all_openai")),
         ("Anthropic", ("enable_anthropic_thinking", "anthropic_effort", "anthropic_force_adaptive",
@@ -275,8 +355,8 @@ def _glossary_dedupe_spec() -> VirtualSpec:
         type="bool",
         default=True,
         section="translation_defaults",
-        tooltip=("ON (default): removes glossary entries that have identical translated names in Pass 2. "
-                 "OFF: skips only Pass 2; Pass 1 raw-name deduplication remains enabled. "
+        tooltip=("ON (default): removes glossary entries with identical translated names in Pass 2. "
+                 "OFF: skips Pass 2; Pass 1 still removes only exactly identical raw names. "
                  "Applies to the next glossary extraction."),
     )
 
@@ -292,14 +372,21 @@ VIRTUAL_SPECS: dict = {
 def _folded_keys() -> dict:
     from glossarion_mobile.state.setting_writes import STREAMING_KEY, STREAMING_WRITES
 
-    # an API call delay tile's field takes a range ("5-7"): its max key has no tile of its own
+    # an API call delay tile's field takes a range ("5-7"): its max key has no tile of its own (also the
+    # Interactive Images skip range, "3-7")
     return {**{key: STREAMING_KEY for key in STREAMING_WRITES}, "delay_max": "delay",
-            "qa_scanner_settings.ai_truncation_api_call_delay_max": "qa_scanner_settings.ai_truncation_api_call_delay"}
+            "qa_scanner_settings.ai_truncation_api_call_delay_max": "qa_scanner_settings.ai_truncation_api_call_delay",
+            "interactive_images_skip_range_max": "interactive_images_skip_range",
+            "interactive_images_gif_skip_range_max": "interactive_images_gif_skip_range",
+            # the subtitle style editor edits the four keys together
+            **{key: "video_subtitle_style" for key in (
+                "video_subtitle_style_mode", "video_subtitle_override_styles", "video_subtitle_font_file")},
+            "video_ocr_user_prompt": "video_ocr_system_prompt"}   # one editor with both prompts
 
 
 #: Config keys a virtual control represents on mobile and that get no tile of their own (key -> virtual
 #: key): the Streaming switch stands for the four desktop streaming toggles and Enable thoughts; the API
-#: call delay tiles stand for their range max keys. They stay
+#: call delay tiles stand for their range max keys, the subtitle Style and OCR prompts tiles for all their editors' keys. They stay
 #: in their section's keys (counts, ``section_for_key``); ``SchemaAccess.specs_for`` leaves them out.
 FOLDED_KEYS: dict = _folded_keys()
 
@@ -316,6 +403,8 @@ def virtual_writes(key: str) -> tuple:
         from glossarion_mobile.state.setting_writes import STREAMING_WRITES
 
         return tuple(STREAMING_WRITES)
+    if key in ("video_subtitle_style", "video_ocr_system_prompt"):
+        return (key, *(name for name, tile in FOLDED_KEYS.items() if tile == key))
     return (key,)
 
 
@@ -332,13 +421,13 @@ SECTION_TITLES = {
     "other.processing": "Processing & extraction",
     "other.processing.extraction": "Chapter extraction",
     "other.image": "Image & vision",
-    "other.context": "Desktop display scaling & update check",
+    "other.context": "App updates",
 }
 
 #: Settings home order of the sections inside their groups (unlisted ones follow in schema order).
 SECTION_ORDER = (
     "translation_defaults", "direct_text.settings", "context_memory", "other.response", "other.processing",
-    "other.processing.extraction", "other.meta_data", "epub_output", "pdf", "other.image",
+    "other.processing.extraction", "other.meta_data", "epub_output", "pdf", "other.image", "other.subtitles",
     "main.model", "other.endpoints", "thinking", "provider_options", "keys.pools",
 )
 
@@ -510,6 +599,9 @@ def slider_params(spec: Any) -> Optional[tuple[float, float, int]]:
     kind = spec_type(spec)
     if kind not in ("int", "float"):
         return None
+    desktop = ANTI_DUPLICATE_SLIDERS.get(spec_attr(spec, "key"))
+    if desktop is not None:
+        return desktop
     low, high = _number(spec_attr(spec, "minimum", None)), _number(spec_attr(spec, "maximum", None))
     if low is None or high is None or high <= low:
         return None
@@ -658,6 +750,7 @@ def ordered_groups(names: Sequence[str]) -> list[str]:
 HEADING_OVERRIDES = {
     "use_custom_openai_endpoint": "Custom OpenAI endpoint",
     "openai_base_url": "Custom OpenAI endpoint",
+    "openai_endpoint_type": "Custom OpenAI endpoint",
     "azure_api_version": "Custom OpenAI endpoint",
     "override_gemma_for_custom_endpoint": "Custom OpenAI endpoint",
     "use_gemini_openai_endpoint": "Gemini custom endpoint",
@@ -699,6 +792,31 @@ def sub_heading(spec: Any) -> str:
     if spec_attr(spec, "parent", None) and len(parts) > 2:
         return " › ".join(humanize_key(part) for part in parts[1:-1])
     return ""
+
+
+#: Settings a section page shows first, under their own headings: section id -> ((heading, keys in order), ...).
+#: Model & API: the model above its API key (owner 2026-11-18: like the desktop main window and the Welcome).
+SECTION_LEAD_KEYS = {
+    "other.processing": (("Input & output", ("deep_scan",)),),
+    "main.model": (("Model & API key", ("model", "api_key")),),
+    "other.subtitles": (("Video & audio files", (
+        "video_subtitle_ask_again", "video_subtitle_source", "video_subtitle_source_language", "video_output_mode",
+        "video_output_container", "video_output_languages", "video_subtitle_output_format", "video_subtitle_style")),
+        ("Picture subtitles (OCR)", (
+            "video_ocr_model", "video_ocr_language", "video_ocr_use_detector", "video_ocr_flatten_to_white",
+            "video_ocr_skip_pinyin_lines", "video_ocr_skip_romanization_lines", "video_ocr_system_prompt",
+            "video_ocr_workers", "video_ocr_api_delay"))),
+}
+
+
+def lead_keys_first(section_id: str, specs: Sequence[Any], headings: dict) -> tuple[list, dict]:
+    """``(specs, headings)`` with the section's ``SECTION_LEAD_KEYS`` (those it has) moved to the top under
+    their headings; the rest keep their order and headings. Sections without lead keys are returned as given."""
+    lead_headings = {key: heading for heading, keys in SECTION_LEAD_KEYS.get(section_id, ()) for key in keys}
+    by_key = {str(spec_attr(spec, "key", "")): spec for spec in specs}
+    lead = [by_key[key] for key in lead_headings if key in by_key]
+    rest = [spec for key, spec in by_key.items() if key not in lead_headings]
+    return lead + rest, {**headings, **{key: heading for key, heading in lead_headings.items() if key in by_key}}
 
 
 def grouped_specs(specs: Sequence[Any]) -> tuple[list, dict]:

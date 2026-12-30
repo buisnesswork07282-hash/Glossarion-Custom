@@ -1,0 +1,20 @@
+[package]
+name = "glossarion-qa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fancy-regex = "0.13"
+glossarion-core = { path = "../glossarion-core" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# image_repair.rs: image identities (SHA-256) of the source EPUB's images
+sha2.workspace = true
+unicode-normalization = "0.1"
+zip.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

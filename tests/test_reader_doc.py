@@ -110,11 +110,46 @@ READER_MOVED = (
 _QURL_SCHEME = ("QUrl(src).scheme().lower()", "_url_scheme(src)")
 #: Documented Qt replacements inside moved methods: (mixin, member) -> [(old, new)].
 METHOD_EDITS = {
+    # the desktop reader's colour themes include the reader's own (interactive_css_presets.theme_list)
+    ("ReaderDocMixin", "_get_theme"): [(
+        "idx = self._theme_index if 0 <= self._theme_index < len(_READER_THEMES) else 0\n"
+        "    return _READER_THEMES[idx]",
+        "themes = getattr(self, '_theme_list', None) or _READER_THEMES\n"
+        "    idx = self._theme_index if 0 <= self._theme_index < len(themes) else 0\n"
+        "    return themes[idx]")],
     ("ReaderImagePreloadMixin", "run"): [_QURL_SCHEME],
     ("ReaderDocMixin", "_process_html"): [
         ("QUrl.fromLocalFile(warmed_path).toString()", "self._reader_file_url(warmed_path)"),
         ("QUrl.fromLocalFile(img_path).toString()", "self._reader_file_url(img_path)"),
         _QURL_SCHEME,
+    ],
+    # Interactive Images: the book's glossarion_interactive.css goes last in both page styles.
+    ("ReaderDocMixin", "_wrap_html"): [
+        ("_has_embedded_css = bool(_use_embedded and _embedded_css_block)\n",
+         "_has_embedded_css = bool(_use_embedded and _embedded_css_block)\n"
+         "    _interactive_css_block = self._get_interactive_css()\n"
+         # a book still translating: the chosen style's glx-book wrapper (interactive_css_presets.pending_book_stylesheet)
+         "    if _interactive_css_block and 'glx-book' not in body_html and self._pending_interactive_css():\n"
+         "        from interactive_images_core import BOOK_WRAPPER_CLOSE, BOOK_WRAPPER_OPEN\n"
+         "        body_html = BOOK_WRAPPER_OPEN + body_html + BOOK_WRAPPER_CLOSE\n"),
+        ("</style><script>", "{_interactive_css_block}</style><script>"),
+        # the reader's Interactive style choice: a forced preset replaces the book's own style in the embedded CSS
+        ("epub_css = self._get_embedded_css()\n        if epub_css:\n",
+         "epub_css = self._get_embedded_css()\n"
+         "        if epub_css and self._forced_interactive_css():\n"
+         "            own = self._book_interactive_css().replace('\\\\3C ', '<')\n"
+         "            if own:\n"
+         "                epub_css = epub_css.replace(own, '')\n"
+         "        if epub_css:\n"),
+        # Default Font ("Embedded CSS"): the interactive style's own font first
+        ("        body_html = BOOK_WRAPPER_OPEN + body_html + BOOK_WRAPPER_CLOSE\n",
+         "        body_html = BOOK_WRAPPER_OPEN + body_html + BOOK_WRAPPER_CLOSE\n"
+         "    if _use_embedded and _interactive_css_block:\n"
+         "        from interactive_css_presets import page_font\n"
+         "        _style_font = page_font(_interactive_css_block.replace('\\\\3C ', '<'))\n"
+         "        if _style_font:\n"
+         "            _font_stack = _style_font\n"),
+        ("</style></head><body>{body_html}", "{_interactive_css_block}</style></head><body>{body_html}"),
     ],
     # Reader load speed (2026-10-20, DISCREPANCIES "Reader load speed and page turns"): a plain
     # <title> / first h1-h3 is read without a BeautifulSoup parse; the soup decides everything else.
@@ -132,7 +167,27 @@ METHOD_EDITS = {
 
 #: EpubReaderDialog methods that changed in place (Phase 1: they now call shared code).
 READER_DIALOG_CHANGED = {"_finalize_post_load", "_render_current", "_open_google_translate",
-                         "_open_web_define", "_drain_live_queue", "_finish_live_translation"}
+                         "_open_web_define", "_drain_live_queue", "_finish_live_translation",
+                         # read-aloud (reader_tts_ui.ReaderTtsMixin): the toolbar button, the bar's place, the page-load
+                         # hook and the shutdown call
+                         "_setup_ui", "_on_reader_load_finished", "closeEvent",
+                         # the mobile-style top bar (Aa settings panel, ⋮ menu) and the Interactive style choice
+                         "__init__", "_on_theme_changed",
+                         # the font dropdown's "Default Font" entry (stored as "Embedded CSS")
+                         "_on_font_family_changed",
+                         # an interactive style colours the reader's chrome (TOC, bars, Aa panel)
+                         "_apply_reader_style",
+                         # "Add to auto redaction"
+                         "_show_reader_context_menu"}
+#: Members the Qt reader added after the move: the Qt file URL, the Aa settings panel and the Interactive style choice.
+READER_DIALOG_ADDED = {"_reader_file_url", "_build_settings_panel", "_fill_style_combo", "_sync_style_controls",
+                       "_on_theme_picked", "_on_style_preset_changed", "_set_style_preset",
+                       "_toggle_settings_panel", "_chrome_palette", "_chrome_widgets", "_apply_chrome_style",
+                       "_rebuild_theme_buttons", "_toggle_theme_editor", "_show_theme_editor",
+                       "_store_custom_theme", "_place_settings_panel", "_recolour_tts_status", "_refresh_chrome",
+                       "_colour_check_ticks",
+                       # "Add to auto redaction" in the page's right-click menu
+                       "_redact_line_at", "_add_redaction_lines"}
 
 
 # =============================================================================================
@@ -243,7 +298,7 @@ def test_qt_reader_classes_changed_only_the_documented_methods(legacy_tree, el):
         changed = {name for name, text in new.items() if name in old and old[name] != text}
         assert removed == moved_by_class[cls], cls
         if cls == "EpubReaderDialog":
-            assert added == {"_reader_file_url"}
+            assert added == READER_DIALOG_ADDED
             assert changed == READER_DIALOG_CHANGED
         else:
             assert not added and not changed, cls
@@ -269,6 +324,12 @@ def test_all_chapters_html_is_the_scroll_all_loop(legacy_tree):
     old = _member(legacy_tree, "EpubReaderDialog", "_render_current")
     new = _member(ast.parse((SRC / "epub_library.py").read_text(encoding="utf-8-sig")),
                   "EpubReaderDialog", "_render_current")
+    # the one addition since the extraction: without WebEngine (no loadFinished) read-aloud hears of the new page
+    # here (reader_tts_ui.ReaderTtsMixin._tts_on_page_loaded)
+    tts_hook = [n for n in new.body if isinstance(n, ast.If) and ast.unparse(n.test) == "not _HAS_WEBENGINE"
+                and "self._tts_on_page_loaded()" in ast.unparse(n)]
+    assert len(tts_hook) == 1
+    new.body.remove(tts_hook[0])
     extracted = _member(_module_tree("reader_doc"), "ReaderDocMixin", "_all_chapters_html")
     # the extracted body (docstring .. return) is the two statements it replaced
     expected_body = [ast.dump(s) for s in extracted.body[1:-1]]
@@ -589,7 +650,10 @@ def test_reader_threads_match_the_plain_api(legacy, tmp_path, monkeypatch):
 # 3. the page builder: legacy methods vs the new desktop class vs ReaderDocument
 # =============================================================================================
 
-_STUB_METHODS = READER_DOC_METHODS + ("_reader_file_url", "_all_chapters_html")
+_STUB_METHODS = READER_DOC_METHODS + ("_reader_file_url", "_all_chapters_html",
+                                      "_get_interactive_css", "_interactive_css_dirs",
+                                      "_forced_interactive_css", "_book_interactive_css",
+                                      "_interactive_output_dir", "_pending_interactive_css")
 
 
 def reader_stub(cls, state: dict):

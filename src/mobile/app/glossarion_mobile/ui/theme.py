@@ -14,6 +14,7 @@ Hit targets: Material 3 compact density shrinks visuals, never touch areas;
 from __future__ import annotations
 
 from enum import Enum
+import sys
 from typing import Any, Optional
 
 import flet as ft
@@ -24,6 +25,7 @@ __all__ = [
     "Appearance",
     "HIT_TARGET",
     "TEXT_THEME_COLOR",
+    "TOOLTIP_MAX_WIDTH",
     "apply_theme",
     "build_theme",
     "build_text_theme",
@@ -54,6 +56,31 @@ def hit_target() -> ft.BoxConstraints:
 
 
 HIT_TARGET = hit_target()
+#: the widest a tooltip grows before its text wraps (Flutter lets a tooltip run across the whole window)
+TOOLTIP_MAX_WIDTH = 420
+
+
+@ft.control("GlossarionScaledSwitch")
+class ScaledSwitch(ft.Switch):
+    """A native switch whose track follows the current theme text size."""
+
+
+_switch_type = ft.Switch
+
+
+def configure_switches(page: Any) -> None:
+    global _switch_type
+    try:
+        from flet_glossarion_native import native_widgets_available
+    except ImportError:
+        _switch_type = ft.Switch
+        return
+    _switch_type = ScaledSwitch if sys.platform in ("android", "ios") and native_widgets_available(page) else ft.Switch
+
+
+def toggle(**kwargs: Any) -> ft.Switch:
+    return _switch_type(**kwargs)
+
 
 _WEIGHTS = {
     400: ft.FontWeight.W_400,
@@ -103,12 +130,19 @@ def build_theme(
     amoled: bool = False,
     seed: str = tokens.SEED_COLOR,
     text_scale: float = 1.0,
+    desktop: bool = False,
+    palette: Optional[dict] = None,
 ) -> ft.Theme:
-    """Theme for one brightness. ``amoled`` only applies to the dark theme."""
+    """Theme for one brightness. ``amoled`` only applies to the dark theme. ``desktop`` (a desktop window:
+    a mouse, no touch scrolling): scrollbars stay visible on every scrolling list. ``palette``: Material role
+    overrides for the whole theme (the Custom colours, ``tokens.custom_roles``); the seed fills the rest."""
     scheme_overrides: dict[str, Any] = {}
-    if not dark and seed == tokens.SEED_COLOR:
+    if not dark and seed == tokens.SEED_COLOR and not palette:
         scheme_overrides["tertiary"] = tokens.TERTIARY_LIGHT  # Horn Plum; tertiaryContainer is generated
-    if dark and amoled:
+    full_palette = dict(palette) if palette else (dict(tokens.GOLD_DARK) if dark and seed == tokens.GOLD_ACCENT else None)
+    if full_palette:
+        scheme_overrides.update(full_palette)  # Gold's dark palette as given, or the Custom colours
+    if dark and amoled and not palette:
         for key in ("surface", "surface_container_lowest", "surface_container_low", "surface_container"):
             scheme_overrides[key] = tokens.AMOLED[key]
     return ft.Theme(
@@ -117,7 +151,11 @@ def build_theme(
         use_material3=True,
         visual_density=ft.VisualDensity.COMPACT,
         text_theme=build_text_theme(text_scale),
-        scaffold_bgcolor=tokens.AMOLED["scaffold"] if (dark and amoled) else None,
+        scaffold_bgcolor=(tokens.AMOLED["scaffold"] if (dark and amoled and not palette) else
+                          full_palette["surface"] if full_palette else None),
+        scrollbar_theme=ft.ScrollbarTheme(thumb_visibility=True, thickness=8, radius=4) if desktop else None,
+        # a long tooltip wraps at this width instead of running across the window (the desktop wrapped tooltips)
+        tooltip_theme=ft.TooltipTheme(size_constraints=ft.BoxConstraints(max_width=TOOLTIP_MAX_WIDTH)),
         page_transitions=ft.PageTransitionsTheme(
             android=ft.PageTransitionTheme.FADE_FORWARDS,  # fade-through (§6.3 motion)
             ios=ft.PageTransitionTheme.CUPERTINO,
@@ -128,17 +166,40 @@ def build_theme(
     )
 
 
+#: the colour role of the persistent panes (sidebar, drawer, side panel); ``apply_theme`` sets it
+_PANE_ROLE: list = [ft.Colors.SURFACE_CONTAINER_LOW]
+
+
+def pane_bgcolor() -> Any:
+    """The sidebar / drawer / side panel background: the cards' role for every accent, except Gold and Custom,
+    whose palettes give the sidebar its own colour (``surface_container_lowest``)."""
+    return _PANE_ROLE[0]
+
+
 def apply_theme(
     page: Any,
     appearance: Appearance = Appearance.SYSTEM,
     *,
     seed: str = tokens.SEED_COLOR,
     text_scale: float = 1.0,
+    palette: Optional[dict] = None,
 ) -> None:
-    """Set ``page.theme``/``dark_theme``/``theme_mode`` (no ``update()``)."""
+    """Set ``page.theme``/``dark_theme``/``theme_mode`` (no ``update()``).
+
+    ``palette`` (the Custom colours' Material roles): both themes take it, and the theme mode follows its
+    background (a dark background is the dark theme), so the System / Light / Dark choice does not apply."""
+    from glossarion_mobile import desktop_window
+
     appearance = Appearance(appearance)
-    page.theme = build_theme(dark=False, seed=seed, text_scale=text_scale)
-    page.dark_theme = build_theme(dark=True, amoled=appearance is Appearance.AMOLED, seed=seed, text_scale=text_scale)
+    _PANE_ROLE[0] = (ft.Colors.SURFACE_CONTAINER_LOWEST if (palette or seed == tokens.GOLD_ACCENT)
+                     else ft.Colors.SURFACE_CONTAINER_LOW)
+    desktop = bool(desktop_window.desktop_platform(page))
+    page.theme = build_theme(dark=False, seed=seed, text_scale=text_scale, desktop=desktop, palette=palette)
+    page.dark_theme = build_theme(dark=True, amoled=appearance is Appearance.AMOLED, seed=seed, text_scale=text_scale,
+                                  desktop=desktop, palette=palette)
+    if palette:
+        page.theme_mode = ft.ThemeMode.DARK if tokens.is_dark_color(palette["surface"]) else ft.ThemeMode.LIGHT
+        return
     page.theme_mode = {
         Appearance.SYSTEM: ft.ThemeMode.SYSTEM,
         Appearance.LIGHT: ft.ThemeMode.LIGHT,

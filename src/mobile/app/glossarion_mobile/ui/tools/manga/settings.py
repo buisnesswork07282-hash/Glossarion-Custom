@@ -20,9 +20,9 @@ keys), rendered with the shared Settings tiles (locks, defaults, reset and help 
   context, image request quality, the manga output token limit.
 * **Glossary workflow** — use / generate / load / clear / auto-load / compress / debug subfolder.
 * **Inpainting** — the method with its status chip (Preloaded · Loading · Not downloaded ·
-  Needs key): Skip, Local / API model (ONNX aot / anime / lama with the model rows, the custom
-  image-edit endpoint with Edit Prompt, Batch Image Requests and Test), Replicate (key), Hybrid
-  and the Torch JIT / ollama / sd_local models disabled with their reasons.
+  Needs key): Skip, Replicate (key), Local (ONNX aot / anime / lama with the model rows), API
+  (the custom image-edit endpoint with Edit Prompt, Batch Image Requests and Test), Hybrid and
+  the Torch JIT / ollama / sd_local models disabled with their reasons.
 * **Rendering** — a live sample bubble over font, size mode, background, text colour, shadow,
   safe area, constrain to bubble, caps, wrapping and line spacing; presets Manga / Manhwa /
   Large Text and Reset.
@@ -45,9 +45,11 @@ from glossarion_mobile.services import manga as svc
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.field_commit import commit_on_blur
 from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subtitle
+from glossarion_mobile.ui.components.switch_row import switch_row
+from glossarion_mobile.ui.settings.manga_layout import MANGA_SECTION, SCHEMA_GROUPS, group_manga_keys
 from glossarion_mobile.ui.tools.common import hint_text, schema_tiles
-from glossarion_mobile.ui.tools.manga.common import MangaTab, push, reason_or_chip
-from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard
+from glossarion_mobile.ui.tools.manga.common import MangaTab, font_choices, push, reason_or_chip
+from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard, toggle
 from glossarion_mobile.ui.tools.manga.models import ModelDownloadRow, ModelManagerSheet
 
 __all__ = ["CURATED_KEYS", "SCHEMA_GROUPS", "SettingsTab", "group_manga_keys", "preview_style"]
@@ -62,43 +64,6 @@ RESET_CONFIRM_TEXT = ("Are you sure you want to reset all rendering settings to 
                       "• All other rendering options")
 
 log = logging.getLogger("glossarion.tools.manga")
-
-#: Schema groups of the "All manga settings" card (desktop dialog tab order).
-SCHEMA_GROUPS = (
-    ("ocr", "OCR"),
-    ("detection", "Bubble detection"),
-    ("context", "Context"),
-    ("inpainting", "Inpainting & mask"),
-    ("rendering", "Rendering"),
-    ("font_sizing", "Font sizing"),
-    ("preprocessing", "Preprocessing"),
-    ("compression", "Image compression"),
-    ("tiling", "Tiling"),
-    ("advanced", "Advanced"),
-    ("manual_edit", "Manual edit"),
-    ("other", "Other"),
-)
-_DETECTION_OCR_KEYS = re.compile(r"^manga_settings\.ocr\.(bubble_|detector_type|detect_|rtdetr_|"
-                                 r"use_rtdetr_for_ocr_regions|skip_rtdetr_merging|preserve_empty_blocks)")
-_PREFIX_GROUPS = (
-    (r"^manga_settings\.ocr\.", "ocr"),
-    (r"^manga_settings\.inpainting\.", "inpainting"),
-    (r"^manga_settings\.(mask_dilation|dilation_|use_all_iterations|all_iterations|"
-     r"\w*dilation_iterations|auto_iterations|cloud_)", "inpainting"),
-    (r"^manga_settings\.rendering\.", "rendering"),
-    (r"^manga_settings\.font_sizing\.", "font_sizing"),
-    (r"^manga_settings\.preprocessing\.", "preprocessing"),
-    (r"^manga_settings\.compression\.", "compression"),
-    (r"^manga_settings\.tiling\.", "tiling"),
-    (r"^manga_settings\.advanced\.", "advanced"),
-    (r"^manga_settings\.manual_edit\.", "manual_edit"),
-    (r"^(rapidocr_|qwen2vl_|manga_ocr_)", "ocr"),
-    (r"^manga_(bg_|font|text_|shadow_|safe_area|constrain|force_caps|strict_text|free_text|max_font|"
-     r"min_readable)", "rendering"),
-    (r"^manga_(inpaint|skip_inpaint|local_inpaint|disable_inpaint|custom|[\w-]*_model_path)", "inpainting"),
-    (r"^manga_(full_page|visual_context|glossary)", "context"),
-    (r"^experimental_translate_all$", "advanced"),
-)
 
 #: Keys the curated cards edit (left out of the generic groups).
 CURATED_KEYS = frozenset({
@@ -129,24 +94,6 @@ COLOR_SWATCHES = ((0, 0, 0), (255, 255, 255), (102, 0, 0), (204, 128, 128), (30,
 SAMPLE_TEXT = "Wait… you're the one\nwho saved me?"
 #: Config keys the Files tab persists on every list change (not settings: no re-render).
 FILES_KEYS = frozenset({svc.K_SELECTED, svc.K_SKIPPED, svc.K_FOLDER_ROOTS, svc.K_SPLIT_SUBFOLDERS})
-
-
-def group_manga_keys(keys: Sequence[str], *, exclude: frozenset = frozenset()) -> list:
-    """``[(group id, title, keys)]`` for the schema keys of ``manga.settings`` (desktop tab order)."""
-    buckets: dict = {gid: [] for gid, _title in SCHEMA_GROUPS}
-    for key in keys:
-        if key in exclude:
-            continue
-        if _DETECTION_OCR_KEYS.search(key):
-            buckets["detection"].append(key)
-            continue
-        group = "other"
-        for pattern, gid in _PREFIX_GROUPS:
-            if re.search(pattern, key):
-                group = gid
-                break
-        buckets[group].append(key)
-    return [(gid, title, tuple(buckets[gid])) for gid, title in SCHEMA_GROUPS if buckets[gid]]
 
 
 def _rgb(value: Any, default: tuple) -> tuple:
@@ -306,6 +253,8 @@ class SettingsTab(MangaTab):
                       self.inpaint_card, self.render_card, self.all_card],
             expand=True, spacing=tokens.SPACING["md"], padding=ft.Padding.symmetric(horizontal=12, vertical=8),
             key=self.key)
+        # an old 'local' + 'custom-image-edit' config moves to the API method (desktop does the same)
+        self.set_many(svc.inpaint_migration_updates(self.config()))
         self.refresh(push_now=False)
         self._build_all_groups()
         return self.root
@@ -463,13 +412,15 @@ class SettingsTab(MangaTab):
                                   on_click=lambda e: self.ctx.go("settings.keys.pool", {"pool": "qa_vision"}),
                                   key=self.k("ms-vision-keys")),
                 ], wrap=True, spacing=8),
-                ft.Switch(label="Disable all thinking", value=disable_thinking, key=self.k("ms-ocr-no-thinking"),
-                          tooltip="Applies only to custom-api manga OCR requests. Removes thinking params for "
-                                  "faster OCR.",
-                          on_change=lambda e: self.set(("manga_settings", "ocr", "manga_ocr_disable_thinking"),
-                                                       bool(e.control.value))),
+                switch_row(toggle(value=disable_thinking, key=self.k("ms-ocr-no-thinking"),
+                                     tooltip="Applies only to custom-api manga OCR requests. Removes thinking "
+                                             "params for faster OCR.",
+                                     on_change=lambda e: self.set(("manga_settings", "ocr",
+                                                                   "manga_ocr_disable_thinking"),
+                                                                  bool(e.control.value))),
+                           "Disable all thinking"),
                 ft.Row([
-                    ft.Switch(label="Batch OCR requests", value=batch, key=self.k("ms-ocr-batch"),
+                    toggle(label="Batch OCR requests", value=batch, key=self.k("ms-ocr-batch"),
                               on_change=lambda e: self.set("manga_custom_api_ocr_batch_enabled",
                                                            bool(e.control.value))),
                     ft.Dropdown(options=[ft.DropdownOption(key=str(n), text=str(n)) for n in range(1, 33)],
@@ -488,15 +439,23 @@ class SettingsTab(MangaTab):
                 row = self._download_row(f"rapidocr-{model_id}", model_id, key_prefix=self.k(f"ms-rapidocr-{model_id}"),
                                          allow_load=False, on_change=lambda entry: self.refresh())
                 out.append(row.control)
-        elif provider == "hayai-ocr":
+        elif provider in ("hayai-ocr", "qota-ocr", "ppocrv5-korean", "paddleocr-vl"):
             known = {e.id for e in self.session.models.entries()}
             for model_id in svc.ocr_model_ids(provider):
                 if model_id in known:
                     row = self._download_row(f"ocr-{model_id}", model_id, key_prefix=self.k(f"ms-{model_id}"),
                                              allow_load=False, on_change=lambda entry: self.refresh())
                     out.append(row.control)
-            out.append(hint_text("Reads each bubble the detector finds, on this device (Japanese horizontal and "
-                                 "vertical, Chinese, Korean, English). The three files download once."))
+            out.append(hint_text({
+                "hayai-ocr": "Reads each bubble the detector finds, on this device (Japanese horizontal and "
+                             "vertical, Chinese, Korean, English). The three files download once.",
+                "qota-ocr": "Reads each bubble the detector finds, line by line (Korean mixed with Japanese, "
+                            "Chinese and English; vertical text too). The files download once.",
+                "ppocrv5-korean": "Reads each bubble the detector finds, line by line (Korean). "
+                                  "The files download once.",
+                "paddleocr-vl": "Reads each bubble the detector finds with PaddleOCR-VL on a local llama.cpp "
+                                "server (about 1.8 GB, slow without a GPU). The files download once.",
+            }[provider]))
         return out
 
     def _secret_row(self, title: str, key: str, ui_key: str, cfg: dict) -> ft.Control:
@@ -603,16 +562,66 @@ class SettingsTab(MangaTab):
             self.set(key, str(value or ""))
             return None
 
+        from glossarion_mobile.services.prompt_placeholders import links_for_setting
+
+        # the manga glossary prompt goes through build_prompt: its placeholders are marked (the OCR / context
+        # prompts have none)
         self.editor = PromptEditor(self._editor_ctx(), title=title, value=current, default=default, on_save=save,
-                                   subtitle=key)
+                                   subtitle=key, links=links_for_setting(key, self.config))
         return self.editor.show()
 
+    def _image_edit_profile_bar(self) -> Any:
+        """The image edit prompt profile row (the desktop Custom Image Edit Prompt dialog's profiles:
+        ``manga_env.ImageEditPromptProfiles`` in the Glossary settings' ``ProfileBar``; Default, Translate SFX,
+        Translate SFX + background text, ＋ New · 💾 Save · 🗑 Delete / ↺ Reset)."""
+        from glossarion_mobile.ui.glossary.settings_tabs import ProfileBar
+        from glossarion_mobile.ui.tools.review import ReviewProfileSource
+
+        class ImageEditProfileSource(ReviewProfileSource):
+            noun = "image edit prompt profiles"
+
+            def profiles_class(self) -> Any:
+                cls = svc.core_attr("manga_env", "ImageEditPromptProfiles")
+                if cls is None:
+                    raise RuntimeError("manga_env.ImageEditPromptProfiles is not in this build")
+                return cls
+
+        self.image_edit_profile_bar = ProfileBar(
+            self.ctx, self.k("image_edit"), prompt_keys=("custom_image_edit_system_prompt", "custom_image_edit_user_prompt"),
+            source=ImageEditProfileSource(self.ctx), label="Image edit prompt profile", fields=("system", "user"),
+            noun="image edit")
+        return self.image_edit_profile_bar
+
     def edit_image_edit_prompts(self) -> Any:
-        """Custom image edit system prompt (+ optional user prompt) — ``_sync_custom_image_edit_prompt`` keys."""
+        """Custom image edit system prompt (+ optional user prompt) — ``_sync_custom_image_edit_prompt`` keys.
+
+        With the image edit prompt profiles (the row above Edit Prompt), this edits the selected profile's
+        system prompt; its user prompt is kept."""
+        from glossarion_mobile.services.prompt_placeholders import links_for_setting
         from glossarion_mobile.ui.settings.editors import PromptEditor
 
         cfg = self.config()
         default = self._default_prompt("image_edit")
+        bar = getattr(self, "image_edit_profile_bar", None)
+        profiles = bar.profiles if bar is not None else None
+        if profiles is not None:
+            name = bar.selected
+            shipped = (profiles.builtin_texts(name) or {}).get("system") or default or ""
+            current = str(profiles.texts.get("system") or "") or shipped
+
+            def save_profile(value: Any) -> Optional[str]:
+                texts = dict(profiles.texts)
+                texts["system"] = str(value or "").strip() or shipped
+                profiles.stage(name, texts)
+                if not bar._persist():
+                    return "Could not save the image edit prompt profile. Please try again."
+                return None
+
+            self.editor = PromptEditor(self._editor_ctx(), title=f"Custom image edit prompt · {name}", value=current,
+                                       default=shipped or None, on_save=save_profile,
+                                       subtitle="custom_image_edit_system_prompt · {target_lang} = the output language",
+                                       links=links_for_setting("custom_image_edit_system_prompt", self.config))
+            return self.editor.show()
         current = (str(cfg.get("custom_image_edit_system_prompt") or "") or str(cfg.get("custom_image_edit_prompt") or "")
                    or (default or ""))
 
@@ -622,7 +631,8 @@ class SettingsTab(MangaTab):
             return None
 
         self.editor = PromptEditor(self._editor_ctx(), title="Custom image edit prompt", value=current,
-                                   default=default, on_save=save, subtitle="custom_image_edit_system_prompt")
+                                   default=default, on_save=save, subtitle="custom_image_edit_system_prompt",
+                                   links=links_for_setting("custom_image_edit_system_prompt", self.config))
         return self.editor.show()
 
     # ---- detection ---------------------------------------------------------------------------------
@@ -630,8 +640,10 @@ class SettingsTab(MangaTab):
     def _detection_controls(self, cfg: dict) -> list:
         enabled = bool(svc.effective_setting(cfg, svc.P_BUBBLE_DETECTION, True))
         current = str(svc.effective_setting(cfg, svc.P_DETECTOR, "rtdetr_onnx") or "rtdetr_onnx")
-        controls: list = [ft.Switch(label="AI bubble detection", value=enabled, key=self.k("ms-bubble-detection"),
-                                    on_change=lambda e: self.set(svc.P_BUBBLE_DETECTION, bool(e.control.value)))]
+        controls: list = [switch_row(toggle(value=enabled, key=self.k("ms-bubble-detection"),
+                                               on_change=lambda e: self.set(svc.P_BUBBLE_DETECTION,
+                                                                            bool(e.control.value))),
+                                     "AI bubble detection")]
         for row in svc.detector_rows():
             selected = row.value == current
             controls.append(ft.ListTile(
@@ -707,15 +719,16 @@ class SettingsTab(MangaTab):
             ft.TextButton(content="Open translation settings", icon=ft.Icons.SETTINGS,
                           on_click=lambda e: self.ctx.go("settings"), key=self.k("ms-ctx-open-settings")),
             ft.Row([
-                ft.Switch(label="Full page context", value=full_page, key=self.k("ms-full-page"),
+                toggle(label="Full page context", value=full_page, key=self.k("ms-full-page"),
                           on_change=lambda e: self.set("manga_full_page_context", bool(e.control.value))),
                 ft.TextButton(content="Edit prompt", icon=ft.Icons.EDIT_NOTE, key=self.k("ms-full-page-prompt"),
                               on_click=lambda e: self.edit_prompt("manga_full_page_context_prompt",
                                                                   "Full page context prompt", "context")),
             ], wrap=True, spacing=8),
-            ft.Switch(label="Include page image in translation requests (visual context)", value=visual,
-                      key=self.k("ms-visual"), on_change=lambda e: self.set("manga_visual_context_enabled",
-                                                                    bool(e.control.value))),
+            # its label ran off the screen as a Switch label (owner, 2026-10-28): switch_row wraps it
+            switch_row(toggle(value=visual, key=self.k("ms-visual"),
+                                 on_change=lambda e: self.set("manga_visual_context_enabled", bool(e.control.value))),
+                       "Include page image in translation requests (visual context)"),
         ]
         tiles, found = schema_tiles(self.ctx, ("manga_settings.compression.enabled", "manga_settings.compression.format",
                                                "manga_settings.compression.jpeg_quality",
@@ -729,6 +742,7 @@ class SettingsTab(MangaTab):
         enabled = bool(svc.effective_setting(cfg, "manga_glossary_enabled", False))
         compress = bool(cfg.get("compress_glossary_prompt", True))  # MangaEnvMixin's read of the shared key
         debug = bool(svc.effective_setting(cfg, "manga_glossary_debug_ocr_text", False))
+        images = bool(svc.effective_setting(cfg, "manga_glossary_include_images", True))
         auto = not bool(svc.effective_setting(cfg, "manga_glossary_auto_load_suppressed", False))
         custom = str(cfg.get("manga_custom_glossary_path") or "")
         generated = str(cfg.get("manga_generated_glossary_path") or "")
@@ -736,8 +750,9 @@ class SettingsTab(MangaTab):
                   (f"Generated: {os.path.basename(generated)}" if generated else "No glossary loaded"))
         files_tab = getattr(self.screen, "files_tab", None) if self.screen is not None else None
         return [
-            ft.Switch(label="Use loaded/generated glossary for translation", value=enabled, key=self.k("ms-glossary-on"),
-                      on_change=lambda e: self.set("manga_glossary_enabled", bool(e.control.value))),
+            switch_row(toggle(value=enabled, key=self.k("ms-glossary-on"),
+                                 on_change=lambda e: self.set("manga_glossary_enabled", bool(e.control.value))),
+                       "Use loaded/generated glossary for translation"),
             ft.Row([
                 ft.TextButton(content="Glossary prompt", icon=ft.Icons.EDIT_NOTE, key=self.k("ms-glossary-prompt"),
                               on_click=lambda e: self.edit_prompt("manga_glossary_prompt", "Manga glossary prompt",
@@ -746,13 +761,18 @@ class SettingsTab(MangaTab):
                                      on_click=lambda e: self.ctx.spawn(files_tab.start(glossary_only=True))
                                      if files_tab is not None else None),
             ], wrap=True, spacing=8),
-            ft.Switch(label="Compress Glossary Prompt (same setting as Glossary Settings)", value=compress,
-                      key=self.k("ms-glossary-compress"),
-                      on_change=lambda e: self.set("compress_glossary_prompt", bool(e.control.value))),
-            ft.Switch(label="Save OCR/glossary debug subfolder", value=debug, key=self.k("ms-glossary-debug"),
-                      on_change=lambda e: self.set("manga_glossary_debug_ocr_text", bool(e.control.value))),
-            ft.Switch(label="Auto-load the generated glossary for this folder", value=auto, key=self.k("ms-glossary-auto"),
-                      on_change=lambda e: self._set_auto_load(bool(e.control.value))),
+            switch_row(toggle(value=images, key=self.k("ms-glossary-images"),
+                                 on_change=lambda e: self.set("manga_glossary_include_images", bool(e.control.value))),
+                       "Include page images in glossary generation"),
+            switch_row(toggle(value=compress, key=self.k("ms-glossary-compress"),
+                                 on_change=lambda e: self.set("compress_glossary_prompt", bool(e.control.value))),
+                       "Compress Glossary Prompt (same setting as Glossary Settings)"),
+            switch_row(toggle(value=debug, key=self.k("ms-glossary-debug"),
+                                 on_change=lambda e: self.set("manga_glossary_debug_ocr_text", bool(e.control.value))),
+                       "Save OCR/glossary debug subfolder"),
+            switch_row(toggle(value=auto, key=self.k("ms-glossary-auto"),
+                                 on_change=lambda e: self._set_auto_load(bool(e.control.value))),
+                       "Auto-load the generated glossary for this folder"),
             ft.Row([
                 ft.FilledTonalButton(content="Load glossary", icon=ft.Icons.FILE_OPEN, key=self.k("ms-glossary-load"),
                                      on_click=lambda e: self.ctx.spawn(self.load_glossary())),
@@ -806,9 +826,11 @@ class SettingsTab(MangaTab):
                 if row.disabled else None,
                 on_click=None if row.disabled else (lambda e, v=row.value: self.select_inpaint(v)),
                 key=self.k(f"ms-inpaint-{row.value}-{self._gen}")))
-        if method == "local":
+        if method == "api":
+            controls += self._image_edit_controls(cfg)
+        elif method == "local":
             controls.append(ft.Row([
-                ft.Text("Local / API model", theme_style=ft.TextThemeStyle.TITLE_SMALL),
+                ft.Text("Local model", theme_style=ft.TextThemeStyle.TITLE_SMALL),
                 ft.IconButton(icon=ft.Icons.INFO_OUTLINE, tooltip="Model information", key=self.k("ms-model-info"),
                               size_constraints=HIT_TARGET, on_click=lambda e, m=local: self.show_model_info(m)),
             ], spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER))
@@ -835,9 +857,7 @@ class SettingsTab(MangaTab):
                         reason="Model downloads unavailable",
                         detail=(f"The model registry (manga_models) has no download for {local}."
                                 if self.session.models.available else svc.MISSING_CORE + " (manga_models).")))
-            elif local == "custom-image-edit":
-                controls += self._image_edit_controls(cfg)
-            if local and local != "custom-image-edit":
+            if local:
                 controls += self._model_file_controls(cfg, local)
         elif method == "cloud":
             quality = str(cfg.get("manga_inpaint_quality", "high") or "high")
@@ -960,13 +980,13 @@ class SettingsTab(MangaTab):
         picked = local is not None
         if method == "local" and local is None:
             local = svc.current_inpaint_choice(self.config())[1]
-            if svc.value_reason(svc.K_LOCAL_MODEL, local):
+            if local == svc.IMAGE_EDIT_MODEL or svc.value_reason(svc.K_LOCAL_MODEL, local):
                 local = svc.phone_local_model()
         for key, value in svc.inpaint_choice_updates(method, local).items():
             self.set(key, value)
         if picked and method == "local" and local:
             self.set_many(svc.model_choice_updates("inpaint", local))  # kept on the phone's runs
-        if local == "custom-image-edit" and method == "local":
+        if method == "api":
             endpoint = str(self.config().get(svc.K_EDIT_ENDPOINT) or "")
             self.set(svc.K_USE_EDIT_ENDPOINT, bool(endpoint))
         self.refresh()
@@ -1000,9 +1020,10 @@ class SettingsTab(MangaTab):
                                               "which this build does not provide yet."))
         return [
             self.endpoint_field,
+            self._image_edit_profile_bar().control,
             ft.Row(test_row, wrap=True, spacing=8),
             ft.Row([
-                ft.Switch(label="Batch Image Requests", value=batch, key=self.k("ms-edit-batch"),
+                toggle(label="Batch Image Requests", value=batch, key=self.k("ms-edit-batch"),
                           on_change=lambda e: self.set("manga_batch_image_requests_enabled", bool(e.control.value))),
                 ft.Dropdown(options=[ft.DropdownOption(key=str(n), text=str(n)) for n in range(1, 33)],
                             value=str(max(1, min(32, size))), width=96, dense=True, key=self.k("ms-edit-batch-size"),
@@ -1149,18 +1170,7 @@ class SettingsTab(MangaTab):
 
     def available_fonts(self, cfg: dict) -> list:
         """Imported fonts (config ``custom_fonts``) + the font catalog of the shared core when present."""
-        found: list = []
-        catalog = svc.core_attr("manga_settings_defaults", "available_fonts", "list_fonts")
-        if callable(catalog):
-            try:
-                found.extend(str(p) for p in catalog(cfg) or ())
-            except Exception:
-                log.debug("font catalog failed", exc_info=True)
-        for entry in cfg.get("custom_fonts") or []:
-            path = entry.get("path") if isinstance(entry, dict) else entry
-            if path and os.path.isfile(str(path)) and str(path) not in found:
-                found.append(str(path))
-        return found
+        return font_choices(cfg)
 
     def select_font(self, path: str) -> None:
         self.set("manga_font_path", path)
@@ -1186,8 +1196,8 @@ class SettingsTab(MangaTab):
         return path
 
     def _switch(self, label: str, key: Any, value: bool, ui_key: str) -> ft.Control:
-        return ft.Switch(label=label, value=bool(value), key=self.k(ui_key),
-                         on_change=lambda e: self._set_and_preview(key, bool(e.control.value)))
+        return switch_row(toggle(value=bool(value), key=self.k(ui_key),
+                                    on_change=lambda e: self._set_and_preview(key, bool(e.control.value))), label)
 
     def _segmented(self, label: str, key: Any, options: Sequence[tuple], value: str, ui_key: str) -> ft.Control:
         return ft.Column([
@@ -1374,8 +1384,9 @@ class SettingsTab(MangaTab):
     def _section_keys(self) -> list:
         settings = getattr(self.ctx, "settings", None)
         schema = getattr(settings, "schema", None) if settings is not None else None
-        section = schema.section("manga.settings") if schema is not None and getattr(schema, "available", False) else None
-        return list(section.keys) if section is not None else []
+        section = schema.section(MANGA_SECTION) if schema is not None and getattr(schema, "available", False) else None
+        # settings that are not available on mobile are not listed (or counted): no "Not available on mobile" rows
+        return [key for key in section.keys if schema.availability(key)[0]] if section is not None else []
 
     def _build_all_groups(self) -> None:
         keys = self._section_keys()

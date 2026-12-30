@@ -9,28 +9,32 @@ the session's methods run on the io pool:
 * **Book / piece navigation**: ``session.books`` (another discovered book: ``switch_book``) and
   ``session.pieces`` with the dialog's sidebar labels (``piece_summary``): a ``Dropdown`` and
   ``‹ ›`` steppers.
-* **Legend filter chips** (the dialog's legend: "green ok" · "yellow density/tag-level" ·
-  "purple MT inaccurate" · "red dropped/added/empty/untranslated") filter the rows.
-* **Row cards**: source (small, muted) over an editable output field with the status colour
-  bar and reason; a changed field saves on blur through ``save_row`` (the shared save
-  semantics incl. Manual editing). A save replaces only that row's card (and the header
+* **Legend filter buttons** (the dialog's legend: "green ok" · "yellow density/tag-level" ·
+  "purple MT inaccurate" · "red dropped/added/empty/untranslated", shown as the tooltips) filter the
+  rows; one row of short word buttons with their counts: OK · Tags · MT · Lost.
+* **Row cards** (the dialog's ``_add_review_row``): a frame tinted by the status, the tag label
+  and reason, the source (small, muted), the MT preview, an editable output field saved 500 ms
+  after typing stops and on blur through ``save_row`` (the shared save semantics incl. Manual
+  editing), ↩️ Undo All Edits (``undo_row``), 📥 Inject and the source / output length bars; the
+  summary is the dialog's detail header. A save replaces only that row's card (and the header
   counts): the other fields keep their focus and text. Full re-renders (piece / book / filter /
   layout changes, an action's result) first save any typed text, and the 2 s poll does not
   reload while a field has focus or unsaved text.
 * **Machine translation**: provider sheet (Auto / Google / DeepL / Bing / Yandex; Argos shown
   disabled: "Offline engine (ctranslate2) not available on mobile"; the free fallback chain
   skips it), "🔑 Configure … API Key…" (``set_machine_translation_credentials``: encrypted like
-  the desktop's), "🌐 Generate Machine Translation Preview" (``machine_translation_preview``)
-  and per-row **Inject MT** (``inject_machine_translation``).
-* **🟣 Flag Inaccurate** (``flag_inaccurate``) with "Set Score Threshold…" / "Reset Threshold".
+  the desktop's), "🌐 Translate" (the dialog's "Generate Machine Translation Preview",
+  ``machine_translation_preview``) and per-row **Inject MT** (``inject_machine_translation``).
+* **🟣 Flag** (the dialog's "Flag Inaccurate", ``flag_inaccurate``) with "Set Score Threshold…" /
+  "Reset Threshold".
 * **Piece ⋯**: Mark as Completed / Undo (``translation_progress.json`` +
-  ``SDLXLIFF/review_status_overrides.json``), Edit Output (the text editor on the output file).
+  ``SDLXLIFF/review_status_overrides.json``) - the dialog has no Edit Output.
 * **↻ Refresh** (``refresh(force=True)``: missing / stale sidecars are regenerated) and a 2 s
   ``changed_on_disk`` poll while the screen is visible: on top of the stack and the app in the
   foreground (like the Library and Book page pollers).
-* **Notepad layout** (tablets only): the piece's whole output document (``notepad_document``,
-  built on the io pool) in a code editor (XML) saved with ``edit_document`` + ``flush_edits``;
-  on phones the layout toggle is shown disabled with the ReasonChip "Tablet layout only".
+* **Notepad layout**: the desktop's rendered, live HTML editor in a WebView
+  (``sdlxliff_notepad.NotepadView``: the shared editing script, captures saved through
+  ``edit_document`` + ``flush_edits``); where no WebView runs the toggle is disabled with its reason.
 * **Edits are never dropped**: like the dialog's ``closeEvent`` (Notepad HTML captured, queued
   edits flushed), leaving the reviewer saves an edited Notepad document and any typed row text;
   a re-render (piece / book / filter / layout / refresh) saves them first too.
@@ -50,28 +54,51 @@ from typing import Any, Callable, Mapping, Optional
 
 import flet as ft
 
+from glossarion_mobile.services import platform_caps
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.foreground import poll_sleep
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
-from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard
-from glossarion_mobile.ui.tools.common import hint_text
+from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard, toggle
+from glossarion_mobile.ui.tools.common import hint_text, recall_workspace, remember_workspace
 
-__all__ = ["ARGOS_REASON", "LEGEND", "NOTEPAD_REASON", "PROVIDERS", "ReviewerBinding", "ReviewerRequest",
-           "SdlxliffScreen", "open_reviewer", "request_open", "sidecar_path_for", "take_request"]
+__all__ = ["ARGOS_REASON", "LAST_PREF", "LEGEND", "NOTEPAD_REASON", "PROVIDERS", "ReviewerBinding", "ReviewerRequest",
+           "SdlxliffScreen", "last_workspace", "open_reviewer", "request_open", "sidecar_path_for", "take_request"]
 
 log = logging.getLogger("glossarion.tools.sdlxliff")
+
+
+def review_tag_label(row: Mapping[str, Any]) -> str:
+    """A row's HTML counter in the desktop's words (``_tag_label_text``): ``p(2)``, ``h1 -> p``,
+    ``Added h2(2)`` / ``Empty p(3)`` for a one-sided row, ``text`` for untagged text."""
+    try:
+        from sdlxliff_review_core import SdlxliffReviewCoreMixin
+
+        label = SdlxliffReviewCoreMixin._tag_label_text(
+            row.get("source_tag"), row.get("target_tag"), row.get("source_tag_label"), row.get("target_tag_label"))
+        return "" if label == "-" else label
+    except Exception:
+        source_tag = str(row.get("source_tag_label") or row.get("source_tag") or "")
+        target_tag = str(row.get("target_tag_label") or row.get("target_tag") or "")
+        return source_tag if not target_tag or target_tag == source_tag else (
+            f"{source_tag} -> {target_tag}" if source_tag else target_tag)
 
 #: The dialog's legend (``_legend_status_label`` texts and statuses).
 LEGEND = (("green", "green ok"), ("yellow", "yellow density/tag-level"), ("purple", "purple MT inaccurate"),
           ("red", "red dropped/added/empty/untranslated"))
+#: The filter buttons' words (mobile hotfix 1 #3: the four fit one row; the legend text is the tooltip)
+LEGEND_WORDS = {"green": "OK", "yellow": "Tags", "purple": "MT", "red": "Lost"}
 STATUS_COLORS = {"green": "#28a745", "yellow": "#d39e00", "purple": "#b967ff", "red": "#dc3545"}
+#: The action buttons (the dialog's "🌐 Generate Machine Translation Preview" / "🟣 Flag Inaccurate")
+TRANSLATE_LABEL = "🌐 Translate"
+FLAG_LABEL = "🟣 Flag"
 #: ``MACHINE_TRANSLATION_PROVIDER_LABELS`` order (the session's labels win when present).
 PROVIDERS = (("auto", "Auto"), ("google", "Google"), ("deepl", "DeepL"), ("bing", "Bing"),
              ("argos", "Argos Translate"), ("yandex", "Yandex"))
 ARGOS_REASON = "Offline engine (ctranslate2) not available on mobile"
-NOTEPAD_REASON = "Tablet layout only"
+NOTEPAD_REASON = "Needs the in-app browser (Android / iOS)"
 NO_CORE = "The SDLXLIFF reviewer core is not available in this build"
 #: The dialog's credential prompts per provider: (session keyword, label, secret).
 CREDENTIAL_FIELDS = {
@@ -79,7 +106,11 @@ CREDENTIAL_FIELDS = {
     "bing": (("api_key", "Microsoft Translator API key:", True), ("region", "Azure region (optional):", False)),
     "yandex": (("api_key", "Yandex Cloud API key:", True), ("folder_id", "Yandex Cloud folder ID:", False)),
 }
+#: Prefs: the workspace the reviewer showed last, ``{"folder", "source", "piece", "at"}`` (mobile hotfix 1 #2)
+LAST_PREF = "sdlxliff_reviewer_last"
 POLL_SECONDS = 2.0
+#: a row's output is saved this long after the last keystroke (the dialog's ``_edit_save_timer``)
+ROW_SAVE_DELAY = 0.5
 
 
 @dataclass
@@ -127,6 +158,34 @@ def open_reviewer(ctx: Any, folder: str, *, source: Optional[str] = None, focus:
     return fid
 
 
+def _has_sidecars(folder: Any) -> bool:
+    return bool(folder) and os.path.isdir(os.path.join(str(folder), "SDLXLIFF"))
+
+
+def last_workspace(prefs: Any, service: Any = None, chats_root: str = "") -> Optional[tuple]:
+    """``(folder, source, piece)`` the Tools hub's reviewer opens on (blocking: run it on the io pool): the
+    newest translated workspace with SDLXLIFF sidecars (``targets.recent_output_targets``) when a job worked
+    on it after the reviewer last showed one, else the workspace (and piece) shown last; None when neither
+    has sidecars."""
+    saved = recall_workspace(prefs, LAST_PREF, _has_sidecars)
+    newest = None
+    if service is not None:
+        try:
+            from glossarion_mobile.ui.tools import targets as tg
+
+            chat = tg.chat_workspace_targets(chats_root, service=service) if chats_root else []
+            newest = next((t for t in tg.recent_output_targets(service, chat_rows=chat) if _has_sidecars(t.folder)),
+                          None)
+        except Exception:
+            log.debug("listing the recent workspaces failed", exc_info=True)
+    if newest is not None and (saved is None or (_key(newest.folder) != _key(saved["folder"])
+                                                 and float(newest.mtime or 0) > float(saved.get("at") or 0))):
+        return str(newest.folder), str(newest.source or ""), ""
+    if saved is not None:
+        return str(saved["folder"]), str(saved.get("source") or ""), str(saved.get("piece") or "")
+    return None
+
+
 def sidecar_path_for(output_dir: str, output_file: Optional[str]) -> Optional[str]:
     """The row's sidecar (desktop ``_sdlxliff_sidecar_path_for_output_file``): ``SDLXLIFF/<output>.sdlxliff``."""
     name = os.path.basename(str(output_file or "").replace("\\", "/"))
@@ -160,6 +219,7 @@ class ReviewerBinding:
         opener = getattr(core, "open_sdlxliff_review", None) if core is not None else None
         if not callable(opener):
             raise LookupError(NO_CORE)
+        self.core = core
         self.output_dir = output_dir
         self.focus = focus
         self.parent = ConfigParent(dict(config or {}), save)
@@ -231,9 +291,22 @@ class ReviewerBinding:
     def notepad_document(self, piece_index: int) -> str:
         return str(self.session.notepad_document(piece_index) or "")
 
-    def save_document(self, piece_index: int, html_text: str) -> str:
-        self.session.edit_document(piece_index, html_text)
+    def save_document(self, piece_index: int, html_text: str, user_added_target_indexes: Any = None,
+                      user_added_break_positions: Any = None) -> str:
+        self.session.edit_document(piece_index, html_text, user_added_target_indexes=user_added_target_indexes,
+                                   user_added_break_positions=user_added_break_positions)
         return str(self.session.flush_edits() or "")
+
+    def undo_row(self, piece_index: int, row_index: int) -> str:
+        """Row "↩️ Undo All Edits": back to the text the row was loaded with."""
+        return str(self.session.undo_row(piece_index, row_index) or "")
+
+    def header(self, piece_index: int) -> str:
+        """The dialog's detail header (``_piece_header_text``)."""
+        try:
+            return str(self.session.piece_summary(piece_index).get("header") or "")
+        except Exception:
+            return ""
 
     def mark_completed(self, piece_index: int) -> str:
         return str(self.session.mark_completed([piece_index]) or "")
@@ -309,9 +382,8 @@ class SdlxliffScreen(Screen):
         self.rows_piece_index = 0  # the piece the row cards show
         self._row_gen = 0  # row card keys are unique per build: a rebuilt card is a new control
         self._focused_row: Optional[int] = None
-        self.notepad_editor: Any = None
-        self.notepad_base: Optional[str] = None  # the document the Notepad editor was loaded with
-        self.notepad_piece = 0  # the piece that document belongs to
+        self._row_tokens: dict = {}  # row index -> the pending typing save (``_schedule_row_save``)
+        self.notepad_view: Any = None  # sdlxliff_notepad.NotepadView of the piece shown in the Notepad layout
         self._notepad_token: Any = None
         self._render_pending = False  # a polled refresh came in during an edit: re-render after it
         self._poll_task: Any = None
@@ -326,7 +398,9 @@ class SdlxliffScreen(Screen):
     # ---- layout -----------------------------------------------------------------------------------
 
     def actions(self) -> list:
-        return [ft.IconButton(icon=ft.Icons.REFRESH, tooltip="↻ Refresh", key="sdl-refresh",
+        return [ft.IconButton(icon=ft.Icons.FOLDER_OPEN, tooltip="Another workspace…", key="sdl-workspace",
+                              on_click=lambda e: self.open_picker(), size_constraints=HIT_TARGET),
+                ft.IconButton(icon=ft.Icons.REFRESH, tooltip="↻ Refresh", key="sdl-refresh",
                               on_click=lambda e: self.ctx.spawn(self.reload(force=True)), size_constraints=HIT_TARGET)]
 
     def build_body(self) -> ft.Control:
@@ -340,39 +414,78 @@ class SdlxliffScreen(Screen):
                                          on_click=lambda e: self.step(1), key="sdl-next", size_constraints=HIT_TARGET)
         self.piece_menu = ft.PopupMenuButton(icon=ft.Icons.MORE_VERT, tooltip="Piece actions", key="sdl-piece-menu",
                                              items=self._piece_menu_items())
-        self.legend = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=6, key="sdl-legend")
-        self.summary = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, key="sdl-summary")
+        self.legend = ft.Row(spacing=6, key="sdl-legend")
+        # hotfix 4 (owner: "The sdlxliff reviewer top part is not compact enough"): the summary is one line (the
+        # whole text in its tooltip), the status line only shows when there is one
+        self.summary = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, max_lines=1,
+                               overflow=ft.TextOverflow.ELLIPSIS, key="sdl-summary")
         self.status_text = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.PRIMARY,
-                                   key="sdl-status")
-        self.mt_button = ft.FilledTonalButton(content="🌐 Generate Machine Translation Preview", key="sdl-mt",
-                                              on_click=lambda e: self.ctx.spawn(self.translate_piece()))
-        self.mt_provider = ft.TextButton(content="Provider: Auto", on_click=lambda e: self.open_provider_sheet(),
-                                         key="sdl-provider")
-        self.flag_button = ft.FilledTonalButton(content="🟣 Flag Inaccurate", key="sdl-flag",
-                                                on_click=lambda e: self.ctx.spawn(self.flag()))
-        self.threshold_button = ft.TextButton(content="Threshold", key="sdl-threshold",
-                                              on_click=lambda e: self.open_threshold_sheet())
-        tablet = bool(getattr(self.ctx, "tablet", False))
-        self.layout_switch = ft.Switch(label="Notepad layout", value=False, disabled=not tablet,
-                                       on_change=self._on_layout, key="sdl-layout")
-        layout_row: list = [self.layout_switch]
-        if not tablet:
-            layout_row.append(ReasonChip(reason=NOTEPAD_REASON, detail="The Notepad layout edits the whole output "
-                                                                       "document and needs a tablet-sized screen."))
+                                   max_lines=2, overflow=ft.TextOverflow.ELLIPSIS, visible=False, key="sdl-status")
+        self.provider_label = "Auto"
+        self.mt_button = ft.FilledButton(content=TRANSLATE_LABEL, key="sdl-mt", expand=True,
+                                         tooltip="Generate a machine translation preview of this piece",
+                                         on_click=lambda e: self.ctx.spawn(self.translate_piece()))
+        self.flag_button = ft.FilledButton(content=FLAG_LABEL, key="sdl-flag", expand=True,
+                                           tooltip="Flag rows the machine translation says are inaccurate",
+                                           on_click=lambda e: self.ctx.spawn(self.flag()))
+        # hotfix 4: Provider and Threshold behind one button (``open_options_sheet``), so the actions are one row
+        self.options_button = ft.IconButton(icon=ft.Icons.TUNE, tooltip="Provider and threshold", key="sdl-options",
+                                            on_click=lambda e: self.open_options_sheet(),
+                                            size_constraints=HIT_TARGET)
+        webview = self._webview_ok()
+        self.layout_switch = toggle(value=False, disabled=not webview, on_change=self._on_layout, key="sdl-layout")
+        # mobile hotfix 3: the Notepad switch shares the actions row; hotfix 4: an icon instead of its label
+        notepad_toggle = ft.Container(
+            content=ft.Row([ft.Icon(ft.Icons.EDIT_NOTE, size=20, color=ft.Colors.ON_SURFACE_VARIANT),
+                            self.layout_switch], spacing=0, tight=True,
+                           vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            tooltip="Notepad layout", key="sdl-layout-toggle")
         self.rows_column = ft.Column(spacing=8, key="sdl-rows")
         self.body_holder = ft.Container(content=self.rows_column, key="sdl-holder")
-        header = ft.Column([
+        header_rows: list = [
             self.book_dropdown,
             ft.Row([self.prev_button, self.piece_dropdown, self.next_button, self.piece_menu],
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
             self.summary, self.legend,
-            ft.Row([self.mt_button, self.mt_provider, self.flag_button, self.threshold_button], wrap=True, spacing=6,
-                   run_spacing=6),
-            ft.Row(layout_row, wrap=True, spacing=6), self.status_text,
-        ], spacing=6, tight=True)
+            ft.Row([self.mt_button, self.flag_button, self.options_button,
+                    *([notepad_toggle] if webview or not platform_caps.is_desktop() else [])], spacing=6,
+                   vertical_alignment=ft.CrossAxisAlignment.CENTER, key="sdl-actions"),
+        ]
+        if not webview and not platform_caps.is_desktop():
+            header_rows.append(ReasonChip(reason=NOTEPAD_REASON, detail="The Notepad layout is the desktop's live "
+                                                                        "HTML editor: the chapter as it reads, edited "
+                                                                        "in place. It runs in the in-app browser."))
+        header_rows.append(self.status_text)
+        header = ft.Column(header_rows, spacing=6, tight=True)
         self.header_column = header
-        self.list_view = ft.ListView(controls=[header, self.body_holder], expand=True, spacing=tokens.SPACING["sm"],
-                                     padding=ft.Padding.symmetric(horizontal=12, vertical=8), key="sdl-screen")
+        # hotfix 4 (owner: the Notepad layout should "use the full screen like an actual notepad, with the other UI
+        # elements appearing when clicking a button at the top"): in the Notepad layout the header above is
+        # hidden behind this bar's Controls button, and the app bar and job strip step aside (``set_immersive``)
+        self.notepad_label = ft.Text("", theme_style=ft.TextThemeStyle.TITLE_SMALL, max_lines=1,
+                                     overflow=ft.TextOverflow.ELLIPSIS, expand=True, key="sdl-notepad-label")
+        self.controls_button = ft.IconButton(icon=ft.Icons.EXPAND_MORE, tooltip="Show the controls",
+                                             key="sdl-notepad-controls", size_constraints=HIT_TARGET,
+                                             on_click=lambda e: self.toggle_controls())
+        self.notepad_bar = ft.Row([
+            ft.IconButton(icon=ft.Icons.CLOSE, tooltip="Leave the Notepad layout", key="sdl-notepad-exit",
+                          size_constraints=HIT_TARGET, on_click=lambda e: self.set_notepad(False)),
+            ft.IconButton(icon=ft.Icons.CHEVRON_LEFT, tooltip="Previous piece", key="sdl-notepad-prev",
+                          size_constraints=HIT_TARGET, on_click=lambda e: self.step(-1)),
+            self.notepad_label,
+            ft.IconButton(icon=ft.Icons.CHEVRON_RIGHT, tooltip="Next piece", key="sdl-notepad-next",
+                          size_constraints=HIT_TARGET, on_click=lambda e: self.step(1)),
+            self.controls_button,
+        ], spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER, visible=False, key="sdl-notepad-bar")
+        self.controls_open = False  # the Notepad layout's header shown (``toggle_controls``)
+        # mobile hotfix 3: a Column, scrolled in the rows layout; in the Notepad layout it does not scroll and the
+        # editor (a WebView) takes the height left (``_apply_notepad_layout``). Inside a scrolling list the
+        # WebView kept its height when the keyboard opened, so the caret stayed under the keyboard, and the
+        # list's relayout around the platform view closed the keyboard on a tap.
+        self.list_view = ft.Column(controls=[self.notepad_bar, header, self.body_holder], expand=True,
+                                   spacing=tokens.SPACING["sm"], scroll=ft.ScrollMode.AUTO, key="sdl-screen")
+        self.page_frame = ft.Container(content=self.list_view, expand=True,
+                                       padding=ft.Padding.symmetric(horizontal=12, vertical=8))
+        self._keyboard_up = False
         if self.error:
             self.rows_column.controls = [hint_text(self.error, key="sdl-error")]
             if not self.folder:  # the Tools hub tile: choose a workspace (SourcePicker), like the Progress manager
@@ -393,7 +506,7 @@ class SdlxliffScreen(Screen):
             return
         self._layout_gen += 1
         gen = self._layout_gen
-        main = ft.Container(content=self.list_view, expand=True, key=f"sdl-main-{gen}")
+        main = ft.Container(content=self.page_frame, expand=True, key=f"sdl-main-{gen}")
         compact_selectors = not self.side_by_side
         for control in (self.piece_dropdown, self.prev_button, self.next_button):
             control.visible = compact_selectors
@@ -433,7 +546,7 @@ class SdlxliffScreen(Screen):
         controls: list = []
         books = binding.books if binding is not None else []
         if len(books) > 1:
-            controls.append(ft.Text("Books", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY))
+            controls.append(section_title("Books"))
             current = str(self.book_dropdown.value or "0")
             for i, book in enumerate(books):
                 label = str(book.get("label") or os.path.basename(str(book.get("output_dir") or "")))
@@ -442,7 +555,7 @@ class SdlxliffScreen(Screen):
                                             key=f"sdl-side-book-{self._layout_gen}-{i}"))
         pieces = binding.pieces if binding is not None else []
         if pieces:
-            controls.append(ft.Text("Pieces", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY))
+            controls.append(section_title("Pieces"))
         for i, piece in enumerate(pieces):
             controls.append(ft.ListTile(
                 leading=ft.Container(width=12, height=12, border_radius=6, bgcolor=self._piece_color(i, piece)),
@@ -495,13 +608,92 @@ class SdlxliffScreen(Screen):
             picker.show(self.ctx.page)
         return picker
 
+    def _hook_keyboard(self) -> None:
+        """Follow ``page.on_media_change`` (the keyboard), chaining the handler installed before (the shell's);
+        ``_unhook_keyboard`` puts it back."""
+        page = getattr(self.ctx, "page", None)
+        if page is None or getattr(self, "_media_previous", None) is not None:
+            return
+        previous = getattr(page, "on_media_change", None)
+
+        def on_media_change(e: Any = None) -> Any:
+            try:
+                self.keyboard_changed(e if getattr(e, "view_insets", None) is not None else None)
+            except Exception:
+                log.debug("keyboard layout change failed", exc_info=True)
+            return previous(e) if callable(previous) else None
+
+        self._media_previous = (previous, on_media_change)
+        try:
+            page.on_media_change = on_media_change
+        except Exception:
+            self._media_previous = None
+
+    def _unhook_keyboard(self) -> None:
+        hooked, self._media_previous = getattr(self, "_media_previous", None), None
+        page = getattr(self.ctx, "page", None)
+        if hooked is not None and page is not None and getattr(page, "on_media_change", None) is hooked[1]:
+            try:
+                page.on_media_change = hooked[0]
+            except Exception:
+                pass
+
     def did_show(self) -> None:
         self._visible = True
+        self._hook_keyboard()
         if self.folder:
             self.ctx.spawn(self.open())
+        else:
+            self.ctx.spawn(self.open_last())
+
+    async def open_last(self) -> Optional[ReviewerBinding]:
+        """The Tools hub tile (no workspace in the route): the newest translated workspace when a job worked
+        on it since, else the workspace and piece shown last (``last_workspace``); the picker otherwise."""
+        service = getattr(self.ctx, "service", None)
+        snapshot = getattr(service, "snapshot", None)
+        if snapshot is not None and not getattr(snapshot, "scanned_at", None) and hasattr(service, "refresh"):
+            try:  # the Library not scanned yet this session (the SourcePicker does the same)
+                await service.refresh(quiet=True, reason="sdlxliff last workspace")
+            except Exception:
+                log.debug("library refresh for the reviewer failed", exc_info=True)
+        try:
+            found = await self.ctx.io(last_workspace, getattr(self.ctx, "prefs", None),
+                                      getattr(self.ctx, "service", None), str(getattr(self.ctx, "chats_root", "") or ""))
+        except Exception:
+            log.debug("finding the last SDLXLIFF workspace failed", exc_info=True)
+            found = None
+        if found is None or self.folder or not self._visible:
+            return None
+        self.folder, source, piece = found
+        self.request = ReviewerRequest(source=source or None, focus=piece or None)
+        self.error = None
+        self.rows_column.controls = []
+        return await self.open()
+
+    def _remember(self, opened: bool = False) -> None:
+        """Keep the workspace and piece shown now for the next time the Tools hub opens the reviewer
+        (``opened``: the workspace was just opened - its time moves on even when nothing else changed)."""
+        prefs = getattr(self.ctx, "prefs", None)
+        if prefs is None or not self.folder or self.binding is None:
+            return
+        piece = self.current_piece() or {}
+        name = str(piece.get("output_name") or piece.get("name") or "")
+        try:
+            saved = prefs.get(LAST_PREF, None)
+            saved = saved if isinstance(saved, dict) else {}
+            same = saved.get("folder") == self.folder
+            if same and saved.get("piece") == name and not opened:
+                return
+            source = str(self.request.source or (saved.get("source") if same else "") or "")
+            remember_workspace(prefs, LAST_PREF, self.folder, source=source, piece=name)
+        except Exception:
+            log.debug("remembering the SDLXLIFF workspace failed", exc_info=True)
 
     def dispose(self) -> None:
         self._visible = False
+        self._unhook_keyboard()
+        if self.notepad:
+            self.set_immersive(False)
         task, self._poll_task = self._poll_task, None
         if task is not None:
             try:
@@ -517,16 +709,16 @@ class SdlxliffScreen(Screen):
         if binding is None:
             return None
         rows = [(self.rows_piece_index, index, str(self.row_fields[index].value or "")) for index in self._dirty_rows()]
-        document = (self.notepad_piece, str(self.notepad_editor.value or "")) if self._document_dirty() else None
-        if not rows and document is None:
+        notepad = self.notepad_view if self._document_dirty() else None
+        if not rows and notepad is None:
             return None
 
         async def save() -> None:
             try:
                 for piece_index, row_index, text in rows:
                     await self.ctx.io(binding.save_row, piece_index, row_index, text)
-                if document is not None:
-                    await self.ctx.io(binding.save_document, *document)
+                if notepad is not None:
+                    await notepad.flush()
             except Exception as exc:
                 log.exception("saving the SDLXLIFF edits on leave failed")
                 self.ctx.say(f"Could not save the SDLXLIFF edits: {exc}")
@@ -558,6 +750,7 @@ class SdlxliffScreen(Screen):
             self._push(self.rows_column)
             return None
         await self.reload(focus=True)
+        self._remember(opened=True)
         if self._poll_task is None:
             self._poll_task = self.ctx.spawn(self._poll())
         return self.binding
@@ -634,8 +827,9 @@ class SdlxliffScreen(Screen):
         binding = self.binding
         self.row_fields, self.row_base, self.row_cards = {}, {}, {}
         self._focused_row = None
-        self.notepad_editor, self.notepad_base = None, None
+        self.notepad_view = None
         self._notepad_token = None
+        self._apply_notepad_layout()
         if self.notepad and piece is not None and binding is not None:
             # the document is built from the output HTML (BeautifulSoup): on the io pool
             self.body_holder.content = ft.ProgressRing(width=24, height=24, key="sdl-notepad-loading")
@@ -646,7 +840,8 @@ class SdlxliffScreen(Screen):
             self.rows_column.controls = self._row_cards(piece)
             self.body_holder.content = self.rows_column
         self._render_side_list()
-        self._push(self.list_view)
+        self._push(self.page_frame)
+        self._remember()
 
     def _render_header(self) -> Optional[dict]:
         """Book / piece selectors, legend counts, summary, provider and status; returns the piece."""
@@ -667,45 +862,124 @@ class SdlxliffScreen(Screen):
         for row in (piece or {}).get("rows") or ():
             status = str(row.get("status") or "green")
             counts[status] = counts.get(status, 0) + 1
-        self.legend.controls = [
-            ft.Chip(label=ft.Text(f"{text} ({counts.get(status, 0)})"), selected=self.filter_status == status,
-                    show_checkmark=False, key=f"sdl-legend-{status}",
-                    leading=ft.Container(width=10, height=10, bgcolor=STATUS_COLORS[status], border_radius=5),
-                    on_select=lambda e, s=status: self.set_filter(None if self.filter_status == s else s))
-            for status, text in LEGEND]
+        self.legend.controls = [self._legend_button(status, text, counts.get(status, 0)) for status, text in LEGEND]
         if piece is None:
             self.summary.value = "No SDLXLIFF sidecars yet" if binding is not None else ""
         else:
             completed = " · ✅ Completed" if piece.get("manual_green_override") else ""
             manual = " · Manual editing" if piece.get("manual_editing") else ""
-            self.summary.value = (f"{piece.get('source_count', 0)} source · {piece.get('target_count', 0)} output"
-                                  f"{manual}{completed}")
+            # the dialog's detail header ("[002] … - source 7 text units - output 7 - OK - 0 flagged rows …")
+            header_of = getattr(binding, "header", None)
+            header = header_of(self.piece_index) if callable(header_of) else ""
+            self.summary.value = (header or f"{piece.get('source_count', 0)} source · "
+                                            f"{piece.get('target_count', 0)} output") + f"{manual}{completed}"
+        self.summary.tooltip = self.summary.value or None
+        self.notepad_label.value = binding.label(self.piece_index) if binding is not None and piece is not None else ""
         provider = binding.provider() if binding is not None else "auto"
         labels = binding.provider_labels() if binding is not None else dict(PROVIDERS)
-        self.mt_provider.content = f"Provider: {labels.get(provider, 'Auto')}"
+        self.provider_label = labels.get(provider, "Auto")
+        self.mt_button.tooltip = f"Generate a machine translation preview of this piece ({self.provider_label})"
         self.status_text.value = binding.status if binding is not None else ""
+        self.status_text.visible = bool(self.status_text.value)
         self.piece_menu.items = self._piece_menu_items()
         return piece
 
+    def _legend_button(self, status: str, text: str, count: int) -> ft.Control:
+        """A legend filter as a short word button ("OK 12"): the four share one row, the dialog's legend text
+        is the tooltip; a tap filters the rows to that status, a second tap shows them all again."""
+        color = STATUS_COLORS[status]
+        selected = self.filter_status == status
+        return ft.Container(
+            content=ft.Row([
+                ft.Container(width=10, height=10, bgcolor=color, border_radius=5),
+                ft.Text(f"{LEGEND_WORDS[status]} {count}", max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
+                        weight=ft.FontWeight.W_600 if selected else None, theme_style=ft.TextThemeStyle.LABEL_LARGE),
+            ], spacing=6, tight=True, alignment=ft.MainAxisAlignment.CENTER,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            expand=True, height=40, border_radius=20, ink=True, tooltip=text,
+            border=ft.Border.all(2 if selected else 1, color if selected else ft.Colors.OUTLINE_VARIANT),
+            bgcolor=ft.Colors.with_opacity(0.18, color) if selected else None,
+            padding=ft.Padding.symmetric(horizontal=6), key=f"sdl-legend-{status}",
+            on_click=lambda e, s=status: self.set_filter(None if self.filter_status == s else s))
+
+    def _reader_server(self) -> Any:
+        """The Reader's local server (it serves the Notepad page and its images), started on demand."""
+        reader = getattr(self.ctx, "reader", None)
+        feature = reader() if callable(reader) else reader
+        ensure = getattr(feature, "ensure_server", None)
+        return ensure() if callable(ensure) else None
+
     async def _load_notepad(self, token: Any, piece_index: int) -> Optional[str]:
+        """The Notepad layout: the desktop's live HTML editor (``sdlxliff_notepad.NotepadView``)."""
+        from glossarion_mobile.ui.tools.sdlxliff_notepad import NO_WEBVIEW, NotepadView
+
         binding = self.binding
+        server = self._reader_server() if self._webview_ok() else None
+        if binding is None or server is None:
+            self.body_holder.content = hint_text(NO_WEBVIEW, key="sdl-notepad-error")
+            self._push(self.body_holder)
+            return None
+        view = NotepadView(core=binding.core, session=binding.session, piece_index=piece_index, server=server,
+                           io=self.ctx.io, spawn=self.ctx.spawn, save=binding.save_document,
+                           on_saved=self._notepad_saved, page=self.ctx.page)
         error = ""
         try:
-            text: Optional[str] = await self.ctx.io(binding.notepad_document, piece_index)
+            url: Optional[str] = await self.ctx.io(view.build_page)
         except Exception as exc:
-            log.exception("building the Notepad document failed")
-            text, error = None, str(exc)
+            log.exception("building the Notepad page failed")
+            url, error = None, str(exc)
         if token is not self._notepad_token or not self.notepad:
             return None  # another render replaced this one meanwhile
-        if text is None:
+        if url is None:
             self.body_holder.content = hint_text(f"The output document could not be read: {error}",
                                                  key="sdl-notepad-error")
         else:
-            self.notepad_base = text
-            self.notepad_piece = piece_index
-            self.body_holder.content = self._notepad(text)
+            self.notepad_view = view
+            self.body_holder.content = ft.Container(content=view.make_control(), expand=True,
+                                                    border_radius=tokens.RADII["card"], key="sdl-notepad-frame",
+                                                    clip_behavior=ft.ClipBehavior.HARD_EDGE)
         self._push(self.body_holder)
-        return text
+        return url
+
+    def _apply_notepad_layout(self) -> None:
+        """The Notepad layout: the page does not scroll and the editor fills the height under the header; while
+        the keyboard is up the header steps aside, so the editor is the whole visible area and the WebView,
+        resized with it, scrolls the caret into view itself. The rows layout scrolls as one page."""
+        notepad = bool(self.notepad)
+        self.list_view.scroll = None if notepad else ft.ScrollMode.AUTO
+        self.body_holder.expand = notepad
+        # hotfix 4: full screen. The header waits behind the bar's Controls button; the page loses its margins
+        # and the shell's app bar and job strip (the bar's ✕ / system back leave)
+        self.header_column.visible = not notepad or (self.controls_open and not self._keyboard_up)
+        self.notepad_bar.visible = notepad
+        self.controls_button.icon = ft.Icons.EXPAND_LESS if self.controls_open else ft.Icons.EXPAND_MORE
+        self.controls_button.tooltip = "Hide the controls" if self.controls_open else "Show the controls"
+        self.page_frame.padding = (ft.Padding.symmetric(horizontal=4, vertical=0) if notepad
+                                   else ft.Padding.symmetric(horizontal=12, vertical=8))
+        self.list_view.spacing = 4 if notepad else tokens.SPACING["sm"]
+        self.set_immersive(notepad)
+
+    def keyboard_changed(self, media: Any = None) -> None:
+        """``page.on_media_change``: the keyboard's height (``view_insets.bottom``) shows or hides the header in
+        the Notepad layout."""
+        media = media if media is not None else getattr(getattr(self.ctx, "page", None), "media", None)
+        insets = getattr(media, "view_insets", None)
+        up = float(getattr(insets, "bottom", 0) or 0) > 80
+        if up == self._keyboard_up:
+            return
+        self._keyboard_up = up
+        if self.notepad:
+            self._apply_notepad_layout()
+            self._push(self.page_frame)
+
+    def _notepad_saved(self, status: str) -> None:
+        """A Notepad save: the header, legend counts and status follow (the page itself stays)."""
+        self._render_header()
+        if status:
+            self.status_text.value = status
+            self.status_text.visible = True
+        self._render_side_list()
+        self._push(self.legend, self.summary, self.status_text, self.piece_dropdown)
 
     def _row_cards(self, piece: Optional[dict]) -> list:
         if piece is None:
@@ -720,48 +994,87 @@ class SdlxliffScreen(Screen):
         return cards or [hint_text("No rows with that status", key="sdl-no-rows")]
 
     def _row_card(self, index: int, row: Mapping[str, Any], status: str) -> ft.Control:
+        """The dialog's row (``_add_review_row``): a frame tinted by the row's status, the tag label
+        ("p #3", "h1→p") and reason, the source text, the machine translation preview, the editable output
+        (saved 500 ms after typing stops, like the dialog's ``_schedule_target_edit``) and the row controls:
+        ↩️ Undo All Edits, 📥 Inject Machine Translation, the source / output length bars."""
         self._row_gen += 1
         gen = self._row_gen
         target = str(row.get("target") or "")
+        source = str(row.get("source") or "")
+        color = STATUS_COLORS.get(status, STATUS_COLORS["green"])
         piece_index = self.rows_piece_index
         field_control = ft.TextField(value=target, multiline=True, min_lines=1, dense=True,
-                                     label=str(row.get("target_tag_label") or "Output"),
+                                     hint_text="(empty output)",
                                      on_focus=lambda e, i=index: self._set_focused(i, True),
                                      key=f"sdl-target-{index}-{gen}")
         # the blur saves the text of this field into this piece, whatever was re-rendered meanwhile
         field_control.on_blur = lambda e, i=index, f=field_control, p=piece_index: (
             self._set_focused(i, False), self.ctx.spawn(self.save_row(i, f, p)))
+        field_control.on_change = lambda e, i=index, f=field_control, p=piece_index: self._schedule_row_save(i, f, p)
         self.row_fields[index] = field_control
         self.row_base[index] = target
+        tag = review_tag_label(row)
+        reason = str(row.get("reason") or "")
+        head: list = [ft.Container(width=10, height=10, bgcolor=color, border_radius=5)]
+        if tag:
+            head.append(ft.Text(tag, theme_style=ft.TextThemeStyle.LABEL_MEDIUM, weight=ft.FontWeight.W_600))
+        if reason and status != "green":
+            head.append(ft.Text(reason, theme_style=ft.TextThemeStyle.LABEL_SMALL, color=color, expand=True,
+                                max_lines=2, overflow=ft.TextOverflow.ELLIPSIS))
         parts: list = [
-            ft.Text(f"{row.get('source_tag_label') or 'Source'} · {row.get('reason') or status}",
-                    theme_style=ft.TextThemeStyle.LABEL_SMALL, color=STATUS_COLORS.get(status)),
-            ft.Text(str(row.get("source") or ""), theme_style=ft.TextThemeStyle.BODY_SMALL,
+            ft.Row(head, spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ft.Text(source or "(no source text)", theme_style=ft.TextThemeStyle.BODY_SMALL,
                     color=ft.Colors.ON_SURFACE_VARIANT, selectable=True),
-            field_control,
         ]
         preview = str(row.get("tooltip_translation_error") or row.get("tooltip_translation") or "")
         if row.get("tooltip_translation_pending"):
             preview = str(row.get("tooltip_translation_status") or "⏳ Generating machine translation preview...")
         if preview:
-            parts.append(ft.Row([
-                ft.Text(f"MT: {preview}", theme_style=ft.TextThemeStyle.BODY_SMALL, expand=True, selectable=True),
-                ft.TextButton(content="Inject MT", key=f"sdl-inject-{index}",
-                              disabled=not row.get("tooltip_translation") or bool(row.get("tooltip_translation_pending")),
-                              on_click=lambda e, i=index: self.ctx.spawn(self.inject(i))),
-            ], vertical_alignment=ft.CrossAxisAlignment.CENTER))
+            parts.append(ft.Text(f"🌐 {preview}", theme_style=ft.TextThemeStyle.BODY_SMALL, selectable=True,
+                                 italic=True, key=f"sdl-mt-{index}"))
+        parts.append(field_control)
+        edited = target != str(row.get("target_original", target) or "")
+        controls: list = [
+            ft.TextButton(content="↩️ Undo All Edits", key=f"sdl-undo-{index}", disabled=not edited,
+                          on_click=lambda e, i=index: self.ctx.spawn(self.undo_row(i))),
+        ]
+        if preview:
+            controls.append(ft.TextButton(
+                content="📥 Inject Machine Translation", key=f"sdl-inject-{index}",
+                disabled=not row.get("tooltip_translation") or bool(row.get("tooltip_translation_pending")),
+                on_click=lambda e, i=index: self.ctx.spawn(self.inject(i))))
+        longest = max(len(source), len(target), 1)
+        bars = ft.Column([
+            ft.Container(width=max(2.0, 72.0 * len(source) / longest), height=4, border_radius=2,
+                         bgcolor=ft.Colors.ON_SURFACE_VARIANT, tooltip=f"source {len(source)} characters"),
+            ft.Container(width=max(2.0, 72.0 * len(target) / longest), height=4, border_radius=2, bgcolor=color,
+                         tooltip=f"output {len(target)} characters"),
+        ], spacing=3, tight=True, key=f"sdl-bars-{index}")
+        parts.append(ft.Row([ft.Row(controls, wrap=True, spacing=0, expand=True), bars],
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER))
         card = ft.Container(
-            content=ft.Row([
-                ft.Container(width=4, bgcolor=STATUS_COLORS.get(status, STATUS_COLORS["green"]), border_radius=2),
-                ft.Column(parts, spacing=4, expand=True, tight=True),
-            ], vertical_alignment=ft.CrossAxisAlignment.STRETCH, spacing=8),
-            padding=ft.Padding.symmetric(horizontal=8, vertical=8),
-            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            content=ft.Column(parts, spacing=4, tight=True),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+            bgcolor=ft.Colors.with_opacity(0.10 if status == "green" else 0.16, color),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.25 if status == "green" else 0.6, color)),
             border_radius=tokens.RADII["card"],
             key=f"sdl-row-{index}-{gen}",
         )
         self.row_cards[index] = card
         return card
+
+    def _schedule_row_save(self, index: int, field_control: Any, piece_index: int) -> None:
+        """Typing in a row: saved ``ROW_SAVE_DELAY`` after the last keystroke (the dialog's 500 ms)."""
+        self._row_tokens[index] = token = object()
+
+        async def later() -> None:
+            await asyncio.sleep(ROW_SAVE_DELAY)
+            if self._row_tokens.get(index) is token:
+                self._row_tokens.pop(index, None)
+                await self.save_row(index, field_control, piece_index)
+
+        self.ctx.spawn(later())
 
     def _set_focused(self, index: int, focused: bool) -> None:
         if focused:
@@ -774,10 +1087,9 @@ class SdlxliffScreen(Screen):
         return [i for i, f in self.row_fields.items() if str(f.value or "") != self.row_base.get(i, "")]
 
     def _document_dirty(self) -> bool:
-        """Notepad: the document in the editor differs from the one it was loaded with / last saved."""
-        editor = self.notepad_editor
-        return bool(self.notepad and editor is not None and self.notepad_base is not None
-                    and str(editor.value or "") != self.notepad_base)
+        """Notepad: an edit was captured from the page and is not saved yet."""
+        view = self.notepad_view
+        return bool(self.notepad and view is not None and view.dirty)
 
     def _editing(self) -> bool:
         """A field has focus or unsaved text (Notepad: the document was edited)."""
@@ -796,15 +1108,8 @@ class SdlxliffScreen(Screen):
     async def _flush_edits(self) -> None:
         """Save everything a full re-render would drop: typed row texts and an edited Notepad document."""
         await self._flush_rows()
-        if self._document_dirty() and self.binding is not None:
-            text = str(self.notepad_editor.value or "")
-            try:
-                await self.ctx.io(self.binding.save_document, self.notepad_piece, text)
-            except Exception as exc:
-                log.exception("saving the Notepad document failed")
-                self.ctx.say(f"Could not save: {exc}")
-                return
-            self.notepad_base = text
+        if self._document_dirty():
+            await self.notepad_view.flush()
 
     def _rerender(self) -> None:
         """A full re-render after a navigation; typed row text / the edited document is saved first."""
@@ -817,29 +1122,12 @@ class SdlxliffScreen(Screen):
         await self._flush_edits()
         self.render()
 
-    def _notepad(self, text: str) -> ft.Control:
-        try:
-            import flet_code_editor as fce
-
-            self.notepad_editor = fce.CodeEditor(value=text, language=getattr(fce.CodeLanguage, "XML", None),
-                                                 expand=True)
-        except Exception:
-            self.notepad_editor = ft.TextField(value=text, multiline=True, min_lines=20, key="sdl-notepad",
-                                               text_style=ft.TextStyle(font_family=getattr(self.ctx, "mono", None),
-                                                                       size=13))
-        return ft.Column([
-            self.notepad_editor,
-            ft.Row([ft.FilledButton(content="Save document", key="sdl-notepad-save",
-                                    on_click=lambda e: self.ctx.spawn(self.save_document()))]),
-        ], spacing=6)
-
     def _piece_menu_items(self) -> list:
         piece = self.current_piece() if self.binding is not None else None
         completed = bool(piece and piece.get("manual_green_override"))
         return [
-            ft.PopupMenuItem(content="Undo Completed" if completed else "Mark as Completed", key="sdl-complete",
-                             on_click=lambda e: self.ctx.spawn(self.toggle_completed())),
-            ft.PopupMenuItem(content="Edit Output", key="sdl-edit-output", on_click=lambda e: self.edit_output()),
+            ft.PopupMenuItem(content="↩️ Undo Completed Mark" if completed else "✅ Mark as Completed",
+                             key="sdl-complete", on_click=lambda e: self.ctx.spawn(self.toggle_completed())),
         ]
 
     # ---- navigation / filters -------------------------------------------------------------------------
@@ -879,13 +1167,47 @@ class SdlxliffScreen(Screen):
         self.filter_status = status
         self._rerender()
 
+    def _webview_ok(self) -> bool:
+        check = getattr(self.ctx, "webview_ok", None)
+        try:
+            return bool(check()) if callable(check) else False
+        except Exception:
+            return False
+
     def _on_layout(self, e: Any = None) -> None:
-        if not getattr(self.ctx, "tablet", False):
+        if not self._webview_ok():
             self.layout_switch.value = False
             self.ctx.say(NOTEPAD_REASON)
             return
         self.notepad = bool(self.layout_switch.value)
+        self.controls_open = False  # the Notepad opens full screen
         self._rerender()
+
+    def set_notepad(self, on: bool) -> None:
+        """Turn the Notepad layout on / off (the switch's own path)."""
+        self.layout_switch.value = bool(on)
+        self._on_layout()
+
+    def toggle_controls(self) -> None:
+        """The Notepad bar's Controls button: show / hide the reviewer's header above the editor."""
+        self.controls_open = not self.controls_open
+        self._apply_notepad_layout()
+        self._push(self.page_frame)
+
+    def open_options_sheet(self) -> Any:
+        """Provider and threshold (hotfix 4: one button instead of two in the actions row)."""
+        from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
+
+        threshold = self.binding.threshold() if self.binding is not None else None
+        sheet = ActionSheet([
+            ActionItem(f"🌐 Provider: {self.provider_label}…", lambda: self.open_provider_sheet(), key="sdl-provider"),
+            ActionItem("🟣 Threshold" + (f" ({threshold:g})…" if threshold is not None else "…"),
+                       lambda: self.open_threshold_sheet(), key="sdl-threshold",
+                       disabled_reason=None if self.binding is not None else "Choose a workspace first"),
+        ], title="Machine translation", tablet=bool(getattr(self.ctx, "tablet", False)))
+        if getattr(self.ctx, "page", None) is not None:
+            sheet.show(self.ctx.page)
+        return sheet
 
     # ---- actions --------------------------------------------------------------------------------------
 
@@ -939,18 +1261,6 @@ class SdlxliffScreen(Screen):
             controls[position] = self._row_card(row_index, row, str(row.get("status") or "green"))
         self._push(self.legend, self.summary, self.status_text, self.piece_dropdown, self.rows_column)
 
-    async def save_document(self) -> bool:
-        binding, editor = self.binding, self.notepad_editor
-        if binding is None or editor is None:
-            return False
-        try:
-            message = await self.ctx.io(binding.save_document, self.notepad_piece, str(editor.value or ""))
-        except Exception as exc:
-            self.ctx.say(f"Could not save: {exc}")
-            return False
-        self._done(message or "Saved")
-        return True
-
     async def toggle_completed(self) -> str:
         binding, piece = self.binding, self.current_piece()
         if binding is None or piece is None:
@@ -959,22 +1269,12 @@ class SdlxliffScreen(Screen):
         fn = binding.undo_completed if piece.get("manual_green_override") else binding.mark_completed
         return self._done(await self.ctx.io(fn, self.piece_index))
 
-    def edit_output(self) -> Optional[str]:
-        from glossarion_mobile.ui.tools import text_editor
-
-        if self.binding is None or self.current_piece() is None:
-            return None
-        path = self.binding.output_path(self.piece_index)
-        if not path or not os.path.isfile(path):
-            self.ctx.say("This piece has no output file yet")
-            return None
-        return text_editor.open_text_editor(self.ctx, path)
-
     async def translate_piece(self) -> str:
         if self.binding is None or self.current_piece() is None:
             return ""
         await self._flush_edits()
         self.status_text.value = "⏳ Generating machine translation preview..."
+        self.status_text.visible = True
         self._push(self.status_text)
         try:
             message = await self.ctx.io(self.binding.translate_piece, self.piece_index)
@@ -987,6 +1287,15 @@ class SdlxliffScreen(Screen):
             return ""
         await self._flush_edits()
         return self._done(await self.ctx.io(self.binding.inject, self.piece_index, row_index))
+
+    async def undo_row(self, row_index: int) -> str:
+        """Row ↩️ Undo All Edits: the row's output goes back to the text it was loaded with."""
+        if self.binding is None:
+            return ""
+        self._row_tokens.pop(row_index, None)
+        self.row_fields.pop(row_index, None)  # its typed text is what is being undone
+        await self._flush_edits()
+        return self._done(await self.ctx.io(self.binding.undo_row, self.piece_index, row_index))
 
     async def flag(self) -> str:
         if self.binding is None or self.current_piece() is None:

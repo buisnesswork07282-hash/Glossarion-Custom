@@ -197,22 +197,31 @@ async def _reader_from(phone, button: Any) -> Any:
 
 
 async def _tap_segment(phone, screen: Any, mode: str) -> None:
-    """The owner's tap on a segment: only possible while the bars are up and the segment is enabled; Flutter
-    sends the ``selected`` patch, then the ``change`` event."""
+    """The owner's tap on a row of the mode menu: only possible while the bars are up and the row is enabled."""
     chrome = screen.chrome
     assert chrome.visible and chrome.top.visible and not chrome.top.ignore_interactions, "the bars are hidden"
-    buttons = chrome.mode_buttons
-    assert buttons.visible and chrome.segments[mode].disabled is False, (mode, buttons.visible)
-    assert phone.session.index.get(buttons._i) is buttons, "the segments are not on screen"
-    phone.session.apply_patch(buttons._i, {"selected": [mode]})
-    await phone.session.dispatch_event(buttons._i, "change", [mode])
+    item = chrome.mode_items[mode]
+    assert chrome.mode_button.visible and item.disabled is False, (mode, chrome.mode_button.visible)
+    # the mode button opens its card under the top bar; the tap lands on the card's row
+    await phone.session.dispatch_event(chrome.mode_button._i, "click", None)
+    for _ in range(50):
+        card = screen.settings_slot.content
+        if card is not None and screen.settings_slot.visible:
+            break
+        await asyncio.sleep(0.05)
+    row = next(r for r in card.content.controls if r.key == f"reader-mode-{mode}")
+    assert phone.session.index.get(row._i) is row, "the mode card is not on screen"
+    await phone.session.dispatch_event(row._i, "click", None)
 
 
 async def _slide(phone, screen: Any, index: int) -> None:
-    """The chapter slider dragged to ``index`` (Flutter patches ``value``, then ``change_end``)."""
+    """The slider dragged to chapter ``index`` (Flutter patches ``value``, then ``change_end``); paged layouts count
+    whole-book pages, so that is the chapter's first page."""
     slider = screen.chrome.slider
-    phone.session.apply_patch(slider._i, {"value": index})
-    await D1._fire(phone, slider, "change_end", index)
+    pages = screen.chrome.book_pages
+    value = sum(pages[:index]) + 1 if pages else index
+    phone.session.apply_patch(slider._i, {"value": value})
+    await D1._fire(phone, slider, "change_end", value)
 
 
 def _wire_loads(phone, webview: Any) -> list:
@@ -269,9 +278,9 @@ class Owner:
         await self.turns.page_ready(set(), index)
         shown = await self.turns.check_shown(index, mode="RAW" if mode == ORIGINAL else "EN")
         _expect_version(shown["text"], index, mode)
-        assert screen.session.flavor == mode and screen.chrome.mode_buttons.selected == [mode]
+        assert screen.session.flavor == mode and screen.chrome.mode == mode
         self.note("opened", index, mode, shown)
-        assert await D1._wait(lambda: not screen.chrome.visible, 10)  # the first-open fade (shortened)
+        screen.chrome.set_visible(False)  # the bars wait for a tap now; the owner reads with them hidden
 
     async def change(self, action: Any, index: int, mode: str, what: str = "chapter") -> dict:
         """``action`` changes the page: exactly one ``load_request`` (on the wire, same WebView) and the
@@ -284,7 +293,7 @@ class Owner:
         assert screen.webview is self.webview and self.client.loads[-1][2] == "load_request"
         _expect_version(shown["text"], index, mode)
         assert ("glr-bi" in _served(self.client.shown_url)) == (mode == BILINGUAL)
-        assert screen.session.flavor == mode and screen.chrome.mode_buttons.selected == [mode]
+        assert screen.session.flavor == mode and screen.chrome.mode == mode
         assert not screen._mode_busy
         self.note(what, index, mode, shown)
         return shown
@@ -312,7 +321,7 @@ class Owner:
         screen, chrome = self.screen, self.screen.chrome
         start = screen.index
         await self.show_bars()
-        await self.change(lambda: D1._fire(self.phone, chrome.next_button, "click"), start + 1, mode, "chrome next")
+        await self.change(lambda: D1._slide_to(self.phone, self.screen, start + 1), start + 1, mode, "chrome next")
         assert start + 1 == LONG
         await self.centre_tap(False)
         assert (await self.turns.shown())["count"] > 1, "the long chapter should span several pages"
@@ -320,10 +329,11 @@ class Owner:
         assert await D1._wait(lambda: screen.page_no == 1, 10), "a right-edge tap did not turn the page"
         shown = await self.turns.check_shown(LONG, mode="RAW" if mode == ORIGINAL else "EN")
         _expect_version(shown["text"], LONG, mode)
-        assert chrome.page_text.value.startswith("Page 2/")
+        # the whole-book counter: the chapters before this one, then its second page
+        assert chrome.page_text.value.startswith(f"{sum(chrome.book_pages[:LONG]) + 2}/")
         self.note("page tap", LONG, mode, shown)
         await self.centre_tap(True)
-        await self.change(lambda: D1._fire(self.phone, chrome.prev_button, "click"), start, mode, "chrome prev")
+        await self.change(lambda: D1._slide_to(self.phone, self.screen, start), start, mode, "chrome prev")
 
 
 # =====================================================================================
@@ -351,7 +361,7 @@ def test_owner_report_11_each_segment_shows_its_own_text(phone, kind):
             session = screen.session
             assert screen.renderer == "webview" and session.count == CHAPTERS
             assert session.plan.mode == ("overlay" if kind == "in_progress" else "dual"), session.plan.mode
-            assert session.has_alternate and screen.chrome.mode_buttons.visible
+            assert session.has_alternate and screen.chrome.mode_button.visible
             for index in range(CHAPTERS):
                 translated = kind == "completed" or index < TRANSLATED_IN_PROGRESS
                 assert session.available_modes(index) == {ORIGINAL: True, TRANSLATED: True, BILINGUAL: translated}
@@ -378,8 +388,8 @@ def test_owner_report_11_each_segment_shows_its_own_text(phone, kind):
                 shown = await owner.turns.turn(lambda: _slide(phone, screen, last), last, mode="RAW")
                 _expect_version(shown["text"], last, ORIGINAL)
                 owner.note("slider", last, TRANSLATED, shown)
-                assert screen.chrome.segments[BILINGUAL].disabled is True
-                assert screen.chrome.mode_buttons.selected == [TRANSLATED] and session.flavor == TRANSLATED
+                assert screen.chrome.mode_items[BILINGUAL].disabled is True
+                assert screen.chrome.mode == TRANSLATED and session.flavor == TRANSLATED
                 await owner.press(ORIGINAL)
                 await owner.change(lambda: _slide(phone, screen, 0), 0, ORIGINAL, "slider")
 

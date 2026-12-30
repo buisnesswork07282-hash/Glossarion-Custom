@@ -15,11 +15,14 @@ same code the desktop preview runs):
 * The page sits in an ``InteractiveViewer`` (pinch zoom 1-8x, pan) with its box overlay in the
   same transformed ``Stack(Image, canvas.Canvas, GestureDetector)``, so the boxes stay on the
   image at every zoom; the viewer (and its zoom) is kept across the tools. The page is always the
-  viewer's full width and does not move at 1x unless it is taller than the viewer. **Pan** mode:
-  the viewer pans and zooms. **Edit** modes (the zoom stays where Pan left it): Select/Move (drag
-  a box or its top-left move handle; its bottom-right handle resizes; the handles show in this
-  tool only), Box, Circle and Lasso; Delete and Exclude from Clean act on the selected box. A
-  box stays selected until another box is picked, ✕ / Back, or Select/Move is left. A moved
+  viewer's full width and does not move at 1x unless it is taller than the viewer. **Pan / move**
+  (the default tool; owner 2026-11-07: one tool instead of Pan / zoom + Select / move, since a box
+  is only touched to move it): a drag that starts on a box (or on the selected box's top-left move
+  / bottom-right resize handle) moves / resizes that box, a drag on the empty page pans it and a
+  pinch zooms (the viewer's own gestures), a tap on a box selects it; the handles show in this
+  tool only. **Drawing** tools (the zoom stays where Pan / move left it): Box, Circle and Lasso;
+  Delete and Exclude from Clean act on the selected box. A box stays selected until another box
+  is picked, ✕ / Back, or Pan / move is left for a drawing tool. A moved
   translated box carries its rendered text along at once (a deleted one's text is covered at
   once); the page is re-rendered a moment after the last move / delete (the desktop's
   rectangle-moved auto save, ``rerender_boxes``: the moved boxes at their new places).
@@ -29,7 +32,7 @@ same code the desktop preview runs):
   the job thread. Box edits (add, move, resize, delete, texts, flags) are session calls on the
   io pool; editing waits while a step runs (the session runs one step at a time). A step that
   loads a model not on the device yet (detector / ONNX inpainter) offers its download first.
-* **The selected box** (tap in an edit mode, long-press in Pan) → ``BoxPanel`` pinned to the
+* **The selected box** (tap or long-press it) → ``BoxPanel`` pinned to the
   bottom of the viewer, just above the step row (a box the panel would cover is scrolled up above
   it; a box at the bottom of the page gets blank room under the page; the page keeps its size): OCR and
   Translated tabs, each text edited in place, and Move (exact position / size, nudges). The toolbar's ⋯ holds Share, Import OCR
@@ -60,25 +63,33 @@ from glossarion_mobile.ui.theme import HIT_TARGET
 from glossarion_mobile.ui.components.empty_state import faded_mascot
 from glossarion_mobile.ui.tools.common import JobWatch, hint_text
 from glossarion_mobile.ui.tools.manga.box_sheet import COMPACT_BUTTON, ITERATION_CHOICES, BoxPanel, box_signature
-from glossarion_mobile.ui.tools.manga.common import JobEnds, MangaTab, export_sheet, push
+from glossarion_mobile.ui.tools.manga.common import JobEnds, MangaTab, export_sheet, font_choices, push
 from glossarion_mobile.ui.tools.manga.models import ensure_models
 
-__all__ = ["EditorTab", "Geometry", "PageLayout", "TOOLS", "VIEWS", "ViewTransform", "crop_patches", "handle_at",
+__all__ = ["EditorTab", "Geometry", "PageLayout", "TOOLS", "VIEWS", "ViewTransform", "crop_patches", "drag_handlers",
+           "handle_at",
            "hit_test", "lasso_bounds", "next_view", "normalize_rect", "place_box"]
 
 log = logging.getLogger("glossarion.tools.manga")
 
 #: (tool id, label, icon, disabled reason)
 TOOLS = (
-    ("pan", "Pan / zoom", "PAN_TOOL", None),
-    ("select", "Select / move", "OPEN_WITH", None),
+    ("pan", "Pan / move", "PAN_TOOL", None),
     ("box", "Box", "CROP_SQUARE", None),
     ("circle", "Circle", "CIRCLE_OUTLINED", None),
     ("lasso", "Lasso", "GESTURE", None),
 )
+#: Tool ids of earlier builds and what they are now: Select / move was merged into Pan / move.
+LEGACY_TOOLS = {"select": "pan"}
 STEP_BUTTONS = (("detect", "Detect", "CENTER_FOCUS_STRONG"), ("clean", "Clean", "CLEANING_SERVICES"),
                 ("recognize", "Recognize", "DOCUMENT_SCANNER"), ("translate", "Translate", "TRANSLATE"),
                 ("translate_all", "Translate all", "LIBRARY_BOOKS"), ("render", "Update overlay", "AUTO_FIX_NORMAL"))
+#: Steps shown as their icon only (the label is the tooltip), so the step row stays short.
+ICON_ONLY_STEPS = ("render",)
+STEP_TEXT_SIZE = 10.0
+STEP_ICON = 14.0
+STEP_BUTTON_STYLE = ft.ButtonStyle(icon_size=STEP_ICON, visual_density=ft.VisualDensity.COMPACT,
+                                   padding=ft.Padding.symmetric(horizontal=6))
 HANDLE = 26.0  # dp on screen: the move (top-left) / resize (bottom-right) handle of the selected box
 HANDLE_REACH = 22.0  # dp on screen from a handle's centre that still grabs it
 RENDER_DELAY = 1.2  # s after the last move / resize before the page is re-rendered (Save & Update Overlay)
@@ -117,7 +128,7 @@ PANEL_H = 200.0  # dp: the box panel's height until it reports its own (it only 
 #: s a programmatic pan waits after the page frame changed height: InteractiveViewer.pan clamps to
 #: the laid-out child, so a pan sent before Flutter lays out the frame with the panel's room is lost
 PAN_SETTLE = 0.15
-#: The preview toolbar's buttons (display mode, five tools, Delete / Exclude / Clear, ⋯): ten
+#: The preview toolbar's buttons (display mode, four tools, Delete / Exclude / Clear, Share): nine
 #: TOOL_BUTTON-wide buttons and a TOOL_DIVIDER fit the 356 dp a 360 dp phone leaves (GUTTER), so
 #: none scrolls off the right edge (a 48 dp hit target each needed 488 dp).
 TOOL_BUTTON = 34.0
@@ -354,8 +365,8 @@ class ViewTransform:
 
 
 def crop_patches(translated: str, background: str, rect: tuple, image_size: tuple) -> tuple:
-    """Blocking: PNG bytes of ``rect`` (x, y, w, h in page px) cut from the translated render (the
-    box's rendered text) and from ``background`` (the cleaned / original page: what the text covers),
+    """Blocking: transparent rendered ink and the background patch for ``rect`` in page pixels,
+    using the translated render and ``background`` (the cleaned / original page),
     each scaled from ``image_size`` to its file's own size. (None, None) when either cannot be read."""
     import io as _io
 
@@ -363,7 +374,9 @@ def crop_patches(translated: str, background: str, rect: tuple, image_size: tupl
         from safe_image import open_page_image  # the owner's guarded Pillow open (pages are untrusted)
     except Exception:
         return (None, None)
-    out = []
+    from PIL import ImageChops
+
+    crops = []
     iw, ih = (float(v) for v in image_size)
     x, y, w, h = rect
     for path in (translated, background):
@@ -373,12 +386,36 @@ def crop_patches(translated: str, background: str, rect: tuple, image_size: tupl
                 sy = im.height / ih if ih else 1.0
                 box = (int(x * sx), int(y * sy), max(int(x * sx) + 1, int((x + w) * sx)),
                        max(int(y * sy) + 1, int((y + h) * sy)))
-                buffer = _io.BytesIO()
-                im.crop(box).save(buffer, format="PNG")
-                out.append(buffer.getvalue())
+                crops.append(im.crop(box).convert("RGBA"))
         except Exception:
             return (None, None)
+    text, base = crops
+    if base.size != text.size:
+        base = base.resize(text.size)
+    # Carry the rendered ink, not the rectangular piece of artwork underneath it.
+    # A small threshold suppresses compression noise in JPEG output backgrounds.
+    diff = ImageChops.difference(text.convert("RGB"), base.convert("RGB"))
+    red, green, blue = diff.split()
+    mask = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda v: 255 if v > 8 else 0)
+    text.putalpha(ImageChops.multiply(text.getchannel("A"), mask))
+    out = []
+    for crop in (text, crops[1]):
+        buffer = _io.BytesIO()
+        crop.save(buffer, format="PNG")
+        out.append(buffer.getvalue())
     return tuple(out)
+
+
+def drag_handlers(start: Any, update: Any, end: Any) -> dict:
+    """GestureDetector handlers for a drag in any direction: a horizontal and a vertical drag
+    recognizer, never a pan one. The manga screen's ``TabBarView`` swipes between its tabs with a
+    horizontal drag recognizer that accepts after kTouchSlop (18 dp), a pan recognizer only after
+    kPanSlop (36 dp), so every drag with a sideways start went to the tabs (seen on the emulator:
+    a diagonal Box / move drag never reached the editor). The deeper axis recognizers accept at the
+    same slop and first, so the editor keeps the drag; the events carry the full local position,
+    whichever axis won."""
+    return {f"on_{axis}_drag_{phase}": fn for axis in ("horizontal", "vertical")
+            for phase, fn in (("start", start), ("update", update), ("end", end))}
 
 
 def lasso_bounds(points: Sequence[tuple]) -> Optional[tuple]:
@@ -439,7 +476,11 @@ class EditorTab(MangaTab):
         # the page viewer kept across refreshes, display-mode switches and tool changes while the
         # page stays the same, so the InteractiveViewer keeps its zoom and pan
         self._source_cache: Optional[tuple] = None  # (signature, control)
-        self._surface_mode: Optional[bool] = None  # the gesture surface's mode (True: an edit tool)
+        self._surface_mode: Optional[bool] = None  # the gesture surface's mode (True: a drawing tool)
+        # Pan / move: the hit areas over the boxes and the selected box's handles, {signature: control}
+        # (kept while a box stays where it is, so a drag that started on one is never cut off)
+        self._hits: dict = {}
+        self._hit_serial = 0
         self.view_transform = ViewTransform()  # the viewer's pan / zoom (from its gestures)
         self.layout: Optional[PageLayout] = None
         self._viewport: Optional[tuple] = None  # the viewer's reported (width, height)
@@ -456,6 +497,14 @@ class EditorTab(MangaTab):
         # cv.Image}] — the page under the deleted text covers it at once
         self.holes: list = []
         self._render_token = 0
+        self._overlay_rendering = False
+        self._geometry_saving = False
+        self._deferred_geometry: dict = {}  # newest release per box while the renderer owns the session
+        self._pulse_tokens: dict = {}
+        self._pulse_running = False
+        self._pulse_bright = True
+        self._pulse_until = 0.0
+        self._disposed = False
 
     # ---- build --------------------------------------------------------------------------------------
 
@@ -482,8 +531,6 @@ class EditorTab(MangaTab):
         self.next_button = ft.IconButton(icon=ft.Icons.CHEVRON_RIGHT, tooltip="Next page", key="me-next",
                                          size_constraints=HIT_TARGET,
                                          on_click=lambda e: self.ctx.spawn(self.step_page(1)))
-        self.pages_row = ft.Row([self.prev_button, self.page_label, self.next_button, self.strip], spacing=0,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER, key="me-pages")
         self.tool_buttons: dict = {}
         tool_controls: list = []
         for tool_id, label, icon, reason in TOOLS:
@@ -506,18 +553,18 @@ class EditorTab(MangaTab):
                                           icon_size=TOOL_ICON, style=TOOL_STYLE, padding=0,
                                           size_constraints=TOOL_CONSTRAINTS,
                                           on_click=lambda e: self.ctx.spawn(self.clear_boxes()))
-        self.share_item = ft.PopupMenuItem(content="Share or save the translated page", icon=ft.Icons.IOS_SHARE,
-                                           key="me-share", on_click=lambda e: self.share_translated())
+        # Share is one tap, not a ⋯ item (owner, 2026-11-06)
+        self.share_button = ft.IconButton(icon=ft.Icons.IOS_SHARE, tooltip="Share or save the translated page",
+                                          key="me-share", icon_size=TOOL_ICON, style=PLAIN_TOOL_STYLE, padding=0,
+                                          size_constraints=TOOL_CONSTRAINTS, on_click=lambda e: self.share_translated())
         # the trash: every OCR, clean and translation result of the open page (confirmed first)
         self.delete_page_item = ft.PopupMenuItem(content="Delete page data (OCR, clean, translation)",
                                                  icon=ft.Icons.DELETE_FOREVER, key="me-delete-page",
                                                  on_click=lambda e: self.ctx.spawn(self.delete_page_data()))
+        # the page's other actions: ⋯ at the end of the page row (the toolbar has no room left)
         self.more_menu = ft.PopupMenuButton(
-            icon=ft.Icons.MORE_VERT, tooltip="More editor actions", key="me-more", icon_size=TOOL_ICON,
-            size_constraints=TOOL_CONSTRAINTS, padding=0, style=PLAIN_TOOL_STYLE,
+            icon=ft.Icons.MORE_VERT, tooltip="More page actions", key="me-more", size_constraints=HIT_TARGET,
             items=[
-                self.share_item,
-                ft.PopupMenuItem(),
                 ft.PopupMenuItem(content="Import OCR", icon=ft.Icons.FILE_UPLOAD, key="me-import-ocr",
                                  on_click=lambda e: self.ctx.spawn(self.import_ocr())),
                 ft.PopupMenuItem(content="Export OCR", icon=ft.Icons.FILE_DOWNLOAD, key="me-export-ocr",
@@ -529,23 +576,34 @@ class EditorTab(MangaTab):
                 ft.PopupMenuItem(),
                 self.delete_page_item,
             ])
-        # the preview toolbar: one row, the display-mode button first and the ⋯ last, every button
+        self.pages_row = ft.Row([self.prev_button, self.page_label, self.next_button, self.strip, self.more_menu],
+                                spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER, key="me-pages")
+        # the preview toolbar: one row, the display-mode button first and Share last, every button
         # TOOL_BUTTON wide so all of them fit a 360 dp phone (no scrolling). Delete box comes right after the tools (the
         # desktop's 🗑 Delete Selected), so it is on screen next to them on a phone, ahead of
         # Exclude from Clean (⊘: it only greys the box out)
         self.tools_row = ft.Row([*tool_controls, ft.VerticalDivider(width=TOOL_DIVIDER), self.delete_button,
                                  self.exclude_button, self.clear_button], spacing=0,
                                 alignment=ft.MainAxisAlignment.SPACE_EVENLY, expand=True, key="me-tools")
-        self.toolbar = ft.Row([self.view_button, self.tools_row, self.more_menu], spacing=0,
+        self.toolbar = ft.Row([self.view_button, self.tools_row, self.share_button], spacing=0,
                               vertical_alignment=ft.CrossAxisAlignment.CENTER, key="me-toolbar")
         self.viewer_holder = ft.Container(left=0, top=0, right=0, bottom=0, key="me-viewer-holder")
         self.viewer_area = ft.Stack([self.viewer_holder, self.panel_holder], expand=True, key="me-viewer-area")
+        # the step row, compact (owner, 2026-11-06): smaller labels and icons, Update overlay icon-only
         self.step_buttons: dict = {}
         for step, label, icon in STEP_BUTTONS:
-            self.step_buttons[step] = ft.FilledTonalButton(content=label,
-                                                           icon=getattr(ft.Icons, icon, ft.Icons.PLAY_ARROW),
-                                                           key=f"me-step-{step}", style=COMPACT_BUTTON,
-                                                           on_click=lambda e, s=step: self.ctx.spawn(self.run_step(s)))
+            step_icon = getattr(ft.Icons, icon, ft.Icons.PLAY_ARROW)
+            on_click = (lambda e, s=step: self.ctx.spawn(self.run_step(s)))
+            if step in ICON_ONLY_STEPS:
+                self.step_buttons[step] = ft.FilledTonalIconButton(icon=step_icon, tooltip=label, icon_size=STEP_ICON,
+                                                                   size_constraints=HIT_TARGET,
+                                                                   style=STEP_BUTTON_STYLE, key=f"me-step-{step}",
+                                                                   on_click=on_click)
+            else:
+                self.step_buttons[step] = ft.FilledTonalButton(content=ft.Text(label, size=STEP_TEXT_SIZE,
+                                                                               weight=ft.FontWeight.W_500),
+                                                               icon=step_icon, key=f"me-step-{step}",
+                                                               style=STEP_BUTTON_STYLE, on_click=on_click)
         self.step_status = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, key="me-step-status")
         self.step_bar = ft.ProgressBar(visible=False, key="me-step-progress")
         self.stop_button = ft.TextButton(content="Stop", icon=ft.Icons.STOP, visible=False, key="me-step-stop",
@@ -565,7 +623,7 @@ class EditorTab(MangaTab):
             self.toolbar,
             self.view_hint,
             self.viewer_area,
-            ft.Row(list(self.step_buttons.values()), scroll=ft.ScrollMode.AUTO, spacing=4, key="me-steps"),
+            ft.Row(list(self.step_buttons.values()), scroll=ft.ScrollMode.AUTO, spacing=2, key="me-steps"),
             self.status_row,
             self.step_bar,
         ], expand=True, spacing=tokens.SPACING["xs"], key=self.key)
@@ -619,6 +677,9 @@ class EditorTab(MangaTab):
         return view
 
     def dispose(self) -> None:
+        self._disposed = True
+        self._render_token += 1
+        self._pulse_tokens.clear()
         self.watch.stop()
         self.job_ends.stop()
         if self._listening and self._on_session_event in self.session.editor_listeners:
@@ -644,7 +705,7 @@ class EditorTab(MangaTab):
 
     @property
     def busy(self) -> bool:
-        return self.watch.active() is not None
+        return self._overlay_rendering or self._geometry_saving or self.watch.active() is not None
 
     def _busy_reason(self) -> Optional[str]:
         return "Wait for the running step" if self.busy else None
@@ -664,7 +725,24 @@ class EditorTab(MangaTab):
         snap = await self.ctx.io(es.page_snapshot, self.image_path)
         return dict(snap or {})
 
-    async def _apply_snapshot(self, snap: dict) -> None:
+    async def _apply_snapshot(self, snap: dict, *, render_token: Optional[int] = None) -> None:
+        if render_token is not None:
+            # Prepare display files off the UI thread, then commit all preview state at
+            # once. A move arriving during either await makes this render obsolete.
+            if render_token != self._render_token or self.drag or self._disposed:
+                return
+            cleaned, translated = await self.ctx.io(
+                lambda: (self._display_cleaned(snap), self._display_translated(snap)))
+            if render_token != self._render_token or self.drag or self._disposed:
+                return
+            self.snapshot = dict(snap or {})
+            self.boxes = [dict(b) for b in self.snapshot.get("boxes", [])]
+            self.cleaned_view, self.translated_view = cleaned, translated
+            self._view_pending = False
+            self.live.clear()
+            self.holes.clear()
+            self.refresh()
+            return
         self.snapshot = dict(snap or {})
         self.boxes = [dict(b) for b in (self.snapshot.get("boxes") or [])]
         if self.selected is not None and self.selected >= len(self.boxes):
@@ -681,10 +759,10 @@ class EditorTab(MangaTab):
             self._view_pending = True
         self.refresh()
 
-    def _display_translated(self) -> str:
+    def _display_translated(self, snapshot: Optional[dict] = None) -> str:
         """Blocking: the versioned display copy of the page's translated output. Raises
         ``MangaBusy`` when the page's output path cannot be looked up while a job runs."""
-        snap = self.snapshot
+        snap = self.snapshot if snapshot is None else snapshot
         path = str(snap.get("translated_path") or "")
         cleaned = str(snap.get("cleaned_path") or "")
         if path and cleaned and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(cleaned)):
@@ -698,18 +776,20 @@ class EditorTab(MangaTab):
         if not path:
             return ""
         try:
-            return svc.display_copy(path, int(snap.get("revision") or 0), self.session.view_cache)
+            return svc.display_copy(path, int(snap.get("revision") or 0), self.session.view_cache,
+                                    keep_paths=(self.translated_view,) if snapshot is not None else ())
         except OSError:
             return path
 
-    def _display_cleaned(self) -> str:
+    def _display_cleaned(self, snapshot: Optional[dict] = None) -> str:
         """Blocking: the versioned display copy of the page's cleaned image ('' when not cleaned)."""
-        snap = self.snapshot
+        snap = self.snapshot if snapshot is None else snapshot
         path = str(snap.get("cleaned_path") or "")
         if not path or not os.path.isfile(path):
             return ""
         try:
-            return svc.display_copy(path, int(snap.get("revision") or 0), self.session.view_cache)
+            return svc.display_copy(path, int(snap.get("revision") or 0), self.session.view_cache,
+                                    keep_paths=(self.cleaned_view,) if snapshot is not None else ())
         except OSError:
             return path
 
@@ -744,6 +824,9 @@ class EditorTab(MangaTab):
             self.refresh()
             return {}
         path = files[index]
+        if path != self.image_path:
+            self._render_token += 1
+            self._pulse_tokens.clear()
         self.session.page_index = index
         if path not in self.sizes:
             self.sizes[path] = await self.ctx.io(image_size, path)
@@ -781,7 +864,7 @@ class EditorTab(MangaTab):
         self.clear_button.disabled = busy or not has_page or not self.boxes
         self.delete_page_item.disabled = busy or not has_page
         self._render_view_button()
-        self.share_item.disabled = not (has_page and self.translated_view)
+        self.share_button.disabled = not (has_page and self.translated_view)
         hint = self._view_hint_text() if has_page else ""
         self.view_hint.value = hint
         self.view_hint.visible = bool(hint)
@@ -832,7 +915,8 @@ class EditorTab(MangaTab):
                          on_iterations=lambda i: self.open_iterations(i),
                          on_geometry=lambda i, values: self.ctx.spawn(self.set_box_geometry(i, values)),
                          on_close=self.deselect, busy_reason=reasons[0], steps_reason=reasons[1],
-                         tab=self.panel_tab, **({"step": self.nudge_step} if self.nudge_step else {}))
+                         tab=self.panel_tab, fonts=self._style_fonts(),
+                         **({"step": self.nudge_step} if self.nudge_step else {}))
         if typing is not None:
             panel.keep_typing(typing)
             panel.set_geometry(box)
@@ -841,6 +925,18 @@ class EditorTab(MangaTab):
         self.panel = panel
         self.ctx.extras["manga_box_panel"] = panel
         self.panel_holder.content = panel.control
+
+    def _style_fonts(self) -> list:
+        """The fonts the box Style tab offers (the Rendering › Font list), read once per editor."""
+        fonts = getattr(self, "_style_font_list", None)
+        if fonts is None:
+            try:
+                fonts = font_choices(self.ctx.config_snapshot())
+            except Exception:
+                log.debug("style font list failed", exc_info=True)
+                fonts = []
+            self._style_font_list = fonts
+        return fonts
 
     def _sync_panel_room(self) -> None:
         """The page frame gets (or gives back) the blank room under the page for the box panel."""
@@ -1040,6 +1136,8 @@ class EditorTab(MangaTab):
                 shapes.extend((hole, text))
         for index, box in enumerate(self.boxes):
             color, opacity, width = BOX_STYLES[box_state(box, selected=index == self.selected)]
+            if index in self._pulse_tokens:
+                color, opacity, width = "#AA66FF", 0.12, (5 if self._pulse_bright else 2)
             x, y = float(box.get("x", 0)) * scale, float(box.get("y", 0)) * scale
             w, h = float(box.get("width", 0)) * scale, float(box.get("height", 0)) * scale
             polygon = box.get("polygon") or []
@@ -1054,7 +1152,7 @@ class EditorTab(MangaTab):
                     shapes.append(cv.Oval(x, y, w, h, paint=paint))
                 else:
                     shapes.append(cv.Rect(x, y, w, h, paint=paint))
-            if index == self.selected and self.tool == "select":
+            if index == self.selected and self.tool == "pan":
                 shapes.extend(self._handle_shapes(x, y, x + w, y + h))
         drag = self.drag or {}
         paint = ft.Paint(color=DRAW_COLOR, stroke_width=2, style=ft.PaintingStyle.STROKE)
@@ -1069,7 +1167,7 @@ class EditorTab(MangaTab):
         return shapes
 
     def _handle_shapes(self, left: float, top: float, right: float, bottom: float) -> list:
-        """The selected box's handles (Select / move tool only): a move icon (four arrows) on the
+        """The selected box's handles (Pan / move tool only): a move icon (four arrows) on the
         top-left corner, a resize icon (a diagonal double arrow) on the bottom-right one, the same
         size on screen at every zoom."""
         r = HANDLE / 2 / max(self.view_transform.scale, 1e-6)
@@ -1105,13 +1203,18 @@ class EditorTab(MangaTab):
         height, with no boundary margin: a page that fits does not move until it is pinch-zoomed,
         a taller one pans vertically. The floating box panel never resizes it.
 
-        Pan mode: the viewer pans and zooms, and the surface only takes long-presses (box panel):
-        a pan recognizer there would win Flutter's gesture arena against the viewer's own and
-        swallow one-finger panning. Edit modes: the viewer holds the zoom Pan left, and the surface
-        takes taps and drags. The viewer is kept (same objects, same keys, updated in place) while
-        the page stays the same, so a refresh, a display-mode switch and a tool change keep the
-        zoom; only the gesture surface is swapped (under a new key) when the mode changes. A new
-        page rebuilds it under new keys (Flet freezes a subtree re-created under an old key)."""
+        Pan / move: the viewer pans and zooms, and the surface only takes long-presses (box panel):
+        a drag recognizer there would win Flutter's gesture arena against the viewer's own and
+        swallow one-finger panning. Each gesture is routed by where it starts: over every box (and
+        the selected box's handles) sits a small hit area (``_sync_hits``, the stack's top children) with its
+        own tap / long-press / drag recognizers (``drag_handlers``), which win the arena for a
+        pointer that went down on them (the deepest recognizer accepts first); a pointer that went down on the empty page
+        only reaches the surface and the viewer, which pans it (and pinches with two fingers).
+        Drawing tools: the viewer holds the zoom Pan / move left, the surface takes taps and drags
+        and there are no hit areas. The viewer is kept (same objects, same keys, updated in place)
+        while the page stays the same, so a refresh, a display-mode switch and a tool change keep
+        the zoom; only the gesture surface is swapped (under a new key) when the mode changes. A
+        new page rebuilds it under new keys (Flet freezes a subtree re-created under an old key)."""
         geometry = self.geometry
         aspect = (geometry.image_w / geometry.image_h) if geometry.image_w and geometry.image_h else 0.7
         editing = self.tool != "pan"
@@ -1123,13 +1226,17 @@ class EditorTab(MangaTab):
             if self.page_image.src != background:  # another display mode: same viewer, same zoom
                 self.page_image.src = background
             self._set_surface(editing)
+            self._sync_hits(push_now=False)
             return cached[1]
-        # every layer fills the page-sized stack: image, shapes, then the gesture surface on top
+        # every layer fills the page-sized stack: image, shapes, the gesture surface, then the hit
+        # areas of the boxes on top
         self.canvas = cv.Canvas(shapes=[], on_resize=self._on_canvas_resize, left=0, top=0, right=0,
                                 bottom=0, key=f"me-canvas-{self._gen}")
         image = ft.Image(src=background, fit=ft.BoxFit.FILL, gapless_playback=True, left=0, top=0, right=0,
                          bottom=0, key=f"me-image-{self._gen}")
         self.page_image = image
+        self.hit_areas = []  # Pan / move: the boxes' hit areas, the top children of the stack
+        self._hits = {}
         self.stack = ft.Stack([image, self.canvas], key=f"me-stack-{self._gen}")
         self.frame = ft.Container(content=self.stack, alignment=ft.Alignment.TOP_CENTER, key=f"me-frame-{self._gen}")
         self.interactive = ft.InteractiveViewer(
@@ -1144,6 +1251,7 @@ class EditorTab(MangaTab):
         self.canvas.shapes = self._shapes()
         self._surface_mode = None
         self._set_surface(editing)
+        self._sync_hits(push_now=False)
         # the viewer's size: reported by this (not positioned) container; a size listener on the
         # positioned holder breaks the Stack's layout (Flutter's grey error box on the device)
         container = ft.Container(content=self.interactive, on_size_change=self._on_viewport_size,
@@ -1222,21 +1330,91 @@ class EditorTab(MangaTab):
             self._redraw()
 
     def _set_surface(self, editing: bool) -> None:
-        """The gesture surface for the Pan / Edit mode (a new one, under a new key, when the mode
-        changes) and the viewer's own pan / zoom (Pan mode only)."""
+        """The gesture surface for Pan / move or a drawing tool (a new one, under a new key, when the
+        mode changes) and the viewer's own pan / zoom (Pan / move only)."""
         if self._surface_mode is editing:
             return
         self._surface_mode = editing
         handlers: dict = {"on_long_press_start": self._on_long_press}
         if editing:
-            handlers.update(on_tap_down=self._on_tap, on_pan_start=self._on_pan_start,
-                            on_pan_update=self._on_pan_update, on_pan_end=self._on_pan_end)
+            handlers.update(on_tap_down=self._on_tap,
+                            **drag_handlers(self._on_pan_start, self._on_pan_update, self._on_pan_end))
         self.gestures = ft.GestureDetector(
             content=ft.Container(bgcolor=ft.Colors.TRANSPARENT), drag_interval=DRAG_INTERVAL,
             left=0, top=0, right=0, bottom=0, key=f"me-gestures-{self._gen}", **handlers)
-        self.stack.controls = [self.page_image, self.canvas, self.gestures]
+        self.stack.controls = [self.page_image, self.canvas, self.gestures, *self.hit_areas]
         self.interactive.pan_enabled = not editing
         self.interactive.scale_enabled = not editing
+
+    def _hit_rects(self) -> list:
+        """Pan / move: where a press grabs a box, in page dp (the stack's coordinates), bottom to top:
+        every box (the last drawn on top, as ``hit_test`` picks it), then the selected box's move
+        and resize handles (``handle_at``'s square reach, the same size on screen at every zoom).
+        None while a step runs (the page still pans then) or in a drawing tool."""
+        if self.tool != "pan" or not self.image_path or self.session.editor is None or self.watch.active() is not None:
+            return []
+        scale = self.geometry.scale
+        rects: list = []
+        for index, box in enumerate(self.boxes):
+            x, y = float(box.get("x", 0)) * scale, float(box.get("y", 0)) * scale
+            w, h = float(box.get("width", 0)) * scale, float(box.get("height", 0)) * scale
+            if w > 0 and h > 0:
+                rects.append(("box", index, x, y, w, h))
+        if self.selected is not None and 0 <= self.selected < len(self.boxes):
+            box = self.boxes[self.selected]
+            reach = HANDLE_REACH / max(self.view_transform.scale, 1e-6)
+            left, top = float(box.get("x", 0)) * scale, float(box.get("y", 0)) * scale
+            right = left + float(box.get("width", 0)) * scale
+            bottom = top + float(box.get("height", 0)) * scale
+            for name, (cx, cy) in (("move", (left, top)), ("resize", (right, bottom))):
+                rects.append((name, self.selected, cx - reach, cy - reach, 2 * reach, 2 * reach))
+        return rects
+
+    def _hit_area(self, left: float, top: float, width: float, height: float) -> ft.Control:
+        """One hit area: its local positions plus its own place are page positions, handed to the
+        same tap / long-press / drag code the drawing tools' surface uses. It never moves while a
+        drag runs (only the canvas follows the finger), so the local positions stay true."""
+
+        def at(e: Any) -> tuple:
+            lx, ly = self._local(e)
+            return (left + lx, top + ly)
+
+        self._hit_serial += 1
+        return ft.GestureDetector(
+            content=ft.Container(bgcolor=ft.Colors.TRANSPARENT), drag_interval=DRAG_INTERVAL,
+            left=left, top=top, width=width, height=height, key=f"me-hit-{self._gen}-{self._hit_serial}",
+            on_tap_down=lambda e: self.tap_at(*at(e)),
+            on_long_press_start=lambda e: self.long_press_at(*at(e)),
+            **drag_handlers(lambda e: self.pan_start(*at(e)), lambda e: self.pan_update(*at(e)), self._on_pan_end))
+
+    def _sync_hits(self, push_now: bool = True) -> bool:
+        """Lay the Pan / move hit areas over the boxes (the top children of the page stack) as they
+        are now. An area whose rectangle did
+        not change is the same control (same key), so Flutter keeps its recognizers; nothing changes
+        while a drag runs (a replaced area would cancel the drag under the finger). True when the
+        layer changed."""
+        stack = getattr(self, "stack", None)
+        if stack is None or getattr(self, "gestures", None) is None or self.drag is not None:
+            return False
+        kept: dict = {}
+        controls: list = []
+        for rect in self._hit_rects():
+            signature = tuple(round(v, 2) if isinstance(v, float) else v for v in rect)
+            control = self._hits.get(signature) or kept.get(signature)
+            if control is None:
+                control = self._hit_area(*rect[2:])
+            kept[signature] = control
+            controls.append(control)
+        if len(controls) == len(self.hit_areas) and all(a is b for a, b in zip(controls, self.hit_areas)):
+            return False
+        self._hits = kept
+        self.hit_areas = controls
+        # the areas are the stack's own top children (no wrapper layer over the surface: a drawing
+        # tool's surface stays the top child, exactly as before)
+        stack.controls = [self.page_image, self.canvas, self.gestures, *controls]
+        if push_now:
+            push(stack)
+        return True
 
     def _steps_reason(self) -> Optional[str]:
         if not self.ctx.has_kind(svc.KIND_STEP):
@@ -1256,7 +1434,8 @@ class EditorTab(MangaTab):
         reason = self._steps_reason()
         for step, button in self.step_buttons.items():
             needs_boxes = step == "render"
-            button.disabled = running or not has_page or reason is not None or (needs_boxes and not self.boxes)
+            button.disabled = self.busy or not has_page or (
+                not self.boxes if needs_boxes else reason is not None)
         self.step_reason.content = ReasonChip(reason=svc.chip_text(reason), detail=reason) if reason else None
         self.stop_button.visible = running
         self.step_bar.visible = running
@@ -1306,12 +1485,13 @@ class EditorTab(MangaTab):
         return mode if mode in VIEW_MODES else ""
 
     def set_tool(self, tool: str) -> None:
+        tool = LEGACY_TOOLS.get(tool, tool)
         reason = {t: r for t, _l, _i, r in TOOLS}.get(tool)
         if reason:
             self.ctx.say(reason)
             return
-        if self.tool == "select" and tool != "select":
-            self.selected = None  # leaving Select / move ends the box being moved
+        if self.tool == "pan" and tool != "pan":
+            self.selected = None  # leaving Pan / move for a drawing tool ends the box being moved
         self.tool = tool
         self.drag = None
         self.refresh()
@@ -1334,16 +1514,19 @@ class EditorTab(MangaTab):
         if canvas is not None:
             canvas.shapes = self._shapes()
             push(canvas)
+            self._sync_hits()  # (the boxes' places on screen changed: not while a drag runs)
 
-    def _can_edit(self) -> bool:
-        return bool(self.image_path) and self.session.editor is not None and not self.busy and not self._editing
+    def _can_edit(self, *, geometry: bool = False) -> bool:
+        blocked = self.watch.active() is not None or ((self._overlay_rendering or self._geometry_saving) and not geometry)
+        return bool(self.image_path) and self.session.editor is not None and not blocked and not self._editing
 
     # ---- gestures (display coords in, image px stored) --------------------------------------------------
 
     def tap_at(self, dx: float, dy: float) -> Optional[int]:
-        """Tap in an edit tool: a box is selected; a tap beside every box keeps the selection (it
-        ends with ✕, Back, another box or leaving Select / move)."""
-        if not self.image_path or self.tool == "pan":
+        """Tap a box (any tool; in Pan / move only a box's hit area takes taps): it is selected; a
+        tap beside every box keeps the selection (it ends with ✕, Back, another box or leaving Pan /
+        move)."""
+        if not self.image_path:
             return None
         ix, iy = self.geometry.to_image(dx, dy)
         index = hit_test(self.boxes, ix, iy)
@@ -1375,14 +1558,16 @@ class EditorTab(MangaTab):
         return HANDLE_REACH / max(self.geometry.scale * self.view_transform.scale, 1e-6)
 
     def pan_start(self, dx: float, dy: float) -> None:
-        if self.tool == "pan" or not self._can_edit():
+        """A drag starts at page point (dx, dy): a drawing tool draws; Pan / move (a drag that started
+        on a box's hit area: one on the empty page is the viewer's pan) moves or resizes the box."""
+        if not self._can_edit(geometry=self.tool == "pan"):
             return
         self._render_token += 1  # a pending re-render waits for this edit
         if self.tool in ("box", "circle"):
             self.drag = {"mode": "draw", "start": (dx, dy), "current": (dx, dy)}
         elif self.tool == "lasso":
             self.drag = {"mode": "lasso", "points": [(dx, dy)]}
-        elif self.tool == "select":
+        elif self.tool == "pan":
             ix, iy = self.geometry.to_image(dx, dy)
             selected = self.selected
             if selected is not None and 0 <= selected < len(self.boxes):
@@ -1436,7 +1621,12 @@ class EditorTab(MangaTab):
         es = self.session.editor
         mode = drag.get("mode")
         result = None
-        moved = False
+        if mode in ("move", "resize") and drag.get("index") is not None:
+            index = int(drag["index"])
+            if self.panel is not None and self.panel.index == index:
+                self.panel.set_geometry(self.boxes[index])
+            self._pulse_box(index)
+            return index if await self._save_geometry(index) else None
         self._editing = True
         try:
             if mode == "draw" and drag.get("current"):
@@ -1454,13 +1644,6 @@ class EditorTab(MangaTab):
                     (x, y, w, h), polygon = found
                     await self.ctx.io(lambda: es.add_box(x, y, w, h, shape="polygon", polygon=polygon))
                     result = len(self.boxes)
-            elif mode in ("move", "resize") and drag.get("index") is not None:
-                index = int(drag["index"])
-                box = self.boxes[index]
-                await self.ctx.io(lambda: es.update_box(index, box["x"], box["y"], box["width"], box["height"],
-                                                        rerender=False))
-                result = index
-                moved = True
         except Exception as exc:
             self.ctx.say(f"Could not change the box: {exc}")
         finally:
@@ -1468,8 +1651,6 @@ class EditorTab(MangaTab):
         if result is not None:
             self.selected = result
         await self._apply_snapshot(await self._snapshot())
-        if moved:
-            self._schedule_render()
         return result
 
     def _on_pan_start(self, e: Any) -> None:
@@ -1487,7 +1668,7 @@ class EditorTab(MangaTab):
         es = self.session.editor
         if es is None or not (0 <= index < len(self.boxes)):
             return False
-        if not self._can_edit():
+        if not self._can_edit(geometry=True):
             self.ctx.say("Wait for the running step" if self.busy else "Open a page first")
             return False
         self._render_token += 1
@@ -1499,13 +1680,80 @@ class EditorTab(MangaTab):
         if self.panel is not None and self.panel.index == index:
             self.panel.set_geometry(box)
         self._redraw()
-        if not await self._box_call(lambda: es.update_box(index, box["x"], box["y"], box["width"], box["height"],
-                                                          rerender=False)):
+        self._pulse_box(index)
+        return await self._save_geometry(index)
+
+    async def _save_geometry(self, index: int) -> bool:
+        """Coalesce releases without making another gesture wait on a render or disk write."""
+        self._defer_geometry(index)
+        self._redraw()
+        if self._overlay_rendering or self._geometry_saving:
+            return True
+        self._geometry_saving = True
+        try:
+            await self._flush_geometry(self.session.editor)
+            return True
+        except Exception as exc:
+            self.ctx.say(f"Could not save the latest box position: {exc}")
             return False
-        self._schedule_render()
-        return True
+        finally:
+            self._geometry_saving = False
+            # Geometry is already live: do not reload/redecode the page on release.
+            if not self._disposed:
+                self._redraw()
+                if not self._deferred_geometry:
+                    self._schedule_render()
+
+    async def _flush_geometry(self, editor: Any) -> None:
+        while self._deferred_geometry:
+            pending = dict(self._deferred_geometry)
+
+            def save_positions() -> None:
+                for index, values in pending.items():
+                    editor.update_box(index, *values, rerender=False)
+
+            await self.ctx.io(save_positions)
+            for index, values in pending.items():
+                if self._deferred_geometry.get(index) == values:
+                    self._deferred_geometry.pop(index)
 
     # ---- the moved box's text, live ---------------------------------------------------------------------
+
+    def _defer_geometry(self, index: int) -> None:
+        box = self.boxes[index]
+        self._deferred_geometry[index] = tuple(box[key] for key in ("x", "y", "width", "height"))
+        self._render_token += 1  # the running render must not replace this newer preview
+
+    def _pulse_box(self, index: int) -> None:
+        import asyncio
+        import time
+
+        already_pulsing = self._pulse_running
+        self._pulse_tokens[index] = True
+        self._pulse_until = time.monotonic() + RENDER_DELAY + 0.8
+        self._redraw()
+        if already_pulsing:
+            return
+        self._pulse_running = True
+
+        async def pulse() -> None:
+            try:
+                # Give the same immediate save-position feedback as desktop, and keep it
+                # visible while the debounced save/render is outstanding.
+                while not self._disposed and (time.monotonic() < self._pulse_until or
+                                              self._overlay_rendering or self._geometry_saving or self._editing):
+                    await asyncio.sleep(0.2)
+                    if self._disposed:
+                        return
+                    self._pulse_bright = not self._pulse_bright
+                    self._redraw()
+            finally:
+                self._pulse_running = False
+                self._pulse_tokens.clear()
+                if not self._disposed:
+                    self._redraw()
+
+        self.ctx.spawn(pulse())
 
     def _begin_live(self, index: int) -> None:
         """A translated box starts moving: cut its rendered text (and the page under it) from the
@@ -1529,7 +1777,7 @@ class EditorTab(MangaTab):
                 text, hole = await self.ctx.io(crop_patches, translated, background, origin, size)
             except Exception:
                 hole = text = None
-            if self.live.get(index) is not entry or hole is None or text is None:
+            if self._disposed or self.live.get(index) is not entry or hole is None or text is None:
                 return
             entry["hole"] = cv.Image(src=hole, x=0, y=0, width=1, height=1)
             entry["text"] = cv.Image(src=text, x=0, y=0, width=1, height=1)
@@ -1559,7 +1807,7 @@ class EditorTab(MangaTab):
                 _text, hole = await self.ctx.io(crop_patches, translated, background, origin, size)
             except Exception:
                 hole = None
-            if hole is None or not any(item is entry for item in self.holes):
+            if self._disposed or hole is None or not any(item is entry for item in self.holes):
                 return
             entry["hole"] = cv.Image(src=hole, x=0, y=0, width=1, height=1)
             self._redraw()
@@ -1572,17 +1820,74 @@ class EditorTab(MangaTab):
         move / delete of a translated box; another edit first postpones it."""
         if not self.live and not self.holes:
             return
+        if self._pulse_tokens:
+            import time
+            self._pulse_until = time.monotonic() + RENDER_DELAY + 0.8
         self._render_token += 1
         self.ctx.spawn(self._render_later(self._render_token))
 
-    async def _render_later(self, token: int) -> Optional[str]:
+    async def _render_later(self, token: int) -> None:
         import asyncio
 
         await asyncio.sleep(RENDER_DELAY)
-        if token != self._render_token or self.drag or self.busy or self._editing or not (self.live or self.holes):
-            return None
-        moved = sorted(index for index in self.live if 0 <= index < len(self.boxes))
-        return await self.run_step("rerender_boxes", extra={"boxes": moved})
+        if self._disposed or token != self._render_token or self.drag or self.busy or self._editing or not (self.live or self.holes):
+            return
+        await self._render_overlay()
+
+    async def _render_overlay(self, *, show_output: bool = False) -> None:
+        if not self._can_edit():
+            return
+        editor = self.session.editor
+        # A manual save can land during the move debounce. Include those moves in this render.
+        moved = None
+        if self.live or self.holes:
+            moved = sorted(index for index in self.live if 0 <= index < len(self.boxes))
+        image_path, config = self.image_path, self.ctx.config_snapshot()
+        render_token = self._render_token
+        self._overlay_rendering = True
+        self.step_status.value = "Updating overlay…"
+
+        def render() -> Any:
+            from job_runner import JOB_LOCK, job_process_state
+
+            if not JOB_LOCK.acquire(blocking=False):
+                raise svc.MangaBusy("another job is running. Try Update overlay when it finishes.")
+            try:
+                with job_process_state():
+                    if svc.hide_output_override():
+                        config.pop("output_directory", None)
+                        svc.apply_phone_defaults(config)
+                    return editor.rerender_boxes_locally(moved, image_path, config)
+            finally:
+                JOB_LOCK.release()
+
+        try:
+            self.refresh()
+            rendered = await self.ctx.io(render)
+            if self._disposed:
+                return
+            if not rendered:
+                self.step_status.value = "Could not render the overlay. Check that the page has translated text."
+                return
+            if render_token == self._render_token and not self.drag:
+                await self._apply_snapshot(await self._snapshot(), render_token=render_token)
+            if show_output and self.translated_view and render_token == self._render_token:
+                self.set_view("translated")
+            self.step_status.value = "Overlay updated"
+        except Exception as exc:
+            self.step_status.value = f"Could not update the overlay: {exc}"
+        finally:
+            # A background render holds the core's operation lock. Save only the newest
+            # positions once it releases it; never make a pointer event wait on that lock.
+            try:
+                await self._flush_geometry(editor)
+            except Exception as exc:
+                self.step_status.value = f"Could not save the latest box position: {exc}"
+            self._overlay_rendering = False
+            if not self._disposed:
+                self.refresh()
+            if render_token != self._render_token and not self._disposed and not self._deferred_geometry:
+                self._schedule_render()
 
     # ---- box actions ------------------------------------------------------------------------------------
 
@@ -1598,8 +1903,10 @@ class EditorTab(MangaTab):
             self.ctx.say(f"Could not change the box: {exc}")
             return False
         finally:
-            self._editing = False
-            await self._apply_snapshot(await self._snapshot())
+            try:
+                await self._apply_snapshot(await self._snapshot())
+            finally:
+                self._editing = False
 
     async def delete_selected(self) -> bool:
         """Delete box (the toolbar 🗑 and the box panel's ⋯ › Delete box; the desktop's 🗑 Delete
@@ -1723,11 +2030,18 @@ class EditorTab(MangaTab):
                     es.set_box_excluded(index, changes["exclude_from_clean"])
                 if "inpaint_iterations" in changes:
                     es.set_box_iterations(index, changes["inpaint_iterations"])
+                if "style" in changes:  # the Style tab (None: Reset)
+                    es.set_box_style(index, changes["style"], reset=changes["style"] is None)
 
             if not await self._box_call(apply):
                 return None
         if name == "save":
             return None
+        if name == "style":
+            # re-render the page with the box's new style (Save & Update Overlay) once it has a translation
+            if not any(str(box.get("translation") or "").strip() for box in self.boxes):
+                return None
+            return await self.run_step("render")
         if name == "delete":
             self.selected = index
             await self.delete_selected()
@@ -1744,8 +2058,11 @@ class EditorTab(MangaTab):
         if not self.image_path:
             self.ctx.say("Open a page first")
             return None
-        if self.busy:
+        if self.busy or self._editing:
             self.ctx.say("Wait for the running step")
+            return None
+        if step == "render":
+            await self._render_overlay(show_output=True)
             return None
         reason = self._steps_reason()
         if reason:
@@ -1926,7 +2243,8 @@ class EditorTab(MangaTab):
             path = picked[0].path
         if not self.image_path:  # (from the Files tab) the step runs on a page of the session
             await self.open_page(self.session.page_index)
-        return await self.run_step("import_ocr", images=files, extra={"path": path})
+        return await self.run_step("import_ocr", images=files,
+                                   extra={"path": path, "merge": bool(getattr(self.session, "ocr_import_merge", False))})
 
     async def open_ocr_files(self) -> Any:
         """The auto-saved OCR exports (the OCR Text folder of the output root), newest first."""

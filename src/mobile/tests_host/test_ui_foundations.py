@@ -856,6 +856,41 @@ def test_secure_keys_install_reaches_the_backend(monkeypatch):
 # ==========================================================================
 
 
+def test_gold_accent_brings_its_own_dark_palette():
+    # owner 2026-12-07: a Gold accent with the owner's colour table; the default accent stays Halgakos Rose
+    import types
+
+    import flet as ft
+
+    from glossarion_mobile.ui import theme as th
+    from glossarion_mobile.ui.screens.appearance import ACCENT_LABELS, DEFAULT_APPEARANCE, normalize_appearance
+
+    assert DEFAULT_APPEARANCE["accent"] == "halgakos_rose" and ACCENT_LABELS["gold"] == "Gold"
+    assert tokens.ACCENTS["gold"] == tokens.GOLD_ACCENT == "#D7BC6D"
+    assert normalize_appearance({"accent": "gold"})["accent"] == "gold"
+    dark = th.build_theme(dark=True, seed=tokens.GOLD_ACCENT)
+    scheme = dark.color_scheme
+    assert (scheme.surface, scheme.surface_container_lowest, scheme.surface_container_low) == (
+        "#1B1D21", "#0E0F12", "#232528")
+    assert (scheme.surface_container_high, scheme.on_surface, scheme.on_surface_variant) == (
+        "#3E4046", "#FCFCFC", "#C3C6CB")
+    assert (scheme.primary, scheme.secondary, scheme.tertiary) == ("#D7BC6D", "#75DBFF", "#A0D5AB")
+    assert (scheme.outline_variant, scheme.outline) == ("#5F646D", "#9EA2A9")
+    assert dark.scaffold_bgcolor == "#1B1D21"
+    light = th.build_theme(dark=False, seed=tokens.GOLD_ACCENT)  # light: seeded with the gold only
+    assert light.color_scheme_seed == "#D7BC6D" and light.color_scheme is None
+    amoled = th.build_theme(dark=True, amoled=True, seed=tokens.GOLD_ACCENT)
+    assert amoled.color_scheme.surface == "#000000" and amoled.color_scheme.primary == "#D7BC6D"
+    # the other accents keep their generated dark schemes
+    assert th.build_theme(dark=True, seed=tokens.SEED_COLOR).color_scheme is None
+    # the sidebar / side panel take the palette's sidebar colour only with Gold
+    page = types.SimpleNamespace(theme=None, dark_theme=None, theme_mode=None, platform=None, web=False)
+    th.apply_theme(page, th.Appearance.DARK, seed=tokens.GOLD_ACCENT)
+    assert th.pane_bgcolor() == ft.Colors.SURFACE_CONTAINER_LOWEST
+    th.apply_theme(page, th.Appearance.DARK, seed=tokens.SEED_COLOR)
+    assert th.pane_bgcolor() == ft.Colors.SURFACE_CONTAINER_LOW
+
+
 def test_design_tokens():
     assert tokens.SEED_COLOR == "#E18F98" and tokens.TERTIARY_LIGHT == "#5B3D57"
     assert tokens.ACCENTS["desktop_blue"] == "#5A9FD4" and tokens.ACCENTS["library_violet"] == "#6C63FF"
@@ -881,7 +916,8 @@ def test_design_tokens():
 @pytest.mark.parametrize(
     "width, size_class",
     [(None, "phone"), (0, "phone"), (412, "phone"), (599, "phone"), (600, "large_phone"), (899, "large_phone"),
-     (900, "tablet"), (1199, "tablet"), (1200, "wide"), (2000, "wide")],
+     (900, "tablet"), (1199, "tablet"), (1200, "wide"), (1599, "wide"), (1600, "extra_wide"),
+     (2000, "extra_wide")],
 )
 def test_size_classes(width, size_class):
     assert responsive.size_class_for(width).value == size_class
@@ -1341,6 +1377,47 @@ def test_app_builds_chat_shell_offline(app_env, capsys):
 
 
 @needs_flet
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_back_from_a_screen_opened_in_the_chat_returns_to_the_chat(app_env, platform):
+    """Owner, 2026-11-14: Progress opened from the chat went back to Tools and a Library page to the Library,
+    with the app bar's back arrow and with the system back alike (both pop the top View)."""
+
+    async def scenario():
+        _m, _conn, session, page, app = await _start(platform)
+        try:
+            # opened from the chat: alone on the stack, so one Back is the chat again
+            for route in ("/tools/progress", "/tools/qa", "/settings/logs"):
+                await app.navigate(route)
+                assert _routes(page) == ["/", route], route
+                await session.dispatch_event(page._i, "view_pop", {"route": route})
+                assert _routes(page) == ["/"], route
+                assert not app.shell.stack
+
+            # opened from another screen: on top of that screen, as before
+            await app.navigate("/tools")
+            await app.navigate("/tools/progress")
+            assert _routes(page) == ["/", "/tools", "/tools/progress"]
+            await session.dispatch_event(page._i, "view_pop", {"route": "/tools/progress"})
+            assert _routes(page) == ["/", "/tools"]
+            await session.dispatch_event(page._i, "view_pop", {"route": "/tools"})
+            assert _routes(page) == ["/"]
+
+            # a link from outside the app (deep link, notification) keeps the route's own parents
+            await _route(session, "/tools/progress")
+            assert _routes(page) == ["/", "/tools", "/tools/progress"]
+            await _route(session, "/")
+            assert _routes(page) == ["/"]
+
+            # and so does a drawer destination
+            await app.navigate("/settings/logs", reset=True)
+            assert _routes(page) == ["/", "/settings", "/settings/logs"]
+        finally:
+            await _stop(app)
+
+    asyncio.run(scenario())
+
+
+@needs_flet
 def test_app_routes_selftest_and_view_stack(app_env):
     from glossarion_mobile.ui.screens.base import HubScreen, PlaceholderScreen
     from glossarion_mobile.ui.screens.diagnostics import DiagnosticsScreen
@@ -1495,7 +1572,8 @@ def test_drawer_chat_view_actions_and_worker_updates(app_env):
             plus = app.chat_view.open_plus_sheet()
             assert plus.dialog.open and app.chat_view.composer.plus_button.rotate.angle > 0
             plus._select(plus.on_tool, "qa")
-            assert await _wait(lambda: _routes(page) == ["/", "/tools", "/tools/qa"])
+            # opened from the chat: on the stack alone, so Back returns to the chat (not to Tools)
+            assert await _wait(lambda: _routes(page) == ["/", "/tools/qa"])
             assert app.chat_view.composer.plus_button.rotate.angle == 0
             await _route(session, "/")
             sheet = app.chat_view.open_mode_options("text")

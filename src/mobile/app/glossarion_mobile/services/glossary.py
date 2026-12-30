@@ -96,6 +96,7 @@ CORE_MODULES = (
     "glossary_refinement",
     "glossary_progress_core",
     "glossary_usage",
+    "relations_tracking",
     "settings_rules",
 )
 
@@ -405,11 +406,12 @@ PROMPT_PLACEHOLDERS = {
     "balanced_full": ("{fields}", "{fields1}", "{language}", "{entries}", "{description_mandatory}",
                       "{description_detailed}", "{description_in_language}", "{description_excluded_note}",
                       "{description_example}", "{example}", "{description_name_split_example}",
-                      "{name_split_example}", "{gender_instruction}", "{subject_tracking_instruction}"),
+                      "{name_split_example}", "{gender_instruction}", "{subject_tracking_instruction}",
+                      "{relations_instruction}"),
     "minimal": ("{fields}", "{fields1}", "{language}", "{entries}", "{min_frequency}", "{max_names}",
                 "{max_titles}", "{marker}", "{description_example}", "{example}",
                 "{description_name_split_example}", "{name_split_example}", "{gender_instruction}",
-                "{subject_tracking_instruction}"),
+                "{subject_tracking_instruction}", "{relations_instruction}"),
 }
 
 #: config.json dicts the Balanced/Full and Minimal rows share (each row writes only its own entry).
@@ -969,13 +971,20 @@ class GlossaryService:
             return None
         return status if isinstance(status, dict) else None
 
+    def shown_gender(self, doc: Any, entry: Mapping[str, Any]) -> str:
+        """The row's gender in the entry sheet: its own, else the one the tracker gives it (not a conflict's
+        "Male / Female", which Resolve Gender… settles)."""
+        gender = str(entry.get("gender") or "")
+        status = self.gender_status(doc, entry) or {}
+        return gender if gender.strip() or status.get("conflict") else str(status.get("label") or "")
+
     def can_resolve_gender(self, status: Any) -> bool:
         """The row offers "Resolve Gender…" (the desktop context menu): ``glossary_document.can_resolve_gender``
-        (a tracked conflict)."""
+        (a tracked conflict, or an excluded gender column)."""
         shared = self.core.fn("glossary_document", "can_resolve_gender")
         if shared is not None:
             return bool(shared(status))
-        return isinstance(status, dict) and bool(status.get("conflict"))
+        return isinstance(status, dict) and bool(status.get("conflict") or status.get("excluded"))
 
     @staticmethod
     def gender_pending(doc: Any, entry: Mapping[str, Any]) -> bool:
@@ -1034,8 +1043,12 @@ class GlossaryService:
         gd = self.gd()
         entry = doc.entry(ref) if is_list_doc(doc) else None
         display = self.display()
+
+        def shown(key: str) -> str:
+            return self.shown_gender(doc, entry) if key == "gender" else display(entry, key)
+
         changed = [(k, "" if v is None else str(v)) for k, v in values.items()
-                   if entry is None or display(entry, k) != ("" if v is None else str(v))]
+                   if entry is None or shown(k) != ("" if v is None else str(v))]
         if not changed:
             return ref
         doc.push_undo()
@@ -1099,6 +1112,7 @@ class GlossaryService:
     def save_edits(self, doc: Any, *, update_outputs: Optional[bool] = None) -> dict:
         """Save (``save_edited_glossary`` after its question): backup "before_save", the shared save (gender
         resolution, the format writers), the output-file update, the new baseline."""
+        self.sync_history_settings(doc)
         report = dict(doc.save_edits(update_output_files=update_outputs) or {})
         if report.get("saved"):
             self.mark_saved(doc)
@@ -1106,6 +1120,7 @@ class GlossaryService:
 
     def save_document(self, doc: Any) -> bool:
         """``save_current_glossary`` alone (the swipe-delete Undo writes the restored rows back)."""
+        self.sync_history_settings(doc)
         ok = bool(doc.save())
         if ok:
             self.mark_saved(doc)
@@ -1188,6 +1203,7 @@ class GlossaryService:
         return self._saved_box(doc, doc.clean_empty_fields())
 
     def remove_duplicates(self, doc: Any) -> Optional[OpReport]:
+        self.sync_description_tracker_settings(doc)  # the dropped descriptions go to the Description tracker
         with self.exclusive():
             return self._saved_box(doc, doc.remove_duplicates())
 
@@ -1328,6 +1344,7 @@ class GlossaryService:
     def backup_callback(self, doc: Any, operation_name: str = "manual") -> bool:
         """``GlossaryDocument(backup=...)``: the desktop ``create_glossary_backup`` (glossary_files). A failed
         backup asks "Failed to create backup: … Continue anyway?" (``ask_continue``, blocking on the io pool)."""
+        self.sync_history_settings(doc)  # every editor tool backs up before it saves
         if operation_name != "manual" and not self.cfg("glossary_auto_backup", True):
             return True
         fn = self.fn("create_backup")
@@ -1352,6 +1369,34 @@ class GlossaryService:
             self.log(f"⚠️ Backup failed: {exc}")
             return self._ask_continue("Backup Failed", f"Failed to create backup: {exc}\n\nContinue anyway?")
         return result is not False
+
+    def sync_history_settings(self, doc: Any) -> None:
+        """The diff history settings as they are now into the document's config (read when it was opened), so a
+        save records a version (``glossary_document.save_document`` -> ``glossary_history.record``) right after
+        Tools › Glossary diff history turned tracking on or off."""
+        gh = self.core.module("glossary_history")
+        config = getattr(doc, "config", None)
+        if gh is None or not isinstance(config, dict):
+            return
+        for key in (gh.SETTING, gh.MAX_SETTING):
+            value = self.cfg(key, None)
+            if value is None:
+                config.pop(key, None)
+            else:
+                config[key] = value
+
+    def sync_description_tracker_settings(self, doc: Any) -> None:
+        """The Description tracker settings as they are now (its toggle, entry types and Custom types) into the
+        document's config: Remove Duplicates reads them there (``remove_duplicate_entries(settings=doc.config)``),
+        since a tool runs without the job's os.environ."""
+        dt = self.core.module("description_tracking")
+        config = getattr(doc, "config", None)
+        if dt is None or not isinstance(config, dict):
+            return
+        # an unset key is its default here, never a stale os.environ value
+        for key, default in ((dt.CONFIG_ENABLE, False), (dt.CONFIG_MODE, dt.DEFAULT_MODE), (dt.CONFIG_CUSTOM_TYPES, [])):
+            value = self.cfg(key, None)
+            config[key] = default if value is None else value
 
     def _ask_continue(self, title: Any, text: Optional[str] = None) -> bool:
         if text is None:  # called as ask_continue(text) by a shared function

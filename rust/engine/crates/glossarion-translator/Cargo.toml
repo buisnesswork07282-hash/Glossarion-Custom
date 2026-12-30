@@ -1,0 +1,62 @@
+[package]
+name = "glossarion-translator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ab_glyph = "0.2"
+# Pick characters' Most frequent order: every glossary spelling found in one pass over the book (already in the
+# tree through regex)
+aho-corasick = "1"
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+# Lookaround regexes ported from Glossarion (number spacing fix, missing tag bracket fix).
+fancy-regex = "0.13"
+flate2.workspace = true
+futures.workspace = true
+glossarion-core = { path = "../glossarion-core" }
+# Audio output mode: the same text-to-speech settings and routes as read-aloud
+glossarion-extras = { path = "../glossarion-extras" }
+glossarion-providers = { path = "../glossarion-providers" }
+glossarion-qa = { path = "../glossarion-qa" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+# ONNX Runtime is NOT linked or bundled: load-dynamic opens the library the user downloads at runtime
+# (manga_deps.rs: deps/onnxruntime/1.22.0, the release matching this ort version's C API 22).
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }
+# PyTorch (libtorch) is NOT linked or bundled either: torch_deps.rs opens the libraries the user
+# downloads at runtime and talks to them through libtorch's C ABI. Same major as ort's own copy.
+# compute.rs opens the NVIDIA driver (nvcuda.dll / libcuda.so.1) the same way to count GPUs.
+libloading = "0.8"
+# MD5 of RPG Maker game images (GTool progress.json, as rpgmaker_handler.py)
+md-5 = "0.10"
+rand.workspace = true
+regex.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
+# FxHashMap: the map type tiktoken-rs's CoreBPE::new takes (tables load from downloaded files)
+rustc-hash = "1.1"
+# FFT for Advanced Watermark Removal (watermark.rs: numpy.fft in image_translator.py)
+rustfft = "6"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar = "0.4"
+thiserror.workspace = true
+tiktoken-rs.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+# embed.rs: the uncased BERT normalizer (NFD accent stripping) of the sentence embedding model
+unicode-normalization = "0.1"
+uuid.workspace = true
+zip.workspace = true
+
+[features]
+# Keep tiktoken-rs's compiled-in BPE tables (5.3 MB) as the token-count source. Tests only: release
+# builds download the tables at runtime (src/runtime_data.rs).
+embedded-tokenizers = []
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile = "3"

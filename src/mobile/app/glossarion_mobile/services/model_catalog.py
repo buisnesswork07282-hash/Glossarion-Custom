@@ -242,7 +242,7 @@ _CHIP_BY_PROVIDER = {
     "mistral": "mistral",
     "openrouter": "openrouter",
     "nvidia": "nvidia", "authnd": "nvidia", "authchatgpt": "openai",
-    "ollama": "local", "lmstudio": "local", "ollamapull": "local", "local": "local",
+    "ollama": "local", "lmstudio": "local", "ollamapull": "local", "koboldpull": "local", "local": "local",
 }
 _PROVIDER_LABELS = {
     "openai": "OpenAI", "authgpt": "ChatGPT (sign-in)", "gemini": "Google Gemini", "authgem": "Gemini (sign-in)",
@@ -250,7 +250,7 @@ _PROVIDER_LABELS = {
     "anthropic": "Anthropic", "authcd": "Claude (sign-in)", "deepseek": "DeepSeek", "authds": "DeepSeek web (sign-in)", "chutes": "Chutes",
     "xai": "xAI", "authgrok": "Grok (sign-in)", "mistral": "Mistral", "openrouter": "OpenRouter",
     "nvidia": "NVIDIA NIM", "authnd": "NVIDIA Build (browser)", "authchatgpt": "ChatGPT web (browser)", "ollama": "Ollama", "lmstudio": "LM Studio", "local": "On this device",
-    "ollamapull": "Managed Ollama", "groq": "Groq", "literouter": "LiteRouter", "opencode": "OpenCode Go",
+    "ollamapull": "Managed Ollama", "koboldpull": "Managed KoboldCpp", "groq": "Groq", "literouter": "LiteRouter", "opencode": "OpenCode Go",
     "opencode-zen": "OpenCode Zen", "electronhub": "ElectronHub", "nanogpt": "NanoGPT", "sambanova": "SambaNova",
     "together": "Together AI", "zai": "Z.AI", "zhipu": "Zhipu", "fireworks": "Fireworks", "cohere": "Cohere",
     "moonshot": "Moonshot", "autharena": "Arena", "antigravity": "Antigravity", "ocagy": "OCAGY",
@@ -421,7 +421,7 @@ def rank_models(models: Sequence[str], query: str, *, current: str = "", limit: 
 
 _LOGIN_ROUTE = re.compile(r"^(authgpt|authgem-vertex|authgem-key|authgem|authcd|authgrok)(\d{0,4})/", re.IGNORECASE)
 LOGIN_TITLES = {"authgpt": "ChatGPT", "authgem": "Vertex (Pay as you go)", "authcd": "Claude", "authgrok": "Grok",
-                "authnan": "NanoGPT", "authds": "DeepSeek"}
+                "authnan": "NanoGPT", "authds": "DeepSeek", "google": "Gemini"}
 
 #: The sign-in routes the mobile app offers, in the order it lists them (Welcome, ModelSheet, Model Manager).
 AUTH_ROUTES = ("authgpt", "authgem", "authcd", "authgrok", "authnan")
@@ -480,8 +480,17 @@ def recommended_model(route: str, models: Any) -> Optional[str]:
     the newest, largest Nemotron (:func:`_nemotron_key`: version after "nemotron", total size, Ultra > Super >
     Nano). Preview builds lose ties."""
     route = str(route or "").lower()
-    names = [str(m) for m in (models or ()) if str(m).lower().startswith(route + "/")
-             or re.match(rf"^{re.escape(route)}\d*/", str(m).lower())]
+    if route == "google":  # the Gemini subscription (authgem/): its everyday model, else Auto
+        web = [str(m) for m in (models or ()) if re.match(r"^authgem\d*/", str(m).lower())]
+        for wanted in ("authgem/gemini-4-hydrogen", "authgem/auto"):
+            if any(n.lower() == wanted for n in web):
+                return next(n for n in web if n.lower() == wanted)
+        return web[0] if web else None
+    if route == "authgem":  # the Vertex sign-in (pay as you go): its authgem-vertex/ models, not authgem/
+        names = [str(m) for m in (models or ()) if re.match(r"^authgem-vertex\d*/", str(m).lower())]
+    else:
+        names = [str(m) for m in (models or ()) if str(m).lower().startswith(route + "/")
+                 or re.match(rf"^{re.escape(route)}\d*/", str(m).lower())]
     if route == "authgpt" and any(n.lower() == DEFAULT_AUTH_MODEL for n in names):
         return next(n for n in names if n.lower() == DEFAULT_AUTH_MODEL)
 
@@ -1069,11 +1078,13 @@ class ModelCatalogService:
         # refresh reports Arena / OcAgy / OpenCode Zen as "unavailable in this build" instead of failing;
         # apply_refresh shows every excluded provider as EXCLUDED_STATUS.
         previous_models = list(self.snapshot.models)
+        # only an automatic poll starts the 24-hour auto-poll wait (a manual one never uses it up)
+        auto = {} if explicit else {"automatic": True}
         try:
             result = options.refresh_provider_model_catalogs(
                 active_model=creds["active_model"], active_api_key=creds["active_api_key"],
                 provider_keys=creds["provider_keys"], custom_routes=creds["custom_routes"],
-                timeout=timeout, only_provider=provider,
+                timeout=timeout, only_provider=provider, **auto,
             )
         except Exception as exc:  # ImportError included: a module this build does not bundle
             log.warning("catalog refresh failed: %s", exc)
@@ -1129,6 +1140,8 @@ class ModelCatalogService:
             new_count = 0
         if error and not message:
             message = error
+        if refresh.thinking_levels_message:      # a new Gemini thinking level found in Google's table
+            message = f"{message}\n{refresh.thinking_levels_message}" if message else refresh.thinking_levels_message
         outcome = RefreshOutcome(requested, ok, tuple(sorted(refresh.online)), statuses, new_count, len(models), message)
         self.last_outcome = outcome
         return outcome
