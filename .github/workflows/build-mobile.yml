@@ -16,11 +16,13 @@
 #
 # wheels-android / wheels-ios (.github/workflows/mobile-wheels.yml) build the security pins'
 # mobile wheels (cryptography 50.0.2, Pillow 13.0.0) and the on-device engine with vision
-# (llama-cpp-python 0.3.32 with libmtmd; src/mobile/ci/wheels/wheelhouse.toml), which
-# no index has. Android needs prepare + wheels-android, the iOS jobs prepare + wheels-ios. Each
-# build job hands them to flet build through .github/actions/mobile-wheelhouse (strict check +
-# PIP_FIND_LINKS) and checks after every flet build that pip installed them
-# (check_mobile_wheels.py --verify-installed). The smoke jobs assert the versions on the device.
+# (llama-cpp-python 0.3.37 with libmtmd; src/mobile/ci/wheels/wheelhouse.toml), which
+# no index has; iOS Pillow is PyPI's official wheel retagged with build tag 1000 (pypi.flet.dev's
+# pillow-13.0.0-1 lacks AVIF / ImageCms). Android needs prepare + wheels-android, the iOS jobs
+# prepare + wheels-ios. Each build job hands them to flet build through .github/actions/mobile-wheelhouse
+# (strict check + PIP_FIND_LINKS) and checks after every flet build that pip installed them
+# (check_mobile_wheels.py --verify-installed). The smoke jobs assert the versions on the device
+# (iOS: Pillow's avif and littlecms2 modules too).
 # The built-in engine's llama-cpp-python is our own build (wheelhouse, build 1000: pypi.flet.dev's
 # build 2 has no libmtmd); after every flet build `wheels.py verify-site-packages --package
 # llama-cpp-python` checks what pip installed (that build, the five libraries incl. libmtmd, 16 KB
@@ -47,21 +49,29 @@
 # mobile-ui-test-logs, mobile-wheelhouse-android, mobile-wheelhouse-ios (+ mobile-wheels-logs-* on
 # failure).
 
-name: Build Glossarion Custom (Android)
+name: Build Mobile (Android + iOS)
 
 on:
   push:
     branches:
-      - build-apk-pass2  # isolated Android build branch only
+      - build-apk-pass2
     tags:
-      - 'v*'  # preserve the upstream version-tag build trigger
+      - 'v*'  # like build-macos.yml: build, then update that tag's existing release
   workflow_dispatch:
     inputs:
+      rebuild:
+        description: Same-version rebuild counter (0-99; hotfix1 = 1)
+        type: string
+        default: '0'
       targets:
         description: Platforms to build
         type: choice
-        options: [android]
-        default: android
+        options: [all, android, ios]
+        default: all
+      require_python_ci:
+        description: Wait for the Python application tests on this commit before packaging
+        type: boolean
+        default: false
       emulator_smoke:
         description: Android emulator smoke test (launch markers + on-device self-test + offline E2E)
         type: boolean
@@ -197,7 +207,6 @@ jobs:
           IN_LLAMA_SUITE: ${{ inputs.llama_suite }}
         run: |
           targets="${IN_TARGETS:-all}"
-          # A push to the isolated build branch is an Android-only build.
           if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF_NAME:-}" = "build-apk-pass2" ]; then
             targets=android
           fi
@@ -279,38 +288,10 @@ jobs:
           echo "PYTHONPYCACHEPREFIX=$RUNNER_TEMP/pycache" >> "$GITHUB_ENV"
 
       - name: Read version (src/app_version.py)
-        id: version
-        run: uv run --no-project python src/mobile/tools/version_info.py --github-output
-
-      - name: Build metadata
         id: meta
-        env:
-          VI_BUILD_VERSION: ${{ steps.version.outputs.build_version }}
-          VI_BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
-          VI_ARTIFACT_PREFIX: ${{ steps.version.outputs.artifact_prefix }}
-        run: |
-          if [ -z "$VI_BUILD_VERSION" ] || [ -z "$VI_BUILD_NUMBER" ]; then
-            echo "::error::version_info.py --github-output did not write build_version and build_number."
-            exit 1
-          fi
-          case "$VI_BUILD_NUMBER" in
-            *[!0-9]*) echo "::error::build_number '$VI_BUILD_NUMBER' is not an integer."; exit 1 ;;
-          esac
-          prefix="${VI_ARTIFACT_PREFIX:-Glossarion_v${VI_BUILD_VERSION}}"
-          {
-            echo "build_version=$VI_BUILD_VERSION"
-            echo "build_number=$VI_BUILD_NUMBER"
-            echo "artifact_prefix=$prefix"
-          } | tee -a "$GITHUB_OUTPUT"
-          {
-            echo "## Glossarion Mobile $VI_BUILD_VERSION"
-            echo
-            echo "| Key | Value |"
-            echo "|---|---|"
-            echo "| Build version | \`$VI_BUILD_VERSION\` |"
-            echo "| Build number (versionCode / CFBundleVersion) | \`$VI_BUILD_NUMBER\` |"
-            echo "| Artifact prefix | \`$prefix\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
+        uses: ./.github/actions/mobile-version
+        with:
+          rebuild: ${{ inputs.rebuild || '0' }}
 
       - name: Probe optional signing secrets
         id: probe
@@ -350,28 +331,9 @@ jobs:
           uv run --no-project python tools/check_mobile_wheels.py --wheelhouse-plan --platform "$TARGETS" \
             --report build/wheels_report.md
 
-      - name: Collect backend closure
-        working-directory: src/mobile
-        run: |
-          rc=0
-          uv run --no-project python tools/collect_backend.py --out app/backend --report build/backend_report.md || rc=$?
-          # Show the report in the job summary unless the collector already wrote one.
-          if [ ! -s "$GITHUB_STEP_SUMMARY" ] && [ -f build/backend_report.md ]; then
-            { echo "## Mobile backend bundle"; echo; head -c 900000 build/backend_report.md; } >> "$GITHUB_STEP_SUMMARY"
-          fi
-          exit "$rc"
-
-      - name: Verify collected bundle
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
-
-      - name: Prepare assets (tiktoken cache, self-test EPUB)
-        working-directory: src/mobile
-        run: uv run ${UV_LOCK_ARG:+"$UV_LOCK_ARG"} python tools/prepare_assets.py
-
-      - name: Compile app, tools and CI scripts (Python 3.13 syntax)
-        working-directory: src/mobile
-        run: uv run --no-project python -m compileall -q app tools ci tests_host tests extensions/flet_glossarion_native/src extensions/flet_glossarion_native/tests
+      # Collect backend closure, verify it, prepare assets, compile (shared with build-flet-mini.yml)
+      - name: Backend bundle and assets
+        uses: ./.github/actions/mobile-prepare-bundle
 
       - name: Host import smoke (Android and iOS simulation)
         working-directory: src/mobile
@@ -385,7 +347,9 @@ jobs:
           exit "$rc"
 
       - name: Host tests (offline)
-        run: uv run ${UV_LOCK_ARG:+"$UV_LOCK_ARG"} --directory src/mobile pytest tests_host extensions/flet_glossarion_native/tests -q -m "not online"
+        env:
+          PYTEST_ADDOPTS: ${{ inputs.require_python_ci && '--runxfail' || '' }}
+        run: uv run ${UV_LOCK_ARG:+"$UV_LOCK_ARG"} --directory src/mobile pytest tests_host extensions/flet_glossarion_native/tests -q -rs --junitxml=build/test-results/mobile-offline.xml -m "not online"
 
       - name: Offline E2E on the collected bundle (fake OpenAI server)
         working-directory: src/mobile
@@ -400,16 +364,36 @@ jobs:
           export GLOSSARION_BACKEND_DIR="$PWD/app/backend" PYTHONPATH="$PWD/app"
           timeout 1200 uv run ${UV_LOCK_ARG:+"$UV_LOCK_ARG"} python -m glossarion_mobile.diagnostics.e2e --strict --json build/e2e_result.json
 
-      - name: Host tests (online, keyless; non-blocking)
-        continue-on-error: true
+      - name: Host tests (online, keyless)
+        continue-on-error: ${{ !inputs.require_python_ci }}
+        env:
+          PYTEST_ADDOPTS: ${{ inputs.require_python_ci && '--runxfail' || '' }}
         run: |
           rc=0
-          uv run ${UV_LOCK_ARG:+"$UV_LOCK_ARG"} --directory src/mobile pytest tests_host -q -m online || rc=$?
+          uv run ${UV_LOCK_ARG:+"$UV_LOCK_ARG"} --directory src/mobile pytest tests_host -q -rs --junitxml=build/test-results/mobile-online.xml -m online || rc=$?
           if [ "$rc" -eq 5 ]; then
             echo "No online tests are collected yet."
             exit 0
           fi
           exit "$rc"
+
+      - name: Report every skipped mobile host test
+        if: always()
+        run: python src/mobile/ci/pytest_report.py 'src/mobile/build/test-results/*.xml'
+
+      - name: Upload mobile host test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-host-test-results
+          path: src/mobile/build/test-results/*.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      # Wait for python-app.yml on this commit before anything is packaged (shared with build-flet-mini.yml)
+      - name: Require successful Python CI on this commit
+        if: inputs.require_python_ci
+        uses: ./.github/actions/require-python-ci
 
       - name: Upload backend report
         if: always()
@@ -479,21 +463,9 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
           df -h /
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
@@ -773,7 +745,7 @@ jobs:
           emulator-boot-timeout: 900
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
           disable-animations: true
-          script: RUN_E2E=0 RUN_LLAMA=1 LLAMA_TIMEOUT=2400 bash src/mobile/ci/android_smoke.sh "$SMOKE_APK" "$GITHUB_WORKSPACE/mobile-smoke-logs/llama"
+          script: GLOSSARION_PACKAGE="$APP_PACKAGE" RUN_E2E=0 RUN_LLAMA=1 LLAMA_TIMEOUT=2400 bash src/mobile/ci/android_smoke.sh "$SMOKE_APK" "$GITHUB_WORKSPACE/mobile-smoke-logs/llama"
 
       - name: Upload smoke logs
         if: always()
@@ -924,21 +896,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
@@ -1014,21 +974,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
@@ -1156,6 +1104,7 @@ jobs:
           "dist/X_${ARTIFACT_PREFIX}_iOS.ipa"
           --bundle-id "$APP_PACKAGE" --version "$BUILD_VERSION" --build-number "$BUILD_NUMBER"
           --pyproject src/mobile/pyproject.toml --expect-signed
+          --export-method "${{ steps.signing.outputs.export_method }}"
 
       - name: Upload signed IPA
         uses: actions/upload-artifact@v7
@@ -1200,21 +1149,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
@@ -1369,6 +1306,27 @@ jobs:
           fi
           grep -a -h -o -E 'GLOSSARION_[A-Z_]+( (PASS|FAIL))?' "$logs"/*.txt "$logs"/console.log 2>/dev/null | sort | uniq -c > "$logs/markers.txt" || true
 
+      - name: QA scan in a child interpreter on the simulator (pass or fallback, never fails the build)
+        if: always()
+        run: |
+          # GLOSSARION_INTERPRETERS {json}, the smoke suite's scan_interpreters check. A fallback means the app's
+          # QA scans run on threads here: same findings, slower. Different findings fail that check itself.
+          line="$(grep -a -h -E '(^|[^A-Z_])GLOSSARION_INTERPRETERS ' mobile-smoke-logs/console_pty.txt mobile-smoke-logs/oslog_stream.txt mobile-smoke-logs/console.log 2>/dev/null | tail -n 1 | sed -E 's/^.*GLOSSARION_INTERPRETERS //' | cut -c1-500 || true)"
+          case "$line" in
+            *'"result":"pass"'*) title="child interpreters: pass" ;;
+            *'"result":"fallback"'*) title="child interpreters: FALLBACK to threads" ;;
+            *'"result":"fail"'*) title="child interpreters: failed" ;;
+            *) title="child interpreters: no result (the check did not run)" ;;
+          esac
+          echo "::notice title=iOS QA scan, ${title}::${line:-none}"
+          {
+            echo "## iOS simulator, QA scan: ${title}"
+            echo
+            echo '```'
+            echo "${line:-no GLOSSARION_INTERPRETERS line in the logs}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Self-built wheels on the simulator (cryptography + OpenSSL, Pillow)
         run: |
           # The smoke report from the app container (selftest-smoke.json; e2e overwrites
@@ -1398,28 +1356,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Only for the shared step .github/actions/update-tag-release (a local action needs the repository)
+      - name: Checkout (shared actions)
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions
+
       - name: Download the built files
         uses: actions/download-artifact@v8
         with:
           # X_ (APK, IPA) and Z_ (AAB, simulator) artifacts; the next step keeps the .apk / .ipa files
           pattern: "?_Glossarion-*"
           path: release-files
+      # gh release view gate, then gh release upload --clobber (shared with build-flet-mini.yml)
       - name: Attach them to the existing release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "::notice title=No release::No release exists for $TAG yet; nothing was uploaded (this job never creates one)."
-            exit 0
-          fi
-          mapfile -t files < <(find release-files -type f \( -name '*.apk' -o -name '*.ipa' \) \
-            -not -path '*Simulator*' | sort)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::warning::No APK/IPA found in the run artifacts"
-            exit 0
-          fi
-          printf 'Uploading %s\n' "${files[@]}"
-          gh release upload "$TAG" "${files[@]}" --repo "$REPO" --clobber
+        uses: ./.github/actions/update-tag-release
+        with:
+          tag: ${{ github.ref_name }}
+          files: |
+            *.apk
+            *.ipa
+          exclude: '*Simulator*'
+          what: APK/IPA
