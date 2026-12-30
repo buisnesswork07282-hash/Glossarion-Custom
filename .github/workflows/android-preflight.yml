@@ -24,6 +24,12 @@ env:
   BUNDLED_PY: '3.13'
 
 jobs:
+  wheels-android:
+    name: Build and validate the Android wheelhouse
+    uses: ./.github/workflows/mobile-wheels.yml
+    with:
+      platform: android
+
   preflight:
     name: Pre-build validation (no packaging)
     runs-on: ubuntu-24.04
