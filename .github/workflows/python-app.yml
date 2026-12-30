@@ -16,19 +16,15 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        # The custom repository imports the v9.15.7 source snapshot on an orphan root commit.
-        # The desktop-parity tests still need the real upstream Git objects for their baseline SHA.
+        # Full history: the desktop-parity tests (test_shared_core_p1 / test_headless_owner and
+        # tests/parity) read `git show <base sha>:src/...` and fail in CI when it is missing.
         fetch-depth: 0
-
-    - name: Fetch upstream history for desktop-parity tests
-      run: |
-        git fetch --no-tags https://github.com/Shirochi-stack/Glossarion.git refs/tags/v9.15.7:refs/tags/upstream-v9.15.7
-        git cat-file -e 4c825d81f381be3e99c66032d914d3a676a0eae7^{commit}
-
-    - name: Set up Python
-      uses: actions/setup-python@v4
+    
+    - name: Set up Python 3.12
+      # Same interpreter as the desktop build jobs (build-windows/linux/macos/all).
+      uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
+        python-version: '3.12'
     
     - name: Install Cairo and headless Qt dependencies
       run: |
@@ -68,15 +64,23 @@ jobs:
         python -c "import sys; sys.path.insert(0, 'src'); import unified_api_client"
         echo "Basic import test passed!"
 
-    - name: Mobile shared-module and backend patch tests (Python 3.10)
+    - name: Mobile shared-module and backend patch tests (Python 3.12)
       env:
         # tests/conftest.py (which puts src/ on sys.path locally) is not tracked.
         PYTHONPATH: ${{ github.workspace }}/src
         QT_QPA_PLATFORM: offscreen
+        # test_video_media.py: also install the pinned ffmpeg / ffprobe and run them on generated videos.
+        GLOSSARION_FFMPEG_E2E: '1'
       run: |
-        pip install --no-cache-dir pytest
-        python -m pytest -p no:cacheprovider -W ignore -o console_output_style=classic \
+        pip install --no-cache-dir pytest av==19.0.2
+        # Own process: this file's UnifiedClient tests and the tests of the list
+        # below change shared client state for each other.
+        python -m pytest -p no:cacheprovider -W ignore -o console_output_style=classic -rs --junitxml=build/test-results/ocagy.xml \
+          tests/test_ocagy_cli.py
+        python -m pytest -p no:cacheprovider -W ignore -o console_output_style=classic -rs --junitxml=build/test-results/python.xml \
+          tests/test_anti_duplicate_wire.py \
           tests/test_mobile_runtime.py \
+          tests/test_proxy_start_stop.py \
           tests/test_safe_image.py \
           tests/test_cv2_decode_gate.py \
           tests/test_mobile_compat_patches_core.py \
@@ -85,51 +89,215 @@ jobs:
           tests/test_mobile_compat_patches_manga.py \
           tests/test_pdf_mupdf_html.py \
           tests/test_shared_core_p1.py \
+          tests/test_config_corruption_recovery.py \
           tests/test_headless_owner.py \
+          tests/test_glossary_editor_header_resize.py \
+          tests/test_header_cache_and_speed.py \
           tests/test_settings_schema.py \
           tests/test_job_runner.py \
           tests/test_text_jobs.py \
           tests/test_translation_pipeline.py \
+          tests/test_epub_extension_detect.py \
+          tests/test_epub_output_version.py \
           tests/test_direct_text_core.py \
           tests/test_settings_rules.py \
           tests/test_model_catalog_core.py \
           tests/test_prompt_profiles.py \
           tests/test_key_pool_service.py \
+          tests/test_auto_redaction.py \
           tests/test_mobile_auth_splits.py \
           tests/test_library_core.py \
+          tests/test_cloud_drive_core.py \
+          tests/test_library_cloud_desktop.py \
           tests/test_reader_doc.py \
           tests/test_progress_core.py \
+          tests/test_source_update.py \
           tests/test_progress_actions.py \
+          tests/test_progress_qa_ignore.py \
+          tests/test_chunk_plan_change_e2e.py \
+          tests/test_multipass_keeps_refined_rows.py \
+          tests/test_qa_stop_instant.py \
+          tests/test_subtitle_formats.py \
+          tests/test_video_media.py \
+          tests/test_transcription.py \
+          tests/test_whisper_on_device.py \
+          tests/test_subtitle_style.py \
+          tests/test_subtitle_ocr.py \
+          tests/test_video_subtitle_job.py \
+          tests/test_video_subtitle_dialogs.py \
+          tests/test_block_other_scripts.py \
+          tests/test_ollamapull_batch_readiness.py \
+          tests/test_hf_search_core.py \
+          tests/test_hf_search_desktop.py \
+          tests/test_koboldpull.py \
+          tests/test_chrome_for_testing.py \
+          tests/test_subtitle_failed_run.py \
+          tests/test_nanogpt_quiet_stream.py \
+          tests/test_stream_whitespace.py \
+          tests/test_glossary_joined_rows.py \
+          tests/test_missing_tag_bracket.py \
           tests/test_glossary_progress_core.py \
+          tests/test_progress_manager_window.py \
+          tests/test_image_zip_progress.py \
+          tests/test_interactive_images_core.py \
+          tests/test_interactive_images_progress_core.py \
+          tests/test_interactive_css_presets.py \
+          tests/test_interactive_styles_compile.py \
+          tests/test_interactive_images_epub.py \
+          tests/test_interactive_images_gui.py \
+          tests/test_interactive_images_round2.py \
+          tests/test_interactive_images_routing.py \
+          tests/test_interactive_images_batch.py \
+          tests/test_interactive_images_skip_range.py \
+          tests/test_interactive_images_gif.py \
+          tests/test_interactive_images_existing_images.py \
+          tests/test_tts_core.py \
+          tests/test_inworld_tts.py \
+          tests/test_interactive_images_tts.py \
+          tests/test_interactive_images_tts_gui.py \
+          tests/test_reader_tts.py \
+          tests/test_tts_reasoning.py \
+          tests/test_tts_voice_setup.py \
+          tests/test_glossary_special_rows.py \
+          tests/test_image_glossary_header_only.py \
           tests/test_glossary_document.py \
+          tests/test_gender_exclude_decision.py \
+          tests/test_glossary_gender_category.py \
+          tests/test_glossary_history.py \
+          tests/test_glossary_dedup_history.py \
+          tests/test_glossary_dedup_history_extraction.py \
+          tests/test_glossary_dedup_history_minimal.py \
+          tests/test_glossary_stop_chunk_history.py \
           tests/test_glossary_files.py \
+          tests/test_glossary_backups.py \
           tests/test_parallel_epub_core.py \
           tests/test_qa_runtime_additions.py \
           tests/test_retranslate_plan_apply.py \
           tests/test_sdlxliff_review_core.py \
           tests/test_image_job.py \
           tests/test_rpgmaker_job.py \
+          tests/test_rpgmaker_all_text.py \
+          tests/test_rpgmaker_plugin_code.py \
+          tests/test_rpgmaker_progress.py \
           tests/test_async_batch_core.py \
           tests/test_review_run_core.py \
           tests/test_u7_tool_cores.py \
           tests/test_manga_env.py \
           tests/test_manga_editor_core.py \
+          tests/test_manga_text_style.py \
+          tests/test_manga_format_toolbar.py \
+          tests/test_manga_preview_zoom.py \
+          tests/test_manga_preview_delete_key.py \
           tests/test_manga_models.py \
           tests/test_hayai_ocr.py \
+          tests/test_manga_kpage_ocr.py \
+          tests/test_manga_ocr_panels.py \
           tests/test_google_vision_rest.py \
           tests/test_update_core.py \
+          tests/test_update_linux_install.py \
+          tests/test_update_e2e.py \
+          tests/test_update_rust_assets.py \
           tests/test_browser_driver.py \
+          tests/test_gemini_free_ai_mode.py \
           tests/test_schema_p5b.py \
           tests/test_other_settings_streaming_texts.py \
+          tests/test_async_translator_in_other_settings.py \
           tests/test_respect_retry_after.py \
           tests/test_api_delay_range.py \
           tests/test_empty_tag_cleanup.py \
           tests/test_request_schedule.py \
+          tests/test_instance_plan.py \
+          tests/test_multi_instance_backend.py \
+          tests/test_unified_glossary_lock.py \
+          tests/test_glossary_entry_loss.py \
+          tests/test_glossary_request_parity.py \
+          tests/test_glossary_request_paths.py \
+          tests/test_glossary_dedup_parity.py \
+          tests/test_tracker_parity.py \
+          tests/test_relations_layout_parity.py \
+          tests/test_key_instance_column.py \
+          tests/test_instance_worker.py \
+          tests/test_instance_runs.py \
+          tests/test_instance_key_isolation.py \
+          tests/test_instance_guards.py \
+          tests/test_empty_key_pool_disabled.py \
           tests/test_review_prompt_profiles.py \
+          tests/test_review_buttons_during_runs.py \
+          tests/test_authgem_image_output.py \
+          tests/test_authgem_web.py \
+          tests/test_authgem_served_model_progress.py \
+          tests/test_authgpt_image_output.py \
+          tests/test_manga_image_edit_pool_load.py \
+          tests/test_manga_bubble_fit.py \
+          tests/test_image_edit_text_check.py \
+          tests/test_image_edit_prompt_profiles.py \
+          tests/test_image_edit_profile_fixes.py \
+          tests/test_webtoon_qa_lettering_fixes.py \
+          tests/test_glossary_chunk_tall_images.py \
+          tests/test_manga_glossary_page_images.py \
+          tests/test_manga_inpaint_wait.py \
+          tests/test_inpaint_method_api.py \
+          tests/test_auth_pool_dropdowns.py \
+          tests/test_image_pool_config_persistence.py \
+          tests/test_gemini_future_and_br_chapters.py \
+          tests/test_gemini_system_instruction_and_levels.py \
+          tests/test_gemini_thinking_levels_poll.py \
+          tests/test_multikey_thinking_level.py \
+          tests/test_gemini_thinking_off_routes.py \
+          tests/test_gemini_long_decode.py \
+          tests/test_webtoon_run_fixes.py \
+          tests/test_console_window.py \
+          tests/test_console_window_worker_streams.py \
+          tests/test_relations_tracking.py \
+          tests/test_relations_extraction.py \
+          tests/test_relations_translation.py \
+          tests/test_relations_desktop_ui.py \
+          tests/test_glossary_placeholder_texts.py \
+          tests/test_placeholder_conditions.py \
+          tests/test_placeholder_links.py \
+          tests/test_key_rotation_no_keys.py \
+          tests/test_refinement_relations_linking.py \
+          tests/test_refinement_enhanced_prompts.py \
+          tests/test_same_character_links.py \
+          tests/test_custom_endpoint_discovery.py \
+          tests/test_custom_image_references.py \
+          tests/test_interactive_images_style_reference.py \
+          tests/test_interactive_images_style_reference_gui.py \
+          tests/test_interactive_images_pick_characters.py \
+          tests/test_interactive_images_pick_frequency.py \
+          tests/test_interactive_images_priority_outfits.py \
+          tests/test_interactive_images_additional_art.py \
+          tests/test_interactive_images_sheet_tools.py \
+          tests/test_interactive_images_sheet_tools_gui.py \
+          tests/test_interactive_images_versions.py \
+          tests/test_interactive_images_versions_gui.py \
+          tests/test_interactive_images_regenerate_image.py \
+          tests/test_interactive_images_auto_expand.py \
+          tests/test_interactive_images_auto_expand_gui.py \
+          tests/test_description_tracking.py \
+          tests/test_description_tracker_gui.py \
+          tests/test_interactive_images_not_visible_comment.py \
+          tests/test_interactive_images_previous_descriptions.py \
+          tests/test_interactive_images_profile_type.py \
+          tests/test_interactive_images_art_no_tts_pool.py \
+          tests/test_auth_sign_in_stop.py \
           tests/parity/test_u9_extractions.py \
           tests/parity/test_u9_gap_moves.py \
           tests/parity/test_u9_gap_round3.py \
           tests/parity/test_u9_gap_round4.py
+
+    - name: Report every skipped Python test
+      if: always()
+      run: python src/mobile/ci/pytest_report.py 'build/test-results/*.xml'
+
+    - name: Upload Python test results
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: python-test-results
+        path: build/test-results/*.xml
+        if-no-files-found: warn
+        retention-days: 14
 
     - name: Import hygiene of the shared GUI-free modules (PySide6 blocked)
       run: |
@@ -151,7 +319,7 @@ jobs:
             "stop_control", "job_runner", "text_jobs", "input_preparation", "translation_pipeline",
             "direct_text_store", "direct_text_stream",
             # U4: settings rules, model catalog, prompt profiles, key pools, shared OAuth helpers
-            "settings_rules", "model_catalog_core", "prompt_profiles", "key_pool_service", "oauth_session",
+            "settings_rules", "model_catalog_core", "prompt_profiles", "key_pool_service", "auto_redaction", "oauth_session",
             # U5: Library covers, reader document, live stream, Progress Manager / Glossary Progress cores
             "library_covers", "reader_doc", "live_stream", "progress_core", "progress_actions",
             "glossary_progress_core",
@@ -165,9 +333,21 @@ jobs:
             # model registry, Google Vision / Azure Document Intelligence REST clients
             "manga_settings_defaults", "manga_env", "manga_files_core", "manga_runner", "manga_editor_core",
             "manga_models", "google_vision_rest", "azure_document_intelligence_rest", "hayai_ocr",
+            "paddleocr_vl",
             # U9: the release check the desktop UpdateManager and the mobile About > Updates share,
             # and the browser-driver seam (authnd/ + search/gemini keep their Qt helpers lazy)
             "update_core", "browser_driver", "authnd_auth", "gemini_free",
+            # multi-instance translation: the instance plan / key scope and the instance process
+            "instance_plan", "instance_worker",
+            # Relations Tracker rules (extractor, translator, desktop and mobile share them)
+            "relations_tracking",
+            # a 404 on a custom prefix searches the real endpoint (desktop and mobile share it)
+            "custom_endpoint_discovery",
+            # video and audio files for the subtitle feature (tracks, sidecar files, mux) and the ffmpeg pins
+            "video_media", "ffmpeg_deps", "transcription_core", "subtitle_settings", "subtitle_style", "video_subtitle_job",
+            "whisper_on_device",
+            # picture subtitles read into text
+            "subtitle_ocr", "ppocr_engine",
         )
         failed = []
         for name in SHARED:
@@ -242,7 +422,20 @@ jobs:
         PYTHONUTF8: '1'
         PYTHONIOENCODING: utf-8
         PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
-      run: uv run --locked python -m pytest -p no:cacheprovider -o console_output_style=classic -q tests_host/test_ci_release.py
+      run: uv run --locked python -m pytest -p no:cacheprovider -o console_output_style=classic -q -rs --junitxml=build/test-results/policy.xml tests_host/test_ci_release.py
+
+    - name: Report every skipped CI policy test
+      if: always()
+      run: python src/mobile/ci/pytest_report.py 'src/mobile/build/test-results/*.xml'
+
+    - name: Upload CI policy test results
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: mobile-policy-test-results
+        path: src/mobile/build/test-results/*.xml
+        if-no-files-found: warn
+        retention-days: 14
 
     - name: Upload host smoke report
       if: always()
