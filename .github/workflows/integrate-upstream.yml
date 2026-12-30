@@ -539,6 +539,14 @@ jobs:
       - name: Run focused glossary regression tests
         run: uv run --directory src/mobile pytest tests_host/test_glossary_dedupe_toggle.py -q
 
+      - name: Preserve current workflow files during source sync
+        env:
+          CUSTOM_SHA: ${{ steps.refs.outputs.custom_sha }}
+        run: |
+          set -euo pipefail
+          rm -rf .github/workflows
+          git checkout "$CUSTOM_SHA" -- .github/workflows
+
       - name: Create a merge-preserving commit and update only the custom build branch
         env:
           UPSTREAM_SHA: ${{ steps.refs.outputs.upstream_sha }}
@@ -549,7 +557,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           tree="$(git write-tree)"
-          new_commit="$(printf '%s\n' 'Update custom Glossarion to latest upstream with exact Pass 1 and Pass 2 toggle' | git commit-tree "$tree" -p "$UPSTREAM_SHA" -p "$CUSTOM_SHA")"
+          new_commit="$(printf '%s\\n' "Import upstream ${UPSTREAM_SHA} source with exact Pass 1 and Pass 2 toggle" | git commit-tree "$tree" -p "$CUSTOM_SHA")"
           echo "New integration commit: $new_commit"
           git push origin "$new_commit:refs/heads/build-apk-pass2"
           echo "Updated build-apk-pass2 to $new_commit"
