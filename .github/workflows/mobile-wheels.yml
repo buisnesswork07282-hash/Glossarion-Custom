@@ -1,11 +1,23 @@
-# Self-built mobile wheels for the security pins: cryptography 50.0.2 (Android + iOS) and Pillow
-# 13.0.0 (Android), and the on-device engine with vision: llama-cpp-python 0.3.32 with libmtmd
-# (Android + iOS; pypi.flet.dev's builds lack libmtmd). No index or release has Android/iOS cp313
-# wheels for these, so this
+# The mobile wheelhouse for the security pins: cryptography 50.0.2 (Android + iOS) and Pillow
+# 13.0.0 (Android + iOS), the on-device engine with vision: llama-cpp-python 0.3.37 with libmtmd
+# (Android + iOS; pypi.flet.dev's builds lack libmtmd), and for video subtitles PyAV 19.0.2 with an
+# LGPL FFmpeg 8.1.3 (av, flet-libffmpeg) and whisper.cpp (pywhispercpp 1.5.1). No index or release has Android/iOS cp313
+# wheels for these that we can ship, so this
 # workflow builds them with flet-dev/mobile-forge (pinned in src/mobile/ci/wheels/wheelhouse.toml),
 # verifies them and uploads them as the artifact mobile-wheelhouse-<platform>. build-mobile.yml
 # calls it once per platform and hands the wheels to `flet build` through PIP_FIND_LINKS
 # (.github/actions/mobile-wheelhouse).
+#
+# iOS Pillow is not compiled: wheelhouse.toml's [wheel.retag] promises PyPI's official
+# pillow-13.0.0 iOS wheels, which `wheels.py retag` downloads (sha256-checked) and retags with the
+# manifest's build tag in every run (cheap, so not cached), so pypi.flet.dev's reduced
+# pillow-13.0.0-1 (no AVIF / ImageCms) cannot outrank them. verify-native proves each is its
+# official original except for the build tag and that it has PIL._avif and PIL._imagingcms.
+#
+# Index wheels held at an older build (src/mobile/ci/wheels/index_holds.toml, today flet-libxslt
+# 1.1.45 build 11): `index_holds.py add` downloads them from pypi.flet.dev (sha256-checked), changes
+# only the build tag and adds them to the assembled wheelhouse in every run. That file and script
+# are not in the cache keys below, so a hold never rebuilds the compiled wheels.
 #
 # Triggers: workflow_call and workflow_dispatch only. It never publishes: no release, no index
 # upload, no secrets. Finished wheels are cached (actions/cache, exact keys over the manifest,
@@ -26,14 +38,36 @@
 # loader removed after the build) and with pocl's CPU-only OpenCL (no Adreno GPU). Both times the
 # backend must load only on demand, report why there is no GPU, and the app's engine must fall back
 # to the CPU and generate. Real Adreno execution needs a phone.
+#
+# NPU (Android arm64, wheelhouse.toml [hexagon], on by default on this branch): build_wheels.sh fetches the
+# Hexagon SDK 6.7.0.0 (742 MB, a public GitHub release; no Qualcomm account) into $RUNNER_TEMP/hexagon-sdk,
+# cached under its sha256 (mobile-hexagon-sdk-<sha256>), and wheels.py stage-hexagon unpacks it; the
+# llama-cpp-python arm64 wheel then also carries libggml-hexagon (the SDK is needed for its headers and stub
+# generator). The HTP skeletons are neither built nor shipped: the app downloads them from llama.cpp's own
+# release at first NPU use, and verify-native fails a wheel that carries one. [hexagon] enabled = false: no
+# download, no backend. See src/mobile/README.md "NPU (Snapdragon)".
+#
+# Flet Mini (platform windows / macos / linux; build-flet-mini.yml calls it once per platform): job desktop
+# builds only llama-cpp-python, from the same sdist (sha256 from wheelhouse.toml) and the same mobile.patch,
+# with src/mobile/ci/wheels/desktop_wheels.py: CPU (GGML_NATIVE=OFF; x86-64 AVX2/FMA/F16C baseline on Windows
+# and Linux), libmtmd, Metal on macOS arm64; never the Hexagon NPU backend. Every other desktop pin comes from
+# PyPI / pypi.flet.dev, whose desktop wheels serious_python installs natively. Linux builds on ubuntu-24.04, so
+# the wheel needs glibc 2.39+. Same artifact name (mobile-wheelhouse-<platform>) and cache rules.
+#
+# NPU on iOS (wheelhouse.toml [ane], on on this branch): the recipe's patches/ane-backend.patch adds ggml-ane
+# (llama.cpp pull request 31969, a draft that dlopens Apple's private AppleNeuralEngine framework at run time) and
+# wheels.py stage-ane writes GGML_ANE ON / OFF into the CMake initial cache every iOS slice loads; the slices then
+# carry libggml-ane (linked into libggml) and the marker, which verify-native checks. Nothing is downloaded. The
+# llama-cpp-python cache key already hashes the recipe (both patches), wheels.py and wheelhouse.toml. See
+# src/mobile/README.md "NPU (Apple Neural Engine)".
 
-name: Mobile wheels (cryptography, Pillow, llama-cpp-python)
+name: Mobile wheels (cryptography, Pillow, llama-cpp-python, PyAV, whisper.cpp)
 
 on:
   workflow_call:
     inputs:
       platform:
-        description: android or ios
+        description: android or ios (phones), windows, macos or linux (Flet Mini)
         type: string
         required: true
       fresh:
@@ -46,7 +80,7 @@ on:
       platform:
         description: Platform to build
         type: choice
-        options: [android, ios]
+        options: [android, ios, windows, macos, linux]
         default: android
       fresh:
         description: Ignore the wheel cache and build again
@@ -75,6 +109,8 @@ env:
 jobs:
   build:
     name: Build mobile wheels (${{ inputs.platform }})
+    # Flet Mini's desktop platforms build in job desktop; anything else is checked (and refused) here.
+    if: ${{ !contains(fromJSON('["windows", "macos", "linux"]'), inputs.platform) }}
     runs-on: ${{ inputs.platform == 'ios' && 'macos-26' || 'ubuntu-24.04' }}
     # llama.cpp + libmtmd per ABI / iOS slice is the long part (cached afterwards)
     timeout-minutes: 120
@@ -108,16 +144,27 @@ jobs:
             echo "FORGE_DIR=$RUNNER_TEMP/forge"
           } >> "$GITHUB_ENV"
           uv run --no-project python src/mobile/ci/wheels/wheels.py env --platform "$PLATFORM" --format github | tee -a "$GITHUB_OUTPUT"
+          if [ "$PLATFORM" = ios ]; then
+            ane="$(grep -E '^ane_enabled=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2)"
+            echo "::notice title=iOS NPU backend (wheelhouse.toml [ane])::enabled=${ane:-unknown} (llama.cpp pull request 31969, a draft using Apple's private AppleNeuralEngine framework: test builds only)"
+          fi
           # The cache steps below are written per package; fail if the manifest moved on without them.
+          # Retagged official wheels ([wheel.retag]) are neither built nor cached: the retag step makes them.
           case "$PLATFORM" in
-            android) expected="cryptography pillow llama-cpp-python" ;;
-            *) expected="cryptography llama-cpp-python" ;;
+            android) expected="cryptography pillow llama-cpp-python flet-libffmpeg av pywhispercpp"; expected_retagged="" ;;
+            *) expected="cryptography llama-cpp-python flet-libffmpeg av pywhispercpp"; expected_retagged="pillow" ;;
           esac
           packages="$(uv run --no-project python src/mobile/ci/wheels/wheels.py packages --platform "$PLATFORM")"
           if [ "$packages" != "$expected" ]; then
             echo "::error title=Mobile wheels::wheelhouse.toml builds '$packages' for $PLATFORM, but this workflow caches '$expected'. Update .github/workflows/mobile-wheels.yml."
             exit 1
           fi
+          retagged="$(uv run --no-project python src/mobile/ci/wheels/wheels.py packages --platform "$PLATFORM" --retagged)"
+          if [ "$retagged" != "$expected_retagged" ]; then
+            echo "::error title=Mobile wheels::wheelhouse.toml retags '$retagged' for $PLATFORM, but this workflow expects '$expected_retagged'. Update .github/workflows/mobile-wheels.yml."
+            exit 1
+          fi
+          echo "retagged=$retagged" | tee -a "$GITHUB_OUTPUT"
 
       - name: Restore cached cryptography wheels
         id: cache-cryptography
@@ -143,27 +190,63 @@ jobs:
           path: ${{ runner.temp }}/wheelcache/llama-cpp-python
           key: mobile-wheels-v1-${{ inputs.platform }}-llama-cpp-python-${{ hashFiles('src/mobile/ci/wheels/wheelhouse.toml', 'src/mobile/ci/wheels/build_wheels.sh', 'src/mobile/ci/wheels/wheels.py', 'src/mobile/ci/wheels/recipes/llama-cpp-python/**') }}
 
+      # One entry for both: av is compiled against the flet-libffmpeg wheel in forge's dist/.
+      - name: Restore cached PyAV and FFmpeg wheels
+        id: cache-av
+        if: ${{ !inputs.fresh }}
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ runner.temp }}/wheelcache/flet-libffmpeg
+            ${{ runner.temp }}/wheelcache/av
+          key: mobile-wheels-v1-${{ inputs.platform }}-av-${{ hashFiles('src/mobile/ci/wheels/wheelhouse.toml', 'src/mobile/ci/wheels/build_wheels.sh', 'src/mobile/ci/wheels/wheels.py', 'src/mobile/ci/wheels/recipes/flet-libffmpeg/**', 'src/mobile/ci/wheels/recipes/av/**') }}
+
+      - name: Restore cached pywhispercpp wheels
+        id: cache-pywhispercpp
+        if: ${{ !inputs.fresh }}
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/wheelcache/pywhispercpp
+          key: mobile-wheels-v1-${{ inputs.platform }}-pywhispercpp-${{ hashFiles('src/mobile/ci/wheels/wheelhouse.toml', 'src/mobile/ci/wheels/build_wheels.sh', 'src/mobile/ci/wheels/wheels.py', 'src/mobile/ci/wheels/recipes/pywhispercpp/**') }}
+
       - name: Packages to build
         id: todo
         env:
           HIT_CRYPTOGRAPHY: ${{ steps.cache-cryptography.outputs.cache-hit }}
           HIT_PILLOW: ${{ steps.cache-pillow.outputs.cache-hit }}
           HIT_LLAMA: ${{ steps.cache-llama-cpp-python.outputs.cache-hit }}
+          HIT_AV: ${{ steps.cache-av.outputs.cache-hit }}
+          HIT_WHISPER: ${{ steps.cache-pywhispercpp.outputs.cache-hit }}
         run: |
           todo=""
           if [ "$HIT_CRYPTOGRAPHY" != true ]; then todo="cryptography"; fi
           if [ "$PLATFORM" = android ] && [ "$HIT_PILLOW" != true ]; then todo="${todo:+$todo }pillow"; fi
           if [ "$HIT_LLAMA" != true ]; then todo="${todo:+$todo }llama-cpp-python"; fi
+          if [ "$HIT_AV" != true ]; then todo="${todo:+$todo }flet-libffmpeg av"; fi
+          if [ "$HIT_WHISPER" != true ]; then todo="${todo:+$todo }pywhispercpp"; fi
           echo "packages=$todo" | tee -a "$GITHUB_OUTPUT"
           if [ -z "$todo" ]; then
             echo "All wheels for $PLATFORM come from the cache." >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # The NPU backend's Hexagon SDK (wheelhouse.toml [hexagon]): a 742 MB tarball, unpacked under
+      # $RUNNER_TEMP/hexagon by stage-hexagon. The download is cached under its sha256 (a new SDK pin is a
+      # new key); nothing is restored when [hexagon] is switched off (empty sha) or no engine is built.
+      - name: Restore the cached Hexagon SDK download
+        id: cache-hexagon-sdk
+        if: inputs.platform == 'android' && contains(steps.todo.outputs.packages, 'llama-cpp-python') && steps.pins.outputs.hexagon_sdk_sha256 != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/hexagon-sdk
+          key: mobile-hexagon-sdk-${{ steps.pins.outputs.hexagon_sdk_sha256 }}
+
       - name: Free disk space (Android)
         if: inputs.platform == 'android' && steps.todo.outputs.packages != ''
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
-          df -h /
+          # the Hexagon SDK (NPU backend) needs a few GB more: tarball + unpacked tree
+          sudo rm -rf /usr/local/share/powershell /usr/share/swift /usr/local/julia* || true
+          df -h / "$RUNNER_TEMP"
 
       - name: Android toolchain (apt packages, Rust)
         if: inputs.platform == 'android' && steps.todo.outputs.packages != ''
@@ -202,13 +285,28 @@ jobs:
         if: steps.todo.outputs.packages != ''
         env:
           PACKAGES: ${{ steps.todo.outputs.packages }}
+          HEXAGON_SDK_DOWNLOADS: ${{ runner.temp }}/hexagon-sdk
         run: |
           read -r -a packages <<< "$PACKAGES"
           bash src/mobile/ci/wheels/build_wheels.sh "$PLATFORM" "${packages[@]}"
 
+      # build_wheels.sh fetched it (sha256-checked) on a cache miss; keep it for the next cold build.
+      - name: Save the Hexagon SDK download to the cache
+        if: success() && steps.cache-hexagon-sdk.outcome == 'success' && steps.cache-hexagon-sdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/hexagon-sdk
+          key: mobile-hexagon-sdk-${{ steps.pins.outputs.hexagon_sdk_sha256 }}
+
+      # After the forge build (its collect empties the cache directory of each package it builds).
+      - name: Fetch and retag PyPI's official wheels (iOS Pillow)
+        if: steps.pins.outputs.retagged != ''
+        run: uv run --no-project python src/mobile/ci/wheels/wheels.py retag --platform "$PLATFORM" --downloads "$RUNNER_TEMP/official" --cache "$WHEELCACHE"
+
       - name: Assemble the wheelhouse
         run: uv run --no-project python src/mobile/ci/wheels/wheels.py assemble --platform "$PLATFORM" --cache "$WHEELCACHE" --out "$WHEELHOUSE"
 
+      # After assemble (it empties the wheelhouse) and before the checks, which expect the held wheels.
       - name: Add the held index wheels (index_holds.toml)
         run: uv run --no-project python src/mobile/ci/wheels/index_holds.py add --platform "$PLATFORM" --wheelhouse "$WHEELHOUSE" --downloads "$RUNNER_TEMP/held"
 
@@ -218,8 +316,10 @@ jobs:
       # Also checks every import of cryptography's _rust module. On Android those resolve against
       # the NDK's API-24 stub libraries: $ANDROID_HOME/ndk/<toolchain.android_ndk>, preinstalled on
       # ubuntu-24.04 (so a cache hit needs no toolchain step); without it the step fails closed.
+      # A retagged wheel must equal its official original in $RUNNER_TEMP/official (sha256 from the
+      # manifest) member for member except WHEEL Build / RECORD; iOS Pillow must have _avif and _imagingcms.
       - name: Verify the wheelhouse (native binaries)
-        run: uv run --no-project python src/mobile/ci/wheels/wheels.py verify-native --platform "$PLATFORM" "$WHEELHOUSE"
+        run: uv run --no-project python src/mobile/ci/wheels/wheels.py verify-native --platform "$PLATFORM" --official "$RUNNER_TEMP/official" "$WHEELHOUSE"
 
       - name: Save cryptography wheels to the cache
         if: success() && contains(steps.todo.outputs.packages, 'cryptography')
@@ -241,6 +341,22 @@ jobs:
         with:
           path: ${{ runner.temp }}/wheelcache/llama-cpp-python
           key: mobile-wheels-v1-${{ inputs.platform }}-llama-cpp-python-${{ hashFiles('src/mobile/ci/wheels/wheelhouse.toml', 'src/mobile/ci/wheels/build_wheels.sh', 'src/mobile/ci/wheels/wheels.py', 'src/mobile/ci/wheels/recipes/llama-cpp-python/**') }}
+
+      - name: Save PyAV and FFmpeg wheels to the cache
+        if: success() && contains(steps.todo.outputs.packages, 'flet-libffmpeg')
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ runner.temp }}/wheelcache/flet-libffmpeg
+            ${{ runner.temp }}/wheelcache/av
+          key: mobile-wheels-v1-${{ inputs.platform }}-av-${{ hashFiles('src/mobile/ci/wheels/wheelhouse.toml', 'src/mobile/ci/wheels/build_wheels.sh', 'src/mobile/ci/wheels/wheels.py', 'src/mobile/ci/wheels/recipes/flet-libffmpeg/**', 'src/mobile/ci/wheels/recipes/av/**') }}
+
+      - name: Save pywhispercpp wheels to the cache
+        if: success() && contains(steps.todo.outputs.packages, 'pywhispercpp')
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/wheelcache/pywhispercpp
+          key: mobile-wheels-v1-${{ inputs.platform }}-pywhispercpp-${{ hashFiles('src/mobile/ci/wheels/wheelhouse.toml', 'src/mobile/ci/wheels/build_wheels.sh', 'src/mobile/ci/wheels/wheels.py', 'src/mobile/ci/wheels/recipes/pywhispercpp/**') }}
 
       - name: Write provenance
         env:
@@ -268,6 +384,86 @@ jobs:
             ${{ runner.temp }}/forge/errors/
           if-no-files-found: warn
           retention-days: 14
+
+  desktop:
+    name: Build Flet Mini engine wheel (${{ inputs.platform }})
+    if: contains(fromJSON('["windows", "macos", "linux"]'), inputs.platform)
+    runs-on: ${{ inputs.platform == 'windows' && 'windows-latest' || inputs.platform == 'macos' && 'macos-26' || 'ubuntu-24.04' }}
+    # llama.cpp + libmtmd once (cached afterwards)
+    timeout-minutes: 90
+    env:
+      PLATFORM: ${{ inputs.platform }}
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv (Python 3.13)
+        uses: astral-sh/setup-uv@v10.2.0
+        with:
+          python-version: '3.13'
+          enable-cache: false
+
+      - name: Pinned inputs
+        run: |
+          {
+            echo "WHEELHOUSE=$RUNNER_TEMP/wheelhouse"
+            echo "WHEELCACHE=$RUNNER_TEMP/wheelcache/desktop-llama-cpp-python"
+            echo "CMAKE_ARGS=$(uv run --no-project python src/mobile/ci/wheels/desktop_wheels.py cmake-args --platform "$PLATFORM")"
+          } >> "$GITHUB_ENV"
+          if [ "$PLATFORM" = macos ]; then
+            echo "MACOSX_DEPLOYMENT_TARGET=$(uv run --no-project python -c 'import sys; sys.path.insert(0, "src/mobile/ci/wheels"); import desktop_wheels; print(desktop_wheels.MACOS_DEPLOYMENT_TARGET)')" >> "$GITHUB_ENV"
+          fi
+
+      - name: Restore the cached engine wheel
+        id: cache
+        if: ${{ !inputs.fresh }}
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/wheelcache/desktop-llama-cpp-python
+          key: mobile-wheels-v1-${{ inputs.platform }}-desktop-llama-cpp-python-${{ hashFiles('src/mobile/ci/wheels/wheelhouse.toml', 'src/mobile/ci/wheels/desktop_wheels.py', 'src/mobile/ci/wheels/recipes/llama-cpp-python/**') }}
+
+      - name: Linux toolchain (cmake, ninja, patch)
+        if: inputs.platform == 'linux' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build patch
+          ldd --version | head -1
+
+      - name: Build llama-cpp-python (patched sdist)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf "$WHEELCACHE" && mkdir -p "$WHEELCACHE"
+          uv run --no-project python src/mobile/ci/wheels/desktop_wheels.py sdist --dest "$RUNNER_TEMP/sdist" --extract "$RUNNER_TEMP/llama-src"
+          patch -d "$RUNNER_TEMP/llama-src" -p1 --ignore-whitespace --input "$GITHUB_WORKSPACE/src/mobile/ci/wheels/recipes/llama-cpp-python/patches/mobile.patch"
+          uv venv "$RUNNER_TEMP/venv" --python 3.13 --seed
+          if [ "$PLATFORM" = windows ]; then py="$RUNNER_TEMP/venv/Scripts/python.exe"; else py="$RUNNER_TEMP/venv/bin/python"; fi
+          echo "CMAKE_ARGS=$CMAKE_ARGS"
+          "$py" -m pip wheel --no-deps -v -w "$WHEELCACHE" "$RUNNER_TEMP/llama-src" 2>&1 | tail -n 80
+          ls -l "$WHEELCACHE"
+
+      - name: Assemble and verify the wheelhouse
+        run: |
+          rm -rf "$WHEELHOUSE" && mkdir -p "$WHEELHOUSE"
+          cp "$WHEELCACHE"/*.whl "$WHEELHOUSE"/
+          uv run --no-project python src/mobile/ci/wheels/desktop_wheels.py verify --platform "$PLATFORM" --sums "$WHEELHOUSE"
+
+      - name: Save the engine wheel to the cache
+        if: success() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/wheelcache/desktop-llama-cpp-python
+          key: mobile-wheels-v1-${{ inputs.platform }}-desktop-llama-cpp-python-${{ hashFiles('src/mobile/ci/wheels/wheelhouse.toml', 'src/mobile/ci/wheels/desktop_wheels.py', 'src/mobile/ci/wheels/recipes/llama-cpp-python/**') }}
+
+      - name: Upload the wheelhouse
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-wheelhouse-${{ inputs.platform }}
+          path: ${{ runner.temp }}/wheelhouse/
+          if-no-files-found: error
+          retention-days: 7
 
   arm64-cpu-variants:
     name: Engine CPU variants / GPU loader (Linux arm64 + qemu)
