@@ -1,0 +1,108 @@
+name: Glossarion Android preflight
+
+on:
+  push:
+    branches:
+      - build-apk-pass2
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-preflight-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+  FLET_CLI_NO_RICH_OUTPUT: '1'
+  BUNDLED_PY: '3.13'
+
+jobs:
+  preflight:
+    name: Pre-build validation (no packaging)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv (Python 3.13)
+        uses: astral-sh/setup-uv@v10.2.0
+        with:
+          python-version: '3.13'
+          enable-cache: true
+          cache-dependency-glob: |
+            src/mobile/pyproject.toml
+            src/mobile/uv.lock
+          cache-suffix: android-preflight
+
+      - name: Configure uv lock mode and bytecode cache
+        run: |
+          if [ -f src/mobile/uv.lock ]; then echo "UV_LOCK_ARG=--locked" >> "$GITHUB_ENV"; fi
+          echo "PYTHONPYCACHEPREFIX=$RUNNER_TEMP/pycache" >> "$GITHUB_ENV"
+
+      - name: Check mobile wheel dependency plan
+        working-directory: src/mobile
+        env:
+          TARGETS: android
+        run: |
+          uv run ${UV_LOCK_ARG:+$UV_LOCK_ARG} python tools/check_mobile_wheels.py \
+            --wheelhouse-plan --platform "$TARGETS" --report build/wheels_report.md
+
+      - name: Build and validate the app backend bundle
+        uses: ./.github/actions/mobile-prepare-bundle
+        with:
+          title: Android preflight backend bundle
+
+      - name: Host import smoke (Android and iOS simulation)
+        working-directory: src/mobile
+        run: |
+          rc=0
+          uv run ${UV_LOCK_ARG:+$UV_LOCK_ARG} python tools/host_smoke.py \
+            --bundle app/backend --simulate android --json build/host_smoke_android.json || rc=1
+          uv run ${UV_LOCK_ARG:+$UV_LOCK_ARG} python tools/host_smoke.py \
+            --bundle app/backend --simulate ios --pyc --json build/host_smoke_ios.json || rc=1
+          exit "$rc"
+
+      - name: Full offline host test suite
+        working-directory: src/mobile
+        run: |
+          mkdir -p build/test-results
+          uv run ${UV_LOCK_ARG:+$UV_LOCK_ARG} pytest tests_host extensions/flet_glossarion_native/tests \
+            -q -rs --junitxml=build/test-results/preflight-offline.xml -m "not online"
+
+      - name: Offline end-to-end test on the collected bundle
+        working-directory: src/mobile
+        timeout-minutes: 30
+        run: |
+          rm -rf build/e2e
+          mkdir -p build/e2e/data build/e2e/cache build/e2e/temp
+          export FLET_APP_STORAGE_DATA="$PWD/build/e2e/data"
+          export FLET_APP_STORAGE_CACHE="$PWD/build/e2e/cache"
+          export FLET_APP_STORAGE_TEMP="$PWD/build/e2e/temp"
+          export GLOSSARION_BACKEND_DIR="$PWD/app/backend"
+          export PYTHONPATH="$PWD/app"
+          timeout 1200 uv run ${UV_LOCK_ARG:+$UV_LOCK_ARG} \
+            python -m glossarion_mobile.diagnostics.e2e --strict --json build/e2e_result.json
+
+      - name: Upload preflight reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-preflight-reports
+          path: |
+            src/mobile/build/wheels_report.md
+            src/mobile/build/backend_report.md
+            src/mobile/build/host_smoke_android.json
+            src/mobile/build/host_smoke_ios.json
+            src/mobile/build/test-results/preflight-offline.xml
+            src/mobile/build/e2e_result.json
+          if-no-files-found: warn
+          retention-days: 14
