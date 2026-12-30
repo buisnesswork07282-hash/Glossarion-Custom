@@ -1,0 +1,21 @@
+name: Build Glossarion Custom Android
+
+on:
+  push:
+    branches:
+      - build-apk-pass2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Build custom Android app
+    uses: ./.github/workflows/build-mobile.yml
+    with:
+      targets: android
+      emulator_smoke: true
+      ui_tests: auto
+      ios_simulator_smoke: off
+    secrets: inherit
