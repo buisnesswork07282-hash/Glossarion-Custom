@@ -102,6 +102,8 @@ SORTS = (
 )
 POLL_SECONDS = 2.0
 SEARCH_DEBOUNCE = 0.25  # seconds of typing pause before the search runs
+#: Smaller scroll batches keep Flet's synchronous list patches below the UI-stall budget on large glossaries.
+EDITOR_SCROLL_STEP = 50
 #: Row controls kept for reuse (a window of mounted rows plus a search / filter round trip).
 ROW_CACHE_MAX = 2 * WINDOW_ROWS
 #: Rows one build step (one UI-loop callback: a scroll step, a search, a re-render) builds with their full
@@ -201,7 +203,7 @@ class EditorPane:
         self._filling = False
         # quiet_scroll: a scroll event that appends nothing sends nothing (no whole-page auto-update)
         self.windowed = WindowedList(build_row=self._row_control, key_of=lambda spec: spec.key, key="ge",
-                                     quiet_scroll=True)
+                                     step=EDITOR_SCROLL_STEP, quiet_scroll=True)
         size = self.service.cfg("glossary_editor_tree_font_size", None)
         try:
             self.text_size = max(8, min(32, int(float(size)))) if size not in (None, "") else 14
