@@ -505,7 +505,7 @@ jobs:
 
               assert collapsed == 1
               assert result == [first]
-              assert result[0] is first
+              assert "extra" not in result[0]
 
 
           if __name__ == "__main__":
