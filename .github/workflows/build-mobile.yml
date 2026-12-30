@@ -53,8 +53,6 @@ name: Build Mobile (Android + iOS)
 
 on:
   push:
-    branches:
-      - build-apk-pass2
     tags:
       - 'v*'  # like build-macos.yml: build, then update that tag's existing release
   workflow_dispatch:
@@ -207,9 +205,6 @@ jobs:
           IN_LLAMA_SUITE: ${{ inputs.llama_suite }}
         run: |
           targets="${IN_TARGETS:-all}"
-          if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF_NAME:-}" = "build-apk-pass2" ]; then
-            targets=android
-          fi
           case "$targets" in
             all|android|ios) ;;
             *) echo "::error title=Invalid input::targets must be all, android or ios (got '$targets')"; exit 1 ;;
