@@ -318,7 +318,8 @@ jobs:
           # 7) Add regression tests to the latest upstream mobile host-test suite.
           test_path = Path("src/mobile/tests_host/test_glossary_dedupe_toggle.py")
           test_path.parent.mkdir(parents=True, exist_ok=True)
-          test_code = textwrap.dedent(r"""\n          from __future__ import annotations
+          test_code = textwrap.dedent(r"""
+          from __future__ import annotations
 
           from pathlib import Path
           import sys
