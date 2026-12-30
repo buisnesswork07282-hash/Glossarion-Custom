@@ -48,6 +48,7 @@ jobs:
           python - <<'PY'
           from pathlib import Path
           import re
+          import textwrap
 
           def read(path):
               return Path(path).read_text(encoding="utf-8")
@@ -151,7 +152,7 @@ jobs:
               start = source.find(marker)
               if start < 0:
                   raise SystemExit(f"Missing function: {function_name}")
-              next_def = re.search(r"(?m)^def [A-Za-z_][A-Za-z0-9_]*\\(", source[start + len(marker):])
+              next_def = re.search(r"(?m)^def [A-Za-z_][A-Za-z0-9_]*[(]", source[start + len(marker):])
               end = start + len(marker) + next_def.start() if next_def else len(source)
               return source[:start] + replacement.rstrip() + "\n\n" + source[end:]
 
@@ -244,34 +245,35 @@ jobs:
           loop_end = text.find(loop_end_marker, loop_start)
           if loop_start < 0 or loop_end < 0:
               raise SystemExit("Could not locate gender-tracker collapse loop")
-          new_loop = '''    for key, indices in groups.items():
-              first_index = indices[0]
-              first_entry = copied[first_index]
-              tracker_entry = tracker_items[key]
-
-              if len(indices) == 1:
-                  # Keep the latest tracker decision for a single row without merging entries.
-                  replacement = dict(first_entry)
-                  if gender_excluded(tracker_entry):
-                      replacement["gender"] = ""
-                  else:
-                      winner = resolved_storage_gender(tracker_entry, first_entry.get("gender", ""))
-                      replacement["gender"] = winner
-                  replacements[first_index] = replacement
-                  continue
-
-              # Every row in this group has exactly the same raw_name string.
-              # Keep the first row unchanged; never merge fields from later rows.
-              replacements[first_index] = first_entry
-              skipped.update(indices[1:])
-              collapsed_count += len(indices) - 1
-
-          result: List[Dict[str, Any]] = []
-          for index, entry in enumerate(copied):
-              if index in skipped:
-                  continue
-              result.append(replacements.get(index, entry))
-          return result, collapsed_count'''
+          new_loop = (
+              '    for key, indices in groups.items():\n'
+              '        first_index = indices[0]\n'
+              '        first_entry = copied[first_index]\n'
+              '        tracker_entry = tracker_items[key]\n'
+              '\n'
+              '        if len(indices) == 1:\n'
+              '            # Keep a single row; apply only its own persisted gender decision.\n'
+              '            replacement = dict(first_entry)\n'
+              '            if gender_excluded(tracker_entry):\n'
+              '                replacement["gender"] = ""\n'
+              '            else:\n'
+              '                winner = resolved_storage_gender(tracker_entry, first_entry.get("gender", ""))\n'
+              '                replacement["gender"] = winner\n'
+              '            replacements[first_index] = replacement\n'
+              '            continue\n'
+              '\n'
+              '        # Exact identical raw_name rows: keep the first unchanged; never merge fields.\n'
+              '        replacements[first_index] = first_entry\n'
+              '        skipped.update(indices[1:])\n'
+              '        collapsed_count += len(indices) - 1\n'
+              '\n'
+              '    result: List[Dict[str, Any]] = []\n'
+              '    for index, entry in enumerate(copied):\n'
+              '        if index in skipped:\n'
+              '            continue\n'
+              '        result.append(replacements.get(index, entry))\n'
+              '    return result, collapsed_count'
+          )
           text = text[:loop_start] + new_loop + text[loop_end + len(loop_end_marker):]
           text = text.replace(
               "Rows are collapsed only when the associated tracker has evidence for both\n    male and female.",
@@ -316,7 +318,7 @@ jobs:
           # 7) Add regression tests to the latest upstream mobile host-test suite.
           test_path = Path("src/mobile/tests_host/test_glossary_dedupe_toggle.py")
           test_path.parent.mkdir(parents=True, exist_ok=True)
-          test_code = r'''from __future__ import annotations
+          test_code = textwrap.dedent(r"""\n          from __future__ import annotations
 
           from pathlib import Path
           import sys
@@ -507,8 +509,7 @@ jobs:
 
           if __name__ == "__main__":
               raise SystemExit(pytest.main([__file__, "-q"]))
-          '''
-          test_path.write_text(test_code, encoding="utf-8")
+          \n          """).lstrip()\n          test_path.write_text(test_code, encoding="utf-8")
 
           print("Integrated upstream source and custom features:")
           print("  upstream main:", __import__("os").environ.get("UPSTREAM_SHA", "see workflow env"))
