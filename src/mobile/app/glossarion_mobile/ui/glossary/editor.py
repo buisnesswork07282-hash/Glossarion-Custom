@@ -7,8 +7,8 @@ Anatomy
     hide-unused / filter counts);
   * toolbar: Search · Filter (column value filters, badge = active columns) · Sort ·
     Undo · Redo · Save (dirty dot) · ⋯;
-  * the WindowedList of rows (10k+ entries: a 1,500-row window, 150 rows per scroll
-    step): raw (title) → translated, type badge, gender chip, ⚠ tracked-gender conflict,
+  * the WindowedList of rows (10k+ entries: a 1,500-row window, 50 rows per scroll
+    step in the editor): raw (title) → translated, type badge, gender chip, ⚠ tracked-gender conflict,
     "edited" when the translated name differs from the saved one or a Resolve Gender
     decision waits for Save (desktop orange rows); on the right ✎ Edit (the EntrySheet)
     and, for a row whose tracked gender conflicts or is excluded, the gender menu next to it (the
