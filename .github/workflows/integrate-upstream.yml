@@ -510,7 +510,9 @@ jobs:
 
           if __name__ == "__main__":
               raise SystemExit(pytest.main([__file__, "-q"]))
-          \n          """).lstrip()\n          test_path.write_text(test_code, encoding="utf-8")
+          
+          """).lstrip()
+          test_path.write_text(test_code, encoding="utf-8")
 
           print("Integrated upstream source and custom features:")
           print("  upstream main:", __import__("os").environ.get("UPSTREAM_SHA", "see workflow env"))
