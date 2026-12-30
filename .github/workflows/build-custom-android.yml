@@ -49,8 +49,6 @@
 # mobile-ui-test-logs, mobile-wheelhouse-android, mobile-wheelhouse-ios (+ mobile-wheels-logs-* on
 # failure).
 
-name: Build Mobile (Android + iOS)
-
 name: Build Glossarion Custom Android
 
 on:
