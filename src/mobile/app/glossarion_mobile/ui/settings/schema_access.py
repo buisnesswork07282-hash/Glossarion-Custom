@@ -462,7 +462,14 @@ class SchemaAccess:
         return plain_text(spec_attr(spec, "tooltip", ""))
 
     def coerce(self, key: str, value: Any) -> Any:
-        """Schema conversion of an edited value; raises ``ValueError`` with a message for invalid input."""
+        """Schema conversion of an edited value; raises ``ValueError`` with a message for invalid input.
+
+        Mobile-only virtual settings have no entry in the desktop settings_schema. Coerce their
+        declared primitive type here instead of asking the desktop schema to validate an unknown key.
+        """
+        virtual = VIRTUAL_SPECS.get(str(key))
+        if virtual is not None and str(spec_attr(virtual, "type", "")).lower() == "bool":
+            return bool(value)
         module = self.module
         func = getattr(module, "coerce", None) if module is not None else None
         if func is None:
