@@ -1,5 +1,6 @@
 name: Glossarion Android preflight
 # Registered on main; its push filter runs checks only for build-apk-pass2.
+# The glossary scroll regression asserts initial_step plus each incremental step.
 
 on:
   push:
