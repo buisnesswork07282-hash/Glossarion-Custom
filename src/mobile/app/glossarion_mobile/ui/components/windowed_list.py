@@ -64,6 +64,7 @@ class WindowedList:
         key_of: Callable[[Any], str],
         window_rows: int = WINDOW_ROWS,
         step: int = STEP,
+        initial_step: Optional[int] = None,
         spacing: int = 4,
         padding: Any = None,
         key: str = "windowed",
@@ -78,6 +79,7 @@ class WindowedList:
         self.key_of = key_of
         self.window_rows = max(1, int(window_rows))
         self.step = max(1, int(step))
+        self.initial_step = max(1, int(step if initial_step is None else initial_step))
         self.key = key
         self.on_scroll_extra = on_scroll_extra
         self.scroll_keys = scroll_keys
@@ -167,7 +169,7 @@ class WindowedList:
         self.list_view.controls = []
         self._sync_selector()
         try:
-            self.extend_to(self.window_start + max(self.step, minimum) - 1)
+            self.extend_to(self.window_start + max(self.initial_step, minimum) - 1)
         finally:
             self.mounted_before = None
 

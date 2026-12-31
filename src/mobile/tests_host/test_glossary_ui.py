@@ -365,6 +365,7 @@ def test_windowed_editor_over_a_10k_entry_glossary(iso):
     import flet as ft
 
     from glossarion_mobile.ui.glossary.windowed_list import STEP, WINDOW_ROWS
+    from glossarion_mobile.ui.glossary.editor import EDITOR_SCROLL_STEP
 
     entries = [{"type": "character" if i % 3 else "terms", "raw_name": f"이름{i}", "translated_name": f"Name {i}",
                 "gender": ("male" if i % 2 else "female") if i % 3 else ""} for i in range(10_000)]
@@ -386,7 +387,7 @@ def test_windowed_editor_over_a_10k_entry_glossary(iso):
         for _ in range(3):
             wl.load_more()
         page.update()
-        assert wl.mounted_count == 4 * STEP
+        assert wl.mounted_count == STEP + 3 * EDITOR_SCROLL_STEP
         target = editor.visible[9876].key
         assert await editor.jump_to(target)
         page.update()

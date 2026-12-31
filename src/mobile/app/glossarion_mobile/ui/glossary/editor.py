@@ -75,7 +75,7 @@ from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.empty_state import EmptyState
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
-from glossarion_mobile.ui.components.windowed_list import WINDOW_ROWS, WindowedList
+from glossarion_mobile.ui.components.windowed_list import STEP, WINDOW_ROWS, WindowedList
 from glossarion_mobile.ui.foreground import poll_sleep
 from glossarion_mobile.ui.glossary.common import ask, chip, quiet
 from glossarion_mobile.ui.glossary.entry_sheet import (
@@ -203,7 +203,7 @@ class EditorPane:
         self._filling = False
         # quiet_scroll: a scroll event that appends nothing sends nothing (no whole-page auto-update)
         self.windowed = WindowedList(build_row=self._row_control, key_of=lambda spec: spec.key, key="ge",
-                                     step=EDITOR_SCROLL_STEP, quiet_scroll=True)
+                                     step=EDITOR_SCROLL_STEP, initial_step=STEP, quiet_scroll=True)
         size = self.service.cfg("glossary_editor_tree_font_size", None)
         try:
             self.text_size = max(8, min(32, int(float(size)))) if size not in (None, "") else 14

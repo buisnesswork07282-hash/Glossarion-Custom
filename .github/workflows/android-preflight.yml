@@ -78,6 +78,9 @@ jobs:
             --bundle app/backend --simulate ios --pyc --json build/host_smoke_ios.json || rc=1
           exit "$rc"
 
+      - name: Regenerate the desktop settings schema data
+        run: python src/mobile/tools/schema_extract.py
+
       - name: Full offline host test suite
         working-directory: src/mobile
         run: |
@@ -111,5 +114,6 @@ jobs:
             src/mobile/build/host_smoke_ios.json
             src/mobile/build/test-results/preflight-offline.xml
             src/mobile/build/e2e_result.json
+            src/settings_schema_data.py
           if-no-files-found: warn
           retention-days: 14
