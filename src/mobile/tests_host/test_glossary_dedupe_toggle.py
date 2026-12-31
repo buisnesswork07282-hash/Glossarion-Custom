@@ -123,6 +123,36 @@ def test_pass2_setting_defaults_to_on_and_is_visible_in_glossary_settings():
     assert section.id == "translation_defaults"
 
 
+def test_pass2_mobile_setting_coerces_and_controls_extraction(monkeypatch):
+    from extract_glossary_from_epub import skip_duplicate_entries
+    from headless_owner import HeadlessOwner
+    from glossarion_mobile.ui.settings.schema_access import SchemaAccess
+
+    key = "glossary_dedupe_translations"
+    schema = SchemaAccess()
+
+    # This mobile-only virtual setting is absent from the desktop schema, but its
+    # switch must still accept both Boolean values before MobileConfigStore saves it.
+    assert schema.coerce(key, False) is False
+    assert schema.coerce(key, True) is True
+
+    rows = [
+        {"type": "term", "raw_name": "Alpha", "translated_name": "Common Translation"},
+        {"type": "term", "raw_name": "Beta", "translated_name": "Common Translation"},
+    ]
+    _env(monkeypatch, pass2=True)
+
+    # HeadlessOwner applies the saved mobile setting to the extraction environment.
+    owner = object.__new__(HeadlessOwner)
+    owner.config = {key: False}
+    owner._initialize_mobile_only_environment_variables()
+    assert skip_duplicate_entries(rows) == rows
+
+    owner.config[key] = True
+    owner._initialize_mobile_only_environment_variables()
+    assert len(skip_duplicate_entries(rows)) == 1
+
+
 def test_gender_tracker_keeps_different_raw_name_strings_separate():
     from gender_tracking import collapse_tracked_gender_variants
 
