@@ -751,6 +751,7 @@ def test_glossary_editor_during_a_translation_never_freezes_the_app(iso, offline
 
             # ✎ Edit on the person's row, the new translated name typed in the entry sheet, the sheet's Save
             spec = next(s for s in editor.visible if s.entry.get("raw_name") == raw)
+            assert await editor.windowed.jump_to(spec.key), "the person's row could not be reached"
             row = editor.windowed.controls.get(spec.key)
             assert row is not None, "the person's row is not mounted"
             await _tap(tester, _find(row, f"ge-edit-{spec.key}"))
