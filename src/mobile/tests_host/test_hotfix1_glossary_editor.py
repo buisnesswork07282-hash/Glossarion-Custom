@@ -614,7 +614,7 @@ def test_steps_edits_and_saves_send_only_what_changed(iso):
                     assert await _settle(lambda: not editor._fill_queue)
                     assert not [r for r in new_rows if _is_placeholder(editor, r)]
             assert ("ListView", "ge-list") in log.sent and ("Page", "None") not in log.sent
-            assert wl.mounted_count == 7 * wl.step
+            assert wl.mounted_count == wl.initial_step + 6 * wl.step
             row_texts = _texts(_row(editor, wl.mounted_keys()[-1]))
             last = editor.visible[wl.mounted_count - 1].entry
             assert last["raw_name"] in row_texts and f"→ {last['translated_name']}" in row_texts
