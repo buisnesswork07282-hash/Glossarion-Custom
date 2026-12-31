@@ -380,7 +380,7 @@ def test_windowed_editor_over_a_10k_entry_glossary(iso):
         built = time.perf_counter() - started
         wl = editor.windowed
         assert doc_count(editor.doc) == 10_000 and len(editor.visible) == 10_000
-        assert wl.mounted_count == wl.step and wl.selector.visible
+        assert wl.mounted_count == STEP and wl.selector.visible
         assert wl.window_text.value == "Rows 1–1,500 of 10,000"
         assert editor.stats.value.startswith("Total entries: 10000")
         started = time.perf_counter()
@@ -396,7 +396,7 @@ def test_windowed_editor_over_a_10k_entry_glossary(iso):
         assert wl.mounted_count <= WINDOW_ROWS and wl.window_text.value == "Rows 9,001–10,000 of 10,000"
         assert editor.current_key == target and wl.controls[target] is not None
         wl.set_window(1500)
-        assert wl.window_text.value == "Rows 1,501–3,000 of 10,000" and wl.mounted_count == wl.step
+        assert wl.window_text.value == "Rows 1,501–3,000 of 10,000" and wl.mounted_count == STEP
         # search (debounced; filtered off the UI loop) narrows below one window (no selector)
         editor.search.value = "name 9"
         editor._on_search()
