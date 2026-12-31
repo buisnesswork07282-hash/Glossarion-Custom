@@ -6040,7 +6040,7 @@ SETTINGS = {
      'origins': ('settings_map', 'init', 'dialog', 'env'),
      'save_default': False,
      'tooltip': "<qt><p style='white-space: normal; max-width: 32em; margin: 0;'>When on, "
-                'html2text escapes Markdown specials like (), [], * Enable to avoid accidental '
+                'html2text escapes Markdown specials like (), [], *. Enable to avoid accidental '
                 'formatting; disable for plainer text output.</p></qt>',
      'type': 'bool',
      'ui_group': 'Chapter Extraction Settings',
@@ -6582,9 +6582,10 @@ SETTINGS = {
      'type': 'bool',
      'ui_group': 'Which characters',
      'ui_sites': ('other.meta_data',)},
-    'interactive_images_style_reference_crops': {'type': 'str', 'ui_sites': ('other.meta_data',)},
-    'interactive_images_style_reference_expanded_path': {'type': 'path', 'ui_sites': ('other.meta_data',)},
     'interactive_images_style_reference': {'type': 'str', 'ui_sites': ('other.meta_data',)},
+    'interactive_images_style_reference_crops': {'type': 'str', 'ui_sites': ('other.meta_data',)},
+    'interactive_images_style_reference_expanded': {'type': 'str', 'ui_sites': ('other.meta_data',)},
+    'interactive_images_style_reference_expanded_path': {'type': 'path', 'ui_sites': ('other.meta_data',)},
     'interactive_images_style_reference_path': {'type': 'path', 'ui_sites': ('other.meta_data',)},
     'interactive_images_subjects': {'default': 'characters',
      'default_source': 'dialog',
